@@ -1,0 +1,63 @@
+# Features
+
+The index. One row per feature, with its artifact chain and verified status.
+A feature exists as a row here only once its `FEATURE.md` is written.
+
+## Status vocabulary
+
+| Status | Means |
+| --- | --- |
+| `planned` | Roadmap row only; no `FEATURE.md` yet |
+| `specced` | `FEATURE.md` + `SPEC.md` exist; no code |
+| `building` | implementation underway; `TODO.md` is live |
+| `done` | `TODO.md` renamed `DONE.md`; `make check` green |
+| `rejected` | investigated and declined; reason in `docs/research/` |
+
+## Foundation
+
+| Feature | Status | Chain | Notes |
+| --- | --- | --- | --- |
+| `Async_Core` | `done` (vendored) | — | Pinned from the reference project at `260fc91`. Extractable: `make async-isolation` fails if it ever `uses` a wirthy unit. |
+| `Arena_Allocator` | `done` | [FEATURE](Arena_Allocator/FEATURE.md) · [SPEC](Arena_Allocator/Arena_Allocator_v1.SPEC.md) · [DONE](Arena_Allocator/Arena_Allocator_v1.DONE.md) | 248.6 B/connection at 10k measured through the unit; 16-byte alignment costs 3.4% over a raw slab. |
+
+## Network stack
+
+Ordered by dependency. The stack is layered so HTTP is a *tenant* of the
+connection layer, not its landlord — see `docs/design/connection-layers.md`, and
+`docs/design/design-gap-analysis.md` for the risk/feasibility of each piece.
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| `Support_Slice` | `done` | `src/support/SupportSlice.pas` — `TSlice` + allocation-free compares. 13 tests. |
+| `Http_Message` | `building` | [FEATURE](Http_Foundation/FEATURE.md) · [SPEC](Http_Foundation/Http_Foundation_v1.SPEC.md) · [TODO](Http_Foundation/Http_Foundation_v1.TODO.md) — request direction done: POD `TRequest`, zero-copy parser, 49 tests (21 happy + 28 adversarial). Client direction (`SerializeRequest`/`ParseResponse`), framing resolver, chunked decode, `TUrl` still to build. |
+| `Benchmark_Harness` | `building` | `make poc` reproduces the concurrency/memory sweep; `make mem-probe` and `make buf-probe` cover the calibration. Per-stage request profiler still to build. |
+| `Net_Core` | `building` | `src/net/NetMultiplexer.pas` (epoll + poll), `src/net/NetBufferPool.pas` (size-classed, lazy). Reactor loop currently lives in `src/server` because it is HTTP-coupled; the general `IConnectionProtocol` seam is still to be extracted. |
+| `Tcp_Server` | `building` | `src/server/ServerHttpReactor.pas` — listener, accept, free list, backpressure, idle-free close, pooled buffers. Measured 10,000 conns / 1 thread / 23.5 MB. No tests yet. |
+| `Async_Io_Bridge` | `planned` | The "host pump": makes reactor readiness awaitable through the Async Core scheduler. Without it, "fully async" is false. |
+| `Tls` | `planned` | **Highest risk item.** `ITlsSession` seam with want-read/want-write states; mbedTLS static backend; client verification on by default. |
+| `Tcp_Client` | `planned` | Connect with timeout, DNS offload to the executor, connection pool, per-phase timeouts. |
+| `Http_Protocol` | `planned` | The `IConnectionProtocol` adapter, both directions. |
+| `WebSocket` | `planned` | RFC 6455 frames, handshake, ping/pong. Usable client and server. Requires no reactor change — that is the test of the seam. |
+
+## Application layer
+
+| Feature | Status | Notes |
+| --- | --- | --- |
+| `Service_Container` | `planned` | Every feature resolves through it. |
+| `Configuration` | `planned` | Env + config files; the server cannot boot without it. |
+| `Routing` | `planned` | Compiled route table at boot: O(segments), not O(routes). |
+| `Server_Kernel` | `planned` | Boot, middleware pipeline, graceful shutdown. |
+
+See `ROADMAP.md` for tiers 2 and 3 and for deferred decisions.
+
+## Cross-cutting decisions
+
+- `docs/guidelines/architecture.md` — the one-way library rule, enforced by
+  `tests/TestArchitecture.pas`.
+- `docs/design/connection-layers.md` — transport/connection/protocol layering,
+  and why macOS ships on `poll`.
+- `docs/design/design-gap-analysis.md` — 52 gaps with risk and feasibility, and
+  the recommended build order.
+- `docs/design/io-multiplexer-driver.md` — the `IIoMultiplexer` contract.
+- `docs/research/memory-per-connection.md` — measured per-connection and
+  per-buffer costs; the basis for every 10k claim.

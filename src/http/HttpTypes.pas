@@ -1,0 +1,148 @@
+unit HttpTypes;
+{ The HTTP message types. POD BY CONTRACT: no string, dynamic array or interface
+  field may ever be added to TRequest or TResponse. A single managed field would
+  reintroduce refcount traffic and break handing a request to another thread.
+
+  Every component is a TSlice pointing into the buffer the parser filled. }
+
+{$mode delphi}{$H+}{$POINTERMATH ON}
+
+interface
+
+uses
+  SysUtils, SupportSlice;
+
+type
+  { Named so the parser can reject precisely rather than lumping into mUnknown. }
+  THttpMethod = (mUnknown, mGet, mHead, mPost, mPut, mDelete, mOptions, mPatch,
+    mTrace, mConnect);
+
+  THeader = record
+    Name: TSlice;
+    Value: TSlice;
+  end;
+  PHeader = ^THeader;
+
+  TRequest = record
+    Verb: THttpMethod;
+    RawMethod: TSlice;
+    Target: TSlice;
+    Path: TSlice;
+    QueryString: TSlice;
+    VersionMajor: Word;
+    VersionMinor: Word;
+    Headers: PHeader;
+    HeaderCount: Integer;
+    Body: TSlice;
+    KeepAlive: Boolean;
+  end;
+
+  { Exactly three outcomes. poIncomplete must be distinguishable from
+    poRejected, or a truncated request would be answered with a 400. }
+  TParseOutcome = (poAccepted, poRejected, poIncomplete);
+
+  TParseResult = record
+    Outcome: TParseOutcome;
+    Status: Word;
+    Consumed: PtrUInt;
+    Detail: TSlice;
+  end;
+
+  { Every bound exists to fail closed before unbounded memory is consumed. }
+  TParseLimits = record
+    MaxHeaderCount: Integer;
+    MaxHeaderBytes: Integer;
+    MaxLineBytes: Integer;
+    MaxRequestTargetBytes: Integer;
+    MaxBodyBytes: Int64;
+  end;
+
+function DefaultParseLimits: TParseLimits;
+function VerbName(AVerb: THttpMethod): string;
+
+const
+  { A hand-owned status table. Not taken from fcl-web: the linkage is not worth
+    one table, and we must own the mapping we send.
+
+    Deviation from the SPEC's file layout: these live in HttpTypes rather than
+    HttpStatus, to keep the POC's file count down. Split them when the response
+    layer grows. }
+  Status200OK = 200;
+  Status400BadRequest = 400;
+  Status404NotFound = 404;
+  Status405MethodNotAllowed = 405;
+  Status413PayloadTooLarge = 413;
+  Status431RequestHeaderFieldsTooLarge = 431;
+  Status500InternalServerError = 500;
+  Status501NotImplemented = 501;
+  Status505HTTPVersionNotSupported = 505;
+
+function ReasonPhrase(AStatus: Word): string;
+
+{ The first header matching AName (case-insensitive), or an empty slice.
+  Allocation-free: a length pre-check then an ASCII fold compare. }
+function RequestHeader(const ARequest: TRequest; const AName: string): TSlice;
+function RequestHasHeader(const ARequest: TRequest; const AName: string): Boolean;
+
+implementation
+
+function DefaultParseLimits: TParseLimits;
+begin
+  Result.MaxHeaderCount := 64;
+  Result.MaxHeaderBytes := 16 * 1024;
+  Result.MaxLineBytes := 8 * 1024;
+  Result.MaxRequestTargetBytes := 8 * 1024;
+  Result.MaxBodyBytes := 1024 * 1024;
+end;
+
+function VerbName(AVerb: THttpMethod): string;
+begin
+  case AVerb of
+    mGet: Result := 'GET';
+    mHead: Result := 'HEAD';
+    mPost: Result := 'POST';
+    mPut: Result := 'PUT';
+    mDelete: Result := 'DELETE';
+    mOptions: Result := 'OPTIONS';
+    mPatch: Result := 'PATCH';
+    mTrace: Result := 'TRACE';
+    mConnect: Result := 'CONNECT';
+    mUnknown: Result := '';
+  end;
+end;
+
+function RequestHeader(const ARequest: TRequest; const AName: string): TSlice;
+var
+  I: Integer;
+begin
+  Result := SliceEmpty;
+  if ARequest.Headers = nil then
+    Exit;
+  for I := 0 to ARequest.HeaderCount - 1 do
+    if SliceEqNoCase(ARequest.Headers[I].Name, AName) then
+      Exit(ARequest.Headers[I].Value);
+end;
+
+function RequestHasHeader(const ARequest: TRequest; const AName: string): Boolean;
+begin
+  Result := not SliceIsEmpty(RequestHeader(ARequest, AName));
+end;
+
+function ReasonPhrase(AStatus: Word): string;
+begin
+  case AStatus of
+    200: Result := 'OK';
+    400: Result := 'Bad Request';
+    404: Result := 'Not Found';
+    405: Result := 'Method Not Allowed';
+    413: Result := 'Payload Too Large';
+    431: Result := 'Request Header Fields Too Large';
+    500: Result := 'Internal Server Error';
+    501: Result := 'Not Implemented';
+    505: Result := 'HTTP Version Not Supported';
+  else
+    Result := 'Unknown';
+  end;
+end;
+
+end.
