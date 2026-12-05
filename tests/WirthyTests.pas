@@ -1,0 +1,42 @@
+program WirthyTests;
+{ Console test runner for the wirthy suite.
+
+  Run all:        ./wirthy-tests --all --format=plain
+  List tests:     ./wirthy-tests --list
+  Run one suite:  ./wirthy-tests --suite=TSupportVersionTest --format=plain
+  JUnit for CI:   ./wirthy-tests --all --format=xml --file=results.xml
+
+  Every tests/test_<unit>.pas must be added to the `uses` clause below: FPC
+  does not auto-link test units. See docs/guidelines/testing.md. }
+
+{$mode delphi}{$H+}
+
+uses
+  { cthreads MUST come first on Unix or threading is broken at runtime;
+    cwstring immediately after it for non-ASCII text. See fpc-gotchas.md. }
+  {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
+  SysUtils, fpcunit, testregistry, consoletestrunner,
+  TestSupportVersion, TestSupportArena, TestSupportSlice,
+  TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
+  TestNetBufferPool,
+  TestArchitecture;
+
+var
+  Runner: TTestRunner;
+
+begin
+  {$ifdef unix}
+  { A child that closes a pipe must not kill the suite with SIGPIPE. Turn a
+    dead process into an EPIPE the writing call can report. }
+  fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
+  {$endif}
+
+  Runner := TTestRunner.Create(nil);
+  try
+    Runner.Initialize;
+    Runner.Title := 'wirthy test suite';
+    Runner.Run;
+  finally
+    Runner.Free;
+  end;
+end.
