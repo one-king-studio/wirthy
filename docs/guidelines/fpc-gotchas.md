@@ -1,0 +1,215 @@
+# FPC Gotchas
+
+Free Pascal and RTL traps that cost real debugging time. Each entry has the same
+shape: the symptom, the cause, the rule. Entries marked **verified** were
+reproduced in this repo; entries marked **inherited** come from the reference
+project and are not yet re-proven here.
+
+## The compiler picks the wrong config
+
+- **Symptom:** `Fatal: Can't find unit system used by <program>`, on a machine
+  where FPC plainly works.
+- **Cause:** FPC reads `~/.fpc.cfg` and `/etc/fpc.cfg` before anything else. A
+  user-level config naming one unit tree shadows a *different* installation: the
+  compiler starts, then is pointed at the old tree's units.
+- **Rule:** pass `-n @<root>/lib/fpc/etc/fpc.cfg` for the compiler actually in
+  use. `-n` ignores the default configs; `@file` loads the matching one. The
+  Makefile derives it from `$(FPC)` — override with `FPC_CFG=` only if the
+  layout is unusual. **Verified** (the first build in this repo failed exactly
+  this way).
+
+## Makefile tabs
+
+- **Symptom:** `*** missing separator. Stop.`, often after an editor or a patch
+  rewrote indentation.
+- **Cause:** a recipe line must begin with a TAB, and "invisible" whitespace is
+  the least reliable thing in a file.
+- **Rule:** this project sets `.RECIPEPREFIX = >` and every recipe line starts
+  with `>`. GNU Make >= 3.82. There is no TAB in the Makefile, so an editor
+  cannot silently break the build. **Verified.**
+
+## Unicode
+
+- **`cthreads` must be the first unit** in any Unix program that uses threads or
+  synchronization — before `SysUtils`, before anything. Without it, threading is
+  not slow, it is *broken*.
+- **`cwstring` immediately after it** in any program that handles non-ASCII
+  text. Otherwise the RTL installs an ASCII-only widestring manager and implicit
+  `AnsiString`↔`UnicodeString` conversions replace each non-ASCII code unit with
+  `?`.
+- **`cwstring` present is not enough: the implicit `UnicodeString`→`string`
+  conversion is still lossy.** The *decode* direction (`UnicodeString(s)`,
+  `UTF8Decode`) is fine, but `string(U)` writes `?`. Encode explicitly with
+  `UTF8Encode(U)` at every encode boundary and assign the `RawByteString` result
+  to a `string`. **Inherited.**
+
+## Warnings are errors
+
+Tests and libraries build with `-Sew`, so every warning fails the build. The
+ones that actually bite:
+
+- **Uninitialised managed function result.** `function F: TStringArray;` that
+  assigns only on some paths warns. Initialise at the top: `Result := nil;` and
+  `SetLength(Result, 0);`. **Verified.**
+- **Converting pointers to signed integers.** `PtrInt(P) - PtrInt(Q)` warns
+  ("may result in wrong comparison results and range errors"). Use the unsigned
+  type: `PtrUInt`. This matters most in allocators and buffer arithmetic.
+  **Verified** (the buffer probe failed on it).
+- **`for ... in` over a function result.** The loop variable is read-only; you
+  cannot reassign it inside the body. Iterate an array by index if you need a
+  trimmed copy. **Verified.**
+- **Unhandled `case` branch.** No bare `else` to silence an enum: handle every
+  branch explicitly. **Inherited.**
+
+## Containers
+
+- **`TDictionary`'s `D[key] := value` setter raises `EListError` when the key is
+  absent.** The default property looks like an upsert and is not one. Use
+  `AddOrSetValue`. **Inherited.**
+
+## Units and compilation
+
+- **Every unit self-declares `{$mode delphi}{$H+}`.** The build therefore does
+  **not** pass `-Mdelphi`; it is redundant.
+- **FPC reuses a precompiled unit only when flags match and the source is still
+  on the search path.** The ppu records the *relative* source path, so `-FU`
+  (output) and `-Fu` (search) must agree, and the defines must match. A mismatch
+  silently invalidates every ppu.
+- **A vendored library may use a different `{$mode}`.** Let it set its own; do
+  not force a global mode on vendored code. **Inherited.**
+
+## Threads and memory
+
+- **Always `WaitFor`/`Free` threads and the objects they own.** `make test-leak`
+  runs the suite under heaptrc and exits **203** if anything is still allocated.
+- **An arena/growable buffer that relocates invalidates every pointer into it.**
+  Either record offsets and re-derive from the base, or bound the buffer and fail
+  closed. This project's request arena is deliberately fixed-size for exactly
+  this reason (see `docs/features/Arena_Allocator/`).
+
+## Sockets and readiness (verified on Linux/x86-64, FPC 3.3.1)
+
+- **`epoll_create` / `epoll_ctl` / `epoll_wait` ARE bound** in the `linux` unit.
+  `TEPoll_Event` is correctly 12 bytes (4 events + 8 data). Confirmed by calling
+  `epoll_ctl` and getting `ctl=0`.
+- **`EPOLLRDHUP` is NOT exported** by FPC's `linux` unit. Declare it yourself:
+  it is a stable ABI value, `$2000`. Needed to detect half-close while
+  edge-triggered.
+- **`EPOLLET`, `EPOLLIN`, `EPOLLOUT`, `EPOLLERR` ARE exported** and usable.
+- **`FpPoll` IS bound** in `BaseUnix`, and its signature is *not* what you would
+  guess: it takes a **`var` array** of `TPollFd` plus a count and a timeout —
+  `FpPoll(Fds, Count, TimeoutMs)` — not a pointer and a count. `POLLIN`/
+  `POLLOUT` are exported. An earlier attempt passing `@Fds[0]` failed with
+  "Incompatible type for arg no. 2: Got Pointer, expected LongWord".
+- **`kqueue` / `kevent` are NOT bound anywhere** in the installed FPC unit tree.
+  Darwin's fast path needs a hand-written binding or a C shim.
+- **`select()` is not a fallback at our scale:** `FD_SETSIZE` caps it at 1024
+  descriptors on most systems, below the per-thread connection target.
+
+## fcl-web (verified)
+
+- **`fphttpserver` is thread-per-request.** Measured on a live `TFPHTTPServer`
+  with `Threaded := True`: idle **1** thread, 10 concurrent in-flight requests
+  **11** threads, drained **1**. A held-open connection with no request adds no
+  thread. It has no readiness-multiplexing path.
+- **`httpdefs.TRequest` is a class over `TStrings`** — managed, refcounted,
+  allocation per header. Not POD; not safe to hand to another thread.
+
+Both facts are why this project writes its own HTTP message layer. See
+`docs/features/Http_Foundation/FEATURE.md`.
+
+## Related
+
+- `architecture.md` — the one-way library rule.
+- `testing.md` — the gates, and test-specific FPC findings.
+- `spec-driven-development.md` — the workflow.
+
+---
+
+# Corrections and additions (verified this session)
+
+## CORRECTION: `FpPoll` takes a pointer, not a `var` array
+
+The entry above is **wrong**. It said "takes a `var` array of `TPollFd`". In fact:
+
+```pascal
+function FpPoll(fds: ppollfd; nfds: cuint; timeout: cint): cint;
+```
+
+It takes a **pointer** to an array of `TPollFd`, plus a count. Passing a dynamic
+array fails with *"Got Array Of pollfd, expected ppollfd"*; passing the first
+element (`FpPoll(Fds[0], ...)`) fails with *"Got pollfd"*.
+
+**Why the original probe gave a false positive:** a *static* array decays to a
+pointer when passed by value, so `FpPoll(Fds, 1, 0)` compiled and worked. A
+*dynamic* array does not decay, which is where the real signature showed itself.
+The lesson is general: **a static-array probe does not establish a parameter's
+type.** Use a dynamic array when probing a C binding.
+
+Working call: `FpPoll(PCardinal(@FFds[0]), Count, TimeoutMs)` or
+`FpPoll(PPollFd(@FFds[0]), ...)` — pass the address of element zero.
+
+## ADDITION: `TMethod` is already a type in `System`
+
+- **Symptom:** `Error: Incompatible type for arg no. 1: Got "TMethod", expected "Pointer"`.
+- **Cause:** `System.TMethod` is FPC's built-in method-pointer record (`Code`;
+  `Data`). Declaring your own `TMethod` for an HTTP verb silently collides.
+- **Rule:** never name a type `TMethod`. Ours is `THttpMethod`.
+
+## ADDITION: `Method` as a record field engages the method property machinery
+
+- **Symptom:** `Error: Method identifier expected` at a call site reading the field.
+- **Cause:** FPC's extended-record support treats `Method` as privileged; a field
+  with that name does not behave as a plain field.
+- **Rule:** avoid `Method` as an identifier. Ours is `Verb`.
+
+## ADDITION: the `Sockets` unit already exports `ioRead`/`ioWrite`
+
+- **Symptom:** `Error: Duplicate identifier "ioRead"`.
+- **Cause:** `Sockets` declares `TIOSocketFlag`-style members with those names.
+- **Rule:** prefix your own readiness flags (`BW_IORead`, ...). Check the RTL
+  unit you actually `uses` before naming an enum member.
+
+## ADDITION: one identifier cannot belong to two set types
+
+- **Symptom:** `Duplicate identifier "BW_IORead"` even after renaming.
+- **Cause:** `TIoInterest = set of (A, B); TIoReady = set of (A, B, C, D);`
+  declares `A` twice in the same scope.
+- **Rule:** declare one enum, then two sets over it:
+  ```pascal
+  TIoFlag = (ioRead, ioWrite, ioError, ioHangup);
+  TIoInterest = set of ioRead..ioWrite;
+  TIoReady = set of TIoFlag;
+  ```
+
+## ADDITION: `{$POINTERMATH ON}` is required to index a pointer
+
+- **Symptom:** `Error: Array type required`.
+- **Cause:** `PHeader[I]`, `PByte + Offset` and `P^.Buf[I]` on a typed pointer are
+  only legal with pointer arithmetic enabled.
+- **Rule:** add `{$POINTERMATH ON}` per unit. It is not implied by
+  `{$mode delphi}`.
+
+## ADDITION: `fpGetTimeOfDay` is not exported by `BaseUnix`
+
+- **Symptom:** `Error: Identifier not found "fpGetTimeOfDay"`.
+- **Rule:** use `GetTickCount64` from `SysUtils` (monotonic, portable, no unit
+  dance). Only reach for wall-clock time when a `Date`-style header needs it.
+
+## ADDITION: a pointer dereference in a `recv`/`send` call is a type error
+
+- **Symptom:** *"Got Byte, expected Pointer"* on `fpRecv(fd, (P + Off)^, Len, 0)`.
+- **Cause:** `(P + Off)^` dereferences to the **element** (a `Byte`), not a pointer.
+- **Rule:** pass `P + Off`, or `@P^[Off]`. Never append `^`.
+
+## ADDITION: `FpGetRLimit`
+
+- Takes `TRLimit` (**not** `RLimit`) and a single `PRLimit`:
+  `FpGetRLimit(RLimitNoFile, @L)`. The `rlim_cur`/`rlim_max` fields hold the
+  soft and hard limits.
+
+## Measurement note: a static array hides a binding's real shape
+
+Restating the `FpPoll` lesson because it cost the most time: when probing whether
+and how an RTL unit binds a C function, **use a dynamic array and a real call**.
+A static array decays, so the compiler accepts forms the real signature forbids.

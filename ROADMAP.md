@@ -1,0 +1,103 @@
+# Roadmap
+
+Laravel-parity for Free Pascal, in dependency order. Each feature follows the
+artifact chain (`FEATURE.md` → `SPEC.md` → `TODO.md` → `DONE.md`) under
+`docs/features/<Feature_Name>/`. A feature is not started until its `FEATURE.md`
+exists; it is not done until `make check` passes and its `DONE.md` is written.
+
+## The two targets that shape everything
+
+1. **10,000 concurrent connections per thread.** Measured to be a *buffer policy*
+   question, not an accept-loop question: connection state costs 240 B
+   (2.3 MiB per 10k); an 8 KiB buffer per connection costs 79 MiB per 10k. See
+   `docs/research/memory-per-connection.md`. The reactor design follows from
+   this: no per-connection buffer, a shared pool sized by bytes in flight.
+2. **Memory efficiency competitive with C, throughput competitive with Node.**
+   Memory is measured and won (240 B/connection idle, vs nginx's preallocated
+   4–8 KiB). Throughput is *unproven* until a benchmark exists — so the reactor
+   feature owns a benchmark harness as a deliverable, and the claim is a gate
+   that can fail, not a promise.
+
+## Tier 0 — Foundation (done)
+
+| Item | State |
+| --- | --- |
+| Directory skeleton, one-way dependency rule | done |
+| Build/test/leak/isolation gates (`make check`) | done |
+| Async Core vendored, pinned, isolated | done |
+| `TestArchitecture` enforcing the one-way rule | done |
+| Per-connection memory calibration | done |
+| Spec-chain templates and guidelines | done |
+
+## Tier 1 — The minimum that serves a request
+
+Nothing above this tier is useful until a request can be routed and answered.
+
+| # | Feature | Why here | Depends on |
+| --- | --- | --- | --- |
+| 1 | `Service_Container` | every feature resolves through it | support |
+| 2 | `Configuration` | env + config files; the server cannot boot without it | support |
+| 3 | `Http_Foundation` | request, response, headers, cookies, status | support |
+| 4 | `Routing` | verbs, path params, middleware binding | http |
+| 5 | `Io_Reactor` | epoll, connection lifecycle, **10k/thread**, benchmark | async, log, config |
+| 6 | `Server_Kernel` | boot, middleware pipeline, graceful shutdown | all above |
+
+`Io_Reactor` is where the two targets are won or lost, and it is intentionally
+*spec'd after* HTTP and Routing so the reactor knows what a connection actually
+has to carry. Speccing a reactor against a hypothetical request shape is how you
+get a buffer policy that does not fit the framework.
+
+## Tier 2 — The Laravel-parity surface
+
+Ordered by what a real application needs first, not by what is interesting.
+
+| # | Feature | Notes |
+| --- | --- | --- |
+| 7 | `Validation` | request validation rules |
+| 8 | `Database` | connection, query builder, migrations |
+| 9 | `Sessions` | cookie + store; needs http and storage |
+| 10 | `Auth` | guards, providers, password hashing |
+| 11 | `Views` | template rendering, layouts, escaping |
+| 12 | `Events` | dispatch, listeners, queueable events |
+| 13 | `Logging` | structured, levelled, request-scoped |
+| 14 | `Caching` | store contract, memory + file drivers |
+| 15 | `Queues` | jobs, workers, retries, delayed dispatch |
+| 16 | `Storage` | local filesystem service |
+
+## Tier 3 — Parity completions
+
+Scheduling, mail, notifications, broadcasting, authorization policies, rate
+limiting, pagination, file uploads, localization, testing helpers (`assertSee`,
+etc.), a CLI console (`make:*`-style generators), and an `Artisan` equivalent.
+
+## Deferred and rejected
+
+Recorded so the reasoning is not re-derived. Detail goes in `docs/research/`
+when a decision is actually made.
+
+- **macOS reactor backend.** *Decided: macOS is supported.* FPC binds
+  `FpPoll`/`TPollFd` in `BaseUnix`, so a POSIX `poll` driver is the portable
+  baseline and macOS works on day one with **no bindings to write**. Linux uses
+  epoll behind the same `IIoMultiplexer` seam. FPC does **not** bind `kqueue`
+  (verified: no `kevent` in the installed unit tree), so kqueue is a later
+  optimisation to lift macOS from "works" to "meets the 10k floor" — `poll`'s
+  O(n) per wakeup is the gap. See `docs/design/io-multiplexer-driver.md`.
+- **`select()` as a fallback.** Rejected: `FD_SETSIZE` caps it at 1024
+  descriptors on most systems, below our per-thread target. `poll` has no such
+  ceiling.
+- **Coroutines as a language feature.** The Async Core supplies futures,
+  observables, schedulers and cancellation. What it does *not* supply is a
+  reactor, and no fiber/stack-switching coroutine library exists in the RTL.
+  Deferred until the reactor proves the continuation model is insufficient.
+- **`MergeAll`-style nested-generic operators.** FPC 3.3.1 forbids a generic
+  inside a generic as a type; the reference project already hit this wall and
+  it will constrain any combinator we add.
+
+## Conventions for this document
+
+- A feature is listed when it is *planned*, and moves rows only when its
+  `FEATURE.md` exists.
+- The order is a dependency order. Parallel work is possible within a tier, but
+  crossing a tier boundary usually means the lower feature's contract is not
+  settled yet.
+- This file is the index; `docs/features/FEATURES.md` is the status board.

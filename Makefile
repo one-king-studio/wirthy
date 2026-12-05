@@ -1,0 +1,201 @@
+# wirthy — developer Makefile
+#
+#   make            build the server (debug)
+#   make test       build & run the fpcunit suite
+#   make check      all gates: tests + leak check + library isolation
+#   make release    build an optimized server
+#   make clean      remove build artifacts
+#   make help       show this message
+#
+# Recipes use '>' rather than a TAB. RECIPEPREFIX (GNU Make >= 3.82) buys us
+# that: a Makefile whose indentation cannot be silently mangled by an editor,
+# a patch, or a heredoc. There is no TAB anywhere in this file.
+
+.RECIPEPREFIX = >
+
+FPC      ?= fpc
+
+# Optional project-local compiler config.
+#
+# FPC reads ~/.fpc.cfg and /etc/fpc.cfg before anything else, so a user-level
+# config naming ONE unit tree shadows a DIFFERENT FPC installation. The symptom
+# is `Can't find unit system`: the compiler starts, then is pointed at the old
+# tree's units. Every FPC install that ships its own config keeps it at
+# <root>/lib/fpc/etc/fpc.cfg, so derive it from the compiler actually in use.
+# -n ignores the default configs; @<file> loads the matching one.
+#
+# Override explicitly if the layout is unusual:
+#   make check FPC=/path/to/fpc FPC_CFG=/path/to/fpc.cfg
+FPC_CFG     ?=
+FPC_BIN     := $(shell command -v $(firstword $(FPC)) 2>/dev/null)
+FPC_ROOT_CFG := $(wildcard $(dir $(FPC_BIN))../lib/fpc/etc/fpc.cfg)
+ifneq ($(strip $(FPC_CFG)),)
+FPCARGS  := -n @$(FPC_CFG)
+else ifneq ($(strip $(FPC_ROOT_CFG)),)
+FPCARGS  := -n @$(FPC_ROOT_CFG)
+else
+FPCARGS  :=
+endif
+
+SRC      := src
+TESTS    := tests
+EXAMPLES := examples
+APPS     := apps
+BUILD    := build
+DEBUG_BIN   := $(BUILD)/debug/bin
+RELEASE_BIN := $(BUILD)/release/bin
+DBGUNITS := $(BUILD)/units/debug
+RELUNITS := $(BUILD)/units/release
+LEAKUNITS := $(BUILD)/units/leak
+ISOLUNITS := $(BUILD)/units/isolation
+
+# Language and strictness. Every unit self-declares {$mode delphi}, so the
+# command line does NOT force -Mdelphi: -Sh keeps ansistrings, -Sew turns
+# warnings into errors.
+MODE      := -Sh
+STRICT    := -vw -Sew
+DEBUG     := $(MODE) $(STRICT) -O- -Crtio -Sa -gl
+RELEASE   := $(MODE) $(STRICT) -O2 -CX -XX -Xs
+# -gh links heaptrc into the test binary for leak checking.
+LEAKFLAGS := $(MODE) $(STRICT) -O- -Crtio -Sa -gh -gl
+# heaptrc: exit 203 if anything is still allocated; stay quiet when clean.
+HEAPTRC   := haltonnotreleased:skipifnoleaks
+
+# --- Library unit paths -----------------------------------------------------
+#
+# The architecture is a set of extractable libraries, not one pile of units.
+# Each -Fu names a library root; a library may use the ones ABOVE it in this
+# list and nothing below it. That one-way rule is what keeps a module liftable
+# into its own package later (see docs/guidelines/architecture.md).
+#
+#   src/async     vendored Async Core (see docs/features/Async_Core/)
+#   src/support   leaf helpers: strings, env, ids, clocks, results
+#   src/container dependency injection, the service container
+#   src/config    configuration surface
+#   src/events    dispatch, listeners, the event bus
+#   src/log       structured logging
+#   src/cache     cache store contract
+#   src/queue     job queue and workers
+#   src/storage   filesystem abstraction
+#   src/database  connection, query builder, migrations
+#   src/validation rules and the validator
+#   src/session   session store and lifecycle
+#   src/auth      authentication and guards
+#   src/view      template rendering and view data
+#   src/http      request, response, routing, middleware
+#   src/server    the kernel: accept loop, connection lifecycle, entrypoint
+#
+LIBDIRS := $(SRC)/async $(SRC)/support $(SRC)/net $(SRC)/container $(SRC)/config \
+           $(SRC)/events $(SRC)/log $(SRC)/cache $(SRC)/queue $(SRC)/storage \
+           $(SRC)/database $(SRC)/validation $(SRC)/session $(SRC)/auth \
+           $(SRC)/view $(SRC)/http $(SRC)/server
+
+FU       := $(addprefix -Fu,$(LIBDIRS))
+FU_TESTS := $(FU) -Fu$(TESTS) -Fu$(EXAMPLES)
+
+ASYNC_SRCS := $(wildcard $(SRC)/async/*.pas)
+LIB_SRCS   := $(wildcard $(SRC)/*/*.pas)
+TEST_SRCS  := $(wildcard $(TESTS)/*.pas)
+
+SUITE  ?=
+TARGET ?= test
+ARGS   ?=
+TESTARGS := --format=plain
+ifneq ($(SUITE),)
+TESTARGS += --suite=$(SUITE)
+else
+TESTARGS += --all
+endif
+
+.PHONY: all server test test-leak async-isolation check watch release clean help mem-probe buf-probe poc
+
+all: server
+
+# Per-connection memory calibration: measures the cost of connection state and
+# buffers at 10,000 connections. See docs/research/memory-per-connection.md.
+mem-probe:
+> @mkdir -p $(DEBUG_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/support -FU$(RELUNITS) -FE$(DEBUG_BIN) \
+>     -o$(DEBUG_BIN)/mem-probe $(EXAMPLES)/mem_probe.pas
+> @for m in arena contig indiv buffers objects; do $(DEBUG_BIN)/mem-probe $$m; done
+
+# Read-buffer strategy calibration: fixed vs dynamic vs size-class slab under a
+# realistic request-size mix. See docs/research/memory-per-connection.md.
+buf-probe:
+> @mkdir -p $(DEBUG_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/support -FU$(RELUNITS) -FE$(DEBUG_BIN) \
+>     -o$(DEBUG_BIN)/buf-probe $(EXAMPLES)/buf_probe.pas
+> @for m in none fixed8k alloc slab; do $(DEBUG_BIN)/buf-probe $$m; done
+
+# The POC measurement: N concurrent connections on ONE thread. Builds the two
+# binaries, then runs the sweep. Needs `ab` as the reference client - see
+# scripts/poc.sh for why our own load generator is not trusted for this.
+$(DEBUG_BIN)/loadgen: $(EXAMPLES)/loadgen.pas
+> @mkdir -p $(DEBUG_BIN) $(DBGUNITS)
+> $(FPC) $(FPCARGS) $(DEBUG) -Fu$(SRC)/support -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
+
+poc: server $(DEBUG_BIN)/loadgen
+> @chmod +x scripts/poc.sh
+> @scripts/poc.sh $(PORT)
+
+
+$(DEBUG_BIN)/wirthy-server: $(APPS)/server/WirthyServer.lpr $(LIB_SRCS)
+> @mkdir -p $(DEBUG_BIN) $(DBGUNITS)
+> $(FPC) $(FPCARGS) $(DEBUG) $(FU) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
+
+server: $(DEBUG_BIN)/wirthy-server
+> @echo "built $(DEBUG_BIN)/wirthy-server"
+
+$(DEBUG_BIN)/wirthy-tests: $(TESTS)/WirthyTests.pas $(TEST_SRCS) $(LIB_SRCS)
+> @mkdir -p $(DEBUG_BIN) $(DBGUNITS)
+> $(FPC) $(FPCARGS) $(DEBUG) $(FU_TESTS) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
+
+$(DEBUG_BIN)/wirthy-tests-leak: $(TESTS)/WirthyTests.pas $(TEST_SRCS) $(LIB_SRCS)
+> @mkdir -p $(DEBUG_BIN) $(LEAKUNITS)
+> $(FPC) $(FPCARGS) $(LEAKFLAGS) $(FU_TESTS) -FU$(LEAKUNITS) -FE$(DEBUG_BIN) -o$@ $<
+
+test: $(DEBUG_BIN)/wirthy-tests
+> $(DEBUG_BIN)/wirthy-tests $(TESTARGS)
+
+test-leak: $(DEBUG_BIN)/wirthy-tests-leak
+> HEAPTRC=$(HEAPTRC) $(DEBUG_BIN)/wirthy-tests-leak $(TESTARGS)
+
+# The isolation gate for the vendored Async Core: this program uses ONLY the
+# async units, with no other library root on the search path. If Async ever
+# grows a dependency on the framework, this target stops compiling — which is
+# what keeps the library extractable. Same gate hildi used.
+async-isolation: $(ASYNC_SRCS) $(EXAMPLES)/async_standalone.pas
+> @mkdir -p $(DEBUG_BIN) $(ISOLUNITS)
+> $(FPC) $(FPCARGS) $(DEBUG) -Fu$(SRC)/async -FU$(ISOLUNITS) -FE$(DEBUG_BIN) \
+>     -o$(DEBUG_BIN)/async-standalone $(EXAMPLES)/async_standalone.pas
+> $(DEBUG_BIN)/async-standalone
+
+# The gate. Nothing is done until this passes.
+check: test test-leak async-isolation
+> @echo "check: all gates passed"
+
+watch:
+> @scripts/watch.sh $(TARGET)
+
+$(RELEASE_BIN)/wirthy-server: $(APPS)/server/WirthyServer.lpr $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) $(FU) -FU$(RELUNITS) -FE$(RELEASE_BIN) -o$@ $<
+
+release: $(RELEASE_BIN)/wirthy-server
+> @echo "built $(RELEASE_BIN)/wirthy-server"
+
+clean:
+> rm -rf $(BUILD)
+
+help:
+> @echo "wirthy — Free Pascal web framework (Laravel-parity), spec-driven"
+> @echo ""
+> @echo "  make                  build the server (debug)"
+> @echo "  make test             build & run the whole fpcunit suite"
+> @echo "  make test SUITE=<name>  one suite or one test method"
+> @echo "  make test-leak        the suite under heaptrc (exit 203 on leaks)"
+> @echo "  make async-isolation  the Async Core extraction gate"
+> @echo "  make check            all gates: test + test-leak + async-isolation"
+> @echo "  make release          optimized, stripped server"
+> @echo "  make watch            auto-rerun TARGET on source changes"
+> @echo "  make clean            remove build artifacts"

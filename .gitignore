@@ -1,0 +1,35 @@
+# Build output
+/build/
+
+# FPC compiler artifacts (in case units are built in-tree)
+*.o
+*.ppu
+*.a
+*.rsj
+*.or
+*.res
+*.compiled
+
+# Vendored third-party sources, fetched by scripts/fetch-*.sh (pinned,
+# checksummed, not committed)
+/deps/*
+!/deps/README.md
+
+# Local secrets and environment overrides
+.env
+.env.local
+.env.*.local
+
+# Machine-specific notes (absolute paths, external checkout locations).
+# Never committed: this repo must not leak the operator's home directory.
+/LOCAL_NOTES.md
+
+# Lazarus / IDE
+backup/
+*.lps
+*.lpi.local
+
+# Editors / OS
+.DS_Store
+*.swp
+*~
