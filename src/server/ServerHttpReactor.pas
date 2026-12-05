@@ -1,0 +1,832 @@
+unit ServerHttpReactor;
+{ A single-threaded reactor serving many concurrent connections, using the HTTP
+  parser. The proof-of-concept for the 10k-per-thread thesis.
+
+  Owns: the listening socket, the accept loop, a connection table addressed by
+  slot index (the multiplexer's Tag), pooled per-connection buffers, and the HTTP
+  request loop.
+
+  LIVES IN src/server, NOT src/net. src/net stays HTTP-free so the connection
+  layer can host WebSocket or raw TCP unchanged; this unit is the HTTP tenant.
+
+  MEMORY SHAPE. Buffers come from a size-classed pool and are acquired LAZILY:
+  an accepted connection holds no buffer until its first byte arrives, and a
+  read buffer grows in bounded steps (1 KiB -> 4 KiB -> 16 KiB) instead of being
+  oversized up front. Measured before pooling: 96 MB at 10,000 connections.
+  See docs/research/poc-10k-connections.md.
+
+  The 16 KiB ceiling is the fail-closed point: a request whose header block
+  exceeds it gets 431, not an unbounded allocation.
+
+  SINGLE-THREADED: no locks, no sharing. One reactor (and one pool) per thread. }
+
+{$mode delphi}{$H+}{$POINTERMATH ON}
+
+interface
+
+uses
+  SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
+  NetBufferPool;
+
+const
+  ConnectionCount = 10000;
+  { A keep-alive connection may sit idle this long before it is reaped. Generous
+    because a browser holding a socket for the next click is normal. }
+  IdleTimeoutMs = 60000;
+  { A request must COMPLETE within this long of its first byte. This is the
+    slowloris guard: without it a client trickling one byte per second holds a
+    slot, a buffer and an fd indefinitely. Deliberately much shorter than the
+    idle timeout. }
+  HeaderTimeoutMs = 10000;
+  { The header scratch array is per-PARSE, not per-connection: one connection at
+    a time is being parsed on this thread, so a single shared array serves all
+    10,000 connections. Saving 64 * 32 bytes * 10,000 = 20 MB.
+
+    MUST EQUAL HttpTypes.DefaultParseLimits.MaxHeaderCount. The parser checks the
+    caller's capacity first, so if this is smaller it silently becomes the real
+    limit and tuning MaxHeaderCount does nothing. }
+  MaxHeaders = 64;
+
+type
+  TConnState = (csReading, csWriting, csFree);
+
+  { Called with a parsed request. Returns the body to send. Returning False
+    closes the connection without responding. }
+  TRequestHandler = function(const ARequest: TRequest;
+    out AStatus: Word; out ABody: string): Boolean of object;
+  TConnEvent = procedure(AOpen: Boolean) of object;
+
+  TConnection = record
+    Fd: Integer;
+    State: TConnState;
+    { Pooled buffers, nil until needed. Cap records the granted class size. }
+    ReadBuf: PByte;
+    ReadLen: Integer;
+    ReadCap: Integer;
+    WriteBuf: PByte;
+    WriteLen: Integer;
+    WriteCap: Integer;
+    RequestsServed: Integer;
+    { True when the pending response said Connection: close. }
+    CloseAfterWrite: Boolean;
+    { When the current request's first byte arrived, or 0 between requests. This
+      is the slowloris guard: a request that does not COMPLETE within
+      HeaderTimeoutMs is dropped, however few bytes per second it trickles. }
+    RequestStartMs: Int64;
+    { When this connection last did anything - the keep-alive idle reaper's
+      input. }
+    LastActiveMs: Int64;
+  end;
+  PConnection = ^TConnection;
+
+  TReactor = class
+  private
+    FMultiplexer: TIoMultiplexer;
+    FPool: TBufferPool;
+    FListenFd: Integer;
+    FPort: Integer;
+    FConns: array of TConnection;
+    FFreeHead: Integer;
+    FFreeNext: array of Integer;
+    FConnCount: Integer;
+    FHighWater: Integer;
+    { One fd held back so that an EMFILE can be survived: closing it frees
+      exactly enough to accept and reject the pending connection instead of
+      spinning on a listener that can never progress. }
+    FReserveFd: Integer;
+    FOutOfFds: Int64;
+    { True while accepting is PAUSED because descriptors ran out and the reserve
+      could not be reopened. The listener is unwatched while paused, so the
+      reactor keeps serving existing connections and cannot spin on a pending
+      connection it has no fd to accept. Resumed by the timeout sweep. }
+    FAcceptPaused: Boolean;
+    { When the pause began. A TIME-based backoff, because a state test does not
+      work: reopening the reserve succeeds as soon as we close the rejected fd,
+      even though real descriptors are still exhausted, so a state test resumes
+      immediately and spins at 99% CPU (measured). Time is the honest condition. }
+    FAcceptPausedAtMs: Int64;
+    { How long to stop accepting after descriptor exhaustion. }
+    FAcceptRetryMs: Int64;
+    FHandler: TRequestHandler;
+    FOnConn: TConnEvent;
+    FTotalRequests: Int64;
+    FRejected: Int64;
+    FRunning: Boolean;
+    { Absolute millisecond deadline (GetTickCount64 base). 0 = run until Stop.
+      Checked each loop turn, which the 100 ms Wait timeout already bounds. }
+    FDeadlineMs: Int64;
+    FScratch: array[0..MaxHeaders - 1] of THeader;
+    FEvents: array[0..255] of TIoEvent;
+    procedure AcceptAll;
+    procedure ReleaseSlot(ASlot: Integer);
+    procedure CloseConnection(ASlot: Integer);
+    { Reap connections that have gone quiet. Called only when Wait timed out with
+      no events, so under load it costs nothing; at 10k idle connections it is
+      one linear pass a few times a second. }
+    procedure SweepTimeouts;
+    procedure OnReadable(ASlot: Integer);
+    procedure OnWritable(ASlot: Integer);
+    function ServeRequests(ASlot: Integer): Boolean;
+    function BuildResponse(ASlot: Integer; AStatus: Word; const ABody: string;
+      AKeepAlive: Boolean): Boolean;
+    { Grow the read buffer one class, or False at the ceiling. }
+    function GrowReadBuffer(P: PConnection): Boolean;
+  public
+    constructor Create(APort: Integer; AHandler: TRequestHandler);
+    destructor Destroy; override;
+    function Listen: Boolean;
+    { Take over an ALREADY-BOUND, already-listening descriptor instead of
+      creating one. Used by the cluster's shared-fd strategy, where the
+      supervisor binds one socket before forking and every worker inherits it.
+      The reactor does not own the descriptor; it only watches it. }
+    function AdoptListener(AFd: Integer): Boolean;
+    procedure Run;
+    procedure Stop;
+    property ConnCount: Integer read FConnCount;
+    property HighWater: Integer read FHighWater;
+    property TotalRequests: Int64 read FTotalRequests;
+    property Rejected: Int64 read FRejected;
+    { Bytes of pooled buffer currently handed out. Properties cannot read
+      another object's method directly, so these go through getters. }
+    function GetBufferBytes: Int64;
+    function GetBufferBlocks: Integer;
+    property BufferBytes: Int64 read GetBufferBytes;
+    property BufferBlocks: Integer read GetBufferBlocks;
+    property OnConn: TConnEvent read FOnConn write FOnConn;
+    { Absolute GetTickCount64 deadline. 0 means run until Stop. }
+    property DeadlineMs: Int64 read FDeadlineMs write FDeadlineMs;
+  end;
+
+{ Ask the running reactor to stop, and clear the request.
+
+  Process-wide rather than per-instance because a SIGNAL HANDLER cannot reach an
+  object: it needs a plain variable at a known address. The loop checks this once
+  per turn, which the 100 ms Wait timeout bounds. }
+procedure RequestStop;
+procedure ClearStopRequest;
+
+implementation
+
+var
+  { Set from a signal handler, which runs on the reactor thread between bytecode
+    instructions. A plain Boolean assignment is the only portable thing to do in
+    a handler, and it is checked once per loop turn.
+
+    The reactor owns this rather than the cluster because the reactor is what
+    runs the loop: a stop flag the loop never reads is a stop flag that does
+    nothing, which is exactly the bug that made SIGTERM hang. }
+  GStopRequested: Boolean = False;
+
+{ Ask the running reactor to stop. Safe to call from a signal handler. }
+procedure RequestStop;
+begin
+  GStopRequested := True;
+end;
+
+procedure ClearStopRequest;
+begin
+  GStopRequested := False;
+end;
+
+constructor TReactor.Create(APort: Integer; AHandler: TRequestHandler);
+var
+  I: Integer;
+begin
+  inherited Create;
+  FPort := APort;
+  FHandler := AHandler;
+  FListenFd := -1;
+  FReserveFd := -1;
+  FOutOfFds := 0;
+  FAcceptPaused := False;
+  FAcceptPausedAtMs := 0;
+  { 250 ms: at worst 4 wakeups a second while descriptors are exhausted, versus
+    the 99% CPU busy-spin this replaces. }
+  FAcceptRetryMs := 250;
+  FMultiplexer := CreateMultiplexer;
+  FPool := TBufferPool.Create;
+  SetLength(FConns, ConnectionCount);
+  SetLength(FFreeNext, ConnectionCount);
+  for I := 0 to ConnectionCount - 1 do
+  begin
+    FConns[I].State := csFree;
+    FConns[I].Fd := -1;
+    FConns[I].ReadBuf := nil;
+    FConns[I].WriteBuf := nil;
+    FConns[I].ReadCap := 0;
+    FConns[I].WriteCap := 0;
+    if I < ConnectionCount - 1 then
+      FFreeNext[I] := I + 1
+    else
+      FFreeNext[I] := -1;
+  end;
+  FFreeHead := 0;
+  FConnCount := 0;
+  FHighWater := 0;
+  FTotalRequests := 0;
+  FRejected := 0;
+  FRunning := False;
+end;
+
+destructor TReactor.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to ConnectionCount - 1 do
+    if FConns[I].State <> csFree then
+    begin
+      if FConns[I].ReadBuf <> nil then
+        FPool.Release(FConns[I].ReadBuf, FConns[I].ReadCap);
+      if FConns[I].WriteBuf <> nil then
+        FPool.Release(FConns[I].WriteBuf, FConns[I].WriteCap);
+      fpClose(FConns[I].Fd);
+    end;
+  if FListenFd >= 0 then
+    fpClose(FListenFd);
+  if FReserveFd >= 0 then
+    fpClose(FReserveFd);
+  FPool.Free;
+  FMultiplexer.Free;
+  inherited;
+end;
+
+function TReactor.Listen: Boolean;
+var
+  Opt: cint;
+  Addr: TInetSockAddr;
+begin
+  Result := False;
+  FListenFd := fpSocket(AF_INET, SOCK_STREAM, 0);
+  if FListenFd < 0 then
+    Exit;
+  Opt := 1;
+  fpSetSockOpt(FListenFd, SOL_SOCKET, SO_REUSEADDR, @Opt, SizeOf(Opt));
+  {$ifdef linux}
+  fpSetSockOpt(FListenFd, SOL_SOCKET, 15, @Opt, SizeOf(Opt));
+  {$endif}
+
+  FillChar(Addr, SizeOf(Addr), 0);
+  Addr.sin_family := AF_INET;
+  Addr.sin_port := htons(Word(FPort));
+  Addr.sin_addr.s_addr := 0;
+
+  if fpBind(FListenFd, @Addr, SizeOf(Addr)) <> 0 then
+  begin
+    WriteLn(StdErr, 'bind failed on port ', FPort, ': errno ', fpgeterrno);
+    Exit;
+  end;
+  if fpListen(FListenFd, 1024) <> 0 then
+    Exit;
+
+  SetNonBlocking(FListenFd);
+  FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
+
+  { Reserve one descriptor. If the process later runs out of fds, closing this
+    gives exactly enough room to accept and reject the pending connection, so
+    the loop makes progress instead of spinning on a listener that can never be
+    drained. }
+  FReserveFd := fpOpen('/dev/null', O_RDONLY);
+  Result := True;
+end;
+
+function TReactor.AdoptListener(AFd: Integer): Boolean;
+begin
+  Result := False;
+  if AFd < 0 then
+    Exit;
+  { The supervisor already bound and listened. Do not bind again: with N workers
+    inheriting ONE descriptor, a second bind would fail (and, with SO_REUSEPORT,
+    would create N separate listeners - the strategy we did NOT choose here). }
+  FListenFd := AFd;
+  SetNonBlocking(FListenFd);
+  FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
+  FReserveFd := fpOpen('/dev/null', O_RDONLY);
+  Result := True;
+end;
+
+procedure TReactor.Stop;
+begin
+  FRunning := False;
+end;
+
+procedure TReactor.SweepTimeouts;
+var
+  I: Integer;
+  Now64: Int64;
+  P: PConnection;
+begin
+  Now64 := Int64(GetTickCount64);
+  for I := 0 to ConnectionCount - 1 do
+  begin
+    P := @FConns[I];
+    if P^.State = csFree then
+      Continue;
+    { Never reap mid-write: an in-flight response must be flushed. }
+    if P^.State <> csReading then
+      Continue;
+
+    { Slowloris guard: a request that has STARTED but not completed within the
+      header budget is dropped, however slowly it trickles. }
+    if (P^.RequestStartMs <> 0) and
+       (Now64 - P^.RequestStartMs > HeaderTimeoutMs) then
+    begin
+      CloseConnection(I);
+      Continue;
+    end;
+
+    { Keep-alive idle reaper. }
+    if Now64 - P^.LastActiveMs > IdleTimeoutMs then
+      CloseConnection(I);
+  end;
+end;
+
+function TReactor.GetBufferBytes: Int64;
+begin
+  Result := FPool.Outstanding;
+end;
+
+function TReactor.GetBufferBlocks: Integer;
+begin
+  Result := FPool.BlocksLive;
+end;
+
+procedure TReactor.ReleaseSlot(ASlot: Integer);
+var
+  P: PConnection;
+begin
+  P := @FConns[ASlot];
+  { Return pooled buffers immediately: a closed connection holding a buffer is
+    the leak this design exists to avoid. }
+  if P^.ReadBuf <> nil then
+  begin
+    FPool.Release(P^.ReadBuf, P^.ReadCap);
+    P^.ReadBuf := nil;
+  end;
+  if P^.WriteBuf <> nil then
+  begin
+    FPool.Release(P^.WriteBuf, P^.WriteCap);
+    P^.WriteBuf := nil;
+  end;
+  P^.ReadLen := 0;
+  P^.ReadCap := 0;
+  P^.WriteLen := 0;
+  P^.WriteCap := 0;
+  P^.CloseAfterWrite := False;
+  P^.State := csFree;
+  P^.Fd := -1;
+  FFreeNext[ASlot] := FFreeHead;
+  FFreeHead := ASlot;
+  Dec(FConnCount);
+end;
+
+procedure TReactor.CloseConnection(ASlot: Integer);
+begin
+  if FConns[ASlot].State = csFree then
+    Exit;
+  FMultiplexer.Unwatch(FConns[ASlot].Fd);
+  fpClose(FConns[ASlot].Fd);
+  ReleaseSlot(ASlot);
+  if Assigned(FOnConn) then
+    FOnConn(False);
+end;
+
+procedure TReactor.AcceptAll;
+var
+  Fd, Slot: Integer;
+  Err: cint;
+  Msg: AnsiString;
+begin
+  while True do
+  begin
+    Fd := AcceptNonBlocking(FListenFd);
+    if Fd < 0 then
+    begin
+      { AcceptErrno, NOT fpgeterrno. accept4 is a direct libc external, so FPC's
+        errno variable is never written by it - verified: fpgeterrno returns 0
+        where libc's errno is 9. Reading the wrong variable meant this branch
+        never saw EMFILE and the loop spun at 100% CPU. }
+      Err := AcceptErrno;
+
+      { EAGAIN means "no more pending": exiting is correct and the common case. }
+      if (Err = ESysEAGAIN) or (Err = ESysEWOULDBLOCK) then
+        Exit;
+
+      { EMFILE/ENFILE means OUT OF DESCRIPTORS AND A CONNECTION IS STILL
+        PENDING. Exiting here leaves the listener readable, so epoll_wait returns
+        immediately and this loop spins at 100% CPU serving nobody. Spend the
+        reserve fd to accept the connection, reject it with 503, and reopen the
+        reserve. That drains the backlog and keeps the loop honest. }
+      if (Err = ESysEMFILE) or (Err = ESysENFILE) then
+      begin
+        Inc(FOutOfFds);
+        { Spend the reserve to reject the pending connection with a definite
+          answer rather than dropping it silently. }
+        if FReserveFd >= 0 then
+        begin
+          fpClose(FReserveFd);
+          FReserveFd := -1;
+          Fd := AcceptNonBlocking(FListenFd);
+          if Fd >= 0 then
+          begin
+            Msg := 'HTTP/1.1 503 Service Unavailable'#13#10 +
+              'Content-Length: 0'#13#10 +
+              'Connection: close'#13#10#13#10;
+            fpSend(Fd, PAnsiChar(Msg), Length(Msg), 0);
+            fpClose(Fd);
+          end;
+          FReserveFd := fpOpen('/dev/null', O_RDONLY);
+        end;
+
+        { ALWAYS pause, unconditionally. The previous guard tested
+          `FReserveFd < 0`, which is never true: closing the rejected fd frees a
+          slot, so the reserve reopens successfully and the pause never engaged
+          — the loop spun at 100% CPU (measured twice). The listener being
+          readable is the real condition, and it is readable whenever a
+          connection is pending, so the only safe move is to stop watching it
+          for a moment. 250 ms of backoff in exchange for not burning a core. }
+        FMultiplexer.Unwatch(FListenFd);
+        FAcceptPaused := True;
+        FAcceptPausedAtMs := Int64(GetTickCount64);
+        Exit;
+      end;
+
+      { Anything else (ECONNABORTED, EPROTO, ...) concerns one connection, not
+        the listener: skip it and keep accepting. }
+      Continue;
+    end;
+
+    if FFreeHead < 0 then
+    begin
+      fpClose(Fd);
+      Continue;
+    end;
+
+    Slot := FFreeHead;
+    FFreeHead := FFreeNext[Slot];
+
+    { No buffer is taken here. An accepted connection that never sends a byte
+      costs its record and nothing else - the whole point of lazy acquisition. }
+    FConns[Slot].Fd := Fd;
+    FConns[Slot].State := csReading;
+    FConns[Slot].ReadBuf := nil;
+    FConns[Slot].ReadLen := 0;
+    FConns[Slot].ReadCap := 0;
+    FConns[Slot].WriteBuf := nil;
+    FConns[Slot].WriteLen := 0;
+    FConns[Slot].WriteCap := 0;
+    FConns[Slot].RequestsServed := 0;
+    FConns[Slot].CloseAfterWrite := False;
+    FConns[Slot].RequestStartMs := 0;
+    FConns[Slot].LastActiveMs := Int64(GetTickCount64);
+    Inc(FConnCount);
+    if FConnCount > FHighWater then
+      FHighWater := FConnCount;
+
+    FMultiplexer.Watch(Fd, [BW_IORead], PtrUInt(Slot + 1));
+    if Assigned(FOnConn) then
+      FOnConn(True);
+  end;
+end;
+
+function TReactor.GrowReadBuffer(P: PConnection): Boolean;
+var
+  NewBuf: Pointer;
+  NewCap: Integer;
+begin
+  Result := False;
+  { Bounded growth: one class up, never beyond the largest. At the ceiling the
+    caller answers 431 rather than allocating without limit. }
+  if P^.ReadCap = 0 then
+    NewCap := BufClassSmall
+  else if P^.ReadCap < BufClassMedium then
+    NewCap := BufClassMedium
+  else if P^.ReadCap < BufClassLarge then
+    NewCap := BufClassLarge
+  else
+    Exit(False);
+
+  NewBuf := FPool.Acquire(NewCap);
+  if NewBuf = nil then
+    Exit(False);
+
+  if (P^.ReadBuf <> nil) and (P^.ReadLen > 0) then
+    Move(P^.ReadBuf^, NewBuf^, P^.ReadLen);
+  if P^.ReadBuf <> nil then
+    FPool.Release(P^.ReadBuf, P^.ReadCap);
+
+  P^.ReadBuf := NewBuf;
+  P^.ReadCap := FPool.ClassSize(NewCap);
+  Result := True;
+end;
+
+function TReactor.BuildResponse(ASlot: Integer; AStatus: Word;
+  const ABody: string; AKeepAlive: Boolean): Boolean;
+var
+  Head: string;
+  Total: Integer;
+  P: PConnection;
+  Conn: string;
+begin
+  P := @FConns[ASlot];
+  if AKeepAlive then
+    Conn := 'keep-alive'
+  else
+    Conn := 'close';
+
+  Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
+    + 'Content-Length: ' + IntToStr(Length(ABody)) + #13#10
+    + 'Content-Type: text/plain'#13#10
+    + 'Connection: ' + Conn + #13#10
+    + #13#10;
+
+  Total := Length(Head) + Length(ABody);
+
+  { Backpressure: a response that does not fit the largest class is refused, not
+    buffered without limit. This is the cap that stops a slow consumer from
+    exhausting memory, and it is the same ceiling the read side uses. }
+  if Total > BufClassLarge then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  { Reuse an existing write buffer if it is big enough; otherwise take one sized
+    to this response. }
+  if (P^.WriteBuf = nil) or (Total > P^.WriteCap) then
+  begin
+    if P^.WriteBuf <> nil then
+    begin
+      FPool.Release(P^.WriteBuf, P^.WriteCap);
+      P^.WriteBuf := nil;
+      P^.WriteCap := 0;
+    end;
+    P^.WriteBuf := FPool.Acquire(Total);
+    if P^.WriteBuf = nil then
+    begin
+      Result := False;
+      Exit;
+    end;
+    P^.WriteCap := FPool.ClassSize(Total);
+  end;
+
+  Move(Head[1], P^.WriteBuf^, Length(Head));
+  if Length(ABody) > 0 then
+    Move(ABody[1], (P^.WriteBuf + Length(Head))^, Length(ABody));
+  P^.WriteLen := Total;
+  P^.CloseAfterWrite := not AKeepAlive;
+  Result := True;
+end;
+
+function TReactor.ServeRequests(ASlot: Integer): Boolean;
+var
+  P: PConnection;
+  Bytes: TSlice;
+  Res: TParseResult;
+  Req: TRequest;
+  Status: Word;
+  Body: string;
+  Start, Left: Integer;
+  KeepAlive: Boolean;
+begin
+  Result := True;
+  P := @FConns[ASlot];
+  if (P^.ReadBuf = nil) or (P^.ReadLen = 0) then
+    Exit(True);
+
+  Bytes := SliceOf(P^.ReadBuf, PtrUInt(P^.ReadLen));
+  Res := ParseRequest(Bytes, DefaultParseLimits, @FScratch[0], MaxHeaders, Req);
+
+  if Res.Outcome = poIncomplete then
+    Exit(True);
+
+  if Res.Outcome = poRejected then
+  begin
+    Inc(FRejected);
+    BuildResponse(ASlot, Res.Status, ReasonPhrase(Res.Status) + #10, False);
+    P^.State := csWriting;
+    Exit(True);
+  end;
+
+  Inc(FTotalRequests);
+  Inc(P^.RequestsServed);
+  KeepAlive := Req.KeepAlive;
+
+  Status := 200;
+  Body := '';
+  if not FHandler(Req, Status, Body) then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  if not BuildResponse(ASlot, Status, Body, KeepAlive) then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  Start := Integer(Res.Consumed);
+  Left := P^.ReadLen - Start;
+  if Left > 0 then
+    Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
+  P^.ReadLen := Left;
+  { The request completed, so the slowloris clock stops until the next one. }
+  P^.RequestStartMs := 0;
+
+  P^.State := csWriting;
+  Result := True;
+end;
+
+procedure TReactor.OnReadable(ASlot: Integer);
+var
+  P: PConnection;
+  N, Space: Integer;
+begin
+  P := @FConns[ASlot];
+
+  { Lazy acquisition: the first byte is what causes the first allocation. }
+  if P^.ReadBuf = nil then
+    if not GrowReadBuffer(P) then
+    begin
+      CloseConnection(ASlot);
+      Exit;
+    end;
+
+  while True do
+  begin
+    Space := P^.ReadCap - P^.ReadLen;
+    if Space <= 0 then
+    begin
+      { Buffer full and the request is still incomplete. Grow one class, or 431
+        at the ceiling. This is the bounded-growth policy from the spec. }
+      if not GrowReadBuffer(P) then
+      begin
+        BuildResponse(ASlot, Status431RequestHeaderFieldsTooLarge,
+          'Request Header Fields Too Large' + #10, False);
+        P^.State := csWriting;
+        FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+        Exit;
+      end;
+      Space := P^.ReadCap - P^.ReadLen;
+    end;
+
+    N := fpRecv(P^.Fd, P^.ReadBuf + P^.ReadLen, Space, 0);
+    if N > 0 then
+    begin
+      Inc(P^.ReadLen, N);
+      P^.LastActiveMs := Int64(GetTickCount64);
+      if P^.RequestStartMs = 0 then
+        P^.RequestStartMs := P^.LastActiveMs;
+      if not ServeRequests(ASlot) then
+      begin
+        CloseConnection(ASlot);
+        Exit;
+      end;
+      if P^.State <> csReading then
+      begin
+        FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+        Exit;
+      end;
+      Continue;
+    end;
+
+    if N = 0 then
+    begin
+      CloseConnection(ASlot);
+      Exit;
+    end;
+
+    if (fpgeterrno = ESysEAGAIN) or (fpgeterrno = ESysEWOULDBLOCK) then
+      Exit;
+    CloseConnection(ASlot);
+    Exit;
+  end;
+end;
+
+procedure TReactor.OnWritable(ASlot: Integer);
+var
+  P: PConnection;
+  N: Integer;
+  WantClose: Boolean;
+begin
+  P := @FConns[ASlot];
+  WantClose := P^.CloseAfterWrite;
+
+  while P^.WriteLen > 0 do
+  begin
+    N := fpSend(P^.Fd, P^.WriteBuf, P^.WriteLen, 0);
+    if N > 0 then
+    begin
+      if N < P^.WriteLen then
+        Move((P^.WriteBuf + N)^, P^.WriteBuf^, P^.WriteLen - N);
+      Dec(P^.WriteLen, N);
+      Continue;
+    end;
+    if N < 0 then
+    begin
+      if (fpgeterrno = ESysEAGAIN) or (fpgeterrno = ESysEWOULDBLOCK) then
+        Exit;
+      CloseConnection(ASlot);
+      Exit;
+    end;
+    CloseConnection(ASlot);
+    Exit;
+  end;
+
+  { Flushed. "Connection: close" ends the conversation; otherwise release the
+    write buffer back to its class so the next response can reuse it. }
+  if WantClose then
+  begin
+    CloseConnection(ASlot);
+    Exit;
+  end;
+
+  P^.State := csReading;
+  FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));
+
+  { A pipelined request may already be sitting in the read buffer. }
+  if P^.ReadLen > 0 then
+  begin
+    if not ServeRequests(ASlot) then
+    begin
+      CloseConnection(ASlot);
+      Exit;
+    end;
+    if P^.State = csWriting then
+      FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+  end;
+end;
+
+procedure TReactor.Run;
+var
+  N, I: Integer;
+  Slot: Integer;
+  Tag: PtrUInt;
+  Ready: TIoReady;
+begin
+  FRunning := True;
+  while FRunning do
+  begin
+    { A deadline makes --once-ms real. Checked per turn; the 100 ms Wait timeout
+      bounds how late it can fire. }
+    if (FDeadlineMs <> 0) and (Int64(GetTickCount64) >= FDeadlineMs) then
+      Break;
+    { The process-wide stop request, set by a signal handler. Without this check
+      the handler's flag is written and never read, so SIGTERM is ignored and
+      the process cannot be shut down - which is exactly what happened. }
+    if GStopRequested then
+      Break;
+    N := FMultiplexer.Wait(@FEvents[0], Length(FEvents), 100);
+    { No events means the loop was idle: the only time a timeout sweep is worth
+      doing. Under load this costs nothing. }
+    if N = 0 then
+      SweepTimeouts;
+
+    { Resume accepting regardless of activity. While paused the listener is
+      unwatched, so N can be non-zero for OTHER connections and a sweep-only
+      check would never run — leaving accept paused forever. }
+    if FAcceptPaused and
+       (Int64(GetTickCount64) - FAcceptPausedAtMs >= FAcceptRetryMs) then
+    begin
+      FAcceptPaused := False;
+      if FReserveFd < 0 then
+        FReserveFd := fpOpen('/dev/null', O_RDONLY);
+      FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
+    end;
+    for I := 0 to N - 1 do
+    begin
+      Tag := FEvents[I].Tag;
+      Ready := FEvents[I].Ready;
+
+      if Tag = 0 then
+      begin
+        AcceptAll;
+        Continue;
+      end;
+
+      Slot := Integer(Tag) - 1;
+      if (Slot < 0) or (Slot >= ConnectionCount) then
+        Continue;
+      if FConns[Slot].State = csFree then
+        Continue;
+
+      if (BW_IOError in Ready) or (BW_IOHangup in Ready) then
+      begin
+        { Drain what was already delivered: a peer that sent a request then
+          half-closed still deserves a response. }
+        if BW_IORead in Ready then
+          OnReadable(Slot);
+        if (FConns[Slot].State <> csFree) and (FConns[Slot].WriteLen = 0) then
+          CloseConnection(Slot);
+        Continue;
+      end;
+
+      if BW_IORead in Ready then
+        OnReadable(Slot)
+      else if BW_IOWrite in Ready then
+        OnWritable(Slot);
+    end;
+  end;
+end;
+
+end.
