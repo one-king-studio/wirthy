@@ -1,0 +1,291 @@
+---
+
+# POC result: 10,000 concurrent connections on one thread
+
+Measured on Linux x86-64, FPC 3.3.1, single-threaded reactor
+(`src/server/ServerHttpReactor.pas`), epoll driver, `Redis`-free, no async
+framework. Client: `examples/loadgen.pas`, one OS thread per connection
+(deliberate — the client is not what is under test).
+
+| Concurrent connections | Server threads | Established sockets | Server RSS | Requests | Failures |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 | **1** | 1,000 | 16 MB | 5,000 | 0 |
+| 2,000 | **1** | 2,000 | 21 MB | 6,000 | 0 |
+| 4,000 (cap was 2,000) | 1 | 2,000 | 21 MB | 6,000 | 2,000 rejected cleanly |
+| **10,000** | **1** | **10,000** | **96 MB** | 30,000 | **0** |
+
+Throughput observed: **64,103 req/s** at 1,000 connections × 20 requests.
+
+## What this proves
+
+The thesis holds: **10,000 concurrent connections served by one OS thread**,
+with `Threads: 1` in `/proc/PID/status` sampled while all 10,000 sockets were
+established. The reactor is not thread-per-connection, and it is not blocking.
+
+## What it also proves honestly
+
+**96 MB for 10k connections is ~9.8 KB per connection** — and that is the
+deliberate naive shape: one fixed 4 KiB read buffer plus one fixed 4 KiB write
+buffer per connection, allocated inline. It matches the prediction exactly
+(4 KiB + 4 KiB + headers + state ≈ 9.7 KB).
+
+This is the number the POC exists to expose. The measured optimisation from
+`buf_probe` takes the same 10k workload from **79 MiB** (fixed 8 KiB per
+connection) to **16 MiB** (pooled buffers sized by bytes in flight) — a 5×
+improvement, and it is the next step, not a surprise.
+
+So: **concurrency is solved; per-connection memory is not yet optimised.** Both
+statements are true and should be reported together.
+
+## Clean failure at the cap
+
+At 4,000 connections against a 2,000 cap, the server rejected 2,000 connections
+and served the rest with **zero crashes, zero hangs, and a stable 21 MB RSS**.
+The cap fails closed, which is the behaviour the SPEC required.
+
+## Defects found by building it
+
+- `TMethod` collides with FPC's built-in method-pointer record → `THttpMethod`.
+- `Method` as a record field caused a call-site type mismatch → `Verb`.
+- `ioRead`/`ioWrite` already exist in `Sockets` → `BW_IO` prefix.
+- FPC cannot declare one identifier in two set types → one shared enum.
+- `fpGetTimeOfDay` is **not exported** by `BaseUnix` → `GetTickCount64`.
+- `FpPoll` takes `ppollfd` (a pointer), not a `var` array — an earlier static
+  array probe decayed silently and gave a false positive.
+- `{$POINTERMATH ON}` is required to index a `PHeader` as an array.
+- A connection array sized with 4 KiB buffers inline would have been ~176 MB
+  before any connection existed; the fixed array plus a free list is correct.
+
+`TestArchitecture` caught that `src/net` was missing from the dependency order
+table — the gate doing exactly its job on a real change.
+
+---
+
+# After buffer pooling: 98 MB → 23.6 MB at 10,000 connections
+
+The first shape gave every connection a fixed 4 KiB read buffer and a fixed 4 KiB
+write buffer, inline in the connection record. That was the deliberate naive
+baseline. `NetBufferPool` plus three changes to the reactor:
+
+1. **Lazy acquisition** — an accepted connection holds no buffer until its first
+   byte arrives. An idle connection costs its record and nothing else.
+2. **Bounded growth** — the read buffer starts at 1 KiB and grows 4 KiB → 16 KiB
+   only when the request actually needs it. 16 KiB is the fail-closed ceiling
+   (431 beyond it).
+3. **One header scratch array for the whole thread** — parsing is single-threaded,
+   so one 48-entry array serves all 10,000 connections instead of 48 × 32 bytes
+   per connection (~15 MB at 10k).
+
+Measured with `ab -k` (an independent client), sampled continuously during the
+run:
+
+| | Naive (fixed 4 KiB + 4 KiB inline) | Pooled, lazy, bounded growth |
+| --- | --- | --- |
+| Server RSS at 10,000 connections | **98 MB** | **23.6 MB** |
+| Per connection | ~9.8 KB | **~2.4 KB** |
+| Server threads | 1 | **1** |
+| Requests served | 30,000 (loadgen) | 100,000 (`ab`) |
+| Failures | 0 | **0** |
+| Keep-alive requests | – | **100,000** |
+| Throughput | 64,103 req/s @ 1k | **53,196 req/s @ 10k** |
+
+**~4.2× less memory at the same concurrency**, and the remainder is close to the
+theoretical floor: the connection record (~2 KB with its two buffer pointers and
+counters) plus one 1 KiB pooled buffer each.
+
+## The bug this measurement exposed
+
+Pooling initially appeared to *break* keep-alive: every connection served exactly
+one request then failed. It was two separate defects, and only one was in the
+server.
+
+**Defect 1 (server, real): `Connection` is tri-state, not boolean.** The parser
+handled `Connection: close` and then skipped the version default whenever *any*
+`Connection` header was present — so an HTTP/1.1 client explicitly asking for
+`keep-alive` got `Connection: close` in the response. Fixed by recording
+`(cmAbsent | cmKeepAlive | cmClose)` and resolving once at the end.
+
+**Defect 2 (load generator, real): partial writes.** `fpSend` was assumed to
+write the whole request. Under 10,000-way contention it does not, and a short
+write was counted as a server failure. Fixed with a send loop, plus a proper
+response reader that scans for the header terminator and drains
+`Content-Length` bytes instead of assuming one `recv` is a whole response.
+
+**How they were told apart:** `ab -k -n 100 -c 10` returned 100/100 complete, 0
+failed, 100 keep-alive — and `curl` reused one connection across three requests.
+An independent client is the arbiter when two of your own disagree.
+
+## Reproduce
+
+```
+make poc            # builds server + loadgen, runs ab at 1k and 10k, prints the table
+```
+
+Requires `ab` (Apache Bench) for the authoritative numbers; the bundled
+`loadgen` is kept for the in-tree case but is no longer the reference.
+## `make poc` — the reproducible sweep
+
+`make poc` builds the server and loadgen, then measures three concurrency levels
+with `ab -k` (100,000 requests each), sampling threads, sockets and RSS
+throughout:
+
+| Connections | Threads | Established | Peak RSS | Completed | Failed | req/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | **1** | 1,000 | 5.4 MB | 100,000 | **0** | 88,556 |
+| 5,000 | **1** | 5,000 | 13.5 MB | 100,000 | **0** | 65,856 |
+| 10,000 | **1** | 10,000 | **23.5 MB** | 100,000 | **0** | 40,184 |
+
+Two things worth reading off that table:
+
+- **Memory grows sub-linearly.** 5.4 MB at 1k → 23.5 MB at 10k. The marginal
+  cost above the first thousand is ~2.1 KB per connection, not the ~9.8 KB the
+  naive shape charged. The fixed base (~3 MB) is the process, the code and the
+  pooled free lists.
+- **Throughput falls as expected** (88k → 40k req/s) because 10,000 sockets
+  sharing one core each get a tenth of the time. That is the correct shape for a
+  single-threaded reactor: scale across cores with `SO_REUSEPORT`, not by adding
+  threads inside one reactor.
+
+---
+
+# RPS ceiling: one reactor thread ≈ 118k req/s, and it scales by process
+
+Measured on loopback (127.0.0.1), release build, 133-byte responses, 12-core
+machine. Client is `ab` (single-threaded), so multi-client runs are used to
+avoid measuring the client.
+
+## Where a single reactor peaks
+
+| Concurrency | rps |
+| --- | --- |
+| 10 | 114,872 |
+| **50** | **118,504** |
+| 100 | 116,930 |
+| 200 | 105,315 |
+| 500 | 105,455 |
+| 1000 | 94,921 |
+
+The peak is at ~50 concurrent connections. Past that, throughput *falls* — more
+connections contending for one core means more scheduling overhead and deeper
+queues, not more work done.
+
+## The per-request allocation tax is measurable
+
+| Route | rps | |
+| --- | --- | --- |
+| `/health` (constant body, no allocation) | **117,732** | baseline |
+| `/probe` (`SliceText` twice + concatenation) | **100,359** | −14.8% |
+
+That gap is the demo handler's string allocations, and it is the argument for the
+zero-allocation handler the design intends: writing the body as slices straight
+into the write buffer would recover ~15% before touching anything else.
+
+## One thread is the bottleneck, proven
+
+Four `ab` clients against **one** server process:
+
+```
+client1=24934  client2=24714  client3=24803  client4=24933
+TOTAL = 99,385 rps     (vs 118,504 with a single client)
+```
+
+More clients made it *slower*. Adding load did not add throughput, which is the
+signature of a saturated server — a client-bound result would have risen. Server
+CPU was ~44% of a core while shared across four processes, i.e. roughly one full
+core per process under saturation.
+
+## Scaling with SO_REUSEPORT
+
+The reactor is single-threaded by design, and `SO_REUSEPORT` (verified: value 15)
+lets N independent processes each own a listener on the same port:
+
+| Reactor processes | Aggregate rps | Per process |
+| --- | --- | --- |
+| 1 | 118,504 | 118,504 |
+| 4 | 347,550 | 86,888 |
+| 8 | **495,947** | 61,993 |
+
+Near-linear, degrading as the `ab` clients compete for the same 12 cores. The 8×8
+figure is therefore a **floor, not a ceiling** — client and server share the box.
+
+## What this establishes
+
+- **One reactor thread sustains ~118k req/s** on a 133-byte response.
+- **Throughput scales by adding reactor processes**, not threads inside a reactor.
+  This is exactly the `SO_REUSEPORT` strategy the design chose, now measured.
+- **The allocation-free path is worth ~15%** — measured, not assumed.
+
+## What it does not establish
+
+- Absolute throughput. Client and server share 12 cores, and `ab` is
+  single-threaded, so every aggregate figure is client-limited to a degree.
+- Anything about realistic payloads. 133 bytes is a request-rate micro-benchmark.
+- Anything about a real handler. `/health` returns a constant; `/probe` still
+  allocates. A full framework path (routing, middleware, views) will be slower.
+
+**A credible number needs a multi-threaded client** (`wrk -t4 -c400` or a
+thread-pool load generator) on a separate host, and a zero-allocation handler.
+
+---
+
+# Cluster mode: a supervisor, not a delegating master
+
+`--workers N|auto` spawns N worker **processes**, each a single-threaded reactor.
+The supervisor never accepts a connection and never parses a request.
+
+## What was measured
+
+| | |
+| --- | --- |
+| Processes with `--workers 4` | **5** (1 supervisor + 4 workers) |
+| Listeners on the port (Linux) | **4** — one per worker, via `SO_REUSEPORT` |
+| Aggregate throughput | **363,942 req/s** across 4 clients |
+| Worker killed with `SIGKILL` | back to 5 processes, still serving |
+| `SIGTERM` to supervisor | **0 processes remaining** |
+
+## Strategy is chosen by platform, not by the operator
+
+| Platform | Strategy | Why |
+| --- | --- | --- |
+| Linux | `csReusePort` | each worker binds its own socket; the kernel gives each its own accept queue, so no thundering herd. Measured fastest. |
+| macOS/BSD and others | `csSharedFd` | the supervisor binds one socket before forking and workers inherit it. `SO_REUSEPORT` does NOT provide Linux-style load balancing on BSD, so the portable path is the shared descriptor. |
+
+The important consequence: **the wrong choice is a silent performance cliff**, not
+an error. That is the argument for deciding it here rather than exposing a flag.
+
+## Why not "master accepts, delegates to children"
+
+Parse in the master → serialise → IPC → deserialise → re-handle in the child
+costs the work twice. Worse, the request's slices point into the *master's*
+buffer, which the child cannot see — so a zero-copy design cannot be preserved
+across that boundary at all. The only cheap handoff is the fd itself
+(`SCM_RIGHTS`), which puts one process in the accept path for every connection:
+a bottleneck and a single point of failure.
+
+So the supervisor's whole job is spawn, reap, restart, forward signals. Load
+balancing belongs to the kernel.
+
+## The bug this exposed
+
+`SIGTERM` initially killed nothing: all 5 processes survived.
+
+The cause was two separate `GStopRequested` flags — one in `ServerCluster` (set by
+the signal handler, read by the supervisor loop) and one in `ServerHttpReactor`
+(read by the *worker* loop). A worker never runs the supervisor loop, so the flag
+it actually needed was never set. The handler now sets both, and the reactor's
+flag is declared process-wide precisely because a signal handler cannot reach an
+object.
+
+This is the same class of defect as the earlier dead `--once-ms`: **a flag that
+is written but never read.** Both were found by exercising the behaviour rather
+than reading the code.
+
+## Deliberately not built yet
+
+**Zero-downtime reload** — spawn a new generation, drain the old. This is the real
+prize over Node (no dropped connections on deploy), but it needs generation
+tracking and is a second design.
+
+**Round-robin in the supervisor** — refused. It reintroduces the fd-passing hop
+and the single point of failure for zero gain over kernel distribution.
+Affinity/sticky sessions, if ever needed, belong at the routing layer.
