@@ -76,6 +76,17 @@ type
     blocking work is unaffected. }
   TOffloadHook = function(const ARequest: TRequest; out APath: string;
     out ABusyMs: Integer): Boolean of object;
+
+  { Consulted before the inline handler. Returning True means "serve this from
+    disk": the reactor opens APath, writes the headers with the file's size as
+    Content-Length, and streams the body with sendfile - so the file never enters
+    process memory. AStatus/AContentType are the header values to send.
+
+    Distinct from TOffloadHook on purpose: offloading COPIES work to a thread,
+    whereas this never reads the file at all. For static assets that is strictly
+    better when the bytes are wanted verbatim. }
+  TFileHook = function(const ARequest: TRequest; out APath: string;
+    out AStatus: Word; out AContentType: string): Boolean of object;
   TConnEvent = procedure(AOpen: Boolean) of object;
 
   TConnection = record
@@ -88,6 +99,16 @@ type
     WriteBuf: PByte;
     WriteLen: Integer;
     WriteCap: Integer;
+    { Zero-copy file streaming. When FileFd >= 0 the headers have been built into
+      WriteBuf and the BODY comes straight from this descriptor via sendfile, so
+      a large static file never enters process memory.
+
+      MUST be initialised to -1 on accept and on release: FillChar leaves 0, and
+      fd 0 is STDIN. A default of 0 here would quietly stream from the process's
+      standard input, which is the kind of bug that looks like a hang. }
+    FileFd: Integer;
+    FileOffset: Int64;
+    FileRemaining: Int64;
     RequestsServed: Integer;
     { True when the pending response said Connection: close. }
     CloseAfterWrite: Boolean;
@@ -496,6 +517,14 @@ begin
   P^.WriteLen := 0;
   P^.WriteCap := 0;
   P^.CloseAfterWrite := False;
+  { Close any streamed file and reset to -1. fd 0 is STDIN, so a zeroed field
+    would mean "stream standard input" - the reason this is set explicitly in
+    both the accept path and here. }
+  if P^.FileFd >= 0 then
+    fpClose(P^.FileFd);
+  P^.FileFd := -1;
+  P^.FileOffset := 0;
+  P^.FileRemaining := 0;
   P^.State := csFree;
   P^.Fd := -1;
   FFreeNext[ASlot] := FFreeHead;
@@ -600,6 +629,10 @@ begin
     FConns[Slot].WriteCap := 0;
     FConns[Slot].RequestsServed := 0;
     FConns[Slot].CloseAfterWrite := False;
+    { -1, not 0. fd 0 is STDIN. }
+    FConns[Slot].FileFd := -1;
+    FConns[Slot].FileOffset := 0;
+    FConns[Slot].FileRemaining := 0;
     FConns[Slot].RequestStartMs := 0;
     FConns[Slot].LastActiveMs := Int64(GetTickCount64);
     Inc(FConnCount);
@@ -931,6 +964,41 @@ begin
     end;
     CloseConnection(ASlot);
     Exit;
+  end;
+
+  { Headers are flushed. If a file is queued, stream its body straight from the
+    descriptor: the kernel moves bytes from the page cache to the socket without
+    copying them into user space, so a large static file costs no process memory.
+    sendfile advances the offset itself on a partial send, so re-entering here
+    after EAGAIN resumes exactly where it stopped. }
+  if P^.FileFd >= 0 then
+  begin
+    while P^.FileRemaining > 0 do
+    begin
+      N := Integer(SendFileTo(P^.Fd, P^.FileFd, P^.FileOffset, P^.FileRemaining));
+      if N > 0 then
+      begin
+        Inc(P^.FileOffset, N);
+        Dec(P^.FileRemaining, N);
+        Continue;
+      end;
+      if N = 0 then
+      begin
+        { EOF before the declared Content-Length: the file shrank under us. The
+          client is already promised those bytes, so the only honest move is to
+          close rather than send a short body that lies about its length. }
+        CloseConnection(ASlot);
+        Exit;
+      end;
+      { N < 0 }
+      if (SendFileCErrno = ESysEAGAIN) or (SendFileCErrno = ESysEWOULDBLOCK) then
+        Exit;   { come back on the next writable event }
+      CloseConnection(ASlot);
+      Exit;
+    end;
+    { Done: close the file. The slot release also does this defensively. }
+    fpClose(P^.FileFd);
+    P^.FileFd := -1;
   end;
 
   { Flushed. "Connection: close" ends the conversation; otherwise release the
