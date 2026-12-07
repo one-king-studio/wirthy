@@ -18,7 +18,7 @@ uses
   SysUtils, fpcunit, testregistry, consoletestrunner,
   TestSupportVersion, TestSupportArena, TestSupportSlice,
   TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
-  TestNetBufferPool,
+  TestNetBufferPool, TestHttpReactor,
   TestArchitecture;
 
 var

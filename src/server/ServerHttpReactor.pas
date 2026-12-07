@@ -107,6 +107,9 @@ type
     FPool: TBufferPool;
     FListenFd: Integer;
     FPort: Integer;
+    { The port actually bound, which differs from FPort when 0 was requested
+      (kernel-assigned). Tests depend on this. }
+    FBoundPort: Integer;
     FConns: array of TConnection;
     FFreeHead: Integer;
     FFreeNext: array of Integer;
@@ -173,6 +176,9 @@ type
     procedure Run;
     procedure Stop;
     property ConnCount: Integer read FConnCount;
+    { The port actually bound. Differs from the requested port when 0 was given,
+      in which case the kernel chose one - which is how tests avoid a fixed port. }
+    property BoundPort: Integer read FBoundPort;
     property HighWater: Integer read FHighWater;
     property TotalRequests: Int64 read FTotalRequests;
     property Rejected: Int64 read FRejected;
@@ -234,6 +240,7 @@ var
 begin
   inherited Create;
   FPort := APort;
+  FBoundPort := APort;
   FHandler := AHandler;
   FListenFd := -1;
   FReserveFd := -1;
@@ -300,6 +307,7 @@ function TReactor.Listen: Boolean;
 var
   Opt: cint;
   Addr: TInetSockAddr;
+  AddrLen: TSockLen;
 begin
   Result := False;
   FListenFd := fpSocket(AF_INET, SOCK_STREAM, 0);
@@ -323,6 +331,17 @@ begin
   end;
   if fpListen(FListenFd, 1024) <> 0 then
     Exit;
+
+  { Read back the port actually bound. With FPort = 0 the kernel picks an
+    ephemeral one, which is what makes the reactor testable without a fixed port
+    or the flakiness of a hardcoded one. fpGetSockName takes a pointer to a
+    length, which it updates on return. }
+  FillChar(Addr, SizeOf(Addr), 0);
+  AddrLen := SizeOf(Addr);
+  if fpGetSockName(FListenFd, @Addr, @AddrLen) = 0 then
+    FBoundPort := ntohs(Addr.sin_port)
+  else
+    FBoundPort := FPort;
 
   SetNonBlocking(FListenFd);
   FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
