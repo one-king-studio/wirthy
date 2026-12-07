@@ -61,6 +61,20 @@ function SetNonBlocking(AFd: Integer): Boolean;
   bind it (verified). }
 function AcceptNonBlocking(AListenFd: Integer): Integer;
 
+{ Zero-copy send of ASize bytes from AInFd to AOutFd, starting at AOffset.
+  Returns bytes sent, 0 at EOF, or -1 on error (EAGAIN included).
+
+  This is the right primitive for static files: the kernel moves bytes from the
+  page cache to the socket without copying them into user space, so a 64 MiB
+  response does NOT cost 64 MiB of process memory the way buffering does.
+
+  Declared here because FPC binds only the syscall NUMBER (syscall_nr_sendfile),
+  not the function. Verified callable on this machine. It is a direct libc
+  external, so errno afterwards must come from SendFileCErrno, not fpgeterrno -
+  the same trap that made the EMFILE branch unreachable. }
+function SendFileTo(AOutFd, AInFd: Integer; AOffset, ASize: Int64): Int64;
+function SendFileCErrno: cint;
+
 { The errno of the LAST libc call, not the last FPC RTS call.
 
   THIS MATTERS: `accept4` below is declared as a direct libc external, and libc's
@@ -146,6 +160,42 @@ begin
     GAcceptErrno := 0;
     SetNonBlocking(Result);
   end;
+  {$endif}
+end;
+
+var
+  GSendFileErrno: cint;
+
+function SendFileCErrno: cint;
+begin
+  Result := GSendFileErrno;
+end;
+
+{$ifdef linux}
+function sendfile64(out_fd: cint; in_fd: cint; offset: PInt64;
+  count: PtrUInt): Int64; cdecl; external 'c' name 'sendfile64';
+{$endif}
+
+function SendFileTo(AOutFd, AInFd: Integer; AOffset, ASize: Int64): Int64;
+{$ifdef linux}
+var
+  Off: Int64;
+{$endif}
+begin
+  {$ifdef linux}
+  Off := AOffset;
+  { sendfile64, not sendfile: the 32-bit variant truncates beyond 2 GiB on some
+    ABIs. The offset is passed by pointer so the kernel advances it for us on a
+    partial send, which is what makes a retry-on-EAGAIN loop correct. }
+  Result := sendfile64(cint(AOutFd), cint(AInFd), @Off, PtrUInt(ASize));
+  if Result < 0 then
+    GSendFileErrno := __errno_location()^
+  else
+    GSendFileErrno := 0;
+  {$else}
+  { Not bound outside Linux; the caller falls back to a buffered write. }
+  Result := -1;
+  GSendFileErrno := ESysENOSYS;
   {$endif}
 end;
 
