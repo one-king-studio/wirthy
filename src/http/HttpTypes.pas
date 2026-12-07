@@ -75,6 +75,7 @@ const
   Status431RequestHeaderFieldsTooLarge = 431;
   Status500InternalServerError = 500;
   Status501NotImplemented = 501;
+  Status503ServiceUnavailable = 503;
   Status505HTTPVersionNotSupported = 505;
 
 function ReasonPhrase(AStatus: Word): string;
@@ -139,6 +140,7 @@ begin
     431: Result := 'Request Header Fields Too Large';
     500: Result := 'Internal Server Error';
     501: Result := 'Not Implemented';
+    503: Result := 'Service Unavailable';
     505: Result := 'HTTP Version Not Supported';
   else
     Result := 'Unknown';

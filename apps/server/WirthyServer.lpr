@@ -15,7 +15,7 @@ program WirthyServer;
 uses
   {$ifdef unix}cthreads, cwstring,{$endif}
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
-  NetMultiplexer, ServerHttpReactor, ServerCluster;
+  NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -32,16 +32,50 @@ type
     FilePath: string;
     { How long /slow blocks for, in ms. }
     SlowMs: Integer;
+    { Set by --offload: route the blocking work through the pool instead of
+      doing it on the reactor thread. }
+    OffloadEnabled: Boolean;
+    { Read files with O_DIRECT in BOTH paths, so an A/B compares identical work. } DirectRead: Boolean;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
+    { Claim the blocking routes for the pool. Returning True means "do not run
+      me inline": the reactor hands APath to a worker and parks the connection. }
+    function Offload(const ARequest: TRequest; out APath: string;
+      out ABusyMs: Integer): Boolean;
   end;
+
+function TDemoApp.Offload(const ARequest: TRequest; out APath: string;
+  out ABusyMs: Integer): Boolean;
+begin
+  Result := False;
+  if not OffloadEnabled then
+    Exit;
+
+  { Only the routes that actually block. Everything else stays inline, where it
+    is cheap: an offload hop per request would be slower than doing the work. }
+  if SliceEq(ARequest.Path, '/file') then
+  begin
+    APath := FilePath;
+    ABusyMs := 0;
+    Exit(True);
+  end;
+
+  if SliceEq(ARequest.Path, '/slow') then
+  begin
+    { A blocking Sleep is the most deterministic stand-in for a slow dependency
+      (a database, an upstream API). The worker sleeps; the reactor does not. }
+    APath := '';
+    ABusyMs := SlowMs;
+    Exit(True);
+  end;
+end;
 
 function TDemoApp.Handle(const ARequest: TRequest;
   out AStatus: Word; out ABody: string): Boolean;
 var
-  F: TFileStream;
-  Avail, Want: Integer;
+  Note: string;
 begin
+  Note := '';
   Inc(Requests);
 
   if SliceEq(ARequest.Path, '/health') then
@@ -71,32 +105,13 @@ begin
 
   if SliceEq(ARequest.Path, '/file') then
   begin
-    if not FileExists(FilePath) then
-    begin
-      AStatus := 404;
-      ABody := 'no file at ' + FilePath + #10;
-      Exit(True);
-    end;
-    F := TFileStream.Create(FilePath, fmOpenRead or fmShareDenyNone);
-    try
-      { The CURRENT response path copies the whole body into one buffer capped
-        at BufClassLarge (16 KiB), so a larger file cannot be served at all - the
-        connection would be closed. Truncating here makes the demo honest and
-        keeps the blocking question separate from the buffering limit. }
-      Avail := F.Size;
-      Want := Avail;
-      if Want > MaxFileBytes then
-        Want := MaxFileBytes;
-      SetLength(ABody, Want);
-      if Want > 0 then
-        F.ReadBuffer(ABody[1], Want);
-      if Avail > Want then
-        ABody := ABody + #10 + '[truncated: file is ' + IntToStr(Avail) +
-          ' bytes, response cap is ' + IntToStr(MaxFileBytes) + ']'#10;
-    finally
-      F.Free;
-    end;
-    AStatus := 200;
+    { IDENTICAL WORK to the offloaded path, via the same exported function. An
+      earlier version used a TFileStream that truncated at 14 KB while the
+      offloaded path read the whole file, so an A/B between them compared two
+      different workloads and proved nothing. The response path caps the body at
+      ~16 KiB, so the SUMMARY is short by construction - the read is not. }
+    ABody := DeriveFromFile(FilePath, DirectRead, AStatus, Note);
+    ABody := ABody + Note;
     Exit(True);
   end;
 
@@ -116,6 +131,9 @@ var
   Workers: Integer;
   DemoFile: string;
   SlowMs: Integer;
+  OffloadMode: Boolean;
+  OffloadThreads: Integer;
+  DirectMode: Boolean;
   I: Integer;
   Arg: string;
   App: TDemoApp;
@@ -129,6 +147,9 @@ begin
   OnceMs := 0;
   DemoFile := '/tmp/wirthy-demo-file.bin';
   SlowMs := 50;
+  OffloadMode := False;
+  OffloadThreads := 4;
+  DirectMode := False;
 
   I := 1;
   while I <= ParamCount do
@@ -177,6 +198,21 @@ begin
       Inc(I);
       SlowMs := StrToIntDef(ParamStr(I), 50);
     end
+    else if Arg = '--offload' then
+    begin
+      { Route blocking routes through the worker pool. Without it every route
+        runs inline on the reactor thread, which is the behaviour being
+        measured against. }
+      OffloadMode := True;
+    end
+    else if Arg = '--direct' then
+    begin
+      { Read offloaded files with O_DIRECT so the measurement reflects the disk
+        rather than the page cache. Verified working on this machine's btrfs;
+        tmpfs does not support it, and the response says so explicitly rather
+        than silently falling back. }
+      DirectMode := True;
+    end
     else
     begin
       WriteLn(StdErr, 'wirthy-server: unknown option "', Arg, '"');
@@ -189,6 +225,8 @@ begin
   App := TDemoApp.Create;
   App.FilePath := DemoFile;
   App.SlowMs := SlowMs;
+  App.OffloadEnabled := OffloadMode;
+  App.DirectRead := DirectMode;
   try
     if Workers > 1 then
     begin
@@ -209,6 +247,12 @@ begin
 
     { Single worker: no fork, no supervisor, exactly the pre-cluster path. }
     Reactor := TReactor.Create(Port, App.Handle);
+    if OffloadMode then
+    begin
+      Reactor.Offload := App.Offload;
+      Reactor.OffloadThreads := OffloadThreads;
+      Reactor.OffloadDirect := DirectMode;
+    end;
     try
       if not Reactor.Listen then
       begin

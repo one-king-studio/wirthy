@@ -26,10 +26,14 @@ interface
 
 uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
-  NetBufferPool;
+  NetBufferPool, ServerWorkPool;
 
 const
   ConnectionCount = 10000;
+  { Tag values 1..ConnectionCount are connection slots and 0 is the listener, so
+    the offload wake fd needs a tag outside that range. }
+  WorkWakeTag = PtrUInt($FFFFFFFF);
+
   { A keep-alive connection may sit idle this long before it is reaped. Generous
     because a browser holding a socket for the next click is normal. }
   IdleTimeoutMs = 60000;
@@ -48,12 +52,22 @@ const
   MaxHeaders = 64;
 
 type
-  TConnState = (csReading, csWriting, csFree);
+  TConnState = (csReading, csWriting, csWaiting, csFree);
 
   { Called with a parsed request. Returns the body to send. Returning False
     closes the connection without responding. }
   TRequestHandler = function(const ARequest: TRequest;
     out AStatus: Word; out ABody: string): Boolean of object;
+
+  { Consulted BEFORE the inline handler. Returning True means this request must
+    be offloaded: the reactor hands APath to the work pool and the connection
+    waits in csWaiting, so the reactor can serve everything else while the pool
+    blocks on whatever it needs to. The inline handler is then not called.
+
+    Additive rather than a change to TRequestHandler, so an app that does no
+    blocking work is unaffected. }
+  TOffloadHook = function(const ARequest: TRequest; out APath: string;
+    out ABusyMs: Integer): Boolean of object;
   TConnEvent = procedure(AOpen: Boolean) of object;
 
   TConnection = record
@@ -108,6 +122,10 @@ type
     { How long to stop accepting after descriptor exhaustion. }
     FAcceptRetryMs: Int64;
     FHandler: TRequestHandler;
+    FOffload: TOffloadHook;
+    FWorkPool: TWorkPool;
+    FOffloadThreads: Integer;
+    FOffloadDirect: Boolean;
     FOnConn: TConnEvent;
     FTotalRequests: Int64;
     FRejected: Int64;
@@ -124,6 +142,10 @@ type
       no events, so under load it costs nothing; at 10k idle connections it is
       one linear pass a few times a second. }
     procedure SweepTimeouts;
+    function GetWorkCompleted: Int64;
+    function GetWorkRefused: Int64;
+    { Drain finished offloaded work and answer the connections waiting on it. }
+    procedure DrainWork;
     procedure OnReadable(ASlot: Integer);
     procedure OnWritable(ASlot: Integer);
     function ServeRequests(ASlot: Integer): Boolean;
@@ -153,6 +175,16 @@ type
     property BufferBytes: Int64 read GetBufferBytes;
     property BufferBlocks: Integer read GetBufferBlocks;
     property OnConn: TConnEvent read FOnConn write FOnConn;
+    { Set to route blocking work off the reactor thread. NIL means everything
+      runs inline, which is the pre-offload behaviour. }
+    property Offload: TOffloadHook read FOffload write FOffload;
+    { Pool threads. Only consulted when Offload is set. }
+    property OffloadThreads: Integer read FOffloadThreads write FOffloadThreads;
+    { Read offloaded files with O_DIRECT, bypassing the page cache. Set before
+      Run. Without it a warm-cache read measures memcpy rather than the disk. }
+    property OffloadDirect: Boolean read FOffloadDirect write FOffloadDirect;
+    property WorkCompleted: Int64 read GetWorkCompleted;
+    property WorkRefused: Int64 read GetWorkRefused;
     { Absolute GetTickCount64 deadline. 0 means run until Stop. }
     property DeadlineMs: Int64 read FDeadlineMs write FDeadlineMs;
   end;
@@ -226,12 +258,18 @@ begin
   FTotalRequests := 0;
   FRejected := 0;
   FRunning := False;
+  FOffloadThreads := 4;
+  FOffloadDirect := False;
+  FWorkPool := nil;
+  FOffload := nil;
 end;
 
 destructor TReactor.Destroy;
 var
   I: Integer;
 begin
+  if FWorkPool <> nil then
+    FWorkPool.Free;
   for I := 0 to ConnectionCount - 1 do
     if FConns[I].State <> csFree then
     begin
@@ -343,6 +381,59 @@ end;
 function TReactor.GetBufferBytes: Int64;
 begin
   Result := FPool.Outstanding;
+end;
+
+function TReactor.GetWorkCompleted: Int64;
+begin
+  if FWorkPool = nil then
+    Result := 0
+  else
+    Result := FWorkPool.Completed;
+end;
+
+function TReactor.GetWorkRefused: Int64;
+begin
+  if FWorkPool = nil then
+    Result := 0
+  else
+    Result := FWorkPool.Refused;
+end;
+
+procedure TReactor.DrainWork;
+var
+  Outcome: TWorkOutcome;
+  P: PConnection;
+begin
+  if FWorkPool = nil then
+    Exit;
+  { Clear the eventfd first: it is level-triggered, so a completion that arrives
+    while we are draining must re-arm it, and reading before draining achieves
+    that. }
+  FWorkPool.DrainWake;
+
+  while FWorkPool.Take(Outcome) do
+  begin
+    { The slot may have been closed while the work was in flight (client gone,
+      or the idle sweep reaped it). Answering a freed slot would corrupt
+      whatever connection now owns it. }
+    if (Outcome.Slot < 0) or (Outcome.Slot >= ConnectionCount) then
+      Continue;
+    P := @FConns[Outcome.Slot];
+    if P^.State <> csWaiting then
+      Continue;
+
+    if BuildResponse(Outcome.Slot, Outcome.Status, Outcome.Body, True) then
+    begin
+      P^.State := csWriting;
+      FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Outcome.Slot + 1));
+    end
+    else
+    begin
+      { The derived body did not fit the write buffer. Close rather than send a
+        truncated response that lies about its Content-Length. }
+      CloseConnection(Outcome.Slot);
+    end;
+  end;
 end;
 
 function TReactor.GetBufferBlocks: Integer;
@@ -587,6 +678,8 @@ var
   Body: string;
   Start, Left: Integer;
   KeepAlive: Boolean;
+  OffloadPath: string;
+  BusyMs: Integer;
 begin
   Result := True;
   P := @FConns[ASlot];
@@ -610,6 +703,41 @@ begin
   Inc(FTotalRequests);
   Inc(P^.RequestsServed);
   KeepAlive := Req.KeepAlive;
+
+  { OFFLOAD FIRST. If the hook claims this request, the blocking work moves to
+    the pool and this connection parks in csWaiting — so the reactor is free to
+    serve everything else while the pool blocks. This is the whole point: a
+    blocking handler must not stop the loop. }
+  if Assigned(FOffload) and Assigned(FWorkPool) then
+  begin
+    OffloadPath := '';
+    BusyMs := 0;
+    if FOffload(Req, OffloadPath, BusyMs) then
+    begin
+      if not FWorkPool.Submit(ASlot, OffloadPath, BusyMs) then
+      begin
+        { The pool is full: fail closed with 503 rather than queueing without
+          limit. A bounded queue is what stops a slow disk becoming an OOM. }
+        if not BuildResponse(ASlot, Status503ServiceUnavailable,
+          'Service Unavailable' + #10, False) then
+        begin
+          Result := False;
+          Exit;
+        end;
+        P^.State := csWriting;
+        Exit(True);
+      end;
+      { Consume the request now; the answer comes back via DrainWork. }
+      Start := Integer(Res.Consumed);
+      Left := P^.ReadLen - Start;
+      if Left > 0 then
+        Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
+      P^.ReadLen := Left;
+      P^.RequestStartMs := 0;
+      P^.State := csWaiting;
+      Exit(True);
+    end;
+  end;
 
   Status := 200;
   Body := '';
@@ -682,6 +810,16 @@ begin
         CloseConnection(ASlot);
         Exit;
       end;
+      { csWaiting means the request was handed to the offload pool: the answer
+        arrives later via DrainWork, so stop watching this connection entirely
+        rather than switching to write interest. Switching to write was the bug -
+        the socket never became writable, so the connection hung forever and
+        DrainWork found the state no longer csWaiting and dropped the result. }
+      if P^.State = csWaiting then
+      begin
+        FMultiplexer.Unwatch(P^.Fd);
+        Exit;
+      end;
       if P^.State <> csReading then
       begin
         FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
@@ -752,7 +890,9 @@ begin
       CloseConnection(ASlot);
       Exit;
     end;
-    if P^.State = csWriting then
+    if P^.State = csWaiting then
+      FMultiplexer.Unwatch(P^.Fd)
+    else if P^.State = csWriting then
       FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
   end;
 end;
@@ -764,6 +904,17 @@ var
   Tag: PtrUInt;
   Ready: TIoReady;
 begin
+  { Create the offload pool only if the app actually uses it, and register its
+    eventfd with the multiplexer so a completion arrives as an ordinary
+    readiness event. That keeps every reactor mutation on this one thread - a
+    worker never touches reactor state. }
+  if Assigned(FOffload) and (FWorkPool = nil) then
+  begin
+    FWorkPool := TWorkPool.Create(FOffloadThreads);
+    FWorkPool.Direct := FOffloadDirect;
+    FMultiplexer.Watch(FWorkPool.WakeFd, [BW_IORead], WorkWakeTag);
+  end;
+
   FRunning := True;
   while FRunning do
   begin
@@ -801,6 +952,14 @@ begin
       if Tag = 0 then
       begin
         AcceptAll;
+        Continue;
+      end;
+
+      { Completions from the offload pool. A sentinel tag, because the value is
+        a wake fd rather than a connection slot. }
+      if Tag = WorkWakeTag then
+      begin
+        DrainWork;
         Continue;
       end;
 
