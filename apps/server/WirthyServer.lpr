@@ -25,6 +25,10 @@ const
     decision and not the blocking one under test. }
   MaxFileBytes = 14000;
 
+  { /big is a response-size test: it returns exactly the number of bytes asked
+    for, so the response path can be exercised past the old 16 KiB ceiling. }
+  MaxBigBytes = 8 * 1024 * 1024;
+
 type
   TDemoApp = class
     Requests: Int64;
@@ -74,6 +78,8 @@ function TDemoApp.Handle(const ARequest: TRequest;
   out AStatus: Word; out ABody: string): Boolean;
 var
   Note: string;
+  Want, P: Integer;
+  Query: string;
 begin
   Note := '';
   Inc(Requests);
@@ -108,10 +114,33 @@ begin
     { IDENTICAL WORK to the offloaded path, via the same exported function. An
       earlier version used a TFileStream that truncated at 14 KB while the
       offloaded path read the whole file, so an A/B between them compared two
-      different workloads and proved nothing. The response path caps the body at
-      ~16 KiB, so the SUMMARY is short by construction - the read is not. }
+      different workloads and proved nothing. }
     ABody := DeriveFromFile(FilePath, DirectRead, AStatus, Note);
     ABody := ABody + Note;
+    Exit(True);
+  end;
+
+  { /big?n=BYTES returns a body of exactly that many bytes, so the response path
+    can be tested past the old 16 KiB ceiling. /big with no n defaults to 64 KiB -
+    four times the ceiling that used to close the connection. }
+  if SliceEq(ARequest.Path, '/big') then
+  begin
+    Want := 64 * 1024;
+    Query := SliceText(ARequest.QueryString);
+    if Query <> '' then
+    begin
+      P := Pos('n=', Query);
+      if P > 0 then
+        Want := StrToIntDef(Copy(Query, P + 2, Length(Query)), Want);
+    end;
+    if Want < 0 then
+      Want := 0;
+    if Want > MaxBigBytes then
+      Want := MaxBigBytes;
+    SetLength(ABody, Want);
+    if Want > 0 then
+      FillChar(ABody[1], Want, Ord('x'));
+    AStatus := 200;
     Exit(True);
   end;
 
@@ -235,6 +264,16 @@ begin
         shared inherited fd) is chosen per platform inside TCluster - the
         operator is not asked. }
       Cluster := TCluster.Create(Port, Workers, App.Handle);
+      { Carry the offload settings across the fork. Without this,
+        `--workers N --offload` would silently not offload, because each worker
+        builds its own reactor. }
+      if OffloadMode then
+      begin
+        Cluster.Offload := App.Offload;
+        Cluster.OffloadEnabled := True;
+        Cluster.OffloadThreads := OffloadThreads;
+        Cluster.OffloadDirect := DirectMode;
+      end;
       try
         WriteLn('wirthy-server ', WirthyVersion, ' listening on port ', Port);
         WriteLn('  ', ResolveWorkerCount(Workers), ' worker processes, 1 thread each');

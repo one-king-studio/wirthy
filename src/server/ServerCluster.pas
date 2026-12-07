@@ -50,6 +50,12 @@ type
     FPort: Integer;
     FWorkers: Integer;
     FHandler: TRequestHandler;
+    { Offload plumbing for workers. Nil/disabled means every route runs inline,
+      which is the pre-offload behaviour. }
+    FOffload: TOffloadHook;
+    FOffloadThreads: Integer;
+    FOffloadDirect: Boolean;
+    FOffloadEnabled: Boolean;
     FStrategy: TClusterStrategy;
     FSharedFd: Integer;
     FChildren: array of TPid;
@@ -70,6 +76,13 @@ type
     function Run: Integer;
     property Strategy: TClusterStrategy read FStrategy;
     property Restarts: Integer read FRestarts;
+    { Offload settings, applied to every worker's reactor. Without these,
+      `--workers N --offload` would silently not offload: each worker builds its
+      own reactor, so the hook has to be carried across the fork. }
+    property Offload: TOffloadHook read FOffload write FOffload;
+    property OffloadEnabled: Boolean read FOffloadEnabled write FOffloadEnabled;
+    property OffloadThreads: Integer read FOffloadThreads write FOffloadThreads;
+    property OffloadDirect: Boolean read FOffloadDirect write FOffloadDirect;
   end;
 
 { The strategy this platform should use. Called by the constructor; exposed so a
@@ -163,6 +176,10 @@ begin
   FChildren := nil;
   FRestarts := 0;
   FStopping := False;
+  FOffload := nil;
+  FOffloadThreads := 4;
+  FOffloadDirect := False;
+  FOffloadEnabled := False;
 end;
 
 destructor TCluster.Destroy;
@@ -214,6 +231,14 @@ begin
   { In the child. A fresh reactor: after fork, this process has its own copy of
     everything, and no thread is shared. }
   Reactor := TReactor.Create(FPort, FHandler);
+  { Carry the offload settings across the fork. Each worker builds its own
+    reactor, so without this `--workers N --offload` would silently do nothing. }
+  if FOffloadEnabled and Assigned(FOffload) then
+  begin
+    Reactor.Offload := FOffload;
+    Reactor.OffloadThreads := FOffloadThreads;
+    Reactor.OffloadDirect := FOffloadDirect;
+  end;
   try
     if FStrategy = csSharedFd then
     begin

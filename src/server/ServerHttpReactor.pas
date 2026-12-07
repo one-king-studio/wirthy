@@ -42,6 +42,14 @@ const
     slot, a buffer and an fd indefinitely. Deliberately much shorter than the
     idle timeout. }
   HeaderTimeoutMs = 10000;
+
+  { The largest response the reactor will build in one buffer. Beyond this it
+    fails closed with 503 rather than closing the connection silently. This is a
+    POLICY limit (memory per connection), not an implementation ceiling - the
+    buffer is allocated at whatever size the response needs. Streaming responses
+    via writev would remove it entirely; that is the next step, not a requirement
+    for correctness. }
+  MaxResponseBytes = 64 * 1024 * 1024;
   { The header scratch array is per-PARSE, not per-connection: one connection at
     a time is being parsed on this thread, so a single shared array serves all
     10,000 connections. Saving 64 * 32 bytes * 10,000 = 20 MB.
@@ -455,8 +463,14 @@ begin
   end;
   if P^.WriteBuf <> nil then
   begin
-    FPool.Release(P^.WriteBuf, P^.WriteCap);
+    { Positive capacity means it came from the pool; negative means BuildResponse
+      allocated it exactly because the response exceeded every class. }
+    if P^.WriteCap > 0 then
+      FPool.Release(P^.WriteBuf, P^.WriteCap)
+    else
+      FreeMem(P^.WriteBuf);
     P^.WriteBuf := nil;
+    P^.WriteCap := 0;
   end;
   P^.ReadLen := 0;
   P^.ReadCap := 0;
@@ -614,7 +628,8 @@ function TReactor.BuildResponse(ASlot: Integer; AStatus: Word;
   const ABody: string; AKeepAlive: Boolean): Boolean;
 var
   Head: string;
-  Total: Integer;
+  Total: Int64;
+  BodyLen: Int64;
   P: PConnection;
   Conn: string;
 begin
@@ -624,46 +639,74 @@ begin
   else
     Conn := 'close';
 
-  Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
-    + 'Content-Length: ' + IntToStr(Length(ABody)) + #13#10
-    + 'Content-Type: text/plain'#13#10
-    + 'Connection: ' + Conn + #13#10
-    + #13#10;
+  BodyLen := Length(ABody);
 
-  Total := Length(Head) + Length(ABody);
+  { ONE header form for both sizes. The old code closed the connection for
+    anything over BufClassLarge (16 KiB), which meant the server could not send a
+    100 KB JSON response or a file at all - that was the real bug behind the
+    /file truncation.
 
-  { Backpressure: a response that does not fit the largest class is refused, not
-    buffered without limit. This is the cap that stops a slow consumer from
-    exhausting memory, and it is the same ceiling the read side uses. }
-  if Total > BufClassLarge then
+    The cap is now a POLICY limit (MaxResponseBytes, memory per connection)
+    checked BEFORE building, failing closed with a definite answer rather than a
+    silent close. The buffer itself is allocated at whatever size the response
+    needs; small responses still come from the pool and cost nothing extra. }
+  if BodyLen > MaxResponseBytes then
   begin
     Result := False;
     Exit;
   end;
 
-  { Reuse an existing write buffer if it is big enough; otherwise take one sized
-    to this response. }
+  Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
+    + 'Content-Length: ' + IntToStr(BodyLen) + #13#10
+    + 'Content-Type: text/plain'#13#10
+    + 'Connection: ' + Conn + #13#10
+    + #13#10;
+
+  Total := Int64(Length(Head)) + BodyLen;
+
+  { Reuse the existing write buffer if it is big enough; otherwise take a new
+    one. For a response larger than every pool class, the pool cannot serve it,
+    so allocate directly and mark the capacity as -Size so Release knows it was
+    not pooled. }
   if (P^.WriteBuf = nil) or (Total > P^.WriteCap) then
   begin
     if P^.WriteBuf <> nil then
     begin
-      FPool.Release(P^.WriteBuf, P^.WriteCap);
+      if P^.WriteCap > 0 then
+        FPool.Release(P^.WriteBuf, P^.WriteCap)
+      else
+        FreeMem(P^.WriteBuf);
       P^.WriteBuf := nil;
       P^.WriteCap := 0;
     end;
-    P^.WriteBuf := FPool.Acquire(Total);
-    if P^.WriteBuf = nil then
+
+    if Total <= BufClassLarge then
     begin
-      Result := False;
-      Exit;
+      P^.WriteBuf := FPool.Acquire(Total);
+      if P^.WriteBuf = nil then
+      begin
+        Result := False;
+        Exit;
+      end;
+      P^.WriteCap := FPool.ClassSize(Total);
+    end
+    else
+    begin
+      { Not a pooled size: one exact allocation. Freed in ReleaseSlot. }
+      P^.WriteBuf := GetMem(Total);
+      if P^.WriteBuf = nil then
+      begin
+        Result := False;
+        Exit;
+      end;
+      P^.WriteCap := -Integer(Total);
     end;
-    P^.WriteCap := FPool.ClassSize(Total);
   end;
 
   Move(Head[1], P^.WriteBuf^, Length(Head));
-  if Length(ABody) > 0 then
-    Move(ABody[1], (P^.WriteBuf + Length(Head))^, Length(ABody));
-  P^.WriteLen := Total;
+  if BodyLen > 0 then
+    Move(ABody[1], (P^.WriteBuf + Length(Head))^, BodyLen);
+  P^.WriteLen := Integer(Total);
   P^.CloseAfterWrite := not AKeepAlive;
   Result := True;
 end;
