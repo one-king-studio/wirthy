@@ -46,7 +46,26 @@ type
       me inline": the reactor hands APath to a worker and parks the connection. }
     function Offload(const ARequest: TRequest; out APath: string;
       out ABusyMs: Integer): Boolean;
+    { Claim the static-file routes for zero-copy sendfile. Distinct from Offload:
+      no worker is involved, the body never enters process memory. }
+    function FileHook(const ARequest: TRequest; out APath: string;
+      out AStatus: Word; out AContentType: string): Boolean;
   end;
+
+function TDemoApp.FileHook(const ARequest: TRequest; out APath: string;
+  out AStatus: Word; out AContentType: string): Boolean;
+begin
+  Result := False;
+  { /static serves the configured file with sendfile: headers only in the write
+    buffer, body straight from the page cache. No worker, no buffering. }
+  if SliceEq(ARequest.Path, '/static') then
+  begin
+    APath := FilePath;
+    AStatus := 200;
+    AContentType := 'application/octet-stream';
+    Exit(True);
+  end;
+end;
 
 function TDemoApp.Offload(const ARequest: TRequest; out APath: string;
   out ABusyMs: Integer): Boolean;
@@ -286,6 +305,9 @@ begin
 
     { Single worker: no fork, no supervisor, exactly the pre-cluster path. }
     Reactor := TReactor.Create(Port, App.Handle);
+    { Always available: serving a static file needs no configuration and no
+      worker, so it is wired unconditionally. }
+    Reactor.FileHook := App.FileHook;
     if OffloadMode then
     begin
       Reactor.Offload := App.Offload;

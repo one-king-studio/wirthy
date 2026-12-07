@@ -155,6 +155,7 @@ type
     FAcceptRetryMs: Int64;
     FHandler: TRequestHandler;
     FOffload: TOffloadHook;
+    FFileHook: TFileHook;
     FWorkPool: TWorkPool;
     FOffloadThreads: Integer;
     FOffloadDirect: Boolean;
@@ -181,6 +182,10 @@ type
     procedure OnReadable(ASlot: Integer);
     procedure OnWritable(ASlot: Integer);
     function ServeRequests(ASlot: Integer): Boolean;
+    { Queue a file body for zero-copy streaming. Returns False when the file
+      cannot be opened or its size overflows Content-Length. }
+    function ServeFromFile(ASlot: Integer; const APath: string;
+      AStatus: Word; const AContentType: string; AKeepAlive: Boolean): Boolean;
     function BuildResponse(ASlot: Integer; AStatus: Word; const ABody: string;
       AKeepAlive: Boolean): Boolean;
     { Grow the read buffer one class, or False at the ceiling. }
@@ -213,6 +218,9 @@ type
     { Set to route blocking work off the reactor thread. NIL means everything
       runs inline, which is the pre-offload behaviour. }
     property Offload: TOffloadHook read FOffload write FOffload;
+    { Set to serve static files with sendfile: the body goes from the page cache
+      straight to the socket, so the file never enters process memory. }
+    property FileHook: TFileHook read FFileHook write FFileHook;
     { Pool threads. Only consulted when Offload is set. }
     property OffloadThreads: Integer read FOffloadThreads write FOffloadThreads;
     { Read offloaded files with O_DIRECT, bypassing the page cache. Set before
@@ -763,6 +771,86 @@ begin
   Result := True;
 end;
 
+function TReactor.ServeFromFile(ASlot: Integer; const APath: string;
+  AStatus: Word; const AContentType: string; AKeepAlive: Boolean): Boolean;
+var
+  Head: string;
+  Fd: cint;
+  Size: Int64;
+  P: PConnection;
+  Conn: string;
+begin
+  Result := False;
+  P := @FConns[ASlot];
+
+  Fd := fpOpen(APath, O_RDONLY);
+  if Fd < 0 then
+    Exit;
+
+  { Size the body. lseek to end then back: works for any file type, unlike a
+    stat() that some filesystems fill inconsistently. }
+  Size := Int64(fpLSeek(Fd, 0, SEEK_END));
+  if Size < 0 then
+  begin
+    fpClose(Fd);
+    Exit;
+  end;
+  if Int64(fpLSeek(Fd, 0, SEEK_SET)) <> 0 then
+  begin
+    fpClose(Fd);
+    Exit;
+  end;
+
+  if AKeepAlive then
+    Conn := 'keep-alive'
+  else
+    Conn := 'close';
+
+  { Content-Length is the FILE size, known before a single body byte is read.
+    That is the point of sendfile: no buffering, so no need to know the body up
+    front. }
+  Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
+    + 'Content-Length: ' + IntToStr(Size) + #13#10
+    + 'Content-Type: ' + AContentType + #13#10
+    + 'Connection: ' + Conn + #13#10
+    + #13#10;
+
+  { Headers only in the write buffer; the body streams straight from Fd. }
+  if (P^.WriteBuf = nil) or (Length(Head) > P^.WriteCap) then
+  begin
+    if P^.WriteBuf <> nil then
+    begin
+      if P^.WriteCap > 0 then
+        FPool.Release(P^.WriteBuf, P^.WriteCap)
+      else
+        FreeMem(P^.WriteBuf);
+      P^.WriteBuf := nil;
+      P^.WriteCap := 0;
+    end;
+    P^.WriteBuf := FPool.Acquire(Length(Head));
+    if P^.WriteBuf = nil then
+    begin
+      fpClose(Fd);
+      Exit;
+    end;
+    P^.WriteCap := FPool.ClassSize(Length(Head));
+  end;
+
+  Move(Head[1], P^.WriteBuf^, Length(Head));
+  P^.WriteLen := Length(Head);
+  P^.CloseAfterWrite := not AKeepAlive;
+
+  { Queue the body. FileFd is now a REAL descriptor, which is what makes the
+    streaming branch in OnWritable reachable. }
+  P^.FileFd := Fd;
+  P^.FileOffset := 0;
+  P^.FileRemaining := Size;
+
+  P^.State := csWriting;
+  FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+  Result := True;
+end;
+
 function TReactor.ServeRequests(ASlot: Integer): Boolean;
 var
   P: PConnection;
@@ -775,6 +863,9 @@ var
   KeepAlive: Boolean;
   OffloadPath: string;
   BusyMs: Integer;
+  FilePath: string;
+  FileType: string;
+  FileStatus: Word;
 begin
   Result := True;
   P := @FConns[ASlot];
@@ -799,7 +890,34 @@ begin
   Inc(P^.RequestsServed);
   KeepAlive := Req.KeepAlive;
 
-  { OFFLOAD FIRST. If the hook claims this request, the blocking work moves to
+  { FILE FIRST. Serving a static file needs no worker at all: the body goes from
+    the page cache straight to the socket. Cheaper than offloading, so it is
+    checked before the offload hook. }
+  if Assigned(FFileHook) then
+  begin
+    FilePath := '';
+    FileStatus := 200;
+    FileType := 'application/octet-stream';
+    if FFileHook(Req, FilePath, FileStatus, FileType) then
+    begin
+      if ServeFromFile(ASlot, FilePath, FileStatus, FileType, KeepAlive) then
+      begin
+        { Consume the request; the response is now queued. }
+        Start := Integer(Res.Consumed);
+        Left := P^.ReadLen - Start;
+        if Left > 0 then
+          Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
+        P^.ReadLen := Left;
+        P^.RequestStartMs := 0;
+        Exit(True);
+      end;
+      { The hook claimed it but the file could not be opened. Fall through to the
+        inline handler rather than closing: a 404 for a missing asset is the
+        handler's decision, not the reactor's. }
+    end;
+  end;
+
+  { OFFLOAD NEXT. If the hook claims this request, the blocking work moves to
     the pool and this connection parks in csWaiting — so the reactor is free to
     serve everything else while the pool blocks. This is the whole point: a
     blocking handler must not stop the loop. }
