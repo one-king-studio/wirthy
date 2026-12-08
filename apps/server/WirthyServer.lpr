@@ -15,7 +15,8 @@ program WirthyServer;
 uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
-  NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse;
+  NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
+  HttpLifecycle;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -30,6 +31,24 @@ const
   MaxBigBytes = 8 * 1024 * 1024;
 
 type
+  { ONE streamed file, with its own descriptor and cursor.
+
+    A class per REQUEST, not per app: TBodyProduce is `function ... of object`,
+    so a method reference carries its instance. Passing State.Produce hands the
+    reactor a producer bound to THIS request's descriptor, whereas per-app state
+    would interleave two concurrent downloads. }
+  TFileStreamState = class
+  public
+    Fd: Integer;
+    Left: Int64;
+    Total: Int64;
+    constructor Create(const APath: string);
+    destructor Destroy; override;
+    function Length(out ASize: Int64): Boolean;
+    function Produce(ABuf: PByte; AMax: Integer;
+      out AWritten: Integer): TBodyState;
+  end;
+
   TDemoApp = class
     Requests: Int64;
     { The file the /file route reads. }
@@ -43,6 +62,19 @@ type
     DirectRead: Boolean;
     { /stream's remaining byte count. Per-app and therefore per-process state. }
     FStreamLeft: Integer;
+    { /streamfile streams a real file, opened per request. The descriptor is
+      held HERE until rsCompleted fires, which is the whole demonstration: the
+      request outlives the response, so cleanup belongs to the lifecycle and not
+      to the handler's return. }
+    SFiles: TStringList;
+    { Observability counters, driven by the lifecycle stream rather than by
+      hand-placed calls in each handler. }
+    StageCounts: array[TRequestStage] of Int64;
+    procedure OnStage(const AStage: TRequestStage);
+    function HandleStreamFile(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    constructor Create;
+    destructor Destroy; override;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     { Claim the blocking routes for the pool. Returning True means "do not run
@@ -61,6 +93,152 @@ type
     function ProduceStream(ABuf: PByte; AMax: Integer;
       out AWritten: Integer): TBodyState;
   end;
+
+constructor TFileStreamState.Create(const APath: string);
+var
+  St: Stat;
+begin
+  inherited Create;
+  Fd := fpOpen(APath, O_RDONLY);
+  Total := 0;
+  if Fd >= 0 then
+  begin
+    { fpFStat, not FileSize: the latter takes a `File` var and an fd is not one.
+      Getting the size up front is what lets the response carry Content-Length
+      and skip chunk framing entirely. }
+    if fpFStat(Fd, St) = 0 then
+      Total := St.st_size;
+    Left := Total;
+  end
+  else
+    Left := 0;
+end;
+
+function TFileStreamState.Length(out ASize: Int64): Boolean;
+begin
+  ASize := Total;
+  Result := Total > 0;
+end;
+
+destructor TFileStreamState.Destroy;
+begin
+  { Idempotent close: the producer closes on the last chunk, and this catches the
+    case where the client vanished before the body finished. }
+  if Fd >= 0 then
+  begin
+    fpClose(Fd);
+    Fd := -1;
+  end;
+  inherited;
+end;
+
+function TFileStreamState.Produce(ABuf: PByte; AMax: Integer;
+  out AWritten: Integer): TBodyState;
+var
+  N: Integer;
+begin
+  AWritten := 0;
+  if Fd < 0 then
+    Exit(bsDone);
+  if Left <= 0 then
+  begin
+    { The bytes are on their way out; release the descriptor NOW rather than at
+      some later checkpoint. This is the point of holding it in a per-request
+      object at all. }
+    fpClose(Fd);
+    Fd := -1;
+    Exit(bsDone);
+  end;
+  if Int64(AMax) > Left then
+    N := Integer(Left)
+  else
+    N := AMax;
+  N := fpRead(Fd, ABuf^, N);
+  if N < 0 then
+    Exit(bsError);
+  if N = 0 then
+  begin
+    fpClose(Fd);
+    Fd := -1;
+    Exit(bsDone);
+  end;
+  Dec(Left, N);
+  AWritten := N;
+  if Left > 0 then
+    Result := bsMore
+  else
+    Result := bsDone;
+end;
+
+constructor TDemoApp.Create;
+begin
+  inherited Create;
+  FStreamLeft := 0;
+  SFiles := TStringList.Create;
+end;
+
+destructor TDemoApp.Destroy;
+var
+  I: Integer;
+begin
+  { Any stream that never finished - the client disconnected mid-body - is freed
+    here. Its destructor closes the descriptor. }
+  if SFiles <> nil then
+  begin
+    for I := 0 to SFiles.Count - 1 do
+      TFileStreamState(SFiles.Objects[I]).Free;
+    FreeAndNil(SFiles);
+  end;
+  inherited;
+end;
+
+procedure TDemoApp.OnStage(const AStage: TRequestStage);
+begin
+  { OBSERVABILITY, and nothing else. This is the whole wiring cost of the
+    lifecycle: one method reference on the reactor, called once per transition.
+    It does not decide anything, so a slow or buggy observer here can cost
+    throughput but cannot change what is written to the socket. }
+  Inc(StageCounts[AStage]);
+end;
+
+function TDemoApp.HandleStreamFile(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+var
+  State: TFileStreamState;
+  I: Integer;
+begin
+  Result := True;
+  { Prune finished streams so the list does not grow for the process lifetime. }
+  I := SFiles.Count - 1;
+  while I >= 0 do
+  begin
+    State := TFileStreamState(SFiles.Objects[I]);
+    if State.Fd < 0 then
+    begin
+      State.Free;
+      SFiles.Delete(I);
+    end;
+    Dec(I);
+  end;
+
+  State := TFileStreamState.Create(FilePath);
+  if State.Fd < 0 then
+  begin
+    State.Free;
+    AResponse.Status := 404;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    AResponse.SetBodyText('no file');
+    Exit(True);
+  end;
+  SFiles.AddObject(IntToStr(SFiles.Count), State);
+
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'application/octet-stream');
+  { Length is supplied, so the reactor sends Content-Length and NO chunk framing -
+    a streamed body with a knowable size keeps every measured fast path. The
+    producer is pulled one bounded chunk at a time by the write path. }
+  AResponse.Pipe(State.Produce, State.Length);
+end;
 
 function TDemoApp.FileHook(const ARequest: TRequest; out APath: string;
   out AStatus: Word; out AContentType: string): Boolean;
@@ -121,6 +299,23 @@ begin
     Exit(True);
   end;
 
+  { A REAL file, streamed through the response path instead of sendfile. The
+    contrasts that matter: /static never puts the body in process memory but
+    cannot transform the bytes, while /streamfile reads through a bounded buffer
+    (so RSS stays flat regardless of file size) and could filter, transform or
+    generate. Both are correct; they cost different things. }
+  if SliceEq(ARequest.Path, '/streamfile') then
+  begin
+    if FilePath = '' then
+    begin
+      AResponse.Status := 404;
+      AResponse.SetHeader('Content-Type', 'text/plain');
+      AResponse.SetBodyText('no file configured');
+      Exit(True);
+    end;
+    Exit(HandleStreamFile(ARequest, AResponse));
+  end;
+
   { Not a streaming route: delegate to the string handler and adopt its body. }
   St := 200;
   Bdy := '';
@@ -171,6 +366,21 @@ begin
   begin
     AStatus := 200;
     ABody := 'ok';
+    Exit(True);
+  end;
+
+  { The observability route. Counts come from the lifecycle STREAM, not from
+    hand-placed counters inside each handler, so they are a real check that the
+    wiring works: if OnStage were not attached, every number here would be 0. }
+  if SliceEq(ARequest.Path, '/stats') then
+  begin
+    AStatus := 200;
+    ABody :=
+      'received=' + IntToStr(StageCounts[rsReceived]) +
+      ' handling=' + IntToStr(StageCounts[rsHandling]) +
+      ' responded=' + IntToStr(StageCounts[rsResponded]) +
+      ' followup=' + IntToStr(StageCounts[rsFollowup]) +
+      ' completed=' + IntToStr(StageCounts[rsCompleted]) + #10;
     Exit(True);
   end;
 
@@ -386,6 +596,11 @@ begin
       worker, so it is wired unconditionally. }
     Reactor.FileHook := App.FileHook;
     Reactor.ResponseHandler := App.Respond;
+    { The observability wiring: one method reference, and every stage of every
+      request now lands in App.StageCounts. Attached BEFORE Run because a
+      lifecycle is only created for requests that arrive while an observer is
+      set - an observer attached later would miss them. }
+    Reactor.OnStage := App.OnStage;
     if OffloadMode then
     begin
       Reactor.Offload := App.Offload;

@@ -1005,7 +1005,14 @@ begin
   if HeadLen = 0 then
     Exit;
 
-  if AResponse.Mode = bmStreaming then
+  { A PRODUCER means the body is pulled, regardless of Mode. Keying this on
+    `Mode = bmStreaming` was wrong: Pipe with a known length deliberately sets
+    bmFixed so the wire carries Content-Length and no chunk framing, and that
+    response then fell through to the buffered branch below, which copies
+    AResponse.Body - empty for a producer - and sent headers with ZERO body
+    bytes. A 200 with a correct Content-Length and no body is worse than an
+    error: the client waits for bytes that never come. }
+  if Assigned(AResponse.Produces) then
   begin
     { Headers only; the producer is pulled by OnWritable. }
     if (P^.WriteBuf = nil) or (HeadLen > WriteCapacity(P)) then
@@ -1025,6 +1032,12 @@ begin
     P^.WriteLen := Integer(HeadLen);
     P^.CloseAfterWrite := not AKeepAlive;
     P^.StreamBody := True;
+    { RESET, or the second streamed response on a keep-alive connection hangs:
+      the drain loop is gated on `StreamBody and not StreamDone`, and StreamDone
+      is still true from the previous request's completion. Same class of bug as
+      the signed WriteCap - state that is initialised on accept but not on
+      reuse. }
+    P^.StreamDone := False;
     P^.StreamMode := AResponse.Mode;
     P^.StreamProduce := AResponse.Produces;
     Result := True;
