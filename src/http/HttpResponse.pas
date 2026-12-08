@@ -65,6 +65,7 @@ type
     FMode: TBodyMode;
     FFixedLen: Int64;
     FProduce: TBodyProduce;
+    FBody: TSlice;
     FBodyStarted: Boolean;
     FChunked: Boolean;
     function HeaderBytes: Integer;
@@ -88,6 +89,12 @@ type
     procedure BeginBodyFixed(ASize: Int64);
     procedure BeginBodyEmpty;
 
+    { A whole body, copied into the arena. Sets bmFixed with the exact length.
+      Mutually exclusive with Pipe: a response has one body. }
+    procedure SetBodyText(const AText: string);
+    { A streamed body. BeginBody decides the framing from whether ALength answers. }
+    procedure Pipe(const AProduce: TBodyProduce; const ALength: TBodyLength = nil);
+
     { Serialise the status line and headers into ADest. Returns bytes written, or
       0 if ADest is too small. }
     function WriteHead(ADest: PByte; ACapacity: PtrUInt): PtrUInt;
@@ -102,6 +109,7 @@ type
     property Status: Word read FStatus write FStatus;
     property Mode: TBodyMode read FMode;
     property Produces: TBodyProduce read FProduce;
+    property Body: TSlice read FBody;
     property FixedLength: Int64 read FFixedLen;
     property Chunked: Boolean read FChunked;
     property BodyStarted: Boolean read FBodyStarted;
@@ -109,6 +117,16 @@ type
 
 { CR/LF in a name or value is response splitting. Exposed for tests. }
 function HeaderTextIsSafe(const AText: string): Boolean;
+
+{ Chunk framing WITHOUT any TResponse state.
+
+  The write path drains one connection at a time but the TResponse instance is
+  per-parse scratch shared across requests, so a drain that asked the response
+  "am I chunked" would read state from whichever request ran last. These take the
+  decision as a parameter instead. }
+function EncodeChunkWire(ADest: PByte; ACapacity: PtrUInt;
+  const AData: PByte; ALen: PtrUInt): PtrUInt;
+function EncodeLastChunkWire(ADest: PByte; ACapacity: PtrUInt): PtrUInt;
 
 implementation
 
@@ -145,6 +163,7 @@ begin
   FMode := bmEmpty;
   FFixedLen := -1;
   FProduce := nil;
+  FBody := SliceEmpty;
   FBodyStarted := False;
   FChunked := False;
 end;
@@ -255,6 +274,22 @@ begin
   FChunked := False;
 end;
 
+procedure TResponse.SetBodyText(const AText: string);
+begin
+  FBodyStarted := True;
+  FBody := TArenaBackedSlice(FArena, AText);
+  FMode := bmFixed;
+  FFixedLen := Int64(FBody.Len);
+  FChunked := False;
+end;
+
+procedure TResponse.Pipe(const AProduce: TBodyProduce;
+  const ALength: TBodyLength);
+begin
+  FProduce := AProduce;
+  BeginBody(True, ALength);
+end;
+
 procedure TResponse.BeginBodyEmpty;
 begin
   FBodyStarted := True;
@@ -300,6 +335,33 @@ begin
     Result := Digits[AValue and 15] + Result;
     AValue := AValue shr 4;
   end;
+end;
+
+function EncodeChunkWire(ADest: PByte; ACapacity: PtrUInt;
+  const AData: PByte; ALen: PtrUInt): PtrUInt;
+var
+  Prefix: AnsiString;
+  Need: PtrUInt;
+begin
+  Prefix := HexDigits(ALen) + #13#10;
+  Need := PtrUInt(Length(Prefix)) + ALen + 2;
+  if Need > ACapacity then
+    Exit(0);
+  Move(Prefix[1], ADest^, Length(Prefix));
+  if ALen > 0 then
+    Move(AData^, (ADest + Length(Prefix))^, ALen);
+  Move(#13#10, (ADest + Length(Prefix) + ALen)^, 2);
+  Result := Need;
+end;
+
+function EncodeLastChunkWire(ADest: PByte; ACapacity: PtrUInt): PtrUInt;
+const
+  Last: array[0..4] of AnsiChar = '0'#13#10#13#10;
+begin
+  if ACapacity < 5 then
+    Exit(0);
+  Move(Last[0], ADest^, 5);
+  Result := 5;
 end;
 
 function TResponse.EncodeChunk(ADest: PByte; ACapacity: PtrUInt;

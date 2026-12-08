@@ -26,7 +26,8 @@ interface
 
 uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
-  NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool;
+  NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
+  SupportArena, HttpResponse;
 
 const
   ConnectionCount = 10000;
@@ -66,6 +67,13 @@ type
     closes the connection without responding. }
   TRequestHandler = function(const ARequest: TRequest;
     out AStatus: Word; out ABody: string): Boolean of object;
+
+  { The response-shaped handler. Preferred over TRequestHandler when assigned: it
+    can set headers, choose a body mode, and STREAM - none of which an
+    `out ABody: string` can express. TRequestHandler stays for the simple case and
+    for error responses, so existing handlers keep working unchanged. }
+  TResponseHandler = function(const ARequest: TRequest;
+    var AResponse: TResponse): Boolean of object;
 
   { Consulted BEFORE the inline handler. Returning True means this request must
     be offloaded: the reactor hands APath to the work pool and the connection
@@ -109,6 +117,13 @@ type
     FileFd: Integer;
     FileOffset: Int64;
     FileRemaining: Int64;
+    { A streamed body: the producer is pulled by OnWritable, one bounded chunk at
+      a time. StreamDone flips when it reports bsDone so the terminator is sent
+      exactly once. }
+    StreamBody: Boolean;
+    StreamMode: TBodyMode;
+    StreamProduce: TBodyProduce;
+    StreamDone: Boolean;
     RequestsServed: Integer;
     { True when the pending response said Connection: close. }
     CloseAfterWrite: Boolean;
@@ -154,6 +169,12 @@ type
     { How long to stop accepting after descriptor exhaustion. }
     FAcceptRetryMs: Int64;
     FHandler: TRequestHandler;
+    FResponseHandler: TResponseHandler;
+    { Per-parse response scratch: headers live in the request arena, reset per
+      request. One array serves all connections, like FScratch. }
+    FRespHeaders: array[0..31] of THeader;
+    FRequestArena: TArena;
+    FResp: TResponse;
     FOffload: TOffloadHook;
     FFileHook: TFileHook;
     FWorkPool: TWorkPool;
@@ -193,6 +214,11 @@ type
       AStatus: Word; const AContentType: string; AKeepAlive: Boolean): Boolean;
     function BuildResponse(ASlot: Integer; AStatus: Word; const ABody: string;
       AKeepAlive: Boolean): Boolean;
+    { Serialise a TResponse. bmFixed writes head+body in one buffer (the measured
+      fast path); bmStreaming queues the head and leaves the producer to be
+      pulled by the write path. }
+    function BuildResponseFrom(ASlot: Integer; var AResponse: TResponse;
+      AKeepAlive: Boolean): Boolean;
     { Grow the read buffer one class, or False at the ceiling. }
     function GrowReadBuffer(P: PConnection): Boolean;
   public
@@ -223,6 +249,9 @@ type
     { Set to route blocking work off the reactor thread. NIL means everything
       runs inline, which is the pre-offload behaviour. }
     property Offload: TOffloadHook read FOffload write FOffload;
+    { When assigned, takes precedence over the string handler. }
+    property ResponseHandler: TResponseHandler read FResponseHandler
+      write FResponseHandler;
     { Set to serve static files with sendfile: the body goes from the page cache
       straight to the socket, so the file never enters process memory. }
     property FileHook: TFileHook read FFileHook write FFileHook;
@@ -557,6 +586,9 @@ begin
   P^.FileFd := -1;
   P^.FileOffset := 0;
   P^.FileRemaining := 0;
+  P^.StreamBody := False;
+  P^.StreamProduce := nil;
+  P^.StreamDone := False;
   P^.State := csFree;
   P^.Fd := -1;
   FFreeNext[ASlot] := FFreeHead;
@@ -666,6 +698,9 @@ begin
     FConns[Slot].FileFd := -1;
     FConns[Slot].FileOffset := 0;
     FConns[Slot].FileRemaining := 0;
+    FConns[Slot].StreamBody := False;
+    FConns[Slot].StreamProduce := nil;
+    FConns[Slot].StreamDone := False;
     FConns[Slot].RequestStartMs := 0;
     FConns[Slot].LastActiveMs := Int64(GetTickCount64);
     Inc(FConnCount);
@@ -802,6 +837,88 @@ begin
     Move(ABody[1], (P^.WriteBuf + Length(Head))^, BodyLen);
   P^.WriteLen := Integer(Total);
   P^.CloseAfterWrite := not AKeepAlive;
+  Result := True;
+end;
+
+function TReactor.BuildResponseFrom(ASlot: Integer; var AResponse: TResponse;
+  AKeepAlive: Boolean): Boolean;
+var
+  HeadBuf: array[0..2047] of Byte;
+  HeadLen, Total: PtrUInt;
+  P: PConnection;
+begin
+  Result := False;
+  P := @FConns[ASlot];
+
+  if AKeepAlive then
+    AResponse.SetHeader('Connection', 'keep-alive')
+  else
+    AResponse.SetHeader('Connection', 'close');
+  HeadLen := AResponse.WriteHead(@HeadBuf[0], SizeOf(HeadBuf));
+  if HeadLen = 0 then
+    Exit;
+
+  if AResponse.Mode = bmStreaming then
+  begin
+    { Headers only; the producer is pulled by OnWritable. }
+    if (P^.WriteBuf = nil) or (HeadLen > P^.WriteCap) then
+    begin
+      if P^.WriteBuf <> nil then
+      begin
+        if P^.WriteCap > 0 then FPool.Release(P^.WriteBuf, P^.WriteCap)
+        else FreeMem(P^.WriteBuf);
+        P^.WriteBuf := nil;
+        P^.WriteCap := 0;
+      end;
+      P^.WriteBuf := FPool.Acquire(HeadLen);
+      if P^.WriteBuf = nil then Exit;
+      P^.WriteCap := FPool.ClassSize(HeadLen);
+    end;
+    Move(HeadBuf[0], P^.WriteBuf^, HeadLen);
+    P^.WriteLen := Integer(HeadLen);
+    P^.CloseAfterWrite := not AKeepAlive;
+    P^.StreamBody := True;
+    P^.StreamMode := AResponse.Mode;
+    P^.StreamProduce := AResponse.Produces;
+    Result := True;
+    Exit;
+  end;
+
+  { bmFixed / bmEmpty: head and body in one buffer, one send - the path we
+    measured at 3 GB/s. }
+  Total := HeadLen + AResponse.Body.Len;
+  if Int64(Total) > MaxResponseBytes then
+    Exit;
+
+  if (P^.WriteBuf = nil) or (Total > P^.WriteCap) then
+  begin
+    if P^.WriteBuf <> nil then
+    begin
+      if P^.WriteCap > 0 then FPool.Release(P^.WriteBuf, P^.WriteCap)
+      else FreeMem(P^.WriteBuf);
+      P^.WriteBuf := nil;
+      P^.WriteCap := 0;
+    end;
+    if Total <= BufClassLarge then
+    begin
+      P^.WriteBuf := FPool.Acquire(Total);
+      if P^.WriteBuf = nil then Exit;
+      P^.WriteCap := FPool.ClassSize(Total);
+    end
+    else
+    begin
+      P^.WriteBuf := GetMem(Total);
+      if P^.WriteBuf = nil then Exit;
+      P^.WriteCap := -Integer(Total);
+    end;
+  end;
+
+  Move(HeadBuf[0], P^.WriteBuf^, HeadLen);
+  if AResponse.Body.Len > 0 then
+    Move(AResponse.Body.P^, (P^.WriteBuf + HeadLen)^, AResponse.Body.Len);
+  P^.WriteLen := Integer(Total);
+  P^.CloseAfterWrite := not AKeepAlive;
+  P^.StreamBody := False;
   Result := True;
 end;
 
@@ -986,18 +1103,38 @@ begin
     end;
   end;
 
-  Status := 200;
-  Body := '';
-  if not FHandler(Req, Status, Body) then
+  { The response-shaped handler takes precedence when assigned: it can set
+    headers, pick a body mode, and stream. The string handler stays for the
+    simple case so existing apps are unaffected. }
+  if Assigned(FResponseHandler) then
   begin
-    Result := False;
-    Exit;
-  end;
-
-  if not BuildResponse(ASlot, Status, Body, KeepAlive) then
+    FRequestArena.Reset;
+    FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+    if not FResponseHandler(Req, FResp) then
+    begin
+      Result := False;
+      Exit;
+    end;
+    if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end
+  else
   begin
-    Result := False;
-    Exit;
+    Status := 200;
+    Body := '';
+    if not FHandler(Req, Status, Body) then
+    begin
+      Result := False;
+      Exit;
+    end;
+    if not BuildResponse(ASlot, Status, Body, KeepAlive) then
+    begin
+      Result := False;
+      Exit;
+    end;
   end;
 
   Start := Integer(Res.Consumed);
@@ -1092,7 +1229,13 @@ procedure TReactor.OnWritable(ASlot: Integer);
 var
   P: PConnection;
   N: Integer;
+  Sent: Integer;
+  Produced: Integer;
+  WireLen: PtrUInt;
+  Streamed: TBodyState;
   WantClose: Boolean;
+  StreamChunk: array[0..16383] of Byte;
+  WireBuf: array[0..16415] of Byte;
 begin
   P := @FConns[ASlot];
   WantClose := P^.CloseAfterWrite;
@@ -1116,6 +1259,61 @@ begin
     end;
     CloseConnection(ASlot);
     Exit;
+  end;
+
+  { A streamed body. Pull one bounded chunk at a time; AMax is capped by the
+    write buffer, so the producer cannot overrun it - that bound is what replaces
+    "await writer.ready" in a world without async/await. }
+  if P^.StreamBody and not P^.StreamDone then
+  begin
+    while True do
+    begin
+      Streamed := P^.StreamProduce(@StreamChunk[0], SizeOf(StreamChunk), Produced);
+      if Streamed = bsNotReady then
+      begin
+        { Park: unwatch until something wakes us. The bridge is the wake path. }
+        FMultiplexer.Unwatch(P^.Fd);
+        Exit;
+      end;
+      if Streamed = bsError then
+      begin
+        CloseConnection(ASlot);
+        Exit;
+      end;
+      if (Streamed = bsDone) and (Produced = 0) then
+      begin
+        P^.StreamDone := True;
+        Break;
+      end;
+      if Produced > 0 then
+      begin
+        if P^.StreamMode = bmStreaming then
+        begin
+          WireLen := EncodeChunkWire(@WireBuf[0], SizeOf(WireBuf),
+            @StreamChunk[0], Produced);
+          if WireLen = 0 then Exit;   { cannot frame this chunk }
+          Sent := fpSend(P^.Fd, @WireBuf[0], WireLen, 0);
+          if Sent < 0 then Exit;
+        end
+        else
+        begin
+          Sent := fpSend(P^.Fd, @StreamChunk[0], Produced, 0);
+          if Sent < 0 then Exit;
+        end;
+      end;
+      if Streamed = bsDone then
+      begin
+        P^.StreamDone := True;
+        Break;
+      end;
+    end;
+    if P^.StreamMode = bmStreaming then
+    begin
+      WireLen := EncodeLastChunkWire(@WireBuf[0], SizeOf(WireBuf));
+      if WireLen > 0 then
+        fpSend(P^.Fd, @WireBuf[0], WireLen, 0);
+    end;
+    P^.StreamBody := False;
   end;
 
   { Headers are flushed. If a file is queued, stream its body straight from the
