@@ -90,6 +90,10 @@ type
     function HighWater: PtrUInt;
   end;
 
+  { A pointer to an arena, for callers that do not own it. The response stores
+    one so it can copy header text in without owning a string. }
+  PArena = ^TArena;
+
 implementation
 
 function TArena.AlignUp(ASize: PtrUInt): PtrUInt;

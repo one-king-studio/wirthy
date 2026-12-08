@@ -1,0 +1,336 @@
+unit HttpResponse;
+{ A response that can be small, known-size, or streamed.
+
+  THE SHAPE. Every response is: status line, headers, blank line, body. Once a
+  body byte is written, no header can be added - that is the one unrecoverable
+  error in HTTP, so BeginBody makes it loud rather than producing a corrupt
+  response.
+
+  THREE BODY MODES, chosen by what the producer can tell us:
+
+    bmEmpty      no body at all (204, 304, HEAD)
+    bmFixed      length known up front -> Content-Length, one writer
+    bmStreaming  length unknown       -> Transfer-Encoding: chunked
+
+  A file producer that can answer "how big is it" gets bmFixed and therefore NO
+  chunking overhead. A transformer that cannot gets bmStreaming. Preserving the
+  fast path is the point of having both.
+
+  Why chunked exists at all: HTTP/1.1 requires either a Content-Length or a
+  connection-close to delimit a body. A streaming handler knows neither, so the
+  framing must be part of the protocol - len\r\ndata\r\n per chunk and 0\r\n\r\n
+  to end. Without it, streaming is impossible, not merely slower.
+
+  POD CONTRACT. TResponse holds no managed field: headers live in the caller's
+  arena as slices, so SetHeader copies in rather than owning a string. The body
+  SINK is a method reference (two pointers), which is POD-safe; the producer
+  itself is thread-bound and must not cross a thread boundary. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, SupportSlice, SupportArena, HttpTypes;
+
+const
+  { A header name or value containing CR/LF is a response-splitting attack. }
+  MaxHeaderCount = 64;
+  MaxHeaderBytes = 16 * 1024;
+
+type
+  TBodyMode = (bmEmpty, bmFixed, bmStreaming);
+
+  { bsMore: call again. bsDone: finished. bsNotReady: park the connection and
+    wake it when there is something to produce. bsError: abort. }
+  TBodyState = (bsMore, bsDone, bsNotReady, bsError);
+
+  { Pull at most AMax bytes. AMax is pre-capped by the reactor's write high-water
+    mark, so a producer physically cannot overrun the buffer - that bound is what
+    replaces "await writer.ready" in a world without async/await. }
+  TBodyProduce = function(ABuf: PByte; AMax: Integer;
+    out AWritten: Integer): TBodyState of object;
+
+  { Optional. A producer that knows its size reports it here and gets
+    Content-Length instead of chunked framing. }
+  TBodyLength = function(out ASize: Int64): Boolean of object;
+
+  TResponse = record
+  private
+    FHeaders: PHeader;
+    FHeaderCount: Integer;
+    FHeaderCap: Integer;
+    FArena: PArena;
+    FStatus: Word;
+    FMode: TBodyMode;
+    FFixedLen: Int64;
+    FProduce: TBodyProduce;
+    FBodyStarted: Boolean;
+    FChunked: Boolean;
+    function HeaderBytes: Integer;
+  public
+    { Reserve header storage in AStorage. The response does not own the arena;
+      it must outlive the response. }
+    procedure Init(AStorage: PHeader; ACapacity: Integer; AArena: PArena;
+      AStatus: Word = Status200OK);
+
+    { Set replaces every existing header of that name; Append adds a repeat, which
+      Set-Cookie and Accept legitimately need. Both reject CR/LF and raise. }
+    procedure SetHeader(const AName, AValue: string);
+    procedure AppendHeader(const AName, AValue: string);
+    procedure DeleteHeader(const AName: string);
+    function GetHeader(const AName: string): TSlice;
+    function HasHeader(const AName: string): Boolean;
+
+    { Close the headers and choose the framing. After this, SetHeader raises.
+      AStreaming with a producer that answers ALength still gets Content-Length. }
+    procedure BeginBody(AStreaming: Boolean; const ALength: TBodyLength = nil);
+    procedure BeginBodyFixed(ASize: Int64);
+    procedure BeginBodyEmpty;
+
+    { Serialise the status line and headers into ADest. Returns bytes written, or
+      0 if ADest is too small. }
+    function WriteHead(ADest: PByte; ACapacity: PtrUInt): PtrUInt;
+
+    { Wrap one chunk for the wire. Returns bytes written, 0 when ABuf is too
+      small, or -1 when the response is not chunked. }
+    function EncodeChunk(ADest: PByte; ACapacity: PtrUInt;
+      const AData: PByte; ALen: PtrUInt): PtrUInt;
+    { The terminating 0\r\n\r\n. 0 when not chunked. }
+    function EncodeLastChunk(ADest: PByte; ACapacity: PtrUInt): PtrUInt;
+
+    property Status: Word read FStatus write FStatus;
+    property Mode: TBodyMode read FMode;
+    property Produces: TBodyProduce read FProduce;
+    property FixedLength: Int64 read FFixedLen;
+    property Chunked: Boolean read FChunked;
+    property BodyStarted: Boolean read FBodyStarted;
+  end;
+
+{ CR/LF in a name or value is response splitting. Exposed for tests. }
+function HeaderTextIsSafe(const AText: string): Boolean;
+
+implementation
+
+function HeaderTextIsSafe(const AText: string): Boolean;
+var
+  I: Integer;
+begin
+  for I := 1 to Length(AText) do
+    if (AText[I] = #13) or (AText[I] = #10) or (AText[I] = #0) then
+      Exit(False);
+  Result := True;
+end;
+
+function TArenaBackedSlice(AArena: PArena; const AText: string): TSlice;
+var
+  P: PByte;
+begin
+  if Length(AText) = 0 then
+    Exit(SliceEmpty);
+  P := AArena^.Alloc(PtrUInt(Length(AText)));
+  Move(AText[1], P^, Length(AText));
+  Result.P := P;
+  Result.Len := PtrUInt(Length(AText));
+end;
+
+procedure TResponse.Init(AStorage: PHeader; ACapacity: Integer; AArena: PArena;
+  AStatus: Word);
+begin
+  FHeaders := AStorage;
+  FHeaderCap := ACapacity;
+  FHeaderCount := 0;
+  FArena := AArena;
+  FStatus := AStatus;
+  FMode := bmEmpty;
+  FFixedLen := -1;
+  FProduce := nil;
+  FBodyStarted := False;
+  FChunked := False;
+end;
+
+function TResponse.HeaderBytes: Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 0 to FHeaderCount - 1 do
+    Inc(Result, Integer(FHeaders[I].Name.Len) + Integer(FHeaders[I].Value.Len) + 4);
+end;
+
+procedure TResponse.SetHeader(const AName, AValue: string);
+begin
+  DeleteHeader(AName);
+  AppendHeader(AName, AValue);
+end;
+
+procedure TResponse.AppendHeader(const AName, AValue: string);
+begin
+  if FBodyStarted then
+    raise Exception.Create(
+      'TResponse: cannot set a header after the body has started - HTTP has no ' +
+      'way to express it');
+  if (AName = '') then
+    raise EArgumentException.Create('TResponse: empty header name');
+  if not HeaderTextIsSafe(AName) then
+    raise EArgumentException.CreateFmt(
+      'TResponse: header name contains CR/LF/NUL: %s', [AName]);
+  if not HeaderTextIsSafe(AValue) then
+    raise EArgumentException.CreateFmt(
+      'TResponse: header value for %s contains CR/LF/NUL', [AName]);
+  if FHeaderCount >= FHeaderCap then
+    raise Exception.CreateFmt(
+      'TResponse: too many headers (%d)', [FHeaderCount]);
+  if HeaderBytes + Length(AName) + Length(AValue) + 4 > MaxHeaderBytes then
+    raise Exception.Create('TResponse: header block over the byte cap');
+
+  FHeaders[FHeaderCount].Name := TArenaBackedSlice(FArena, AName);
+  FHeaders[FHeaderCount].Value := TArenaBackedSlice(FArena, AValue);
+  Inc(FHeaderCount);
+end;
+
+procedure TResponse.DeleteHeader(const AName: string);
+var
+  I, J, Kept: Integer;
+begin
+  Kept := 0;
+  for I := 0 to FHeaderCount - 1 do
+    if not SliceEqNoCase(FHeaders[I].Name, AName) then
+    begin
+      if Kept <> I then
+        FHeaders[Kept] := FHeaders[I];
+      Inc(Kept);
+    end;
+  for J := Kept to FHeaderCount - 1 do
+    FHeaders[J].Name := SliceEmpty;
+  FHeaderCount := Kept;
+end;
+
+function TResponse.GetHeader(const AName: string): TSlice;
+var
+  I: Integer;
+begin
+  Result := SliceEmpty;
+  for I := 0 to FHeaderCount - 1 do
+    if SliceEqNoCase(FHeaders[I].Name, AName) then
+      Exit(FHeaders[I].Value);
+end;
+
+function TResponse.HasHeader(const AName: string): Boolean;
+begin
+  Result := not SliceIsEmpty(GetHeader(AName));
+end;
+
+procedure TResponse.BeginBody(AStreaming: Boolean; const ALength: TBodyLength);
+var
+  Sz: Int64;
+begin
+  FBodyStarted := True;
+  if not AStreaming then
+  begin
+    FMode := bmEmpty;
+    FChunked := False;
+    Exit;
+  end;
+  { A streaming producer that KNOWS its size is not streamed on the wire: it gets
+    Content-Length and no chunk framing at all. That keeps every fast path we
+    measured, and only genuinely unbounded producers pay for chunking. }
+  if Assigned(ALength) and ALength(Sz) and (Sz >= 0) then
+  begin
+    FMode := bmFixed;
+    FFixedLen := Sz;
+    FChunked := False;
+    Exit;
+  end;
+  FMode := bmStreaming;
+  FFixedLen := -1;
+  FChunked := True;
+end;
+
+procedure TResponse.BeginBodyFixed(ASize: Int64);
+begin
+  FBodyStarted := True;
+  FMode := bmFixed;
+  FFixedLen := ASize;
+  FChunked := False;
+end;
+
+procedure TResponse.BeginBodyEmpty;
+begin
+  FBodyStarted := True;
+  FMode := bmEmpty;
+  FFixedLen := 0;
+  FChunked := False;
+end;
+
+function TResponse.WriteHead(ADest: PByte; ACapacity: PtrUInt): PtrUInt;
+var
+  Head: AnsiString;
+  I: Integer;
+  N: PtrUInt;
+begin
+  Head := 'HTTP/1.1 ' + IntToStr(FStatus) + ' ' + ReasonPhrase(FStatus) + #13#10;
+  for I := 0 to FHeaderCount - 1 do
+  begin
+    Head := Head + SliceText(FHeaders[I].Name) + ': ' +
+      SliceText(FHeaders[I].Value) + #13#10;
+  end;
+  if FMode = bmFixed then
+    Head := Head + 'Content-Length: ' + IntToStr(FFixedLen) + #13#10
+  else if FMode = bmStreaming then
+    Head := Head + 'Transfer-Encoding: chunked'#13#10;
+  Head := Head + #13#10;
+
+  N := PtrUInt(Length(Head));
+  if N > ACapacity then
+    Exit(0);
+  Move(Head[1], ADest^, N);
+  Result := N;
+end;
+
+function HexDigits(AValue: PtrUInt): AnsiString;
+const
+  Digits: array[0..15] of AnsiChar = '0123456789abcdef';
+begin
+  Result := '';
+  if AValue = 0 then
+    Exit('0');
+  while AValue > 0 do
+  begin
+    Result := Digits[AValue and 15] + Result;
+    AValue := AValue shr 4;
+  end;
+end;
+
+function TResponse.EncodeChunk(ADest: PByte; ACapacity: PtrUInt;
+  const AData: PByte; ALen: PtrUInt): PtrUInt;
+var
+  Prefix: AnsiString;
+  Need: PtrUInt;
+begin
+  if not FChunked then
+    Exit(PtrUInt(-1));
+  Prefix := HexDigits(ALen) + #13#10;
+  Need := PtrUInt(Length(Prefix)) + ALen + 2;
+  if Need > ACapacity then
+    Exit(0);
+  Move(Prefix[1], ADest^, Length(Prefix));
+  if ALen > 0 then
+    Move(AData^, (ADest + Length(Prefix))^, ALen);
+  Move(#13#10, (ADest + Length(Prefix) + ALen)^, 2);
+  Result := Need;
+end;
+
+function TResponse.EncodeLastChunk(ADest: PByte; ACapacity: PtrUInt): PtrUInt;
+const
+  Last: array[0..4] of AnsiChar = '0'#13#10#13#10;
+begin
+  if not FChunked then
+    Exit(0);
+  if ACapacity < 5 then
+    Exit(0);
+  Move(Last[0], ADest^, 5);
+  Result := 5;
+end;
+
+end.
