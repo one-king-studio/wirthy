@@ -91,11 +91,12 @@ LIBDIRS := $(SRC)/async $(SRC)/support $(SRC)/net $(SRC)/container $(SRC)/config
            $(SRC)/view $(SRC)/http $(SRC)/server
 
 FU       := $(addprefix -Fu,$(LIBDIRS))
-FU_TESTS := $(FU) -Fu$(TESTS) -Fu$(EXAMPLES)
+FU_TESTS := $(FU) -Fu$(TESTS) -Fu$(EXAMPLES) -Fu$(SRC)/async/tests
 
 ASYNC_SRCS := $(wildcard $(SRC)/async/*.pas)
+ASYNC_TEST_SRCS := $(wildcard $(SRC)/async/tests/*.pas)
 LIB_SRCS   := $(wildcard $(SRC)/*/*.pas)
-TEST_SRCS  := $(wildcard $(TESTS)/*.pas)
+TEST_SRCS  := $(wildcard $(TESTS)/*.pas) $(wildcard $(SRC)/async/tests/*.pas)
 
 SUITE  ?=
 TARGET ?= test
