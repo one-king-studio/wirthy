@@ -51,6 +51,10 @@ const
     via writev would remove it entirely; that is the next step, not a requirement
     for correctness. }
   MaxResponseBytes = 64 * 1024 * 1024;
+
+  { Per-request arena for response headers and small bodies. Fixed size, never
+    grown - see the note in the constructor. }
+  RequestArenaBytes = 64 * 1024;
   { The header scratch array is per-PARSE, not per-connection: one connection at
     a time is being parsed on this thread, so a single shared array serves all
     10,000 connections. Saving 64 * 32 bytes * 10,000 = 20 MB.
@@ -348,6 +352,12 @@ begin
   { Created eagerly: it is the scheduler every handler may need, and it costs one
     object. }
   FBridge := TAsyncBridge.Create;
+  { The per-request arena for response headers and small bodies. FIXED, never
+    growable: a relocating arena would invalidate every header slice already
+    stored, and the response holds slices rather than copies. 64 KiB per reactor
+    is plenty for headers and the small bodies the response path serves; anything
+    larger streams or goes through sendfile. }
+  FRequestArena.Init(RequestArenaBytes);
 end;
 
 destructor TReactor.Destroy;
@@ -357,6 +367,7 @@ begin
   if FWorkPool <> nil then
     FWorkPool.Free;
   FBridge.Free;
+  FRequestArena.Done;
   for I := 0 to ConnectionCount - 1 do
     if FConns[I].State <> csFree then
     begin
@@ -850,10 +861,9 @@ begin
   Result := False;
   P := @FConns[ASlot];
 
-  if AKeepAlive then
-    AResponse.SetHeader('Connection', 'keep-alive')
-  else
-    AResponse.SetHeader('Connection', 'close');
+  { Connection is NOT set here. The dispatcher sets it before calling the
+    handler, because choosing a body mode closes the headers - a late SetHeader
+    raises, correctly. Setting it here crashed the server on the first request. }
   HeadLen := AResponse.WriteHead(@HeadBuf[0], SizeOf(HeadBuf));
   if HeadLen = 0 then
     Exit;
@@ -1110,6 +1120,13 @@ begin
   begin
     FRequestArena.Reset;
     FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+    { Connection is the REACTOR's header, and it must be set BEFORE the handler
+      runs: choosing a body mode closes the headers, so a late SetHeader raises -
+      correctly. The reactor knows keep-alive from the parsed request. }
+    if KeepAlive then
+      FResp.SetHeader('Connection', 'keep-alive')
+    else
+      FResp.SetHeader('Connection', 'close');
     if not FResponseHandler(Req, FResp) then
     begin
       Result := False;

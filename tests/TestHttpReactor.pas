@@ -25,7 +25,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  SupportSlice, HttpTypes, HttpParser, ServerHttpReactor;
+  SupportSlice, HttpTypes, HttpParser, HttpResponse, ServerHttpReactor;
 
 type
   { Runs the reactor loop on its own thread so the test can talk to it. }
@@ -44,14 +44,24 @@ type
     Requests: Integer;
     OffloadCount: Integer;
     FileHookCount: Integer;
+    StreamRequests: Integer;
     { The file /static serves. Set by the test. }
     StaticPath: string;
+    { Bytes left for the /stream producer. }
+    StreamLeft: Integer;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     function Offload(const ARequest: TRequest; out APath: string;
       out ABusyMs: Integer): Boolean;
     function FileHook(const ARequest: TRequest; out APath: string;
       out AStatus: Word; out AContentType: string): Boolean;
+    { The response-shaped handler: /stream has no knowable length, so it must be
+      chunked. Delegates everything else to the string handler so both contracts
+      are exercised by the same server. }
+    function Respond(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function ProduceStream(ABuf: PByte; AMax: Integer;
+      out AWritten: Integer): TBodyState;
   end;
 
   THttpReactorTest = class(TTestCase)
@@ -88,6 +98,8 @@ type
     procedure KeepsServingWhileOffloadWorkIsInFlight;
     procedure ServesAStaticFileWithSendfile;
     procedure SendfileBodyMatchesTheSourceBytes;
+    procedure StreamsAChunkedBody;
+    procedure StreamedBodyIsComplete;
   end;
 
 implementation
@@ -159,6 +171,57 @@ begin
   end;
 end;
 
+function TTestHandler.ProduceStream(ABuf: PByte; AMax: Integer;
+  out AWritten: Integer): TBodyState;
+var
+  N: Integer;
+begin
+  AWritten := 0;
+  if StreamLeft <= 0 then
+    Exit(bsDone);
+  N := AMax div 4;
+  if N > StreamLeft then
+    N := StreamLeft;
+  if N > 0 then
+  begin
+    FillChar(ABuf^, N, Ord('z'));
+    Dec(StreamLeft, N);
+    AWritten := N;
+  end;
+  if StreamLeft > 0 then
+    Result := bsMore
+  else
+    Result := bsDone;
+end;
+
+function TTestHandler.Respond(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+var
+  St: Word;
+  Bdy: string;
+begin
+  Result := True;
+  if SliceEq(ARequest.Path, '/stream') then
+  begin
+    Inc(StreamRequests);
+    AResponse.Status := 200;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    StreamLeft := 8192;
+    AResponse.Pipe(ProduceStream);
+    Exit(True);
+  end;
+
+  { Everything else goes through the string handler and is adopted, so one server
+    exercises both contracts. }
+  St := 200;
+  Bdy := '';
+  if not Handle(ARequest, St, Bdy) then
+    Exit(False);
+  AResponse.Status := St;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText(Bdy);
+end;
+
 { ---------- fixture ---------- }
 
 procedure THttpReactorTest.StartServer(AWithOffload: Boolean);
@@ -169,6 +232,7 @@ begin
   FReactor := TReactor.Create(0, FHandler.Handle);
   { Always wired: serving a static file needs no worker and no configuration. }
   FReactor.FileHook := FHandler.FileHook;
+  FReactor.ResponseHandler := FHandler.Respond;
   if AWithOffload then
   begin
     FReactor.Offload := FHandler.Offload;
@@ -701,6 +765,103 @@ begin
   finally
     StopServer;
     DeleteFile(Path);
+  end;
+end;
+
+procedure THttpReactorTest.StreamsAChunkedBody;
+var
+  Got: AnsiString;
+  HdrEnd: Integer;
+  Head: AnsiString;
+begin
+  StartServer;
+  try
+    { 8 KiB from a producer that cannot report a length: HTTP/1.1 has no
+      Content-Length to offer, so the only legal framing is chunked. }
+    Got := Exchange('GET /stream HTTP/1.1'#13#10'Host: t'#13#10#13#10,
+      8192 + 512);
+    HdrEnd := Pos(#13#10#13#10, Got);
+    AssertTrue('header terminator found', HdrEnd > 0);
+    Head := Copy(Got, 1, HdrEnd - 1);
+
+    AssertTrue('status 200', Pos('HTTP/1.1 200', Head) = 1);
+    AssertTrue('Transfer-Encoding: chunked', Pos('Transfer-Encoding: chunked', Head) > 0);
+    AssertFalse('and NOT Content-Length', Pos('Content-Length', Head) > 0);
+    AssertEquals('the producer ran', 1, FHandler.StreamRequests);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.StreamedBodyIsComplete;
+var
+  Fd, N, Total: Integer;
+  Buf: array[0..4095] of Byte;
+  Raw: AnsiString;
+  HdrEnd, I, Decoded: Integer;
+  HexLen: Integer;
+  ChunkSize: Integer;
+  Digits: AnsiString;
+  C: Char;
+begin
+  StartServer;
+  try
+    Fd := ConnectToServer;
+    AssertTrue('connected', Fd >= 0);
+    try
+      Raw := 'GET /stream HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      AssertEquals(Length(Raw), fpSend(Fd, @Raw[1], Length(Raw), 0));
+
+      SetLength(Raw, 0);
+      repeat
+        N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 2000);
+        if N > 0 then
+        begin
+          SetLength(Raw, Length(Raw) + N);
+          Move(Buf[0], Raw[Length(Raw) - N + 1], N);
+        end;
+      until (N <= 0) or (Pos('0'#13#10#13#10, Raw) > 0);
+
+      { Dechunk by hand: this is what proves the FRAMING is valid, not merely
+        that bytes arrived. curl would do it for us, but a test that depends on
+        an external tool proves less. }
+      HdrEnd := Pos(#13#10#13#10, Raw);
+      AssertTrue('headers found', HdrEnd > 0);
+      I := HdrEnd + 4;
+      Decoded := 0;
+      while I <= Length(Raw) do
+      begin
+        { Lines here are correct: the terminator was seen, so this loop ends. }
+        HexLen := 0;
+        Digits := '';
+        while (I <= Length(Raw)) and (Raw[I] <> #13) do
+        begin
+          C := Raw[I];
+          if (C >= '0') and (C <= '9') then
+            HexLen := HexLen * 16 + (Ord(C) - Ord('0'))
+          else if (C >= 'a') and (C <= 'f') then
+            HexLen := HexLen * 16 + (Ord(C) - Ord('a') + 10)
+          else
+            Break;
+          Digits := Digits + C;
+          Inc(I);
+        end;
+        if Digits = '' then
+          Break;
+        Inc(I, 2);                    { CRLF after the size line }
+        ChunkSize := HexLen;
+        if ChunkSize = 0 then
+          Break;                      { last chunk }
+        Inc(Decoded, ChunkSize);
+        Inc(I, ChunkSize + 2);        { data plus its CRLF }
+      end;
+
+      AssertEquals('dechunked body is the whole 8 KiB', 8192, Decoded);
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
   end;
 end;
 

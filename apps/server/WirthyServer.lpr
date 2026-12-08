@@ -15,7 +15,7 @@ program WirthyServer;
 uses
   {$ifdef unix}cthreads, cwstring,{$endif}
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
-  NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool;
+  NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -39,7 +39,10 @@ type
     { Set by --offload: route the blocking work through the pool instead of
       doing it on the reactor thread. }
     OffloadEnabled: Boolean;
-    { Read files with O_DIRECT in BOTH paths, so an A/B compares identical work. } DirectRead: Boolean;
+    { Read files with O_DIRECT in BOTH paths, so an A/B compares identical work. }
+    DirectRead: Boolean;
+    { /stream's remaining byte count. Per-app and therefore per-process state. }
+    FStreamLeft: Integer;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     { Claim the blocking routes for the pool. Returning True means "do not run
@@ -50,6 +53,13 @@ type
       no worker is involved, the body never enters process memory. }
     function FileHook(const ARequest: TRequest; out APath: string;
       out AStatus: Word; out AContentType: string): Boolean;
+    { The response-shaped handler. Handles /stream, which has NO known length and
+      therefore exercises the chunked path end to end. Falls back to the string
+      handler for everything else, so both contracts coexist. }
+    function Respond(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function ProduceStream(ABuf: PByte; AMax: Integer;
+      out AWritten: Integer): TBodyState;
   end;
 
 function TDemoApp.FileHook(const ARequest: TRequest; out APath: string;
@@ -65,6 +75,60 @@ begin
     AContentType := 'application/octet-stream';
     Exit(True);
   end;
+end;
+
+function TDemoApp.ProduceStream(ABuf: PByte; AMax: Integer;
+  out AWritten: Integer): TBodyState;
+var
+  N: Integer;
+begin
+  AWritten := 0;
+  if FStreamLeft <= 0 then
+    Exit(bsDone);
+  { Produce a bounded chunk. A real producer would read a file or a database here
+    and could return bsNotReady; this one is always ready, which is enough to
+    exercise the framing. }
+  N := AMax div 4;
+  if N > FStreamLeft then
+    N := FStreamLeft;
+  if N > 0 then
+  begin
+    FillChar(ABuf^, N, Ord('s'));
+    Dec(FStreamLeft, N);
+    AWritten := N;
+  end;
+  if FStreamLeft > 0 then
+    Result := bsMore
+  else
+    Result := bsDone;
+end;
+
+function TDemoApp.Respond(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+var
+  St, Bd: Word;
+  Bdy: string;
+begin
+  Result := True;
+  if SliceEq(ARequest.Path, '/stream') then
+  begin
+    { 40 KiB in unknown-size chunks: no Content-Length is knowable, so this MUST
+      be chunked. }
+    AResponse.Status := 200;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    FStreamLeft := 40 * 1024;
+    AResponse.Pipe(ProduceStream);
+    Exit(True);
+  end;
+
+  { Not a streaming route: delegate to the string handler and adopt its body. }
+  St := 200;
+  Bdy := '';
+  if not Handle(ARequest, St, Bdy) then
+    Exit(False);
+  AResponse.Status := St;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText(Bdy);
 end;
 
 function TDemoApp.Offload(const ARequest: TRequest; out APath: string;
@@ -308,6 +372,7 @@ begin
     { Always available: serving a static file needs no configuration and no
       worker, so it is wired unconditionally. }
     Reactor.FileHook := App.FileHook;
+    Reactor.ResponseHandler := App.Respond;
     if OffloadMode then
     begin
       Reactor.Offload := App.Offload;
