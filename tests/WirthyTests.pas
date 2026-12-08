@@ -19,6 +19,7 @@ uses
   TestSupportVersion, TestSupportArena, TestSupportSlice,
   TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
   TestNetBufferPool, TestHttpReactor, TestNetAsyncBridge, TestHttpResponse,
+  TestHttpLifecycle,
   TestArchitecture;
 
 var
