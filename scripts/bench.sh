@@ -1,0 +1,194 @@
+#!/bin/sh
+# bench.sh — comprehensive throughput benchmark: plaintext, buffered, sendfile.
+#
+# Usage: scripts/bench.sh [port] [duration_seconds]
+#
+# Two independent questions, measured separately:
+#
+#   1. REQUEST RATE. Small responses over keep-alive. This is where the reactor
+#      and the parser are the cost. Use /health (constant) and /probe (echoes).
+#
+#   2. FILE SERVING. A buffered body (/big) against a zero-copy one (/static).
+#      Same bytes out, different path through the kernel. /big copies them into
+#      the write buffer; /static hands the fd to sendfile so the body never
+#      enters process memory. The interesting column here is BYTES/s, not
+#      requests/s, because the response size dominates.
+#
+# CLIENT CHOICE. `wrk` when installed, `ab` otherwise. wrk is multi-threaded and
+# therefore the more trustworthy figure; ab is single-threaded and becomes the
+# bottleneck on a fast machine. The script says which one it used, because a
+# benchmark that hides its instrument is worthless.
+#
+# Memory is sampled DURING each run, not after: a post-hoc reading measures an
+# idle process.
+set -eu
+
+PORT=${1:-18080}
+DUR=${2:-5}
+BIN=build/debug/bin
+SERVER=$BIN/wirthy-server
+STATIC_DIR=${TMPDIR:-/tmp}/wirthy-bench
+SIZES="1024 65536 1048576"
+
+# --- client selection -------------------------------------------------------
+if command -v wrk >/dev/null 2>&1; then
+  CLIENT=wrk
+elif command -v ab >/dev/null 2>&1; then
+  CLIENT=ab
+else
+  echo "no client: install wrk (better) or ab (apache2-utils)" >&2
+  exit 1
+fi
+
+[ -x "$SERVER" ] || { echo "no $SERVER — run 'make server' first" >&2; exit 1; }
+
+# --- one static file per size, on a REAL filesystem -------------------------
+# NOT tmpfs: sendfile from tmpfs is a memcpy and measures nothing. /tmp is tmpfs
+# on this machine, so prefer the build tree (real disk, and gitignored).
+mkdir -p build/bench
+for SZ in $SIZES; do
+  F="build/bench/static-$SZ.bin"
+  if [ ! -f "$F" ] || [ "$(wc -c < "$F")" != "$SZ" ]; then
+    dd if=/dev/zero of="$F" bs=1024 count=$((SZ / 1024)) 2>/dev/null
+  fi
+done
+
+cleanup() {
+  [ -n "${SPID:-}" ] && kill "$SPID" 2>/dev/null || true
+  [ -n "${SAMPLER:-}" ] && kill "$SAMPLER" 2>/dev/null || true
+  for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done
+}
+trap cleanup EXIT INT TERM
+
+fuser -k "$PORT/tcp" 2>/dev/null || true
+sleep 0.5
+
+setsid nohup "$SERVER" --port "$PORT" --file "build/bench/static-1048576.bin" \
+  >/tmp/wirthy-bench.log 2>&1 </dev/null &
+sleep 1.5
+SPID=$(pgrep -x wirthy-server | tail -1)
+[ -n "$SPID" ] || { echo "server did not start; see /tmp/wirthy-bench.log" >&2; exit 1; }
+
+if ! curl -s -m 5 "http://127.0.0.1:$PORT/health" >/dev/null; then
+  echo "server not answering on $PORT" >&2
+  exit 1
+fi
+
+# --- one measurement --------------------------------------------------------
+# Sets: RESULT_RPS RESULT_BYTES_PER_SEC RESULT_P95 RESULT_FAIL RESULT_RSS
+run_one() {
+  LABEL=$1
+  URL=$2
+  CONNS=${3:-50}
+
+  : >/tmp/wirthy-samples.txt
+  (
+    while :; do
+      R=$(grep VmRSS "/proc/$SPID/status" 2>/dev/null | awk '{print $2}')
+      [ -n "$R" ] && echo "$R" >>/tmp/wirthy-samples.txt
+      sleep 0.05
+    done
+  ) &
+  SAMPLER=$!
+
+  if [ "$CLIENT" = wrk ]; then
+    # -t2: two client threads (ab is single-threaded and caps out early).
+    timeout -s KILL $((DUR + 30)) \
+      wrk -t2 -c"$CONNS" -d"${DUR}s" --latency "$URL" >/tmp/wirthy-client.log 2>&1 || true
+  else
+    # ab wants a request COUNT, not a duration. Approximate from a prior rate.
+    timeout -s KILL $((DUR + 30)) \
+      ab -k -q -n $((CONNS * DUR * 20)) -c "$CONNS" "$URL" >/tmp/wirthy-client.log 2>&1 || true
+  fi
+
+  kill "$SAMPLER" 2>/dev/null || true
+  SAMPLER=
+
+  RESULT_RSS=$(awk '{if($1>m)m=$1} END{print m+0}' /tmp/wirthy-samples.txt)
+
+  if [ "$CLIENT" = wrk ]; then
+    # wrk: "Requests/sec:  12345.67" ; "Transfer/sec:  1.23MB" ; "  95%   12.34ms"
+    RESULT_RPS=$(awk '/Requests\/sec:/{printf "%.0f", $2}' /tmp/wirthy-client.log)
+    # wrk reports a human string (1.23MB / 456.78KB), so normalise the unit.
+    RESULT_BPS=$(awk '/Transfer\/sec:/{
+        v=$2; u=v;
+        gsub(/[0-9.]/,"",u);
+        n=v; gsub(/[A-Za-z]/,"",n);
+        if (u=="GB") n=n*1073741824; else if (u=="MB") n=n*1048576;
+        else if (u=="KB") n=n*1024;
+        printf "%.0f", n
+      }' /tmp/wirthy-client.log)
+    RESULT_P95=$(awk '/^ *95%/{print $2}' /tmp/wirthy-client.log)
+    RESULT_FAIL=$(awk '/Non-2xx/{printf "%.0f", $NF}' /tmp/wirthy-client.log)
+  else
+    RESULT_RPS=$(awk '/Requests per second/{printf "%.0f", $4}' /tmp/wirthy-client.log)
+    # ab prints "Transfer rate:  2894965.06 [Kbytes/sec] received" - the value is
+    # field 3 AND it is Kbytes, so multiply. Getting either wrong yields a
+    # confident zero, which is worse than an obvious failure.
+    RESULT_BPS=$(awk '/Transfer rate/{printf "%.0f", $3 * 1024}' /tmp/wirthy-client.log)
+    RESULT_P95=$(awk '/^ *95%/{print $2}' /tmp/wirthy-client.log)
+    RESULT_FAIL=$(awk '/Failed requests/{print $3}' /tmp/wirthy-client.log)
+  fi
+
+  RESULT_RPS=${RESULT_RPS:-0}
+  RESULT_BPS=${RESULT_BPS:-0}
+  RESULT_P95=${RESULT_P95:-?}
+  RESULT_FAIL=${RESULT_FAIL:-?}
+
+  printf '%-26s %10s %12s %10s %8s %10s\n' \
+    "$LABEL" "$RESULT_RPS" "$RESULT_BPS" "$RESULT_P95" "${RESULT_FAIL}" "$RESULT_RSS"
+}
+
+echo "wirthy benchmark"
+echo "  server  $SERVER (pid $SPID, port $PORT)"
+echo "  client  $CLIENT$([ "$CLIENT" = wrk ] && echo ' (multi-threaded, -t2)')"
+echo "  duration ${DUR}s per measurement, c=50"
+echo
+printf '%-26s %10s %12s %10s %8s %10s\n' \
+  MEASUREMENT REQ/s BYTES/s p95 FAILURES PEAK_RSS_KB
+
+# --- 1. request rate --------------------------------------------------------
+run_one "/health (constant)"    "http://127.0.0.1:$PORT/health" 50
+run_one "/probe (echo)"         "http://127.0.0.1:$PORT/probe"  50
+
+# --- 2. file serving: buffered vs zero-copy, matched sizes ------------------
+# /big builds the body into the write buffer. /static sendfile()s it.
+# At 1 KiB the difference is noise; at 1 MiB it is the whole point.
+for SZ in $SIZES; do
+  run_one "/big   ${SZ}B buffered" "http://127.0.0.1:$PORT/big?n=$SZ" 50
+done
+
+# One server, one configured file: restart per size so --file matches.
+for SZ in $SIZES; do
+  for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done
+  sleep 0.5
+  setsid nohup "$SERVER" --port "$PORT" --file "build/bench/static-$SZ.bin" \
+    >/tmp/wirthy-bench.log 2>&1 </dev/null &
+  SPID=$(pgrep -x wirthy-server | tail -1)
+  [ -n "$SPID" ] || { echo "restart failed for $SZ" >&2; continue; }
+
+  # POLL FOR READINESS, do not sleep a guessed interval. A fixed 1.2 s measured a
+  # server still starting and reported 1,228 rps for a 1 KiB file - a 75x error
+  # that looked like a plausible result. A benchmark must not start before the
+  # thing under test is ready.
+  READY=0
+  for _ in $(seq 1 60); do
+    if curl -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; then
+      READY=1
+      break
+    fi
+    sleep 0.1
+  done
+  [ "$READY" = 1 ] || { echo "/static ${SZ}B: server never became ready" >&2; continue; }
+
+  run_one "/static ${SZ}B sendfile" "http://127.0.0.1:$PORT/static" 50
+done
+
+echo
+echo "Read it like this:"
+echo "  - REQ/s is the reactor. /health vs /probe shows what parsing costs."
+echo "  - BYTES/s is the file path. Compare /big and /static at the SAME size:"
+echo "    equal BYTES/s with sendfile means zero copies bought no throughput -"
+echo "    which is expected on a loopback, where the kernel copy is cheap."
+echo "  - PEAK_RSS is sampled during the run. Watch it as size grows: /big should"
+echo "    climb with the body size, /static should not move at all."

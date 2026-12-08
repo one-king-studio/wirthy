@@ -100,6 +100,9 @@ TEST_SRCS  := $(wildcard $(TESTS)/*.pas)
 SUITE  ?=
 TARGET ?= test
 ARGS   ?=
+# Benchmark knobs: the port to listen on, and seconds per measurement.
+PORT ?= 18080
+DUR  ?= 5
 TESTARGS := --format=plain
 ifneq ($(SUITE),)
 TESTARGS += --suite=$(SUITE)
@@ -137,6 +140,12 @@ $(DEBUG_BIN)/loadgen: $(EXAMPLES)/loadgen.pas
 poc: server $(DEBUG_BIN)/loadgen
 > @chmod +x scripts/poc.sh
 > @scripts/poc.sh $(PORT)
+
+# Comprehensive throughput benchmark: request rate plus buffered-vs-sendfile
+# static file serving. Uses wrk when installed, ab otherwise, and says which.
+bench: server
+> @chmod +x scripts/bench.sh
+> @scripts/bench.sh $(PORT) $(DUR)
 
 
 $(DEBUG_BIN)/wirthy-server: $(APPS)/server/WirthyServer.lpr $(LIB_SRCS)
@@ -199,3 +208,9 @@ help:
 > @echo "  make release          optimized, stripped server"
 > @echo "  make watch            auto-rerun TARGET on source changes"
 > @echo "  make clean            remove build artifacts"
+> @echo ""
+> @echo "Benchmarks (print numbers; they do not assert):"
+> @echo "  make poc [PORT=..]    concurrency sweep: 1k/5k/10k connections, RSS, rps"
+> @echo "  make bench [DUR=..]   request rate + buffered vs sendfile static files"
+> @echo "  make mem-probe        per-connection memory: arena vs slab vs buffers"
+> @echo "  make buf-probe        read-buffer strategy comparison"

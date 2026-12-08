@@ -555,6 +555,7 @@ procedure TReactor.AcceptAll;
 var
   Fd, Slot: Integer;
   Err: cint;
+  Opt: cint;
   Msg: AnsiString;
 begin
   while True do
@@ -646,6 +647,15 @@ begin
     Inc(FConnCount);
     if FConnCount > FHighWater then
       FHighWater := FConnCount;
+
+    { TCP_NODELAY. Without it, Nagle holds a small header segment waiting for more
+      data while the peer delays its ACK - the classic ~40 ms stall. Measured:
+      /static on a 1 KiB file ran at 1,220 rps and 41 ms per request, because the
+      headers go in one send() and the body in a separate sendfile(), so the
+      second write waited on the first's ACK. Larger bodies never showed it:
+      their second segment is big enough for Nagle to flush immediately. }
+    Opt := 1;
+    fpSetSockOpt(Fd, IPPROTO_TCP, TCP_NODELAY, @Opt, SizeOf(Opt));
 
     FMultiplexer.Watch(Fd, [BW_IORead], PtrUInt(Slot + 1));
     if Assigned(FOnConn) then

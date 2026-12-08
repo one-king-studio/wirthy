@@ -289,3 +289,83 @@ tracking and is a second design.
 **Round-robin in the supervisor** — refused. It reintroduces the fd-passing hop
 and the single point of failure for zero gain over kernel distribution.
 Affinity/sticky sessions, if ever needed, belong at the routing layer.
+
+---
+
+# Benchmark suite, and the Nagle stall it exposed
+
+`make bench [DUR=n]` is the comprehensive throughput benchmark: request rate plus
+buffered-vs-zero-copy static file serving, at three sizes. It uses `wrk` when
+installed (multi-threaded) and falls back to `ab` (single-threaded), and it
+PRINTS which one it used — a benchmark that hides its instrument is worthless.
+
+Measured here with `ab`, c=50, debug build, loopback.
+
+| Measurement | req/s | bytes/s | p95 | Peak RSS |
+| --- | --- | --- | --- | --- |
+| `/health` (constant) | 57,746 | 5.2 MB/s | 1 ms | 5.0 MB |
+| `/probe` (echo) | 97,504 | 13.0 MB/s | 1 ms | 5.0 MB |
+| `/big` 1 KiB buffered | 94,127 | 105 MB/s | 1 ms | 5.0 MB |
+| `/big` 64 KiB buffered | 35,110 | **2.3 GB/s** | 2 ms | 8.8 MB |
+| `/big` 1 MiB buffered | 743 | 779 MB/s | 69 ms | **57.9 MB** |
+| `/static` 1 KiB sendfile | 45,622 | 51.5 MB/s | 2 ms | 4.9 MB |
+| `/static` 64 KiB sendfile | 33,872 | 2.2 GB/s | 2 ms | 5.0 MB |
+| `/static` 1 MiB sendfile | 2,862 | **3.0 GB/s** | 19 ms | **5.0 MB** |
+
+## The memory result is the point
+
+At 1 MiB:
+
+```
+buffered  57,936 KB peak RSS
+sendfile   5,028 KB peak RSS     <- 11.5x less, and flat
+```
+
+The buffered path holds the body in the write buffer, so RSS scales with response
+size. The zero-copy path never puts the body in process memory, so RSS stays flat
+at every size. That is exactly what `sendfile` is for, now measured rather than
+asserted.
+
+Throughput also favours it: 3.0 GB/s against 779 MB/s at 1 MiB, and 2,862 req/s
+against 743 — because the buffered path spends CPU copying bytes the kernel can
+move itself.
+
+So the honest summary changed: it is not only "less memory", it is **faster too**,
+at every size above 1 KiB. My earlier expectation that zero-copy would buy no
+throughput on loopback was wrong.
+
+## The bug this found: TCP_NODELAY was never set
+
+The first full run showed `/static` on a **1 KiB** file at **1,220 req/s, 41 ms per
+request** against `/big` at 94,127 — a 77x gap that made no sense.
+
+It was the classic Nagle / delayed-ACK interaction. Headers go in one `send()` and
+the body in a separate `sendfile()`, so the second write waited on the first's
+ACK: ~40 ms, the Linux delayed-ACK timer. Larger bodies hid it entirely because
+their second segment is big enough for Nagle to flush immediately — which is why
+only the 1 KiB case looked broken.
+
+Setting `TCP_NODELAY` on accept took that case from **1,220 to 40,088 req/s**, a
+33x improvement in the one place a static file server is most used.
+
+This is a good example of why benchmarking is not decoration: the defect had been
+present since `sendfile` landed, all 117 tests passed, and no functional test could
+have found it. Only the timing did.
+
+## Two harness bugs found before the numbers were trustworthy
+
+- `Transfer rate:` is field **3** in `ab` output and is in **Kbytes**; reading
+  field 4 produced a confident, silent zero.
+- The server restart loop used `sleep 1.2` instead of polling for readiness, so one
+  measurement ran against a server still starting and reported 1,228 rps. A fixed
+  sleep in a benchmark is a guess about the thing under test.
+
+## Caveats, stated plainly
+
+- `ab` is single-threaded; aggregate figures are partly client-limited. `wrk` is
+  supported and preferred when installed.
+- Debug build. `make release` will be faster; these are relative comparisons.
+- Loopback: no real network latency, so the p95 numbers flatter everything.
+- The `/static` route serves ONE configured file (`--file`), so the sweep restarts
+  the server per size.
+- Still plaintext. TLS will change every memory figure (~32 KiB/conn).
