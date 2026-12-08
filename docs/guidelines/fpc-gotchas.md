@@ -213,3 +213,40 @@ Working call: `FpPoll(PCardinal(@FFds[0]), Count, TimeoutMs)` or
 Restating the `FpPoll` lesson because it cost the most time: when probing whether
 and how an RTL unit binds a C function, **use a dynamic array and a real call**.
 A static array decays, so the compiler accepts forms the real signature forbids.
+
+## ADDITION: a write to a closed peer TERMINATES the process (SIGPIPE)
+
+- **Symptom:** the server vanishes under load. **No exception, no log line, no
+  core.** The client tool reports a transport error and the process is simply
+  gone.
+- **Cause:** `SIGPIPE`'s default action is to terminate the process. Any
+  `fpSend`/`write` to a socket whose peer has gone away raises it. A
+  request/response server is partly protected by luck - the peer usually stays
+  until the response is read - but a **streaming** response is not: the client can
+  disconnect between chunks, and the next write kills the server.
+- **Rule:** ignore SIGPIPE at startup, in every Unix server binary, not only in a
+  cluster supervisor:
+
+  ```pascal
+  fpSignal(SIGPIPE, SignalHandler(SIG_IGN));   { needs BaseUnix }
+  ```
+
+  That converts the signal into an `EPIPE` the send call can report, so a dead
+  peer closes one connection instead of the whole server.
+- **How it was found:** `ab` exited 104 against a server with an empty log. The
+  empty log was the tell - a handled exception would have printed. Silently
+  disappearing means a signal, and SIGPIPE is the one that write errors raise.
+- **Related trap:** the signal must be ignored in the *single-process* path too.
+  Ignoring it only in the supervisor's children meant the simplest, most common
+  deployment was the unprotected one.
+
+## ADDITION: ApacheBench cannot benchmark a chunked response
+
+- **Symptom:** `ab -k -n 500 -c 10 URL` reports `Test aborted after 10 failures`
+  and a low completion count, against a server that `curl` fetches correctly in
+  the same second.
+- **Cause:** `ab` does not decode `Transfer-Encoding: chunked`. It reads the
+  framing bytes as a malformed body and counts failures.
+- **Rule:** benchmark streaming endpoints with a client that speaks the encoding
+  (`wrk`, `curl`, `h2load`). Do not conclude a streamed response is broken on
+  `ab`'s word alone - confirm with a second client before touching the code.
