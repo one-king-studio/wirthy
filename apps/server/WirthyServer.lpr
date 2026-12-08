@@ -13,7 +13,7 @@ program WirthyServer;
 {$mode delphi}{$H+}
 
 uses
-  {$ifdef unix}cthreads, cwstring,{$endif}
+  {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
   NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse;
 
@@ -262,6 +262,19 @@ begin
   OffloadMode := False;
   OffloadThreads := 4;
   DirectMode := False;
+
+  {$ifdef unix}
+  { A write to a closed peer raises SIGPIPE, whose DEFAULT ACTION TERMINATES THE
+    PROCESS. Every streaming response is vulnerable: the client can go away
+    between chunks, and the next fpSend kills the server with no exception, no
+    log line, and no core - which is exactly how this was found (ab exited 104,
+    the log was empty, and the process was simply gone).
+
+    Ignoring it turns that into an EPIPE the send call can report, so a dead peer
+    closes one connection instead of the whole server. The cluster supervisor
+    already did this for its children; the single-process path did not. }
+  fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
+  {$endif}
 
   I := 1;
   while I <= ParamCount do
