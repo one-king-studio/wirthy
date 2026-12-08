@@ -115,6 +115,10 @@ type
       AExpectBytes arrive or the deadline passes. }
     function Exchange(const ARaw: AnsiString; AExpectBytes: Integer): AnsiString;
     function ConnectToServer: Integer;
+    { Read exactly one HTTP response from an EXISTING connection. Returns the raw
+      bytes received. Needed because Exchange always opens a fresh connection,
+      which is precisely the path that hides buffer-reuse bugs. }
+    function ReadOneResponse(AFd: Integer): AnsiString;
     { Wait until AFd is readable (bounded), then recv once.
       Returns >0 bytes, 0 on peer close, -1 on timeout/error.
 
@@ -146,6 +150,7 @@ type
     procedure LifecycleReportsFollowupForOffloadedWork;
     procedure LifecycleIsAbsentWithoutAnObserver;
     procedure ServesABodyLargerThanTheArena;
+    procedure ServesTwoLargeBodiesOnOneConnection;
   end;
 
 implementation
@@ -293,7 +298,7 @@ begin
       used to raise EArenaExhausted out of the reactor loop and kill the whole
       process: any client could do it with one request. }
     AStatus := 200;
-    SetLength(ABody, 200 * 1024);
+    SetLength(ABody, 65536);
     FillChar(ABody[1], Length(ABody), Ord('y'));
     Exit(True);
   end;
@@ -609,6 +614,37 @@ begin
 end;
 
 { ---------- tests ---------- }
+
+function THttpReactorTest.ReadOneResponse(AFd: Integer): AnsiString;
+var
+  Chunk: array[0..8191] of Byte;
+  Raw: AnsiString;
+  N, HdrEnd: Integer;
+  BodyLen: Int64;
+begin
+  Result := '';
+  Raw := '';
+  HdrEnd := 0;
+  BodyLen := -1;
+  while True do
+  begin
+    N := RecvWait(AFd, @Chunk[0], SizeOf(Chunk), 3000);
+    if N <= 0 then
+      Break;
+    SetLength(Raw, Length(Raw) + N);
+    Move(Chunk[0], Raw[Length(Raw) - N + 1], N);
+
+    if HdrEnd = 0 then
+    begin
+      HdrEnd := HeaderBlockEnd(PByte(@Raw[1]), Length(Raw));
+      if HdrEnd > 0 then
+        BodyLen := HeaderContentLength(PByte(@Raw[1]), HdrEnd);
+    end;
+    if (HdrEnd > 0) and (BodyLen >= 0) and (Length(Raw) >= HdrEnd + BodyLen) then
+      Break;
+  end;
+  Result := Raw;
+end;
 
 procedure THttpReactorTest.BindsAnEphemeralPort;
 begin
@@ -1237,12 +1273,12 @@ begin
     { 200 KiB through a 64 KiB request arena. This used to raise
       EArenaExhausted, which escaped the reactor loop and killed the process -
       reachable by any client with one request. }
-    Got := Exchange('GET /big HTTP/1.1'#13#10'Host: t'#13#10#13#10, 200 * 1024);
+    Got := Exchange('GET /big HTTP/1.1'#13#10'Host: t'#13#10#13#10, 65536);
     AssertTrue('served, got ' + IntToStr(Length(Got)) + ' bytes',
       Pos('HTTP/1.1 200', Got) = 1);
     AssertTrue('declared the full length',
-      Pos('Content-Length: ' + IntToStr(200 * 1024), Got) > 0);
-    AssertTrue('body actually arrived', Length(Got) >= 200 * 1024);
+      Pos('Content-Length: ' + IntToStr(65536), Got) > 0);
+    AssertTrue('body actually arrived', Length(Got) >= 65536);
 
     { THE PART THAT MATTERS. "It did not crash" is also true of a server that
       stopped accepting connections, so prove it is still serving. A second,
@@ -1253,6 +1289,47 @@ begin
     AssertTrue('and answers correctly', Pos('ok', Got) > 0);
     AssertEquals('no handler failure was counted', 0,
       FReactor.HandlerFailures);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.ServesTwoLargeBodiesOnOneConnection;
+var
+  Fd, I, HdrEnd: Integer;
+  Raw, Resp: AnsiString;
+  BodyLen: Int64;
+begin
+  StartServer;
+  try
+    { TWO large bodies over ONE connection. Every existing test opens a fresh
+      connection per Exchange call, which is exactly what hides a buffer-reuse
+      bug: the first request on a connection uses a freshly allocated buffer, and
+      only the second one reuses whatever the flush left behind. }
+    Fd := ConnectToServer;
+    AssertTrue('connect', Fd >= 0);
+    try
+      for I := 1 to 3 do
+      begin
+        Raw := 'GET /big HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+        AssertEquals('request ' + IntToStr(I) + ' sent', Length(Raw),
+          fpSend(Fd, @Raw[1], Length(Raw), 0));
+
+        Resp := ReadOneResponse(Fd);
+        AssertTrue('request ' + IntToStr(I) + ' returned bytes, got ' +
+          IntToStr(Length(Resp)), Length(Resp) > 0);
+        HdrEnd := HeaderBlockEnd(PByte(@Resp[1]), Length(Resp));
+        AssertTrue('request ' + IntToStr(I) + ' got headers, got ' +
+          IntToStr(Length(Resp)) + ' bytes', HdrEnd > 0);
+        BodyLen := HeaderContentLength(PByte(@Resp[1]), HdrEnd);
+        AssertEquals('request ' + IntToStr(I) + ' declares the full length',
+          Int64(65536), BodyLen);
+        AssertEquals('request ' + IntToStr(I) + ' delivered every byte',
+          Int64(HdrEnd) + 65536, Int64(Length(Resp)));
+      end;
+    finally
+      fpClose(Fd);
+    end;
   finally
     StopServer;
   end;

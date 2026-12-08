@@ -240,6 +240,15 @@ type
       pulled by the write path. }
     function BuildResponseFrom(ASlot: Integer; var AResponse: TResponse;
       AKeepAlive: Boolean): Boolean;
+    { Usable size of a connection's write buffer, in bytes.
+
+      WriteCap stores a NEGATIVE value when the buffer was allocated directly
+      rather than taken from the pool (a response larger than every pool class).
+      Comparing that Integer against a PtrUInt byte count promotes it to a huge
+      unsigned value and, under range checking, raises ERangeError - which killed
+      the SECOND request on a connection while the first was fine, because the
+      first short-circuited on WriteBuf = nil before the comparison ran. }
+    function WriteCapacity(P: PConnection): PtrUInt;
     { Grow the read buffer one class, or False at the ceiling. }
     function GrowReadBuffer(P: PConnection): Boolean;
     { Create the slot's lifecycle if it has none. Per REQUEST, not per
@@ -850,6 +859,17 @@ begin
   end;
 end;
 
+function TReactor.WriteCapacity(P: PConnection): PtrUInt;
+begin
+  { Negative means a direct allocation sized -WriteCap; positive means a pooled
+    class size. Normalise to a byte count so every comparison is unsigned and
+    well defined. }
+  if P^.WriteCap < 0 then
+    Result := PtrUInt(-Int64(P^.WriteCap))
+  else
+    Result := PtrUInt(P^.WriteCap);
+end;
+
 function TReactor.GrowReadBuffer(P: PConnection): Boolean;
 var
   NewBuf: Pointer;
@@ -925,7 +945,7 @@ begin
     one. For a response larger than every pool class, the pool cannot serve it,
     so allocate directly and mark the capacity as -Size so Release knows it was
     not pooled. }
-  if (P^.WriteBuf = nil) or (Total > P^.WriteCap) then
+  if (P^.WriteBuf = nil) or (Total > WriteCapacity(P)) then
   begin
     if P^.WriteBuf <> nil then
     begin
@@ -988,7 +1008,7 @@ begin
   if AResponse.Mode = bmStreaming then
   begin
     { Headers only; the producer is pulled by OnWritable. }
-    if (P^.WriteBuf = nil) or (HeadLen > P^.WriteCap) then
+    if (P^.WriteBuf = nil) or (HeadLen > WriteCapacity(P)) then
     begin
       if P^.WriteBuf <> nil then
       begin
@@ -1017,7 +1037,7 @@ begin
   if Int64(Total) > MaxResponseBytes then
     Exit;
 
-  if (P^.WriteBuf = nil) or (Total > P^.WriteCap) then
+  if (P^.WriteBuf = nil) or (Total > WriteCapacity(P)) then
   begin
     if P^.WriteBuf <> nil then
     begin
@@ -1094,7 +1114,7 @@ begin
     + #13#10;
 
   { Headers only in the write buffer; the body streams straight from Fd. }
-  if (P^.WriteBuf = nil) or (Length(Head) > P^.WriteCap) then
+  if (P^.WriteBuf = nil) or (Length(Head) > WriteCapacity(P)) then
   begin
     if P^.WriteBuf <> nil then
     begin
