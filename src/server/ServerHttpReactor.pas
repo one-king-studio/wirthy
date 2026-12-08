@@ -27,7 +27,7 @@ interface
 uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
-  SupportArena, HttpResponse;
+  SupportArena, HttpResponse, HttpLifecycle;
 
 const
   ConnectionCount = 10000;
@@ -179,6 +179,18 @@ type
     FRespHeaders: array[0..31] of THeader;
     FRequestArena: TArena;
     FResp: TResponse;
+    { Per-request lifecycle, indexed by SLOT and nil between requests. Per slot
+      because a slot is reused by many connections while a TSubject is one-shot:
+      a lifecycle can serve exactly one request, so it is created at dispatch and
+      freed at Finish.
+
+      An array of pointers, not objects inline, so 10,000 idle slots cost 80 KB
+      of pointers and no subjects at all. }
+    FRequestLifecycles: array of TLifecycle;
+    { Optional observer. NIL on the default path, which costs one Assigned test
+      per transition and nothing else: the lifecycle is observability, never a
+      participant in deciding what goes on the wire. }
+    FOnStage: TStageObserver;
     FOffload: TOffloadHook;
     FFileHook: TFileHook;
     FWorkPool: TWorkPool;
@@ -225,6 +237,17 @@ type
       AKeepAlive: Boolean): Boolean;
     { Grow the read buffer one class, or False at the ceiling. }
     function GrowReadBuffer(P: PConnection): Boolean;
+    { Create the slot's lifecycle if it has none. Per REQUEST, not per
+      connection: TSubject is one-shot, so a lifecycle cannot serve two
+      keep-alive requests and is freed at Finish instead of being reset. }
+    function EnsureLifecycle(ASlot: Integer): TLifecycle;
+    { Broadcast a stage if the slot still has a lifecycle. Null-safe so the
+      default path costs one branch and a lifecycle is never a precondition for
+      serving a request. }
+    procedure AdvanceStage(ASlot: Integer; const AStage: TRequestStage);
+    { Finish and release. Idempotent, so every close path can call it without
+      checking first - which is what makes the completion invariant real. }
+    procedure FinishLifecycle(ASlot: Integer);
   public
     constructor Create(APort: Integer; AHandler: TRequestHandler);
     destructor Destroy; override;
@@ -250,6 +273,9 @@ type
     property BufferBytes: Int64 read GetBufferBytes;
     property BufferBlocks: Integer read GetBufferBlocks;
     property OnConn: TConnEvent read FOnConn write FOnConn;
+    { Observe each request's lifecycle. NIL on the default path, so a server that
+      does not care pays one Assigned test per transition and no allocation. }
+    property OnStage: TStageObserver read FOnStage write FOnStage;
     { Set to route blocking work off the reactor thread. NIL means everything
       runs inline, which is the pre-offload behaviour. }
     property Offload: TOffloadHook read FOffload write FOffload;
@@ -358,6 +384,12 @@ begin
     is plenty for headers and the small bodies the response path serves; anything
     larger streams or goes through sendfile. }
   FRequestArena.Init(RequestArenaBytes);
+  { One nil pointer per slot: 80 KB at 10,000 connections, and no subjects at
+    all until a request actually arrives. }
+  SetLength(FRequestLifecycles, ConnectionCount);
+  for I := 0 to ConnectionCount - 1 do
+    FRequestLifecycles[I] := nil;
+  FOnStage := nil;
 end;
 
 destructor TReactor.Destroy;
@@ -381,6 +413,17 @@ begin
     fpClose(FListenFd);
   if FReserveFd >= 0 then
     fpClose(FReserveFd);
+  { Last resort: a lifecycle still here means its slot never closed. Finishing
+    and freeing it is the difference between a clean shutdown and a leak that the
+    leak check blames on whatever test runs next. }
+  if FRequestLifecycles <> nil then
+    for I := 0 to High(FRequestLifecycles) do
+      if FRequestLifecycles[I] <> nil then
+      begin
+        FRequestLifecycles[I].Finish;
+        FRequestLifecycles[I].Free;
+        FRequestLifecycles[I] := nil;
+      end;
   FPool.Free;
   FMultiplexer.Free;
   inherited;
@@ -542,8 +585,13 @@ begin
     if P^.State <> csWaiting then
       Continue;
 
+    { Only now is the lifecycle certainly the one that submitted this work: a
+      slot in csWaiting cannot have begun a new request, because ServeRequests is
+      not called while waiting. Advancing before the state guard would publish a
+      stage onto a recycled slot's lifecycle. }
     if BuildResponse(Outcome.Slot, Outcome.Status, Outcome.Body, True) then
     begin
+      AdvanceStage(Outcome.Slot, rsResponded);
       P^.State := csWriting;
       FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Outcome.Slot + 1));
     end
@@ -559,6 +607,54 @@ end;
 function TReactor.GetBufferBlocks: Integer;
 begin
   Result := FPool.BlocksLive;
+end;
+
+function TReactor.EnsureLifecycle(ASlot: Integer): TLifecycle;
+begin
+  Result := FRequestLifecycles[ASlot];
+  if Result <> nil then
+    Exit;
+  { NO OBSERVER, NO LIFECYCLE. A TLifecycle owns a TSubject, which owns a
+    critical section, so creating one per request would put a mutex init and two
+    allocations on the hot path to serve nobody. The completion invariant exists
+    because an uncompleted subject leaks its subscribers; with no subscriber
+    there is nothing to leak, so no object is the correct representation.
+
+    Consequence, stated because it is a real constraint: OnStage must be set
+    BEFORE Run. An observer attached mid-flight would miss stages for requests
+    whose lifecycle was never created. }
+  if not Assigned(FOnStage) then
+    Exit(nil);
+
+  Result := TLifecycle.Create;
+  { Attach, not Subscribe: the lifecycle anchors the subscription so it lives
+    exactly as long as the lifecycle does. }
+  Result.Attach(FOnStage);
+  FRequestLifecycles[ASlot] := Result;
+end;
+
+procedure TReactor.AdvanceStage(ASlot: Integer; const AStage: TRequestStage);
+var
+  L: TLifecycle;
+begin
+  L := FRequestLifecycles[ASlot];
+  if L = nil then
+    Exit;
+  L.Advance(AStage);
+end;
+
+procedure TReactor.FinishLifecycle(ASlot: Integer);
+var
+  L: TLifecycle;
+begin
+  L := FRequestLifecycles[ASlot];
+  if L = nil then
+    Exit;
+  { Clear the slot BEFORE freeing: the terminal hook runs inside Finish, and a
+    re-entrant call from it must not find a half-freed object. }
+  FRequestLifecycles[ASlot] := nil;
+  L.Finish;
+  L.Free;
 end;
 
 procedure TReactor.ReleaseSlot(ASlot: Integer);
@@ -600,6 +696,13 @@ begin
   P^.StreamBody := False;
   P^.StreamProduce := nil;
   P^.StreamDone := False;
+  { THE COMPLETION FUNNEL. Every path that ends a connection passes through
+    here - a dead peer, an idle reap, a header timeout, a write error, a failed
+    stream, a refused offload, and a Connection: close after a flush - so
+    finishing unconditionally here is what makes rsCompleted an invariant rather
+    than a habit. Finish is idempotent, so a request already completed when its
+    response was flushed is not completed twice. }
+  FinishLifecycle(ASlot);
   P^.State := csFree;
   P^.Fd := -1;
   FFreeNext[ASlot] := FFreeHead;
@@ -1042,6 +1145,10 @@ begin
   if Res.Outcome = poRejected then
   begin
     Inc(FRejected);
+    { A rejected request still has a lifecycle: its response goes through the
+      same write path, and a request that never completes leaks its subject. }
+    EnsureLifecycle(ASlot);
+    AdvanceStage(ASlot, rsReceived);
     BuildResponse(ASlot, Res.Status, ReasonPhrase(Res.Status) + #10, False);
     P^.State := csWriting;
     Exit(True);
@@ -1050,6 +1157,11 @@ begin
   Inc(FTotalRequests);
   Inc(P^.RequestsServed);
   KeepAlive := Req.KeepAlive;
+  { Headers are parsed, so the request is real. Create the lifecycle here and
+    nowhere earlier: an incomplete request (poIncomplete) is not a request yet,
+    and giving it a lifecycle would leave one dangling on every slow trickle. }
+  EnsureLifecycle(ASlot);
+  AdvanceStage(ASlot, rsReceived);
 
   { FILE FIRST. Serving a static file needs no worker at all: the body goes from
     the page cache straight to the socket. Cheaper than offloading, so it is
@@ -1063,6 +1175,7 @@ begin
     begin
       if ServeFromFile(ASlot, FilePath, FileStatus, FileType, KeepAlive) then
       begin
+        AdvanceStage(ASlot, rsResponded);
         { Consume the request; the response is now queued. }
         Start := Integer(Res.Consumed);
         Left := P^.ReadLen - Start;
@@ -1098,6 +1211,7 @@ begin
           Result := False;
           Exit;
         end;
+        AdvanceStage(ASlot, rsResponded);
         P^.State := csWriting;
         Exit(True);
       end;
@@ -1108,10 +1222,21 @@ begin
         Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
       P^.ReadLen := Left;
       P^.RequestStartMs := 0;
+      { rsFollowup, NOT rsResponded: the work has been handed off and now
+        outlives the response. The response is published from DrainWork when the
+        answer actually exists, which is what makes this stage mean something. }
+      AdvanceStage(ASlot, rsFollowup);
       P^.State := csWaiting;
       Exit(True);
     end;
   end;
+
+  { rsHandling: the handler is about to run. Published AFTER the offload branch,
+    because offloaded work is not handled here - it publishes rsFollowup instead,
+    and claiming rsHandling for it would misdescribe where the time went. This is
+    the stage a latency observer measures "handler time" from; routing is what
+    will separate it from rsMatched. }
+  AdvanceStage(ASlot, rsHandling);
 
   { The response-shaped handler takes precedence when assigned: it can set
     headers, pick a body mode, and stream. The string handler stays for the
@@ -1162,6 +1287,9 @@ begin
   { The request completed, so the slowloris clock stops until the next one. }
   P^.RequestStartMs := 0;
 
+  { Bytes are queued, which is all rsResponded claims. It is NOT the end: the
+    flush (OnWritable), a follow-up, or a failure still lie ahead. }
+  AdvanceStage(ASlot, rsResponded);
   P^.State := csWriting;
   Result := True;
 end;
@@ -1375,6 +1503,14 @@ begin
     CloseConnection(ASlot);
     Exit;
   end;
+
+  { A keep-alive request ENDS here, not at CloseConnection: the socket stays open
+    for the next request, so ReleaseSlot is not reached. Finishing at the flush
+    keeps the lifecycle per REQUEST - which is what the completion invariant
+    means - instead of per connection, where a request would sit unfinished for
+    as long as the client kept the socket alive. The next request creates its own
+    because TSubject is one-shot. }
+  FinishLifecycle(ASlot);
 
   P^.State := csReading;
   FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));

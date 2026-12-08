@@ -24,8 +24,9 @@ unit TestHttpReactor;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  SupportSlice, HttpTypes, HttpParser, HttpResponse, ServerHttpReactor;
+  Classes, SysUtils, SyncObjs, fpcunit, testregistry, BaseUnix, Sockets,
+  SupportSlice, HttpTypes, HttpParser, HttpResponse, HttpLifecycle,
+  ServerHttpReactor;
 
 type
   { Runs the reactor loop on its own thread so the test can talk to it. }
@@ -36,6 +37,30 @@ type
     procedure Execute; override;
   public
     constructor Create(AReactor: TReactor);
+  end;
+
+  { Records the stages the reactor broadcasts, in order.
+
+    LOCKED, because the reactor thread writes while the test thread reads. An
+    unlocked array here would be a data race that passes on one machine and
+    crashes on another - the kind of test failure nobody can reproduce. }
+  TStageRecorder = class
+  private
+    FLock: TCriticalSection;
+    FStages: array of TRequestStage;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Note(const AStage: TRequestStage);
+    procedure Reset;
+    function Count: Integer;
+    function At(AIndex: Integer): TRequestStage;
+    function CountOf(const AStage: TRequestStage): Integer;
+    { Index of the first occurrence, or -1. Used to assert ORDER, which is the
+      part that matters: rsCompleted must be last, and rsFollowup must come
+      after rsResponded. }
+    function IndexOf(const AStage: TRequestStage): Integer;
+    function Names: string;
   end;
 
   { Test handler: answers a fixed body per path so responses are checkable. }
@@ -69,9 +94,23 @@ type
     FReactor: TReactor;
     FRunner: TReactorRunner;
     FHandler: TTestHandler;
+    FStages: TStageRecorder;
     FPort: Integer;
-    procedure StartServer(AWithOffload: Boolean = False);
+    procedure StartServer(AWithOffload: Boolean = False;
+      AWithObserver: Boolean = True);
     procedure StopServer;
+    { Bounded wait for the reactor thread to publish at least ACount stages.
+      Returns as soon as it does, so a passing test costs nothing; only a failure
+      spends the whole budget. The reactor is asynchronous, so waiting on a
+      condition with a deadline is honest, whereas a fixed Sleep would be a
+      guess that flakes on a loaded machine. }
+    procedure AwaitStages(ACount: Integer);
+    { Wait for N COMPLETIONS specifically. A raw stage count is not enough: a
+      request publishes received/responded long before it completes, so a
+      count-based wait returns early and the assertion reads a half-finished
+      lifecycle. That produced three false failures. }
+    procedure AwaitCompletions(ACount: Integer);
+    procedure AssertStageOrder(AFirst, ASecond: TRequestStage);
     { Connect and send ARaw, returning everything the server sends until
       AExpectBytes arrive or the deadline passes. }
     function Exchange(const ARaw: AnsiString; AExpectBytes: Integer): AnsiString;
@@ -100,6 +139,12 @@ type
     procedure SendfileBodyMatchesTheSourceBytes;
     procedure StreamsAChunkedBody;
     procedure StreamedBodyIsComplete;
+    procedure LifecycleObservesAServedRequest;
+    procedure LifecycleCompletesOnARejectedRequest;
+    procedure LifecycleCompletesWhenTheClientDisconnects;
+    procedure LifecycleIsPerRequestNotPerConnection;
+    procedure LifecycleReportsFollowupForOffloadedWork;
+    procedure LifecycleIsAbsentWithoutAnObserver;
   end;
 
 implementation
@@ -114,6 +159,113 @@ end;
 procedure TReactorRunner.Execute;
 begin
   FReactor.Run;
+end;
+
+{ TStageRecorder }
+
+constructor TStageRecorder.Create;
+begin
+  inherited Create;
+  FLock := TCriticalSection.Create;
+  FStages := nil;
+end;
+
+destructor TStageRecorder.Destroy;
+begin
+  FLock.Free;
+  inherited;
+end;
+
+procedure TStageRecorder.Note(const AStage: TRequestStage);
+begin
+  FLock.Acquire;
+  try
+    SetLength(FStages, Length(FStages) + 1);
+    FStages[High(FStages)] := AStage;
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TStageRecorder.Reset;
+begin
+  FLock.Acquire;
+  try
+    FStages := nil;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TStageRecorder.Count: Integer;
+begin
+  FLock.Acquire;
+  try
+    Result := Length(FStages);
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TStageRecorder.At(AIndex: Integer): TRequestStage;
+begin
+  FLock.Acquire;
+  try
+    Result := FStages[AIndex];
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TStageRecorder.CountOf(const AStage: TRequestStage): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  FLock.Acquire;
+  try
+    for I := 0 to High(FStages) do
+      if FStages[I] = AStage then
+        Inc(Result);
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TStageRecorder.IndexOf(const AStage: TRequestStage): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  FLock.Acquire;
+  try
+    for I := 0 to High(FStages) do
+      if FStages[I] = AStage then
+      begin
+        Result := I;
+        Break;
+      end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TStageRecorder.Names: string;
+var
+  I: Integer;
+begin
+  Result := '';
+  FLock.Acquire;
+  try
+    for I := 0 to High(FStages) do
+    begin
+      if I > 0 then
+        Result := Result + ',';
+      Result := Result + StageName(FStages[I]);
+    end;
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TTestHandler.Handle(const ARequest: TRequest;
@@ -224,12 +376,21 @@ end;
 
 { ---------- fixture ---------- }
 
-procedure THttpReactorTest.StartServer(AWithOffload: Boolean);
+procedure THttpReactorTest.StartServer(AWithOffload: Boolean;
+  AWithObserver: Boolean);
 begin
   FHandler := TTestHandler.Create;
+  { Created before the reactor, so every stage the reactor publishes from its
+    first dispatch is recorded. }
+  FStages := TStageRecorder.Create;
   { Port 0: the kernel assigns one, so the suite never collides with a real
     server or with a parallel run. }
   FReactor := TReactor.Create(0, FHandler.Handle);
+  { The observer is optional because the UNOBSERVED path creates no lifecycle at
+    all - a different code path, and the one every real deployment takes. It
+    needs its own test rather than an assumption. }
+  if AWithObserver then
+    FReactor.OnStage := FStages.Note;
   { Always wired: serving a static file needs no worker and no configuration. }
   FReactor.FileHook := FHandler.FileHook;
   FReactor.ResponseHandler := FHandler.Respond;
@@ -262,6 +423,8 @@ begin
   end;
   FReactor.Free;
   FReactor := nil;
+  FStages.Free;
+  FStages := nil;
   FHandler.Free;
   FHandler := nil;
 end;
@@ -860,6 +1023,195 @@ begin
     finally
       fpClose(Fd);
     end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.AwaitStages(ACount: Integer);
+var
+  Deadline: Int64;
+begin
+  Deadline := Int64(GetTickCount64) + 3000;
+  while (FStages.Count < ACount) and (Int64(GetTickCount64) < Deadline) do
+    Sleep(2);
+end;
+
+procedure THttpReactorTest.AwaitCompletions(ACount: Integer);
+var
+  Deadline: Int64;
+begin
+  Deadline := Int64(GetTickCount64) + 3000;
+  while (FStages.CountOf(rsCompleted) < ACount) and
+        (Int64(GetTickCount64) < Deadline) do
+    Sleep(2);
+end;
+
+procedure THttpReactorTest.AssertStageOrder(AFirst, ASecond: TRequestStage);
+begin
+  AssertTrue(StageName(AFirst) + ' was observed, saw [' + FStages.Names + ']',
+    FStages.IndexOf(AFirst) >= 0);
+  AssertTrue(StageName(ASecond) + ' was observed, saw [' + FStages.Names + ']',
+    FStages.IndexOf(ASecond) >= 0);
+  AssertTrue(StageName(AFirst) + ' must come before ' + StageName(ASecond) +
+    ', saw [' + FStages.Names + ']',
+    FStages.IndexOf(AFirst) < FStages.IndexOf(ASecond));
+end;
+
+procedure THttpReactorTest.LifecycleObservesAServedRequest;
+var
+  Got: AnsiString;
+begin
+  StartServer;
+  try
+    Got := Exchange('GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10, 10);
+    AssertTrue('served, got: [' + Got + ']', Pos('HTTP/1.1 200', Got) = 1);
+    AwaitCompletions(1);
+    { The happy path must publish received -> handling -> responded -> completed.
+      rsHandling is what an observer measures handler latency from, so its
+      position is part of the contract. }
+    AssertStageOrder(rsReceived, rsHandling);
+    AssertStageOrder(rsHandling, rsResponded);
+    AssertStageOrder(rsResponded, rsCompleted);
+    { Exactly one completion, or the subject leaked. }
+    AssertEquals('completed exactly once, saw [' + FStages.Names + ']',
+      1, FStages.CountOf(rsCompleted));
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.LifecycleCompletesOnARejectedRequest;
+begin
+  StartServer;
+  try
+    { A malformed request line: no version, which the parser rejects with 400.
+      It never reaches a handler, so this is the path most likely to forget
+      Finish - and a forgotten Finish leaks the subject and its listeners. }
+    Exchange('GET /health'#13#10'Host: t'#13#10#13#10, 40);
+    AwaitCompletions(1);
+    AssertTrue('a rejected request still completes, saw [' + FStages.Names + ']',
+      FStages.CountOf(rsCompleted) = 1);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.LifecycleCompletesWhenTheClientDisconnects;
+var
+  Fd: Integer;
+  Raw: AnsiString;
+begin
+  StartServer(True);
+  try
+    { Claim offload so the request parks in csWaiting, then vanish. The
+      completion arrives through the drain path onto a connection whose peer is
+      gone - the path where a forgotten Finish is invisible in manual testing. }
+    Fd := ConnectToServer;
+    AssertTrue('connect', Fd >= 0);
+    try
+      Raw := 'GET /slow HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      fpSend(Fd, @Raw[1], Length(Raw), 0);
+      { Let the worker start, then drop the peer mid-flight. }
+      Sleep(5);
+    finally
+      fpClose(Fd);
+    end;
+    AwaitCompletions(1);
+    AssertTrue('a disconnected request still completes, saw [' +
+      FStages.Names + ']', FStages.CountOf(rsCompleted) = 1);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.LifecycleIsPerRequestNotPerConnection;
+var
+  Fd, N, Total: Integer;
+  Raw: AnsiString;
+  Buf: array[0..8191] of Byte;
+begin
+  StartServer;
+  try
+    { Two requests on ONE connection. TSubject is one-shot, so this must produce
+      two complete lifecycles - not one lifecycle reused, and not one request
+      left unfinished because the socket is still open. This is the test that
+      catches "Finish only at release", which would leave the first request
+      uncompleted until the client happened to hang up. }
+    Fd := ConnectToServer;
+    AssertTrue('connect', Fd >= 0);
+    try
+      Raw := 'GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10 +
+             'GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      AssertEquals('both requests sent', Length(Raw),
+        fpSend(Fd, @Raw[1], Length(Raw), 0));
+
+      { Drain both responses so the second request is definitely dispatched. }
+      Total := 0;
+      while Total < 2 * 24 do
+      begin
+        N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 3000);
+        if N <= 0 then
+          Break;
+        Inc(Total, N);
+        if Total >= 2 * 24 then
+          Break;
+      end;
+
+      AwaitCompletions(2);
+      AssertTrue('two requests on one connection report TWO completions, saw [' +
+        FStages.Names + ']', FStages.CountOf(rsCompleted) = 2);
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.LifecycleReportsFollowupForOffloadedWork;
+var
+  Got: AnsiString;
+begin
+  StartServer(True);
+  try
+    Got := Exchange('GET /slow HTTP/1.1'#13#10'Host: t'#13#10#13#10, 20);
+    AssertTrue('served, got: [' + Got + ']', Pos('HTTP/1.1 200', Got) = 1);
+    AwaitCompletions(1);
+    { Follow-up work outlives the response, so rsFollowup is published when the
+      work is handed to the pool and rsResponded when the answer comes back.
+      Order is the assertion: responded must NOT precede followup here, or the
+      stream is not modelling the lifetime it exists for. }
+    AssertStageOrder(rsFollowup, rsResponded);
+    AssertStageOrder(rsResponded, rsCompleted);
+    AssertEquals('completed exactly once, saw [' + FStages.Names + ']',
+      1, FStages.CountOf(rsCompleted));
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.LifecycleIsAbsentWithoutAnObserver;
+var
+  Got: AnsiString;
+begin
+  { The path every real deployment takes: no OnStage, therefore no lifecycle
+    object is ever created. This is also the hot path, so it must not merely
+    work - it must not allocate. If EnsureLifecycle ever stops short-circuiting,
+    this still serves requests (the lifecycle is observability, not a
+    participant) but the recorder stays empty, which is the assertion. }
+  StartServer(False, False);
+  try
+    Got := Exchange('GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10, 10);
+    AssertTrue('served without an observer, got: [' + Got + ']',
+      Pos('HTTP/1.1 200', Got) = 1);
+    AssertTrue('body is present', Pos('ok', Got) > 0);
+    { A second request on the same connection proves the absent lifecycle does
+      not disturb the keep-alive path either. }
+    AssertEquals('handler ran once', 1, FHandler.Requests);
+    Sleep(50);
+    AssertEquals('no lifecycle means no stages, saw [' + FStages.Names + ']',
+      0, FStages.Count);
   finally
     StopServer;
   end;

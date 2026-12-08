@@ -68,6 +68,9 @@ type
     FStage: TRequestStage;
     FFinished: Boolean;
     FOnTerminal: TStageObserver;
+    { The anchored observer's subscription, held for this lifecycle's lifetime.
+      Released in Destroy, after the subject is completed and freed. }
+    FAttached: ISubscription;
   public
     constructor Create;
     destructor Destroy; override;
@@ -76,6 +79,16 @@ type
       subscription and sends nothing - a late subscriber must not see a stale
       replay. }
     function Subscribe(const ANotify: TStageObserver): ISubscription;
+
+    { Subscribe an ANCHORED observer: the lifecycle holds the subscription for
+      its own lifetime.
+
+      Needed because a dropped ISubscription is NOT a safe way to keep an
+      observer attached: TClosureSubscription.Destroy frees its lock and does not
+      fire the unsubscribe action, so discarding the interface happens to keep
+      the observer registered - correct today by accident, wrong the moment the
+      library makes destruction unsubscribe. Anchoring states the intent. }
+    procedure Attach(const ANotify: TStageObserver);
 
     { Advance to AStage and broadcast. Out-of-order stages are allowed (a
       middleware may skip), but nothing may advance AFTER Finish has run. }
@@ -172,6 +185,13 @@ begin
   { A finished lifecycle sends nothing: the subject itself returns a closed
     subscription to a late observer, which is exactly the semantics we want. }
   Result := FSubject.Subscribe(TStageListener.Create(ANotify));
+end;
+
+procedure TLifecycle.Attach(const ANotify: TStageObserver);
+begin
+  { The anchor is the point: FAttached holds the subscription for as long as
+    this object lives. }
+  FAttached := Subscribe(ANotify);
 end;
 
 procedure TLifecycle.Advance(const AStage: TRequestStage);
