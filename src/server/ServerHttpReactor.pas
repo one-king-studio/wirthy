@@ -255,6 +255,17 @@ type
       connection: TSubject is one-shot, so a lifecycle cannot serve two
       keep-alive requests and is freed at Finish instead of being reset. }
     function EnsureLifecycle(ASlot: Integer): TLifecycle;
+    { Clear every field that describes a PENDING RESPONSE, before a new request
+      is dispatched.
+
+      This exists because FOUR bugs of one shape shipped: state initialised when
+      a connection is accepted but not re-initialised when the connection is
+      REUSED for the next keep-alive request. The signed WriteCap sentinel, the
+      arena-exhausted crash, StreamDone never clearing, and a producer ignored
+      unless Mode = bmStreaming were all this. Resetting in one named place
+      makes the reuse contract explicit instead of relying on every branch of the
+      response builder to remember. }
+    procedure ResetResponseState(P: PConnection);
     { Broadcast a stage if the slot still has a lifecycle. Null-safe so the
       default path costs one branch and a lifecycle is never a precondition for
       serving a request. }
@@ -630,6 +641,24 @@ end;
 function TReactor.GetBufferBlocks: Integer;
 begin
   Result := FPool.BlocksLive;
+end;
+
+procedure TReactor.ResetResponseState(P: PConnection);
+begin
+  { Every field describing a PENDING RESPONSE. Buffers are deliberately untouched:
+    they are this connection's working storage with their own class-size
+    accounting. This clears only the per-RESPONSE description, which is what must
+    not leak from one request into the next on a reused connection. }
+  P^.WriteLen := 0;
+  P^.CloseAfterWrite := False;
+  P^.StreamBody := False;
+  P^.StreamProduce := nil;
+  P^.StreamDone := False;
+  P^.StreamMode := bmEmpty;
+  { FileFd is left alone on purpose: it is set to -1 in ReleaseSlot and on accept,
+    and a descriptor still open here belongs to a stream that has not finished -
+    closing it out from under OnWritable would truncate a body already promised
+    to the client. }
 end;
 
 function TReactor.EnsureLifecycle(ASlot: Integer): TLifecycle;
@@ -1204,6 +1233,11 @@ begin
   Inc(FTotalRequests);
   Inc(P^.RequestsServed);
   KeepAlive := Req.KeepAlive;
+  { Clear the previous response's description BEFORE this one is built. On a
+    reused connection the fields below otherwise carry over, which is the shape
+    of four separate bugs: a stream that never drains because StreamDone was
+    still set, and a producer ignored because the leftover mode was wrong. }
+  ResetResponseState(P);
   { Headers are parsed, so the request is real. Create the lifecycle here and
     nowhere earlier: an incomplete request (poIncomplete) is not a request yet,
     and giving it a lifecycle would leave one dangling on every slow trickle. }

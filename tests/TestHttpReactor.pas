@@ -74,6 +74,10 @@ type
     StaticPath: string;
     { Bytes left for the /stream producer. }
     StreamLeft: Integer;
+    { Bytes left for the /streamfixed producer: a producer that KNOWS its length,
+      so the response gets Content-Length and no chunk framing. That combination
+      was untested and was where Pipe silently dropped the body. }
+    StreamFixedLeft: Int64;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     function Offload(const ARequest: TRequest; out APath: string;
@@ -87,6 +91,10 @@ type
       var AResponse: TResponse): Boolean;
     function ProduceStream(ABuf: PByte; AMax: Integer;
       out AWritten: Integer): TBodyState;
+    { A producer that declares its size up front. }
+    function ProduceFixed(ABuf: PByte; AMax: Integer;
+      out AWritten: Integer): TBodyState;
+    function FixedLength(out ASize: Int64): Boolean;
   end;
 
   THttpReactorTest = class(TTestCase)
@@ -151,6 +159,7 @@ type
     procedure LifecycleIsAbsentWithoutAnObserver;
     procedure ServesABodyLargerThanTheArena;
     procedure ServesTwoLargeBodiesOnOneConnection;
+    procedure EveryResponseModeSurvivesKeepAliveReuse;
   end;
 
 implementation
@@ -379,6 +388,18 @@ begin
     Exit(True);
   end;
 
+  if SliceEq(ARequest.Path, '/streamfixed') then
+  begin
+    { A producer that KNOWS its length. The response gets Content-Length and no
+      chunk framing, and the body is still pulled by the write path. This is the
+      combination that sent headers with zero body bytes. }
+    AResponse.Status := 200;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    StreamFixedLeft := 32768;
+    AResponse.Pipe(ProduceFixed, FixedLength);
+    Exit(True);
+  end;
+
   { Everything else goes through the string handler and is adopted, so one server
     exercises both contracts. }
   St := 200;
@@ -391,6 +412,37 @@ begin
 end;
 
 { ---------- fixture ---------- }
+
+function TTestHandler.ProduceFixed(ABuf: PByte; AMax: Integer;
+  out AWritten: Integer): TBodyState;
+var
+  N: Integer;
+begin
+  AWritten := 0;
+  if StreamFixedLeft <= 0 then
+    Exit(bsDone);
+  N := AMax;
+  if Int64(N) > StreamFixedLeft then
+    N := Integer(StreamFixedLeft);
+  if N > 0 then
+  begin
+    FillChar(ABuf^, N, Ord('f'));
+    Dec(StreamFixedLeft, N);
+    AWritten := N;
+  end;
+  if StreamFixedLeft > 0 then
+    Result := bsMore
+  else
+    Result := bsDone;
+end;
+
+function TTestHandler.FixedLength(out ASize: Int64): Boolean;
+begin
+  { A property of the response, decided before any byte is produced - NOT what
+    is left, which would change as the body drains. }
+  ASize := 32768;
+  Result := True;
+end;
 
 procedure THttpReactorTest.StartServer(AWithOffload: Boolean;
   AWithObserver: Boolean);
@@ -621,11 +673,13 @@ var
   Raw: AnsiString;
   N, HdrEnd: Integer;
   BodyLen: Int64;
+  Chunked: Boolean;
 begin
   Result := '';
   Raw := '';
   HdrEnd := 0;
   BodyLen := -1;
+  Chunked := False;
   while True do
   begin
     N := RecvWait(AFd, @Chunk[0], SizeOf(Chunk), 3000);
@@ -638,9 +692,22 @@ begin
     begin
       HdrEnd := HeaderBlockEnd(PByte(@Raw[1]), Length(Raw));
       if HdrEnd > 0 then
+      begin
         BodyLen := HeaderContentLength(PByte(@Raw[1]), HdrEnd);
+        { A chunked response has no Content-Length, so waiting for one would sit
+          on the deadline every time and make the test slow and flaky. Detect the
+          terminator instead. }
+        Chunked := Pos('Transfer-Encoding: chunked',
+          Copy(Raw, 1, HdrEnd)) > 0;
+      end;
     end;
-    if (HdrEnd > 0) and (BodyLen >= 0) and (Length(Raw) >= HdrEnd + BodyLen) then
+    if (HdrEnd > 0) and Chunked then
+    begin
+      if Pos(#13#10'0'#13#10#13#10, Copy(Raw, HdrEnd + 1, Length(Raw))) > 0 then
+        Break;
+    end
+    else if (HdrEnd > 0) and (BodyLen >= 0) and
+      (Length(Raw) >= HdrEnd + BodyLen) then
       Break;
   end;
   Result := Raw;
@@ -1327,6 +1394,62 @@ begin
         AssertEquals('request ' + IntToStr(I) + ' delivered every byte',
           Int64(HdrEnd) + 65536, Int64(Length(Resp)));
       end;
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.EveryResponseModeSurvivesKeepAliveReuse;
+var
+  Fd, I, HdrEnd: Integer;
+  Raw, Resp: AnsiString;
+  Paths: array[0..3] of string;
+  P: Integer;
+begin
+  StartServer;
+  try
+    { EVERY response mode, TWICE, on ONE connection.
+
+      This is the regression test for a class of bug, not an instance. Four
+      shipped bugs were all the same shape - per-connection state initialised on
+      accept but not re-initialised when the connection is REUSED:
+        * the signed WriteCap sentinel        (2nd big buffered response)
+        * StreamDone never cleared            (2nd streamed response hung)
+        * producer ignored unless bmStreaming (Content-Length with zero body)
+      None were catchable by a suite that opened a fresh connection per request,
+      which is what every earlier test did. Exercising each mode twice on the
+      same connection is the cheapest thing that would have caught all of them. }
+    Paths[0] := '/health';        { bmFixed, tiny, buffered }
+    Paths[1] := '/big';           { bmFixed, 64 KiB, past the pooled ceiling }
+    Paths[2] := '/stream';        { bmStreaming, unknown length, chunked }
+    Paths[3] := '/streamfixed';   { producer WITH a known length }
+
+    Fd := ConnectToServer;
+    AssertTrue('connect', Fd >= 0);
+    try
+      for I := 0 to 1 do
+        for P := 0 to High(Paths) do
+        begin
+          Raw := 'GET ' + Paths[P] + ' HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+          AssertEquals(Paths[P] + ' pass ' + IntToStr(I + 1) + ' sent',
+            Length(Raw), fpSend(Fd, @Raw[1], Length(Raw), 0));
+
+          Resp := ReadOneResponse(Fd);
+          AssertTrue(Paths[P] + ' pass ' + IntToStr(I + 1) +
+            ': got a response, ' + IntToStr(Length(Resp)) + ' bytes',
+            Length(Resp) > 0);
+          AssertTrue(Paths[P] + ' pass ' + IntToStr(I + 1) +
+            ': status is 200', Pos('HTTP/1.1 200', Resp) = 1);
+          HdrEnd := HeaderBlockEnd(PByte(@Resp[1]), Length(Resp));
+          { A body must actually arrive. The failure mode this catches is a
+            correct Content-Length with nothing after it. }
+          AssertTrue(Paths[P] + ' pass ' + IntToStr(I + 1) +
+            ': body arrived after the headers',
+            Length(Resp) > HdrEnd);
+        end;
     finally
       fpClose(Fd);
     end;
