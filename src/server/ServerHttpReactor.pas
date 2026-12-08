@@ -203,6 +203,11 @@ type
     FOnConn: TConnEvent;
     FTotalRequests: Int64;
     FRejected: Int64;
+    { Requests whose handler raised. A non-zero count here means an app bug - or
+      an oversize body - that was CONTAINED rather than allowed to kill the
+      process. Worth exposing, because otherwise the only symptom is a closed
+      connection. }
+    FHandlerFailures: Int64;
     FRunning: Boolean;
     { Absolute millisecond deadline (GetTickCount64 base). 0 = run until Stop.
       Checked each loop turn, which the 100 ms Wait timeout already bounds. }
@@ -266,6 +271,10 @@ type
     property HighWater: Integer read FHighWater;
     property TotalRequests: Int64 read FTotalRequests;
     property Rejected: Int64 read FRejected;
+    { Requests whose handler raised and were contained rather than allowed to
+      kill the process. Exposed because otherwise the only symptom is a closed
+      connection with no explanation. }
+    property HandlerFailures: Int64 read FHandlerFailures;
     { Bytes of pooled buffer currently handed out. Properties cannot read
       another object's method directly, so these go through getters. }
     function GetBufferBytes: Int64;
@@ -370,6 +379,7 @@ begin
   FHighWater := 0;
   FTotalRequests := 0;
   FRejected := 0;
+  FHandlerFailures := 0;
   FRunning := False;
   FOffloadThreads := 4;
   FOffloadDirect := False;
@@ -424,6 +434,10 @@ begin
         FRequestLifecycles[I].Free;
         FRequestLifecycles[I] := nil;
       end;
+  { The last response may hold a heap-backed body if its size exceeded the
+    arena. Without this the process leaks exactly one body at shutdown - small,
+    but "small" is how leaks get accepted. }
+  FResp.ReleaseBody;
   FPool.Free;
   FMultiplexer.Free;
   inherited;
@@ -1238,42 +1252,64 @@ begin
     will separate it from rsMatched. }
   AdvanceStage(ASlot, rsHandling);
 
-  { The response-shaped handler takes precedence when assigned: it can set
-    headers, pick a body mode, and stream. The string handler stays for the
-    simple case so existing apps are unaffected. }
-  if Assigned(FResponseHandler) then
-  begin
-    FRequestArena.Reset;
-    FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
-    { Connection is the REACTOR's header, and it must be set BEFORE the handler
-      runs: choosing a body mode closes the headers, so a late SetHeader raises -
-      correctly. The reactor knows keep-alive from the parsed request. }
-    if KeepAlive then
-      FResp.SetHeader('Connection', 'keep-alive')
+  { A HANDLER'S FAILURE IS ITS OWN CONNECTION'S PROBLEM. An exception escaping
+    from here unwinds out of Run and kills the process - every other connection
+    with it. A remote client could do it deliberately: /big?n=65536 asks for a
+    body larger than the 64 KiB request arena, EArenaExhausted is raised, and the
+    whole server dies. Measured against the pre-lifecycle commit as well, so this
+    is not a lifecycle regression; it is the reactor's error boundary being
+    absent.
+
+    The response is abandoned and the connection closed, which is what the caller
+    already does for any other ServeRequests failure. Not a 500: the response
+    object may be half-built, and a partial response that lies about its
+    Content-Length is worse than a closed socket. }
+  try
+    if Assigned(FResponseHandler) then
+    begin
+      FRequestArena.Reset;
+      { Before Init reuses the record: a body that did not fit the arena lives on
+        the heap and would leak. Free on the common arena-backed body. }
+      FResp.ReleaseBody;
+      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+      { Connection is the REACTOR's header, and it must be set BEFORE the handler
+        runs: choosing a body mode closes the headers, so a late SetHeader
+        raises - correctly. The reactor knows keep-alive from the parsed
+        request. }
+      if KeepAlive then
+        FResp.SetHeader('Connection', 'keep-alive')
+      else
+        FResp.SetHeader('Connection', 'close');
+      if not FResponseHandler(Req, FResp) then
+      begin
+        Result := False;
+        Exit;
+      end;
+      if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end
     else
-      FResp.SetHeader('Connection', 'close');
-    if not FResponseHandler(Req, FResp) then
     begin
-      Result := False;
-      Exit;
+      Status := 200;
+      Body := '';
+      if not FHandler(Req, Status, Body) then
+      begin
+        Result := False;
+        Exit;
+      end;
+      if not BuildResponse(ASlot, Status, Body, KeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
     end;
-    if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
+  except
+    on E: Exception do
     begin
-      Result := False;
-      Exit;
-    end;
-  end
-  else
-  begin
-    Status := 200;
-    Body := '';
-    if not FHandler(Req, Status, Body) then
-    begin
-      Result := False;
-      Exit;
-    end;
-    if not BuildResponse(ASlot, Status, Body, KeepAlive) then
-    begin
+      Inc(FHandlerFailures);
       Result := False;
       Exit;
     end;

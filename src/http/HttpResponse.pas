@@ -66,6 +66,11 @@ type
     FFixedLen: Int64;
     FProduce: TBodyProduce;
     FBody: TSlice;
+    { True when FBody points at HEAP memory rather than into the arena. A body
+      too large for the request arena is copied to the heap instead of raising:
+      the arena is sized for headers, and a handler that sets a 64 KiB body is
+      legitimate, not an error. }
+    FBodyOwned: Boolean;
     FBodyStarted: Boolean;
     FChunked: Boolean;
     function HeaderBytes: Integer;
@@ -90,8 +95,13 @@ type
     procedure BeginBodyEmpty;
 
     { A whole body, copied into the arena. Sets bmFixed with the exact length.
-      Mutually exclusive with Pipe: a response has one body. }
+      Mutually exclusive with Pipe: a response has one body. Falls back to the
+      heap when the body does not fit the arena. }
     procedure SetBodyText(const AText: string);
+    { Free a heap-backed body. MUST be called before Init reuses the record, or
+      a body that did not fit the arena leaks. Free on an arena-backed body,
+      which is the common case. }
+    procedure ReleaseBody;
     { A streamed body. BeginBody decides the framing from whether ALength answers. }
     procedure Pipe(const AProduce: TBodyProduce; const ALength: TBodyLength = nil);
 
@@ -275,12 +285,44 @@ begin
 end;
 
 procedure TResponse.SetBodyText(const AText: string);
+var
+  P: PByte;
 begin
   FBodyStarted := True;
-  FBody := TArenaBackedSlice(FArena, AText);
+  { The arena is sized for HEADERS, not bodies. A body that does not fit is
+    copied to the heap rather than raising: a handler setting a 64 KiB body is
+    legitimate, and raising here escaped the reactor loop and killed the whole
+    process for every connection. The arena keeps the fast path for small
+    bodies; anything larger costs one GetMem, which is the correct trade - a
+    body that large is dominated by the copy anyway. }
+  if Length(AText) = 0 then
+    FBody := SliceEmpty
+  else if PtrUInt(Length(AText)) <= FArena^.Capacity - FArena^.Used then
+    FBody := TArenaBackedSlice(FArena, AText)
+  else
+  begin
+    GetMem(P, Length(AText));
+    Move(AText[1], P^, Length(AText));
+    FBody.P := P;
+    FBody.Len := PtrUInt(Length(AText));
+    FBodyOwned := True;
+  end;
   FMode := bmFixed;
   FFixedLen := Int64(FBody.Len);
   FChunked := False;
+end;
+
+{ Release a heap-backed body. Safe to call on an arena-backed one, which is the
+  common case and must stay free. }
+procedure TResponse.ReleaseBody;
+begin
+  if FBodyOwned then
+  begin
+    if FBody.P <> nil then
+      FreeMem(FBody.P);
+    FBody := SliceEmpty;
+    FBodyOwned := False;
+  end;
 end;
 
 procedure TResponse.Pipe(const AProduce: TBodyProduce;

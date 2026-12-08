@@ -145,6 +145,7 @@ type
     procedure LifecycleIsPerRequestNotPerConnection;
     procedure LifecycleReportsFollowupForOffloadedWork;
     procedure LifecycleIsAbsentWithoutAnObserver;
+    procedure ServesABodyLargerThanTheArena;
   end;
 
 implementation
@@ -284,6 +285,16 @@ begin
     Sleep(30);
     AStatus := 200;
     ABody := 'slow-inline';
+    Exit(True);
+  end;
+  if SliceEq(ARequest.Path, '/big') then
+  begin
+    { Deliberately larger than the 64 KiB request arena. This is the shape that
+      used to raise EArenaExhausted out of the reactor loop and kill the whole
+      process: any client could do it with one request. }
+    AStatus := 200;
+    SetLength(ABody, 200 * 1024);
+    FillChar(ABody[1], Length(ABody), Ord('y'));
     Exit(True);
   end;
   AStatus := 404;
@@ -1212,6 +1223,36 @@ begin
     Sleep(50);
     AssertEquals('no lifecycle means no stages, saw [' + FStages.Names + ']',
       0, FStages.Count);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.ServesABodyLargerThanTheArena;
+var
+  Got: AnsiString;
+begin
+  StartServer;
+  try
+    { 200 KiB through a 64 KiB request arena. This used to raise
+      EArenaExhausted, which escaped the reactor loop and killed the process -
+      reachable by any client with one request. }
+    Got := Exchange('GET /big HTTP/1.1'#13#10'Host: t'#13#10#13#10, 200 * 1024);
+    AssertTrue('served, got ' + IntToStr(Length(Got)) + ' bytes',
+      Pos('HTTP/1.1 200', Got) = 1);
+    AssertTrue('declared the full length',
+      Pos('Content-Length: ' + IntToStr(200 * 1024), Got) > 0);
+    AssertTrue('body actually arrived', Length(Got) >= 200 * 1024);
+
+    { THE PART THAT MATTERS. "It did not crash" is also true of a server that
+      stopped accepting connections, so prove it is still serving. A second,
+      independent request on a NEW connection must succeed. }
+    Got := Exchange('GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10, 10);
+    AssertTrue('the server still serves after an oversize body, got: [' +
+      Got + ']', Pos('HTTP/1.1 200', Got) = 1);
+    AssertTrue('and answers correctly', Pos('ok', Got) > 0);
+    AssertEquals('no handler failure was counted', 0,
+      FReactor.HandlerFailures);
   finally
     StopServer;
   end;
