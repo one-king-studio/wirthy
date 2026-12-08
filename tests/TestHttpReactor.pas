@@ -43,10 +43,15 @@ type
   public
     Requests: Integer;
     OffloadCount: Integer;
+    FileHookCount: Integer;
+    { The file /static serves. Set by the test. }
+    StaticPath: string;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     function Offload(const ARequest: TRequest; out APath: string;
       out ABusyMs: Integer): Boolean;
+    function FileHook(const ARequest: TRequest; out APath: string;
+      out AStatus: Word; out AContentType: string): Boolean;
   end;
 
   THttpReactorTest = class(TTestCase)
@@ -57,10 +62,20 @@ type
     FPort: Integer;
     procedure StartServer(AWithOffload: Boolean = False);
     procedure StopServer;
-    { Connect and send ARaw, returning everything the server sends until close or
-      AExpectBytes are received. }
+    { Connect and send ARaw, returning everything the server sends until
+      AExpectBytes arrive or the deadline passes. }
     function Exchange(const ARaw: AnsiString; AExpectBytes: Integer): AnsiString;
     function ConnectToServer: Integer;
+    { Wait until AFd is readable (bounded), then recv once.
+      Returns >0 bytes, 0 on peer close, -1 on timeout/error.
+
+      POLL + a BLOCKING socket is the right pairing for a test client: poll
+      supplies the deadline that a blocking recv cannot, while the socket stays
+      blocking so a nudged recv never returns EAGAIN. Making the client
+      non-blocking instead would force every call site to handle EAGAIN, which is
+      a far larger change for no benefit in a test. }
+    function RecvWait(AFd: Integer; ABuf: Pointer; ALen: Integer;
+      ATimeoutMs: Integer): Integer;
   published
     procedure BindsAnEphemeralPort;
     procedure ServesASingleGet;
@@ -71,6 +86,8 @@ type
     procedure ServesAConcurrentBurst;
     procedure OffloadsWhenTheHookClaims;
     procedure KeepsServingWhileOffloadWorkIsInFlight;
+    procedure ServesAStaticFileWithSendfile;
+    procedure SendfileBodyMatchesTheSourceBytes;
   end;
 
 implementation
@@ -127,6 +144,21 @@ begin
   end;
 end;
 
+function TTestHandler.FileHook(const ARequest: TRequest; out APath: string;
+  out AStatus: Word; out AContentType: string): Boolean;
+begin
+  Result := False;
+  APath := '';
+  AStatus := 200;
+  AContentType := 'application/octet-stream';
+  if (StaticPath <> '') and SliceEq(ARequest.Path, '/static') then
+  begin
+    Inc(FileHookCount);
+    APath := StaticPath;
+    Exit(True);
+  end;
+end;
+
 { ---------- fixture ---------- }
 
 procedure THttpReactorTest.StartServer(AWithOffload: Boolean);
@@ -135,6 +167,8 @@ begin
   { Port 0: the kernel assigns one, so the suite never collides with a real
     server or with a parallel run. }
   FReactor := TReactor.Create(0, FHandler.Handle);
+  { Always wired: serving a static file needs no worker and no configuration. }
+  FReactor.FileHook := FHandler.FileHook;
   if AWithOffload then
   begin
     FReactor.Offload := FHandler.Offload;
@@ -189,11 +223,94 @@ begin
   end;
 end;
 
+function THttpReactorTest.RecvWait(AFd: Integer; ABuf: Pointer;
+  ALen: Integer; ATimeoutMs: Integer): Integer;
+var
+  Fds: array[0..0] of TPollFd;
+  R: cint;
+begin
+  Fds[0].fd := AFd;
+  Fds[0].events := POLLIN;
+  Fds[0].revents := 0;
+  repeat
+    R := FpPoll(PPollFd(@Fds[0]), 1, ATimeoutMs);
+    { EINTR is not a failure: retry the wait. }
+  until (R >= 0) or (fpgeterrno <> ESysEINTR);
+
+  if R < 0 then
+    Exit(-1);
+  if R = 0 then
+    Exit(-1);   { deadline passed, nothing readable }
+
+  { Readable now. The socket is BLOCKING, so this recv returns data, 0 for peer
+    close, or an error - never EAGAIN. That is the point of pairing poll with a
+    blocking socket. }
+  Result := fpRecv(AFd, ABuf, ALen, 0);
+end;
+
+{ Index just past the CRLFCRLF that ends a header block, or 0 if absent. }
+function HeaderBlockEnd(ABuf: PByte; ALen: Integer): Integer;
+var
+  I: Integer;
+begin
+  Result := 0;
+  I := 0;
+  while I + 3 < ALen do
+  begin
+    if (ABuf[I] = 13) and (ABuf[I + 1] = 10) and (ABuf[I + 2] = 13)
+      and (ABuf[I + 3] = 10) then
+      Exit(I + 4);
+    Inc(I);
+  end;
+end;
+
+{ Content-Length from a header block, or -1 when absent. ASCII, allocation-free.
+
+  A while loop, not a for loop: the scan ADVANCES I past the value it read, and
+  FPC forbids assigning to a for-loop variable. }
+function HeaderContentLength(ABuf: PByte; ALen: Integer): Int64;
+var
+  I, J: Integer;
+  Match: Boolean;
+  V: Int64;
+const
+  Key = 'content-length:';
+begin
+  Result := -1;
+  I := 0;
+  while I <= ALen - Length(Key) do
+  begin
+    Match := True;
+    for J := 1 to Length(Key) do
+      if LowerCase(Chr(ABuf[I + J - 1])) <> Key[J] then
+      begin
+        Match := False;
+        Break;
+      end;
+    if Match then
+    begin
+      Inc(I, Length(Key));
+      while (I < ALen) and ((ABuf[I] = 32) or (ABuf[I] = 9)) do
+        Inc(I);
+      V := 0;
+      while (I < ALen) and (ABuf[I] >= 48) and (ABuf[I] <= 57) do
+      begin
+        V := V * 10 + (ABuf[I] - 48);
+        Inc(I);
+      end;
+      Exit(V);
+    end;
+    Inc(I);
+  end;
+end;
+
 function THttpReactorTest.Exchange(const ARaw: AnsiString;
   AExpectBytes: Integer): AnsiString;
 var
-  Fd, N, Total, Waited: Integer;
-  Buf: array[0..8191] of Byte;
+  Fd, N, Total, Cap, HdrEnd: Integer;
+  Buf: array of Byte;
+  BodyLen: Int64;
+  HaveHeaders: Boolean;
 begin
   Result := '';
   Fd := ConnectToServer;
@@ -202,26 +319,47 @@ begin
     AssertEquals('all request bytes sent', Length(ARaw),
       fpSend(Fd, @ARaw[1], Length(ARaw), 0));
 
+    { A GROWING buffer. A fixed one cannot read a response larger than itself,
+      and the sendfile tests deliberately send more than any pool class. }
+    Cap := 16 * 1024;
+    if AExpectBytes + 4096 > Cap then
+      Cap := AExpectBytes + 4096;
+    SetLength(Buf, Cap);
+
     Total := 0;
-    Waited := 0;
-    while (Total < AExpectBytes) and (Waited < 2000) do
+    HdrEnd := 0;
+    BodyLen := -1;
+    HaveHeaders := False;
+
+    while Total < AExpectBytes do
     begin
-      N := fpRecv(Fd, @Buf[Total], SizeOf(Buf) - Total, 0);
-      if N > 0 then
+      if Total >= Cap then
       begin
-        Inc(Total, N);
-        Continue;
+        Cap := Cap * 2;
+        SetLength(Buf, Cap);
       end;
-      if N = 0 then
+      N := RecvWait(Fd, @Buf[Total], Cap - Total, 3000);
+      if N <= 0 then
+        Break;   { 0 = peer closed, -1 = deadline }
+      Inc(Total, N);
+
+      { Stop as soon as the response is COMPLETE rather than waiting for an
+        over-estimate to arrive. Waiting for bytes that never come makes every
+        large-body test sit on the deadline - which is exactly what happened, and
+        showed up as 3.2 s per test. }
+      if not HaveHeaders then
+      begin
+        HdrEnd := HeaderBlockEnd(@Buf[0], Total);
+        if HdrEnd > 0 then
+        begin
+          HaveHeaders := True;
+          BodyLen := HeaderContentLength(@Buf[0], HdrEnd);
+        end;
+      end;
+      if HaveHeaders and (BodyLen >= 0) and (Total >= HdrEnd + BodyLen) then
         Break;
-      if (fpgeterrno = ESysEAGAIN) or (fpgeterrno = ESysEWOULDBLOCK) then
-      begin
-        Sleep(5);
-        Inc(Waited, 5);
-        Continue;
-      end;
-      Break;
     end;
+
     if Total > 0 then
     begin
       SetLength(Result, Total);
@@ -465,6 +603,104 @@ begin
     fpClose(SlowFd);
   finally
     StopServer;
+  end;
+end;
+
+{ Reads a whole file, for byte comparison. }
+function ReadWholeFile(const APath: string): AnsiString;
+var
+  F: TFileStream;
+begin
+  F := TFileStream.Create(APath, fmOpenRead or fmShareDenyNone);
+  try
+    SetLength(Result, F.Size);
+    if F.Size > 0 then
+      F.ReadBuffer(Result[1], F.Size);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure THttpReactorTest.ServesAStaticFileWithSendfile;
+var
+  Path: string;
+  F: TFileStream;
+  Body: AnsiString;
+  Got: AnsiString;
+  HdrEnd: Integer;
+begin
+  Path := IncludeTrailingPathDelimiter(GetTempDir(False)) + 'wirthy-sf-test.bin';
+  Body := StringOfChar('A', 100 * 1024);
+  F := TFileStream.Create(Path, fmCreate);
+  try
+    F.WriteBuffer(Body[1], Length(Body));
+  finally
+    F.Free;
+  end;
+
+  StartServer;
+  try
+    FHandler.StaticPath := Path;
+    { The body is larger than ANY pool class (16 KiB) - the case the old response
+      cap refused outright. }
+    Got := Exchange('GET /static HTTP/1.1'#13#10'Host: t'#13#10#13#10,
+      Length(Body) + 512);
+
+    AssertTrue('status 200, got: [' + Copy(Got, 1, 40) + ']',
+      Pos('HTTP/1.1 200', Got) = 1);
+    AssertTrue('Content-Length is the file size',
+      Pos('Content-Length: ' + IntToStr(Length(Body)), Got) > 0);
+
+    HdrEnd := Pos(#13#10#13#10, Got);
+    AssertTrue('header terminator found', HdrEnd > 0);
+    AssertEquals('the whole file body arrived',
+      Length(Body), Length(Got) - (HdrEnd + 3));
+    AssertEquals('the hook was consulted once', 1, FHandler.FileHookCount);
+    { sendfile bypasses the handler entirely: the body never passes through it. }
+    AssertEquals('the inline handler never ran', 0, FHandler.Requests);
+  finally
+    StopServer;
+    DeleteFile(Path);
+  end;
+end;
+
+procedure THttpReactorTest.SendfileBodyMatchesTheSourceBytes;
+var
+  Path: string;
+  F: TFileStream;
+  Body: AnsiString;
+  Got: AnsiString;
+  Sent: AnsiString;
+  HdrEnd, I: Integer;
+begin
+  Path := IncludeTrailingPathDelimiter(GetTempDir(False)) + 'wirthy-sf-cmp.bin';
+  { A non-repeating body, so sending the wrong REGION cannot pass by accident. }
+  SetLength(Body, 64 * 1024);
+  for I := 1 to Length(Body) do
+    Body[I] := AnsiChar(Ord('a') + (I mod 26));
+  F := TFileStream.Create(Path, fmCreate);
+  try
+    F.WriteBuffer(Body[1], Length(Body));
+  finally
+    F.Free;
+  end;
+
+  StartServer;
+  try
+    FHandler.StaticPath := Path;
+    Got := Exchange('GET /static HTTP/1.1'#13#10'Host: t'#13#10#13#10,
+      Length(Body) + 512);
+
+    HdrEnd := Pos(#13#10#13#10, Got);
+    AssertTrue('header terminator found', HdrEnd > 0);
+    Sent := Copy(Got, HdrEnd + 4, Length(Body));
+    { Byte-for-byte: proves sendfile sent the right bytes, not merely the right
+      count. A wrong-offset bug passes a length check and fails this. }
+    AssertEquals('body length matches the file', Length(Body), Length(Sent));
+    AssertTrue('body bytes are identical to the file', Sent = Body);
+  finally
+    StopServer;
+    DeleteFile(Path);
   end;
 end;
 
