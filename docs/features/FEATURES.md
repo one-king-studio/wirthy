@@ -17,7 +17,7 @@ A feature exists as a row here only once its `FEATURE.md` is written.
 
 | Feature | Status | Chain | Notes |
 | --- | --- | --- | --- |
-| `Async_Core` | `done` (vendored) | — | Pinned from the reference project at `260fc91`. Extractable: `make async-isolation` fails if it ever `uses` a wirthy unit. |
+| `Async_Core` | `done` (vendored) | [FEATURE](Async_Core/FEATURE.md) · [SPEC](Async_Core/Async_Core_v1.SPEC.md) · [DONE](Async_Core/Async_Core_v1.DONE.md) · [generics notes](Async_Core/FPC_Generics_Notes.md) | Pinned from the reference project at `260fc91`. **Self-contained:** `src/async/tests/` carries the library's own 11 suites (3,465 lines), and `docs/features/Async_Core/` carries its docs — the parity test reads `DONE.md` and asserts every blocked and unimplemented operator is named there, so the doc is load-bearing. Copy `src/async/` and you get code, tests and docs as one backportable unit. Extractable: `make async-isolation` fails if it ever `uses` a wirthy unit. |
 | `Arena_Allocator` | `done` | [FEATURE](Arena_Allocator/FEATURE.md) · [SPEC](Arena_Allocator/Arena_Allocator_v1.SPEC.md) · [DONE](Arena_Allocator/Arena_Allocator_v1.DONE.md) | 248.6 B/connection at 10k measured through the unit; 16-byte alignment costs 3.4% over a raw slab. |
 
 ## Network stack
