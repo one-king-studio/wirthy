@@ -299,18 +299,27 @@ buffered-vs-zero-copy static file serving, at three sizes. It uses `wrk` when
 installed (multi-threaded) and falls back to `ab` (single-threaded), and it
 PRINTS which one it used — a benchmark that hides its instrument is worthless.
 
-Measured here with `ab`, c=50, debug build, loopback.
+Measured here with `ab`, c=50, debug build, loopback. **FAILED is now a column**:
+the previous version of this table did not track failures, and two of these rows
+were silently failing half their requests when it was written. A benchmark that
+reports throughput without failures can be measuring a broken server.
 
-| Measurement | req/s | bytes/s | p95 | Peak RSS |
-| --- | --- | --- | --- | --- |
-| `/health` (constant) | 57,746 | 5.2 MB/s | 1 ms | 5.0 MB |
-| `/probe` (echo) | 97,504 | 13.0 MB/s | 1 ms | 5.0 MB |
-| `/big` 1 KiB buffered | 94,127 | 105 MB/s | 1 ms | 5.0 MB |
-| `/big` 64 KiB buffered | 35,110 | **2.3 GB/s** | 2 ms | 8.8 MB |
-| `/big` 1 MiB buffered | 743 | 779 MB/s | 69 ms | **57.9 MB** |
-| `/static` 1 KiB sendfile | 45,622 | 51.5 MB/s | 2 ms | 4.9 MB |
-| `/static` 64 KiB sendfile | 33,872 | 2.2 GB/s | 2 ms | 5.0 MB |
-| `/static` 1 MiB sendfile | 2,862 | **3.0 GB/s** | 19 ms | **5.0 MB** |
+| Measurement | req/s | bytes/s | p95 | FAILED | Peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| `/health` (constant) | 76,334 | 6.9 MB/s | 1 ms | 0 | 5.4 MB |
+| `/probe` (echo) | 79,427 | 10.6 MB/s | 1 ms | 0 | 5.4 MB |
+| `/big` 1 KiB buffered | 85,209 | 95.0 MB/s | 1 ms | 0 | 5.6 MB |
+| `/big` 64 KiB buffered | 32,689 | **2.1 GB/s** | 2 ms | 0 | 9.2 MB |
+| `/big` 1 MiB buffered | 697 | 731 MB/s | 75 ms | 0 | **59.3 MB** |
+| `/static` 1 KiB sendfile | 39,623 | 44.7 MB/s | 2 ms | 0 | 5.3 MB |
+| `/static` 64 KiB sendfile | 36,567 | 2.4 GB/s | 2 ms | 0 | 5.4 MB |
+| `/static` 1 MiB sendfile | 2,842 | **3.0 GB/s** | 18 ms | 0 | **5.3 MB** |
+
+These are `ab` (single-threaded) on a debug build, so the absolute req/s are not
+comparable to the release-build figures elsewhere in this document. The RSS and
+the all-zero FAILED column are the meaningful parts. The earlier version of this
+table also showed `/big 64 KiB` and `/big 1 MiB` as **0 req/s** in one run
+because the server had died; see below.
 
 ## The memory result is the point
 
@@ -359,6 +368,49 @@ have found it. Only the timing did.
 - The server restart loop used `sleep 1.2` instead of polling for readiness, so one
   measurement ran against a server still starting and reported 1,228 rps. A fixed
   sleep in a benchmark is a guess about the thing under test.
+
+## Two SERVER bugs this benchmark found: a crash and a truncation
+
+Re-running the suite after the request-lifecycle work produced `0 req/s` for
+`/big 64 KiB` and `/big 1 MiB`. Both were real, and both had passed every test.
+
+**1. An oversize body killed the process.** `GET /big?n=65536` raised
+`EArenaExhausted` — `TResponse.SetBodyText` copied the body into the 64 KiB
+*request* arena, which is sized for headers — and nothing caught it, so the
+exception unwound out of `Run` and took every connection with it. Any client could
+end the server with one request. Verified against a worktree of the commit before
+the lifecycle work: it died identically, so this predated it and was present in a
+state the gate reported green. Fixed twice over: oversize bodies fall back to the
+heap, and handler dispatch now has an error boundary that closes the connection
+and counts `HandlerFailures` instead of letting the process die.
+
+**2. Half of all keep-alive requests were truncated.** `/big` still reported ~2,500
+failures. At **c=1** exactly half failed, which ruled out concurrency and pointed
+at buffer reuse: a raw-socket test showed request 1 working and request 2 returning
+zero bytes. `WriteCap` stores a NEGATIVE sentinel for directly-allocated buffers
+(anything over `BufClassLarge`, 16 KiB), and the reuse check compared it against a
+`PtrUInt` byte count:
+
+```pascal
+if (P^.WriteBuf = nil) or (Total > P^.WriteCap) then
+```
+
+`or` short-circuits, so the FIRST request skipped the comparison and worked; the
+SECOND promoted the negative `Integer` to a huge `PtrUInt` and raised `ERangeError`
+under `-Cr`. The bug could only appear on the second request of a keep-alive
+connection with a body over 16 KiB — and **every existing test opened a fresh
+connection per request**, which is exactly what hid it.
+
+Both were invisible to a suite that checked one body, once, on a new connection.
+The lesson is the same one `TCP_NODELAY` taught: a functional test asserts the
+bytes are right, never that they stay right on the *n*th reuse.
+
+## A measurement trap worth naming separately
+
+`make debug` **does not exist**; the target is `make server`. Running it with
+output suppressed left `ab` measuring a **stale binary** through three rounds of
+"the fix did not work" conclusions. A benchmark re-run is only a re-run if the
+binary was rebuilt — check the build succeeded, do not assume it.
 
 ## Caveats, stated plainly
 

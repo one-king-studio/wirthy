@@ -250,3 +250,39 @@ A static array decays, so the compiler accepts forms the real signature forbids.
 - **Rule:** benchmark streaming endpoints with a client that speaks the encoding
   (`wrk`, `curl`, `h2load`). Do not conclude a streamed response is broken on
   `ab`'s word alone - confirm with a second client before touching the code.
+
+## ADDITION: a negative-capacity sentinel plus `or` short-circuit raises on the *second* call
+
+- **Symptom:** the first request on a keep-alive connection succeeds and every
+  second request returns zero bytes. `ab` reports ~half of all requests failing
+  **at concurrency 1**, which looks like a concurrency bug and is not one.
+- **Cause:** a buffer record stored capacity as a signed `Integer`, using a
+  negative value as a sentinel for "not pooled". The reuse check compared it to an
+  unsigned byte count:
+
+  ```pascal
+  if (P^.WriteBuf = nil) or (Total > P^.WriteCap) then
+  ```
+
+  `or` **short-circuits**, so the first call never evaluated the comparison (the
+  buffer was nil) and worked. The second call evaluated it, promoted the negative
+  `Integer` to a huge `PtrUInt`, and raised `ERangeError` under `-Cr`.
+  The exception was caught by an error boundary and surfaced as a closed
+  connection, which hid the real cause.
+- **Rule:** never compare a signed sentinel against an unsigned size. Normalise in
+  one named helper (`WriteCapacity`) rather than at each call site - the sentinel
+  is the trap, and the next caller will fall into it. And when a test that opens a
+  fresh connection always passes, add one that **reuses** the connection: `or`
+  short-circuiting on the first call is exactly what makes a reuse bug look like a
+  passing test.
+
+## ADDITION: a benchmark re-run is only a re-run if the binary was rebuilt
+
+- **Symptom:** three rounds of "the fix did not work", with an unchanged failure
+  rate after a genuinely correct fix.
+- **Cause:** `make debug` does not exist in this project (the target is
+  `make server`). Run with output suppressed, it failed instantly and left the old
+  executable in place, so the benchmark measured stale code.
+- **Rule:** confirm the build succeeded before drawing a conclusion from a
+  measurement. Never suppress build output with `2>&1 | tail` and assume success -
+  check the exit status or the presence of the fresh artifact.
