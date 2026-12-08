@@ -26,7 +26,7 @@ interface
 
 uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
-  NetBufferPool, ServerWorkPool;
+  NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool;
 
 const
   ConnectionCount = 10000;
@@ -157,6 +157,10 @@ type
     FOffload: TOffloadHook;
     FFileHook: TFileHook;
     FWorkPool: TWorkPool;
+    { The scheduler the reactor drives. Work posted from any thread lands on the
+      reactor thread at the start of each loop turn. Exposed to handlers via
+      AsyncScheduler so futures can resolve onto the loop. }
+    FBridge: TAsyncBridge;
     FOffloadThreads: Integer;
     FOffloadDirect: Boolean;
     FOnConn: TConnEvent;
@@ -175,6 +179,7 @@ type
       no events, so under load it costs nothing; at 10k idle connections it is
       one linear pass a few times a second. }
     procedure SweepTimeouts;
+    function GetBridged: Int64;
     function GetWorkCompleted: Int64;
     function GetWorkRefused: Int64;
     { Drain finished offloaded work and answer the connections waiting on it. }
@@ -226,6 +231,11 @@ type
     { Read offloaded files with O_DIRECT, bypassing the page cache. Set before
       Run. Without it a warm-cache read measures memcpy rather than the disk. }
     property OffloadDirect: Boolean read FOffloadDirect write FOffloadDirect;
+    { The scheduler to hand to any future or observable that must resolve ON THE
+      REACTOR THREAD. Passing any other scheduler means continuations run on
+      whichever thread settled them, mutating reactor state off-thread. }
+    function AsyncScheduler: IAsyncScheduler;
+    property AsyncBridged: Int64 read GetBridged;
     property WorkCompleted: Int64 read GetWorkCompleted;
     property WorkRefused: Int64 read GetWorkRefused;
     { Absolute GetTickCount64 deadline. 0 means run until Stop. }
@@ -306,6 +316,9 @@ begin
   FOffloadDirect := False;
   FWorkPool := nil;
   FOffload := nil;
+  { Created eagerly: it is the scheduler every handler may need, and it costs one
+    object. }
+  FBridge := TAsyncBridge.Create;
 end;
 
 destructor TReactor.Destroy;
@@ -314,6 +327,7 @@ var
 begin
   if FWorkPool <> nil then
     FWorkPool.Free;
+  FBridge.Free;
   for I := 0 to ConnectionCount - 1 do
     if FConns[I].State <> csFree then
     begin
@@ -437,6 +451,16 @@ end;
 function TReactor.GetBufferBytes: Int64;
 begin
   Result := FPool.Outstanding;
+end;
+
+function TReactor.AsyncScheduler: IAsyncScheduler;
+begin
+  Result := FBridge.Scheduler;
+end;
+
+function TReactor.GetBridged: Int64;
+begin
+  Result := FBridge.Drains;
 end;
 
 function TReactor.GetWorkCompleted: Int64;
@@ -1190,6 +1214,12 @@ begin
       doing. Under load this costs nothing. }
     if N = 0 then
       SweepTimeouts;
+
+    { THE BRIDGE. Every continuation posted from any thread runs here, on this
+      thread, before the next wait. One call per loop turn is the whole contract:
+      it drains to quiescence, so a chained stage resolves in this turn rather
+      than one per turn. }
+    FBridge.DrainOnce;
 
     { Resume accepting regardless of activity. While paused the listener is
       unwatched, so N can be non-zero for OTHER connections and a sweep-only
