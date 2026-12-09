@@ -227,6 +227,10 @@ type
 
       Nil when TLS is off, so a plaintext server allocates nothing here. }
     FTlsSessions: array of ITlsSession;
+    { Bounce buffer for files served over TLS: sendfile is unusable there (it
+      never enters user space, so it cannot be encrypted), so the body is read
+      and written through here instead. 16 KiB matches the pool's large class. }
+    FTlsFileBuf: array[0..16383] of Byte;
     { Credentials are fixed at boot. Empty CertPem with FTlsEnabled means
       generate a self-signed pair once, in-process. }
     FTlsEnabled: Boolean;
@@ -2065,7 +2069,45 @@ begin
     copying them into user space, so a large static file costs no process memory.
     sendfile advances the offset itself on a partial send, so re-entering here
     after EAGAIN resumes exactly where it stopped. }
-  if P^.FileFd >= 0 then
+  if (P^.FileFd >= 0) and (P^.TlsState <> tlsPlain) then
+  begin
+    { SENDFILE CANNOT BE USED UNDER TLS. sendfile(2) moves bytes kernel-to-kernel:
+      they never enter user space, so they can never be encrypted. Using it on a
+      TLS connection would put the file's PLAINTEXT on the wire after a valid
+      handshake - the worst possible failure, because everything else about the
+      connection looks secure.
+
+      The file is read through user space instead and written via ConnSend. That
+      costs the copy sendfile exists to avoid, which is the honest price of
+      encrypting: zero-copy and end-to-end encryption are mutually exclusive. }
+    while P^.FileRemaining > 0 do
+    begin
+      if P^.FileRemaining > SizeOf(FTlsFileBuf) then
+        N := SizeOf(FTlsFileBuf)
+      else
+        N := Integer(P^.FileRemaining);
+      N := fpRead(P^.FileFd, FTlsFileBuf[0], N);
+      if N <= 0 then
+      begin
+        { EOF before Content-Length: the file shrank. Close rather than lie. }
+        CloseConnection(ASlot);
+        Exit;
+      end;
+      Sent := ConnSend(ASlot, @FTlsFileBuf[0], N);
+      if Sent < 0 then
+        Exit;   { would-block: come back writable }
+      if Sent = 0 then
+      begin
+        CloseConnection(ASlot);
+        Exit;
+      end;
+      Inc(P^.FileOffset, Sent);
+      Dec(P^.FileRemaining, Sent);
+    end;
+    fpClose(P^.FileFd);
+    P^.FileFd := -1;
+  end
+  else if P^.FileFd >= 0 then
   begin
     while P^.FileRemaining > 0 do
     begin

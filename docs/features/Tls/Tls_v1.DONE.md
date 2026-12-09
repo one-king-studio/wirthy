@@ -33,11 +33,23 @@ and compile; nothing has driven them end to end.
       generating one. This is the largest remaining item.
 - [ ] **The handshake deadline.** A stalled handshake holds an fd and ~32 KiB
       forever. `HeaderTimeoutMs` exists for HTTP; TLS needs its own.
-- [ ] **TLS-aware read and write.** `OnReadable` still calls `fpRecv` directly
-      and `OnWritable` still calls `fpSend`. Once `tlsReady` those must go through
-      `session.Read`/`Write`. **Without this, a completed handshake still speaks
-      plaintext on the wire** — the state machine is correct and the data path is
-      not yet connected. This is the highest-priority gap.
+- [x] **TLS-aware read and write.** `ConnRecv`/`ConnSend` are now the only places
+      a connection's bytes move; all six raw call sites rewired. `tsPlain` takes
+      the direct path (one comparison), `tsReady` goes through the session, and a
+      mid-handshake call refuses rather than reading raw bytes. A would-block from
+      the session is reported as `-1` with `EAGAIN`, so every existing caller
+      branch — the flush loop, the stream pull, the 431 path — works unchanged.
+- [x] **`sendfile` under TLS.** `sendfile(2)` moves bytes kernel-to-kernel, so
+      they can never be encrypted; using it on a TLS connection would put the
+      file's PLAINTEXT on the wire after a valid handshake. It now falls back to
+      read + `ConnSend` through a 16 KiB bounce buffer when `TlsState <> tlsPlain`.
+      Zero-copy and end-to-end encryption are mutually exclusive — that copy is
+      the price.
+- [x] **Client mode refuses instead of failing oddly.** `CaPem` is accepted but
+      never passed to `conf_ca_chain`, so `VERIFY_REQUIRED` would validate the
+      server against an EMPTY chain and every connection would fail — looking like
+      a bad certificate rather than a missing feature. `trClient` now raises
+      "client mode is not implemented" up front. Server-side TLS only.
 - [ ] **Any test.** No handshake test, no round-trip test, no self-signed test.
       The "links and calls" check lives only in this session's scratch work.
 - [ ] **Cluster propagation** of `TlsEnabled`/`TlsCredentials` — the same class of
