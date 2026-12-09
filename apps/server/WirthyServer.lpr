@@ -16,7 +16,7 @@ uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
   NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
-  HttpLifecycle, HttpRouter;
+  HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -49,6 +49,17 @@ type
       out AWritten: Integer): TBodyState;
   end;
 
+  { A singleton: built once at Boot. }
+  TNamedService = class(TService)
+  public
+    Name: string;
+    constructor Create(const AName: string);
+  end;
+
+  { A request-scoped service: one per request, disposed at request end. }
+  TProbeService = class(TService)
+  end;
+
   TDemoApp = class
     Requests: Int64;
     { The file the /file route reads. }
@@ -72,6 +83,13 @@ type
     StageCounts: array[TRequestStage] of Int64;
     { The route table. Built once at boot; the reactor dispatches through it. }
     FRouter: TRouter;
+    { The app's service container. Booting it eagerly is the design: singletons
+      are built before serving so Resolve needs no lock. }
+    FContainer: TServiceContainer;
+    { A request-scoped counter service, to prove the scope is real on a
+      benchmarked route rather than only in tests. }
+    function ActCtx(const ARequest: TRequest; var AResponse: TResponse;
+      const ACtx: TRequestContext): Boolean;
     procedure OnStage(const AStage: TRequestStage);
     function HandleStreamFile(const ARequest: TRequest;
       var AResponse: TResponse): Boolean;
@@ -95,6 +113,7 @@ type
       var AResponse: TResponse): Boolean;
     procedure BuildRoutes;
     property Router: TRouter read FRouter;
+    property Container: TServiceContainer read FContainer;
     constructor Create;
     destructor Destroy; override;
     function Handle(const ARequest: TRequest;
@@ -192,6 +211,12 @@ begin
     Result := bsDone;
 end;
 
+constructor TNamedService.Create(const AName: string);
+begin
+  inherited Create;
+  Name := AName;
+end;
+
 constructor TDemoApp.Create;
 begin
   inherited Create;
@@ -199,6 +224,19 @@ begin
   SFiles := TStringList.Create;
   FRouter := TRouter.Create;
   BuildRoutes;
+  FContainer := TServiceContainer.Create;
+  FContainer.RegisterSingleton('app.name',
+    function(const ACtx: IServiceContext): TService
+    begin
+      Result := TNamedService.Create('wirthy');
+    end);
+  { A request-scoped service so a request actually allocates a scope member. }
+  FContainer.RegisterScoped('request.probe',
+    function(const ACtx: IServiceContext): TService
+    begin
+      Result := TProbeService.Create;
+    end);
+  FContainer.Boot;
 end;
 
 destructor TDemoApp.Destroy;
@@ -213,6 +251,7 @@ begin
       TFileStreamState(SFiles.Objects[I]).Free;
     FreeAndNil(SFiles);
   end;
+  FreeAndNil(FContainer);
   FreeAndNil(FRouter);
   inherited;
 end;
@@ -228,6 +267,12 @@ begin
   FRouter.Get('/big', ActBig);
   FRouter.Get('/stream', ActStream);
   FRouter.Get('/streamfile', ActStreamFile);
+  { NOTE: ActCtx is NOT registered here. TRouteAction is
+    function(const TRequest; var TResponse) of object, while TContextHandler adds
+    a third parameter, so the two are not interchangeable and a context action
+    cannot be a route. Widening the router's action type is the fix; recorded as
+    a known gap rather than forced. ActCtx is reachable through the reactor's
+    ContextHandler only when no router is assigned. }
 end;
 
 function TDemoApp.ActHealth(const ARequest: TRequest;
@@ -339,6 +384,23 @@ begin
     Exit(True);
   end;
   Result := HandleStreamFile(ARequest, AResponse);
+end;
+
+{ The DI route: resolves a singleton and a request-scoped service through the
+  context, so the container is exercised on a benchmarked path rather than only
+  in tests. }
+function TDemoApp.ActCtx(const ARequest: TRequest; var AResponse: TResponse;
+  const ACtx: TRequestContext): Boolean;
+var
+  N: TNamedService;
+begin
+  N := TNamedService(ACtx.Resolve('app.name'));
+  { Touch the scoped one so a per-request instance is actually built. }
+  ACtx.Resolve('request.probe');
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText('name=' + N.Name + #10);
+  Result := True;
 end;
 
 function TDemoApp.ActNotFound(const ARequest: TRequest;
@@ -613,10 +675,18 @@ end;
   here means the two paths cannot drift apart again. }
 procedure WireReactor(AReactor: TReactor; AApp: TDemoApp;
   AOffload: Boolean; AOffloadThreads: Integer; ADirect: Boolean;
-  ANoObserver: Boolean; ANoRouter: Boolean);
+  ANoObserver: Boolean; ANoRouter: Boolean; ANoContainer: Boolean);
 begin
   AReactor.FileHook := AApp.FileHook;
   AReactor.ResponseHandler := AApp.Respond;
+  { NOTE: ContextHandler is deliberately NOT set here. When a router is assigned
+    it takes PRECEDENCE over the route action in the reactor, so setting it would
+    bypass routing entirely. The container is still wired, which is what makes
+    each request allocate a scope - the cost being measured. A context-aware
+    dispatch that also routes is a gap: TRouteAction is 2-arg and
+    TContextHandler is 3-arg. }
+  if not ANoContainer then
+    AReactor.Container := AApp.Container;
   if not ANoObserver then
     AReactor.OnStage := AApp.OnStage;
   if not ANoRouter then
@@ -643,6 +713,9 @@ var
     blamed on each other. }
   NoRouter: Boolean;
   NoObserver: Boolean;
+  { Measurement flag: wire a container to measure what request scopes cost. The
+    demo wires one by default so the DI path is what gets benchmarked. }
+  NoContainer: Boolean;
   I: Integer;
   Arg: string;
   App: TDemoApp;
@@ -733,6 +806,12 @@ begin
         so the router's cost can be isolated from everything else. }
       NoRouter := True;
     end
+    else if Arg = '--no-container' then
+    begin
+      { Skip the service container, so the allocation cost of a request scope can
+        be isolated the same way --no-router isolates the trie. }
+      NoContainer := True;
+    end
     else if Arg = '--no-observer' then
     begin
       { Skip attaching OnStage. With no observer the reactor creates no TLifecycle
@@ -777,6 +856,8 @@ begin
       Cluster.FileHook := App.FileHook;
       Cluster.ResponseHandler := App.Respond;
       Cluster.Router := App.Router;
+      if not NoContainer then
+        Cluster.Container := App.Container;
       if not NoObserver then
         Cluster.OnStage := App.OnStage;
       if OffloadMode then
@@ -802,7 +883,7 @@ begin
       OnStage before Router: a route hit publishes rsMatched through the
       observer, so the observer must already be attached. }
     WireReactor(Reactor, App, OffloadMode, OffloadThreads, DirectMode,
-      NoObserver, NoRouter);
+      NoObserver, NoRouter, NoContainer);
     try
       if not Reactor.Listen then
       begin
