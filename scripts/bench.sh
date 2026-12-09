@@ -25,8 +25,17 @@ set -eu
 
 PORT=${1:-18080}
 DUR=${2:-5}
-BIN=build/debug/bin
+# MEASURE WHAT SHIPS. The debug binary is built with -O- and -Crtio (range,
+# overflow, stack checks on every operation), so benchmarking it understates the
+# server by a large, unknown factor - every figure this script produced before
+# was a hobbled build, not the release one. Override with BENCH_BIN when the
+# point is the debug build specifically (e.g. leak hunting).
+BIN=${BENCH_BIN:-build/release/bin}
 SERVER=$BIN/wirthy-server
+if [ ! -x "$SERVER" ]; then
+  echo "bench: $SERVER is missing - run 'make release' first" >&2
+  exit 1
+fi
 STATIC_DIR=${TMPDIR:-/tmp}/wirthy-bench
 SIZES="1024 65536 1048576"
 
@@ -124,9 +133,25 @@ run_one() {
     timeout -s KILL $((DUR + 30)) \
       wrk -t2 -c"$CONNS" -d"${DUR}s" --latency "$URL" >/tmp/wirthy-client.log 2>&1 || true
   else
-    # ab wants a request COUNT, not a duration. Approximate from a prior rate.
-    timeout -s KILL $((DUR + 30)) \
-      ab -k -q -n $((CONNS * DUR * 20)) -c "$CONNS" "$URL" >/tmp/wirthy-client.log 2>&1 || true
+    # ab wants a request COUNT, not a duration, and this used to pass
+    # CONNS*DUR*20 = 5,000 requests at c=50. At 110k rps that is 45 MILLISECONDS
+    # of load: the result was dominated by connection setup and ramp, and the
+    # FIRST measured row (/health) came out at 57,650 - half of what the second
+    # row measured, because the first run also paid for page-cache warm-up and
+    # the client's own socket setup.
+    #
+    # Size the count from a MEASUREMENT of THIS route, not a guess and not a
+    # rate carried over from a previous route: /health and /static 1 MiB differ
+    # by ~40x, so a shared rate would ask a 3k-rps route for 550,000 requests,
+    # time out mid-run and report a partial figure as if it were a result.
+    AB_RATE=$(ab -k -q -n 2000 -c 10 "$URL" 2>/dev/null \
+      | awk '/Requests per second/{printf "%.0f", $4}')
+    AB_RATE=${AB_RATE:-20000}
+    AB_N=$((AB_RATE * DUR))
+    [ "$AB_N" -lt 20000 ] && AB_N=20000
+    [ "$AB_N" -gt 3000000 ] && AB_N=3000000
+    timeout -s KILL $((DUR + 120)) \
+      ab -k -q -n "$AB_N" -c "$CONNS" "$URL" >/tmp/wirthy-client.log 2>&1 || true
   fi
 
   kill "$SAMPLER" 2>/dev/null || true

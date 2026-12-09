@@ -144,7 +144,10 @@ poc: server $(DEBUG_BIN)/loadgen
 
 # Comprehensive throughput benchmark: request rate plus buffered-vs-sendfile
 # static file serving. Uses wrk when installed, ab otherwise, and says which.
-bench: server
+# Measure the RELEASE binary. It used to depend on `server` (debug), so every
+# published figure came from an -O- build with -Crtio runtime checks on - a
+# systematic understatement, not a warm-up artefact.
+bench: release
 > @chmod +x scripts/bench.sh
 > @scripts/bench.sh $(PORT) $(DUR)
 
