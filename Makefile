@@ -93,6 +93,14 @@ LIBDIRS := $(SRC)/async $(SRC)/support $(SRC)/net $(SRC)/container $(SRC)/config
 FU       := $(addprefix -Fu,$(LIBDIRS))
 FU_TESTS := $(FU) -Fu$(TESTS) -Fu$(EXAMPLES) -Fu$(SRC)/async/tests
 
+# mbedTLS static archives. Fetched, not committed (deps/ is gitignored), so the
+# library path is added ONLY when it exists - a checkout without `make tls-deps`
+# must still build the plaintext server. NetTls is the only unit that needs it.
+MBEDTLS_DIR := deps/mbedtls-3.6.7/library
+ifneq ($(wildcard $(MBEDTLS_DIR)),)
+TLS_LDFLAGS := -Fl$(MBEDTLS_DIR)
+endif
+
 ASYNC_SRCS := $(wildcard $(SRC)/async/*.pas)
 ASYNC_TEST_SRCS := $(wildcard $(SRC)/async/tests/*.pas)
 LIB_SRCS   := $(wildcard $(SRC)/*/*.pas)
@@ -154,18 +162,18 @@ bench: release
 
 $(DEBUG_BIN)/wirthy-server: $(APPS)/server/WirthyServer.lpr $(LIB_SRCS)
 > @mkdir -p $(DEBUG_BIN) $(DBGUNITS)
-> $(FPC) $(FPCARGS) $(DEBUG) $(FU) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
+> $(FPC) $(FPCARGS) $(DEBUG) $(TLS_LDFLAGS) $(FU) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
 
 server: $(DEBUG_BIN)/wirthy-server
 > @echo "built $(DEBUG_BIN)/wirthy-server"
 
 $(DEBUG_BIN)/wirthy-tests: $(TESTS)/WirthyTests.pas $(TEST_SRCS) $(LIB_SRCS)
 > @mkdir -p $(DEBUG_BIN) $(DBGUNITS)
-> $(FPC) $(FPCARGS) $(DEBUG) $(FU_TESTS) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
+> $(FPC) $(FPCARGS) $(DEBUG) $(TLS_LDFLAGS) $(FU_TESTS) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
 
 $(DEBUG_BIN)/wirthy-tests-leak: $(TESTS)/WirthyTests.pas $(TEST_SRCS) $(LIB_SRCS)
 > @mkdir -p $(DEBUG_BIN) $(LEAKUNITS)
-> $(FPC) $(FPCARGS) $(LEAKFLAGS) $(FU_TESTS) -FU$(LEAKUNITS) -FE$(DEBUG_BIN) -o$@ $<
+> $(FPC) $(FPCARGS) $(LEAKFLAGS) $(TLS_LDFLAGS) $(FU_TESTS) -FU$(LEAKUNITS) -FE$(DEBUG_BIN) -o$@ $<
 
 test: $(DEBUG_BIN)/wirthy-tests
 > $(DEBUG_BIN)/wirthy-tests $(TESTARGS)
@@ -192,7 +200,7 @@ watch:
 
 $(RELEASE_BIN)/wirthy-server: $(APPS)/server/WirthyServer.lpr $(LIB_SRCS)
 > @mkdir -p $(RELEASE_BIN) $(RELUNITS)
-> $(FPC) $(FPCARGS) $(RELEASE) $(FU) -FU$(RELUNITS) -FE$(RELEASE_BIN) -o$@ $<
+> $(FPC) $(FPCARGS) $(RELEASE) $(TLS_LDFLAGS) $(FU) -FU$(RELUNITS) -FE$(RELEASE_BIN) -o$@ $<
 
 release: $(RELEASE_BIN)/wirthy-server
 > @echo "built $(RELEASE_BIN)/wirthy-server"

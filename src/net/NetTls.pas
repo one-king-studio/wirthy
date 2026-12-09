@@ -122,6 +122,18 @@ procedure mbedtls_ssl_conf_rng(conf, frng, p_rng: Pointer); cdecl; external;
 procedure mbedtls_ssl_set_bio(ssl, p_bio, f_send, f_recv,
   f_recv_timeout: Pointer); cdecl; external;
 function mbedtls_ssl_handshake(ssl: Pointer): cint; cdecl; external;
+procedure mbedtls_x509_crt_init(crt: Pointer); cdecl; external;
+procedure mbedtls_x509_crt_free(crt: Pointer); cdecl; external;
+function mbedtls_x509_crt_parse(crt: Pointer; buf: PAnsiChar; buflen: PtrUInt): cint; cdecl; external;
+procedure mbedtls_pk_init(pk: Pointer); cdecl; external;
+procedure mbedtls_pk_free(pk: Pointer); cdecl; external;
+function mbedtls_pk_parse_key(pk: Pointer; key: PAnsiChar; keylen: PtrUInt;
+  pwd: PAnsiChar; pwdlen: PtrUInt): cint; cdecl; external;
+function mbedtls_ssl_conf_own_cert(conf, own_cert, pk_key: Pointer): cint; cdecl; external;
+procedure mbedtls_ssl_conf_authmode(conf: Pointer; authmode: cint); cdecl; external;
+procedure mbedtls_ssl_conf_ca_chain(conf, ca, ca_crl: Pointer); cdecl; external;
+{ The peer's certificate after a completed handshake, for LastError context. }
+function mbedtls_ssl_get_verify_result(ssl: Pointer): cuint; cdecl; external;
 function mbedtls_ssl_read(ssl: Pointer; buf: Pointer; len: PtrUInt): cint; cdecl; external;
 function mbedtls_ssl_write(ssl: Pointer; buf: Pointer; len: PtrUInt): cint; cdecl; external;
 procedure mbedtls_ssl_close_notify(ssl: Pointer); cdecl; external;
@@ -222,6 +234,12 @@ type
   private
     FSsl: TTlsSslContext;
     FConf: TTlsSslConfig;
+    { Parsed certificate and key. Held for the session's life because mbedTLS
+      keeps POINTERS into them; freeing them before the session would leave the
+      config pointing at freed memory. }
+    FCrt: TTlsX509Crt;
+    FPk: TTlsPkContext;
+    FHaveCert: Boolean;
     FBio: TTlsBio;
     FStarted: Boolean;
     FClosed: Boolean;
@@ -273,6 +291,39 @@ begin
     raise Exception.CreateFmt('NetTls: config_defaults failed (%d)', [Rc]);
 
   mbedtls_ssl_conf_rng(@FConf[0], @mbedtls_ctr_drbg_random, @GCtrDrbg[0]);
+
+  { CREDENTIALS. Without this the handshake cannot complete at all: a server with
+    no own_cert has nothing to present, and the client fails at the first
+    Certificate message. Enabling TLS with no certificate is a configuration
+    error, so it raises rather than accepting connections that cannot work. }
+  if ACredentials.CertPem <> '' then
+  begin
+    mbedtls_x509_crt_init(@FCrt[0]);
+    mbedtls_pk_init(@FPk[0]);
+    if mbedtls_x509_crt_parse(@FCrt[0], PAnsiChar(AnsiString(ACredentials.CertPem)),
+      PtrUInt(Length(ACredentials.CertPem)) + 1) <> 0 then
+      raise Exception.Create('NetTls: certificate PEM did not parse');
+    if mbedtls_pk_parse_key(@FPk[0], PAnsiChar(AnsiString(ACredentials.KeyPem)),
+      PtrUInt(Length(ACredentials.KeyPem)) + 1, nil, 0) <> 0 then
+      raise Exception.Create('NetTls: private key PEM did not parse');
+    if mbedtls_ssl_conf_own_cert(@FConf[0], @FCrt[0], @FPk[0]) <> 0 then
+      raise Exception.Create('NetTls: conf_own_cert failed');
+    FHaveCert := True;
+  end
+  else if ACredentials.Role = trServer then
+    raise Exception.Create(
+      'NetTls: a TLS server needs a certificate (supplied, or self-signed ' +
+      'generation, which is not implemented yet)');
+
+  { Client verification ON by default; a client that does not verify has
+    obfuscation, not TLS. The server side may optionally verify client certs. }
+  if ACredentials.Role = trClient then
+  begin
+    if ACredentials.VerifyPeer then
+      mbedtls_ssl_conf_authmode(@FConf[0], MBEDTLS_SSL_VERIFY_REQUIRED)
+    else
+      mbedtls_ssl_conf_authmode(@FConf[0], MBEDTLS_SSL_VERIFY_NONE);
+  end;
 
   mbedtls_ssl_init(@FSsl[0]);
   FBio.Fd := AFd;
@@ -347,6 +398,12 @@ begin
   begin
     mbedtls_ssl_free(@FSsl[0]);
     mbedtls_ssl_config_free(@FConf[0]);
+  end;
+  { AFTER the config, which points into them. }
+  if FHaveCert then
+  begin
+    mbedtls_x509_crt_free(@FCrt[0]);
+    mbedtls_pk_free(@FPk[0]);
   end;
   inherited;
 end;

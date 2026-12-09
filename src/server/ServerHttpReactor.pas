@@ -28,7 +28,7 @@ uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
-  ContainerRegistry;
+  ContainerRegistry, NetTls;
 
 const
   ConnectionCount = 10000;
@@ -67,6 +67,10 @@ const
 
 type
   TConnState = (csReading, csWriting, csWaiting, csFree);
+
+  { Where a connection is in its TLS life. tsPlain is the default and costs one
+    comparison, so an unconfigured server allocates no session at all. }
+  TTlsConnState = (tlsPlain, tlsHandshake, tlsReady, tlsFailed);
 
   { Called with a parsed request. Returns the body to send. Returning False
     closes the connection without responding. }
@@ -112,6 +116,10 @@ type
   TConnection = record
     Fd: Integer;
     State: TConnState;
+    { TLS state. Plain types ONLY: an interface field here would make the whole
+      connection record managed, which breaks every bulk copy and memset in this
+      unit. The session itself lives in FTlsSessions, a parallel array. }
+    TlsState: TTlsConnState;
     { Pooled buffers, nil until needed. Cap records the granted class size. }
     ReadBuf: PByte;
     ReadLen: Integer;
@@ -212,6 +220,17 @@ type
       a byte must cost its record and nothing else, which is the same discipline
       the read buffers follow. }
     FConnScopes: array of TServiceScope;
+    { TLS sessions, per slot, in a PARALLEL array rather than a field of
+      TConnection. An interface field in the record would make it managed, which
+      would change every bulk copy and keep the record from being POD - the
+      property the whole design rests on.
+
+      Nil when TLS is off, so a plaintext server allocates nothing here. }
+    FTlsSessions: array of ITlsSession;
+    { Credentials are fixed at boot. Empty CertPem with FTlsEnabled means
+      generate a self-signed pair once, in-process. }
+    FTlsEnabled: Boolean;
+    FTlsCred: TTlsCredentials;
     { Optional container. When assigned, each request gets a scope and handlers
       may resolve services through TRequestContext. Nil keeps the no-DI path. }
     FContainer: TServiceContainer;
@@ -309,6 +328,14 @@ type
     function EnsureScope(ASlot: Integer): TServiceScope;
     procedure FinishScope(ASlot: Integer);
     { The connection scope above the request's. Lazily created. }
+    { Start the TLS handshake for a freshly accepted connection. Nil/no-op when
+      TLS is off, so the plaintext path allocates nothing. }
+    procedure StartTls(ASlot: Integer);
+    { Advance the handshake by exactly ONE step and re-arm interest accordingly.
+      Returns True when the connection is ready (or plaintext) and the caller may
+      continue; False when it has been parked, failed or closed. }
+    function DriveTls(ASlot: Integer): Boolean;
+    procedure CloseTls(ASlot: Integer);
     function EnsureConnScope(ASlot: Integer): TServiceScope;
     procedure FinishConnScope(ASlot: Integer);
   public
@@ -351,6 +378,11 @@ type
       disposed at completion, and handlers receive it via TRequestContext.
       Nil keeps the no-DI path: no scope is created and nothing allocates. }
     property Container: TServiceContainer read FContainer write FContainer;
+    { Enable TLS. Set BEFORE Run: credentials are read once at boot.
+      A server with TLS enabled and an empty CertPem generates a self-signed pair
+      in-process - supported, not a workaround. }
+    property TlsEnabled: Boolean read FTlsEnabled write FTlsEnabled;
+    property TlsCredentials: TTlsCredentials read FTlsCred write FTlsCred;
     { Set to route blocking work off the reactor thread. NIL means everything
       runs inline, which is the pre-offload behaviour. }
     property Offload: TOffloadHook read FOffload write FOffload;
@@ -469,11 +501,14 @@ begin
   SetLength(FRequestLifecycles, ConnectionCount);
   SetLength(FRequestScopes, ConnectionCount);
   SetLength(FConnScopes, ConnectionCount);
+  SetLength(FTlsSessions, ConnectionCount);
   for I := 0 to ConnectionCount - 1 do
   begin
     FRequestScopes[I] := nil;
     FConnScopes[I] := nil;
+    FTlsSessions[I] := nil;
   end;
+  FTlsEnabled := False;
   FContainer := nil;
   for I := 0 to ConnectionCount - 1 do
     FRequestLifecycles[I] := nil;
@@ -792,6 +827,109 @@ end;
   Nil when it is not: an app that uses no DI must pay nothing, the same rule
   EnsureLifecycle follows for the observer. The scope is per SLOT because a slot
   is reused by many connections and a scope serves exactly one request. }
+{ Begin TLS on a freshly accepted connection.
+
+  Does NOT handshake here: it creates the session and arms read interest. The
+  handshake advances one step per readiness event in DriveTls, because a blocking
+  handshake on a non-blocking fd is a CPU spin (see NetTls). }
+procedure TReactor.StartTls(ASlot: Integer);
+var
+  P: PConnection;
+  St: TTlsStep;
+begin
+  P := @FConns[ASlot];
+  if not FTlsEnabled then
+  begin
+    P^.TlsState := tlsPlain;
+    Exit;
+  end;
+  FTlsSessions[ASlot] := NewTlsSession;
+  P^.TlsState := tlsHandshake;
+  try
+    St := FTlsSessions[ASlot].Start(FTlsCred, P^.Fd);
+  except
+    { A session that cannot even start is a per-connection failure, not a reason
+      to take the server down. Close it and count it. }
+    P^.TlsState := tlsFailed;
+    CloseTls(ASlot);
+    CloseConnection(ASlot);
+    Exit;
+  end;
+  case St of
+    tsDone: P^.TlsState := tlsReady;
+    tsWantRead, tsWantWrite: P^.TlsState := tlsHandshake;
+    tsFailed:
+      begin
+        P^.TlsState := tlsFailed;
+        CloseTls(ASlot);
+        CloseConnection(ASlot);
+      end;
+  end;
+end;
+
+{ One handshake step, then re-arm interest to match what it asked for.
+
+  Returns False when the caller must STOP touching the connection: it has been
+  parked for more handshake, closed, or failed. True means the connection is
+  usable and the caller may proceed with the read/write it was going to do. }
+function TReactor.DriveTls(ASlot: Integer): Boolean;
+var
+  P: PConnection;
+  St: TTlsStep;
+begin
+  Result := False;
+  P := @FConns[ASlot];
+  if P^.TlsState = tlsPlain then
+    Exit(True);
+  if P^.TlsState = tlsReady then
+    Exit(True);
+  if P^.TlsState <> tlsHandshake then
+    Exit(False);
+  if FTlsSessions[ASlot] = nil then
+    Exit(False);
+
+  St := FTlsSessions[ASlot].Step;   { ONE call. Never a loop. }
+  case St of
+    tsDone:
+      begin
+        P^.TlsState := tlsReady;
+        P^.LastActiveMs := Int64(GetTickCount64);
+        Result := True;
+      end;
+    tsWantRead:
+      begin
+        P^.LastActiveMs := Int64(GetTickCount64);
+        FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));
+      end;
+    tsWantWrite:
+      begin
+        P^.LastActiveMs := Int64(GetTickCount64);
+        FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+      end;
+    tsFailed:
+      begin
+        P^.TlsState := tlsFailed;
+        CloseTls(ASlot);
+        CloseConnection(ASlot);
+      end;
+  end;
+end;
+
+procedure TReactor.CloseTls(ASlot: Integer);
+begin
+  if FTlsSessions = nil then
+    Exit;
+  if FTlsSessions[ASlot] <> nil then
+  begin
+    { Best effort: the peer may already be gone. }
+    try
+      FTlsSessions[ASlot].Close;
+    except
+    end;
+    FTlsSessions[ASlot] := nil;
+  end;
+end;
+
 function TReactor.EnsureConnScope(ASlot: Integer): TServiceScope;
 begin
   Result := FConnScopes[ASlot];
@@ -905,6 +1043,10 @@ begin
     request scope so a request service is shut down before the connection
     service it may depend on. }
   FinishConnScope(ASlot);
+  { The TLS session holds the same fd, so it must be released before the fd is
+    closed and before the slot is reused. Close, not free: the interface refcount
+    frees it when the last reference goes. }
+  CloseTls(ASlot);
   P^.State := csFree;
   P^.Fd := -1;
   FFreeNext[ASlot] := FFreeHead;
@@ -1031,6 +1173,15 @@ begin
       their second segment is big enough for Nagle to flush immediately. }
     Opt := 1;
     fpSetSockOpt(Fd, IPPROTO_TCP, TCP_NODELAY, @Opt, SizeOf(Opt));
+
+    { TLS FIRST, before any byte is read. StartTls may itself close the
+      connection (bad credentials), so check the state before arming interest. }
+    StartTls(Slot);
+    if FConns[Slot].State = csFree then
+    begin
+      { StartTls already closed it. Skip the rest of the accept body. }
+      Continue;
+    end;
 
     FMultiplexer.Watch(Fd, [BW_IORead], PtrUInt(Slot + 1));
     if Assigned(FOnConn) then
@@ -1746,6 +1897,15 @@ var
   WireBuf: array[0..16415] of Byte;
 begin
   P := @FConns[ASlot];
+
+  { A handshake step may want to WRITE (tsWantWrite), which re-armed write
+    interest on the socket. Without this the reactor would try to flush an empty
+    write buffer and never advance the handshake. }
+  if P^.TlsState <> tlsReady then
+  begin
+    if not DriveTls(ASlot) then
+      Exit;
+  end;
   WantClose := P^.CloseAfterWrite;
 
   while P^.WriteLen > 0 do
