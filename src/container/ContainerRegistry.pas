@@ -36,6 +36,7 @@ type
     slConstant,   { registered as-is; the container owns it }
     slSingleton,  { built once, eagerly at Boot, shared by every scope }
     slScoped,     { built once per scope; disposed with that scope }
+    slConnection, { built once per CONNECTION scope; shared by its requests }
     slFactory     { built on every resolve; the CALLER owns the result }
   );
 
@@ -45,6 +46,7 @@ type
   EServiceCycle = class(EServiceError);
   EServiceScopeViolation = class(EServiceError);
   EServiceBooted = class(EServiceError);
+  EServiceConnectionScopeViolation = class(EServiceError);
 
   TService = class;
   TServiceScope = class;
@@ -100,6 +102,9 @@ type
     FOwnedIds: array of string;
     FOwnedCount: Integer;
     FDisposed: Boolean;
+    { What this scope represents. A REQUEST scope must delegate slConnection
+      resolves to its parent; a CONNECTION scope builds and owns them. }
+    FKind: TServiceLifetime;
     FResolutionStack: array of string;
     FStackDepth: Integer;
     function GetContainer: TObject;
@@ -107,7 +112,8 @@ type
     procedure PopResolve;
     function CyclicId(const AId: string): Boolean;
   public
-    constructor Create(AContainer: TObject; AParent: TServiceScope);
+    constructor Create(AContainer: TObject; AParent: TServiceScope;
+      AKind: TServiceLifetime = slScoped);
     destructor Destroy; override;
 
     { Resolve through this scope: fall back to the parent, then ask the
@@ -124,6 +130,7 @@ type
       cross-scope rule to tell a descendant's service from an ancestor's. }
     function FindOwner(const AId: string): TServiceScope;
     property Disposed: Boolean read FDisposed;
+    property Kind: TServiceLifetime read FKind;
     property Parent: TServiceScope read FParent;
     property OwnedCount: Integer read FOwnedCount;
   end;
@@ -152,8 +159,16 @@ type
 
     { Resolve from the global scope. }
     function Resolve(const AId: string): TService;
-    { Open a child lifetime region whose parent is the global scope. }
-    function EnterScope: TServiceScope;
+    { Open a child lifetime region.
+
+      The KIND IS EXPLICIT, not derived from the parent. Deriving it ("child of
+      global is a connection scope") looked tidy and was wrong: the reactor
+      creates its request scope directly under global, so every request scope
+      silently became a connection scope and connection services were built per
+      request. A caller knows what it is creating; the container does not. }
+    function EnterScope(AKind: TServiceLifetime = slScoped;
+      AParent: TServiceScope = nil): TServiceScope;
+    procedure RegisterConnection(const AId: string; ABuilder: TServiceBuilder);
 
     { Dispose every singleton and constant, reverse order, then seal. }
     procedure Shutdown;
@@ -184,11 +199,13 @@ end;
 
 { TServiceScope }
 
-constructor TServiceScope.Create(AContainer: TObject; AParent: TServiceScope);
+constructor TServiceScope.Create(AContainer: TObject; AParent: TServiceScope;
+  AKind: TServiceLifetime);
 begin
   inherited Create;
   FContainer := AContainer;
   FParent := AParent;
+  FKind := AKind;
   FOwnedCount := 0;
   FDisposed := False;
   FStackDepth := 0;
@@ -321,7 +338,7 @@ begin
   FDefs := nil;
   FCount := 0;
   FBooted := False;
-  FGlobal := TServiceScope.Create(Self, nil);
+  FGlobal := TServiceScope.Create(Self, nil, slSingleton);
 end;
 
 destructor TServiceContainer.Destroy;
@@ -522,6 +539,42 @@ begin
           AScope.PopResolve;
         end;
       end;
+    slConnection:
+      begin
+        { One instance per CONNECTION, shared by every request on it. A REQUEST
+          scope therefore delegates upward: the owner is the nearest ancestor
+          whose kind is slConnection, and that ancestor builds and disposes it.
+          A request that built its own would give each request a fresh instance,
+          which is slScoped's job, not this one's. }
+        if AScope.Kind = slScoped then
+        begin
+          if (AScope.Parent <> nil) then
+            Exit(AScope.Parent.Resolve(AId));
+          raise EServiceConnectionScopeViolation.CreateFmt(
+            'TServiceContainer: connection service "%s" was resolved from a ' +
+            'request scope with no connection scope above it. Parent the request ' +
+            'scope to a connection scope.', [AId]);
+        end;
+        if AScope.Kind <> slConnection then
+          raise EServiceConnectionScopeViolation.CreateFmt(
+            'TServiceContainer: connection service "%s" cannot be built in a ' +
+            'scope of a different kind', [AId]);
+        Result := AScope.OwnedInstance(AId);
+        if Result <> nil then
+          Exit;
+        AScope.PushResolve(AId);
+        try
+          Result := Def.Builder(AScope);
+          if Result = nil then
+            raise EServiceError.CreateFmt(
+              'TServiceContainer: connection service "%s" built nil', [AId]);
+          Result.ServiceId := AId;
+          Result.Boot;
+          AScope.Adopt(AId, Result);
+        finally
+          AScope.PopResolve;
+        end;
+      end;
     slFactory:
       begin
         AScope.PushResolve(AId);
@@ -544,9 +597,25 @@ begin
   Result := BuildInto(FGlobal, AId);
 end;
 
-function TServiceContainer.EnterScope: TServiceScope;
+function TServiceContainer.EnterScope(AKind: TServiceLifetime;
+  AParent: TServiceScope): TServiceScope;
 begin
-  Result := TServiceScope.Create(Self, FGlobal);
+  if AParent = nil then
+    AParent := FGlobal;
+  Result := TServiceScope.Create(Self, AParent, AKind);
+end;
+
+procedure TServiceContainer.RegisterConnection(const AId: string;
+  ABuilder: TServiceBuilder);
+var
+  I: Integer;
+begin
+  if not Assigned(ABuilder) then
+    raise EServiceError.CreateFmt(
+      'TServiceContainer: connection service "%s" has no builder', [AId]);
+  I := AddDef(AId);
+  FDefs[I].Lifetime := slConnection;
+  FDefs[I].Builder := ABuilder;
 end;
 
 procedure TServiceContainer.Shutdown;

@@ -67,6 +67,9 @@ type
     procedure BootIsCalledOncePerService;
     procedure ShutdownFreesSingletonsAndConstants;
     procedure TwoContainersAreIndependent;
+    procedure ConnectionServiceIsSharedByRequests;
+    procedure RequestScopedIsStillFreshUnderAConnection;
+    procedure ConnectionServiceNeedsAConnectionScope;
   end;
 
 implementation
@@ -539,6 +542,92 @@ begin
     A.Free;
   finally
     C2.Free;
+  end;
+end;
+
+procedure TContainerTest.ConnectionServiceIsSharedByRequests;
+var
+  Conn, R1, R2: TServiceScope;
+  A, B: TService;
+  CtxShutBefore: Integer;
+begin
+  FC.RegisterScoped('req', function(const ACtx: IServiceContext): TService
+    begin Result := TTracked.Create; end);
+  FC.RegisterConnection('conn.svc', function(const ACtx: IServiceContext): TService
+    begin Result := TTracked.Create; end);
+  FC.Boot;
+
+  { A connection scope, then two REQUEST scopes under it - the keep-alive case. }
+  Conn := FC.EnterScope(slConnection);
+  R1 := FC.EnterScope(slScoped, Conn);
+  R2 := FC.EnterScope(slScoped, Conn);
+  try
+    A := R1.Resolve('conn.svc');
+    B := R2.Resolve('conn.svc');
+    { THE POINT: shared across requests on one connection. }
+    AssertTrue('connection service is shared by both requests', A = B);
+    AssertEquals('built once', 1, TTracked.Built);
+    { While request-scoped is NOT shared. }
+    AssertTrue('request services differ', R1.Resolve('req') <> R2.Resolve('req'));
+  finally
+    R2.Dispose; R2.Free;
+    R1.Dispose; R1.Free;
+    { Both requests are gone; the connection service must still be ALIVE. }
+    CtxShutBefore := TTracked.Shut;
+    Conn.Dispose;
+    Conn.Free;
+  end;
+  { Disposed with the CONNECTION, not with either request. Measured as a DELTA:
+    TTracked.Shut counts every shutdown, including the two request-scoped ones. }
+  AssertEquals('connection service disposed exactly once, at connection end',
+    1, TTracked.Shut - CtxShutBefore);
+end;
+
+procedure TContainerTest.RequestScopedIsStillFreshUnderAConnection;
+var
+  Conn, R1: TServiceScope;
+begin
+  FC.RegisterScoped('req', function(const ACtx: IServiceContext): TService
+    begin Result := TTracked.Create; end);
+  FC.Boot;
+  Conn := FC.EnterScope(slConnection);
+  R1 := FC.EnterScope(slScoped, Conn);
+  try
+    R1.Resolve('req');
+    R1.Dispose;
+    { A request service dies with its REQUEST even though the connection lives on.
+      This is the distinction the whole feature turns on. }
+    AssertEquals('request service disposed at request end', 1, TTracked.Shut);
+    AssertFalse('connection scope still alive', Conn.Disposed);
+  finally
+    R1.Free;
+    Conn.Dispose; Conn.Free;
+  end;
+end;
+
+procedure TContainerTest.ConnectionServiceNeedsAConnectionScope;
+var
+  R: TServiceScope;
+  Raised: Boolean;
+begin
+  FC.RegisterConnection('conn.svc', function(const ACtx: IServiceContext): TService
+    begin Result := TTracked.Create; end);
+  FC.Boot;
+  { A request scope parented to GLOBAL has no connection above it. Better a
+    typed error than a service silently built per request. }
+  R := FC.EnterScope;
+  try
+    Raised := False;
+    try
+      R.Resolve('conn.svc');
+    except
+      on E: EServiceConnectionScopeViolation do
+        Raised := True;
+    end;
+    AssertTrue('resolving a connection service without a connection scope raises',
+      Raised);
+  finally
+    R.Dispose; R.Free;
   end;
 end;
 
