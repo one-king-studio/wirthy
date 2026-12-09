@@ -421,3 +421,36 @@ binary was rebuilt — check the build succeeded, do not assume it.
 - The `/static` route serves ONE configured file (`--file`), so the sweep restarts
   the server per size.
 - Still plaintext. TLS will change every memory figure (~32 KiB/conn).
+
+## Measurement drift is larger than most optimisations: interleave A/B
+
+This machine's `/health` throughput varies **99,887 → 114,384 rps (14%)** between
+consecutive runs of the SAME binary. That is larger than any per-feature effect
+measured in this project, so a sequential A/B ("run baseline, then run change")
+will confidently report a regression or a win that does not exist.
+
+Two measurements were wrong this way before the method was fixed:
+
+- "Routing costs 4.7%" - a sequential comparison. Interleaved, it is ~0.4%.
+- "The lifecycle observer costs 12.6%" - also sequential. Half of it was real
+  (the per-request subject allocation, since removed) and half was drift.
+
+**The method that works:** alternate A and B within one session, several rounds,
+and compare the means. Drift affects both arms equally:
+
+```
+for i in 1..6: run baseline; run change      # interleaved, not sequential
+```
+
+Six interleaved rounds gave baseline 107,882 vs live 107,426 - 0.4%, i.e. no
+measurable cost from routing plus observability together.
+
+**Corollary:** end-to-end HTTP timing cannot resolve sub-5% effects at all. For
+those, measure the component directly in a tight loop - `examples/routebench.pas`
+exists for exactly this reason, and it is where the route-match numbers (104 ns,
+flat) come from. Decide with the microbenchmark; confirm nothing broke
+end-to-end with the 2x2.
+
+**Also:** make the comparison togglable at RUNTIME (`--no-router`,
+`--no-observer`) rather than by rebuilding between arms. Two binaries are two
+things that can differ for reasons unrelated to the change.
