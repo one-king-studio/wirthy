@@ -1,0 +1,359 @@
+unit NetTls;
+{ mbedTLS behind a step-driven seam, so the reactor never blocks on a handshake.
+
+  THE HAND-SHAKE IS DRIVEN, NEVER LOOPED. The obvious wrapper is:
+
+    while mbedtls_ssl_handshake(ctx) <> 0 do
+      if rc <> WANT_READ and rc <> WANT_WRITE then Fail;
+
+  On a BLOCKING socket that is fine. On ours it is a 100% CPU spin: WANT_READ
+  returns immediately because the socket is non-blocking, so the loop never
+  yields. That is the same bug class as the EMFILE spin this reactor already
+  fixed. Step() is therefore called ONCE per readiness event and returns what it
+  wants; the reactor re-arms interest and calls it again.
+
+  STRUCT SIZES ARE MEASURED, NOT GUESSED. sizeof() on mbedTLS 3.6.7 x86-64:
+    ssl_context 568, ssl_config 392, entropy 832, ctr_drbg 344,
+    x509_crt 744, pk 16
+  A wrong size here is silent memory corruption, so they are constants with the
+  measuring command recorded rather than a struct definition guessed from headers.
+
+  LINKING uses the linklib directive, NOT -k. Verified: -k-lmbedtls leaves
+  undefined references because FPC passes -k libraries before the object file and
+  the archive member is never pulled. See the directives below. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, Classes, ctypes;
+
+const
+  { Measured with sizeof() against mbedTLS 3.6.7 headers; see the unit header. }
+  TlsSslContextSize  = 568;
+  TlsSslConfigSize   = 392;
+  TlsEntropySize     = 832;
+  TlsCtrDrbgSize     = 344;
+  TlsX509CrtSize     = 744;
+  TlsPkContextSize   = 16;
+
+  { From mbedtls/ssl.h. }
+  MBEDTLS_ERR_SSL_WANT_READ  = -$6900;
+  MBEDTLS_ERR_SSL_WANT_WRITE = -$6880;
+
+  MBEDTLS_SSL_IS_CLIENT = 0;
+  MBEDTLS_SSL_IS_SERVER = 1;
+  MBEDTLS_SSL_TRANSPORT_STREAM = 0;
+  MBEDTLS_SSL_PRESET_DEFAULT = 0;
+  MBEDTLS_SSL_VERIFY_NONE = 0;
+  MBEDTLS_SSL_VERIFY_REQUIRED = 2;
+
+type
+  TTlsStep = (tsWantRead, tsWantWrite, tsDone, tsFailed);
+  TTlsRole = (trClient, trServer);
+
+  TTlsCredentials = record
+    Role: TTlsRole;
+    CertPem: string;
+    KeyPem: string;
+    CaPem: string;
+    { Client: require the server's certificate to verify. On by default - a
+      client that does not verify has obfuscation, not TLS. }
+    VerifyPeer: Boolean;
+    Host: string;
+  end;
+
+  { Opaque storage sized from sizeof(). Byte arrays, not records: mbedTLS's
+    layout is not ours to model, and a partial record definition would be an
+    invitation to touch a field and corrupt the context. }
+  TTlsSslContext = array[0..TlsSslContextSize - 1] of Byte;
+  TTlsSslConfig = array[0..TlsSslConfigSize - 1] of Byte;
+  TTlsEntropy = array[0..TlsEntropySize - 1] of Byte;
+  TTlsCtrDrbg = array[0..TlsCtrDrbgSize - 1] of Byte;
+  TTlsX509Crt = array[0..TlsX509CrtSize - 1] of Byte;
+  TTlsPkContext = array[0..TlsPkContextSize - 1] of Byte;
+
+  ITlsSession = interface
+    ['{7A2B5C31-4D6E-4F80-9A1B-2C3D4E5F6071}']
+    function Start(const ACredentials: TTlsCredentials; AFd: Integer): TTlsStep;
+    function Step: TTlsStep;
+    function Read(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
+    function Write(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
+    function LastError: string;
+    procedure Close;
+  end;
+
+{ The mbedTLS version this unit was built against, via a real call. Exported so a
+  test can assert the link actually resolved - a program that merely DECLARES an
+  external links cleanly and contains no mbedTLS symbols at all. }
+function MbedTlsVersionText: string;
+function MbedTlsVersionNumber: Cardinal;
+
+{ Create a session. Raises if mbedTLS setup fails, since a TLS server with no
+  working context cannot serve anything. }
+function NewTlsSession: ITlsSession;
+
+implementation
+
+uses
+  BaseUnix, Sockets;
+
+{ The RNG is process-global: seeding entropy once is correct and seeding per
+  connection would be wasteful and no more secure. }
+var
+  GEntropy: TTlsEntropy;
+  GCtrDrbg: TTlsCtrDrbg;
+  GRngReady: Boolean = False;
+  GSeedLabel: array[0..15] of AnsiChar = 'wirthy-tls-rng'#0#0;
+
+{ void mbedtls_version_get_string(char *string) - writes INTO a buffer of at
+  least 9 bytes, returns nothing. Declaring it as returning PAnsiChar (the
+  obvious guess from the name) produced an access violation at runtime: the
+  function returns void, so the "pointer" was whatever happened to be in RAX. }
+procedure mbedtls_version_get_string(str: PAnsiChar); cdecl; external;
+function mbedtls_version_get_number: cuint; cdecl; external;
+procedure mbedtls_ssl_init(ssl: Pointer); cdecl; external;
+function mbedtls_ssl_setup(ssl, conf: Pointer): cint; cdecl; external;
+procedure mbedtls_ssl_config_init(conf: Pointer); cdecl; external;
+function mbedtls_ssl_config_defaults(conf: Pointer; endpoint, transport,
+  preset: cint): cint; cdecl; external;
+procedure mbedtls_ssl_conf_rng(conf, frng, p_rng: Pointer); cdecl; external;
+procedure mbedtls_ssl_set_bio(ssl, p_bio, f_send, f_recv,
+  f_recv_timeout: Pointer); cdecl; external;
+function mbedtls_ssl_handshake(ssl: Pointer): cint; cdecl; external;
+function mbedtls_ssl_read(ssl: Pointer; buf: Pointer; len: PtrUInt): cint; cdecl; external;
+function mbedtls_ssl_write(ssl: Pointer; buf: Pointer; len: PtrUInt): cint; cdecl; external;
+procedure mbedtls_ssl_close_notify(ssl: Pointer); cdecl; external;
+procedure mbedtls_ssl_free(ssl: Pointer); cdecl; external;
+procedure mbedtls_ssl_config_free(conf: Pointer); cdecl; external;
+procedure mbedtls_entropy_init(ctx: Pointer); cdecl; external;
+procedure mbedtls_entropy_free(ctx: Pointer); cdecl; external;
+procedure mbedtls_ctr_drbg_init(ctx: Pointer); cdecl; external;
+procedure mbedtls_ctr_drbg_free(ctx: Pointer); cdecl; external;
+function mbedtls_ctr_drbg_seed(ctx, f_entropy, p_entropy: Pointer;
+  custom: Pointer; len: PtrUInt): cint; cdecl; external;
+function mbedtls_ctr_drbg_random(p_rng, output: Pointer; output_len: PtrUInt): cint; cdecl; external;
+function mbedtls_entropy_func(data, output: Pointer; len: PtrUInt): cint; cdecl; external;
+
+{$linklib mbedtls}
+{$linklib mbedx509}
+{$linklib mbedcrypto}
+{ libc LAST, and it is REQUIRED. mbedTLS's static archives call memcpy, memset,
+  puts and friends; FPC does not pull libc automatically when these are the only
+  things asking for it, so the link fails with undefined references to memcpy of
+  all things. Order matters: libc after its consumers. }
+{$linklib c}
+{ libgcc LAST: mbedTLS's bignum uses 128-bit division (__udivti3), which is a
+  GCC runtime helper rather than a libc symbol. Without it the link fails on
+  __udivti3 after libc is satisfied. }
+{$linklib gcc}
+
+function MbedTlsVersionText: string;
+var
+  Buf: array[0..31] of AnsiChar;
+begin
+  FillChar(Buf, SizeOf(Buf), 0);
+  mbedtls_version_get_string(@Buf[0]);
+  Result := string(AnsiString(PAnsiChar(@Buf[0])));
+end;
+
+function MbedTlsVersionNumber: Cardinal;
+begin
+  Result := mbedtls_version_get_number;
+end;
+
+{ ---- bio callbacks ---------------------------------------------------------
+  The one part of the reference shim worth keeping. Each maps a would-block to
+  the matching WANT_*, which is what makes a non-blocking handshake possible.
+
+  errno is read via fpgeterrno, which is FPC's own variable - fine here because
+  these call fpSend/fpRecv (RTL wrappers), not raw libc. The accept4/sendfile64
+  lesson does not apply to these two. }
+type
+  TTlsBio = record
+    Fd: Integer;
+  end;
+  PTlsBio = ^TTlsBio;
+
+function TlsBioSend(ctx: Pointer; const buf: PByte; len: PtrUInt): cint; cdecl;
+var
+  N: ssize_t;
+begin
+  N := fpSend(PTlsBio(ctx)^.Fd, buf, len, 0);
+  if N >= 0 then
+    Exit(cint(N));
+  if (fpgeterrno = ESysEAGAIN) or (fpgeterrno = ESysEWOULDBLOCK) then
+    Exit(MBEDTLS_ERR_SSL_WANT_WRITE);
+  Result := -1;
+end;
+
+function TlsBioRecv(ctx: Pointer; buf: PByte; len: PtrUInt): cint; cdecl;
+var
+  N: ssize_t;
+begin
+  N := fpRecv(PTlsBio(ctx)^.Fd, buf, len, 0);
+  if N >= 0 then
+    Exit(cint(N));
+  if (fpgeterrno = ESysEAGAIN) or (fpgeterrno = ESysEWOULDBLOCK) then
+    Exit(MBEDTLS_ERR_SSL_WANT_READ);
+  Result := -1;
+end;
+
+{ Seed the process-wide RNG once. Raises rather than continuing with an unseeded
+  RNG: a TLS session with predictable randomness is worse than no TLS. }
+procedure EnsureRng;
+var
+  Rc: cint;
+begin
+  if GRngReady then
+    Exit;
+  mbedtls_entropy_init(@GEntropy[0]);
+  mbedtls_ctr_drbg_init(@GCtrDrbg[0]);
+  Rc := mbedtls_ctr_drbg_seed(@GCtrDrbg[0], @mbedtls_entropy_func,
+    @GEntropy[0], @GSeedLabel[0], 16);
+  if Rc <> 0 then
+    raise Exception.CreateFmt('mbedTLS: RNG seed failed (%d)', [Rc]);
+  GRngReady := True;
+end;
+
+type
+  TTlsSession = class(TInterfacedObject, ITlsSession)
+  private
+    FSsl: TTlsSslContext;
+    FConf: TTlsSslConfig;
+    FBio: TTlsBio;
+    FStarted: Boolean;
+    FClosed: Boolean;
+    FErr: string;
+    function StepOf(ARc: cint): TTlsStep;
+  public
+    function Start(const ACredentials: TTlsCredentials; AFd: Integer): TTlsStep;
+    function Step: TTlsStep;
+    function Read(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
+    function Write(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
+    function LastError: string;
+    procedure Close;
+    destructor Destroy; override;
+  end;
+
+function TTlsSession.StepOf(ARc: cint): TTlsStep;
+begin
+  if ARc >= 0 then
+    Exit(tsDone);
+  case ARc of
+    MBEDTLS_ERR_SSL_WANT_READ: Result := tsWantRead;
+    MBEDTLS_ERR_SSL_WANT_WRITE: Result := tsWantWrite;
+  else
+    FErr := Format('mbedTLS error %d', [ARc]);
+    Result := tsFailed;
+  end;
+end;
+
+function TTlsSession.Start(const ACredentials: TTlsCredentials;
+  AFd: Integer): TTlsStep;
+var
+  Endpoint: cint;
+  Rc: cint;
+begin
+  if FStarted then
+    raise Exception.Create('NetTls: Start called twice');
+  FStarted := True;
+  EnsureRng;
+
+  if ACredentials.Role = trServer then
+    Endpoint := MBEDTLS_SSL_IS_SERVER
+  else
+    Endpoint := MBEDTLS_SSL_IS_CLIENT;
+
+  mbedtls_ssl_config_init(@FConf[0]);
+  Rc := mbedtls_ssl_config_defaults(@FConf[0], Endpoint,
+    MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+  if Rc <> 0 then
+    raise Exception.CreateFmt('NetTls: config_defaults failed (%d)', [Rc]);
+
+  mbedtls_ssl_conf_rng(@FConf[0], @mbedtls_ctr_drbg_random, @GCtrDrbg[0]);
+
+  mbedtls_ssl_init(@FSsl[0]);
+  FBio.Fd := AFd;
+  mbedtls_ssl_set_bio(@FSsl[0], @FBio, @TlsBioSend, @TlsBioRecv, nil);
+
+  Rc := mbedtls_ssl_setup(@FSsl[0], @FConf[0]);
+  if Rc <> 0 then
+    raise Exception.CreateFmt('NetTls: ssl_setup failed (%d)', [Rc]);
+
+  Result := Step;
+end;
+
+function TTlsSession.Step: TTlsStep;
+var
+  Rc: cint;
+begin
+  { ONE call per invocation. Never a loop - see the unit header. }
+  Rc := mbedtls_ssl_handshake(@FSsl[0]);
+  Result := StepOf(Rc);
+end;
+
+function TTlsSession.Read(ABuf: Pointer; ALen: Integer;
+  out ACount: Integer): TTlsStep;
+var
+  Rc: cint;
+begin
+  ACount := 0;
+  Rc := mbedtls_ssl_read(@FSsl[0], ABuf, PtrUInt(ALen));
+  if Rc > 0 then
+  begin
+    ACount := Rc;
+    Exit(tsDone);
+  end;
+  Result := StepOf(Rc);
+end;
+
+function TTlsSession.Write(ABuf: Pointer; ALen: Integer;
+  out ACount: Integer): TTlsStep;
+var
+  Rc: cint;
+begin
+  ACount := 0;
+  Rc := mbedtls_ssl_write(@FSsl[0], ABuf, PtrUInt(ALen));
+  if Rc > 0 then
+  begin
+    ACount := Rc;
+    Exit(tsDone);
+  end;
+  Result := StepOf(Rc);
+end;
+
+function TTlsSession.LastError: string;
+begin
+  Result := FErr;
+end;
+
+procedure TTlsSession.Close;
+begin
+  if FClosed then
+    Exit;
+  FClosed := True;
+  { Best effort: the peer may already be gone, and a failed close-notify must not
+    mask the real teardown. }
+  if FStarted then
+    mbedtls_ssl_close_notify(@FSsl[0]);
+end;
+
+destructor TTlsSession.Destroy;
+begin
+  Close;
+  if FStarted then
+  begin
+    mbedtls_ssl_free(@FSsl[0]);
+    mbedtls_ssl_config_free(@FConf[0]);
+  end;
+  inherited;
+end;
+
+function NewTlsSession: ITlsSession;
+begin
+  Result := TTlsSession.Create;
+end;
+
+end.

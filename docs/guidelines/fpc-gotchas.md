@@ -325,3 +325,42 @@ if it is never assigned.
 Note the wiki revision referenced (`125793`, 2018) predates later changes to
 `Copy`/`AddRef` semantics; these results are from THIS compiler, not from the
 page.
+
+## ADDITION: linking a C static archive from FPC needs `{$linklib}`, not `-k`
+
+VERIFIED against mbedTLS 3.6.7 / FPC 3.3.1 / x86-64.
+
+Four distinct failures, each of which looks like something else:
+
+1. **`-k-lmbedtls` reports `undefined reference` even though `nm` finds the
+   symbol in the archive.** FPC passes `-k` libraries BEFORE the object file, so a
+   single-pass linker never pulls the member. Reordering and `-lm` do not help.
+   **Fix: `{$linklib mbedtls}` in the importing unit**, which places the archive
+   after the code that needs it.
+
+2. **A program that only DECLARES an external links cleanly and contains zero
+   symbols from the archive** — the linker drops an unused symbol. That looks like
+   success. **Any link check must CALL the function**, not just reference it.
+
+3. **`undefined reference to memcpy` / `memset` / `puts`.** A C archive calls
+   libc, but FPC will not pull libc in when the archive is the only thing asking.
+   **Fix: `{$linklib c}` after the archives.**
+
+4. **`undefined reference to __udivti3`.** mbedTLS bignum uses 128-bit division,
+   which is a GCC runtime helper, not libc. **Fix: `{$linklib gcc}` last.**
+
+Final working order:
+
+```pascal
+{$linklib mbedtls}
+{$linklib mbedx509}
+{$linklib mbedcrypto}
+{$linklib c}
+{$linklib gcc}
+```
+
+**And a signature trap:** `void mbedtls_version_get_string(char *string)` writes
+into a caller buffer and returns nothing. Declaring it as returning `PAnsiChar`
+because the name suggests it does produces an **access violation at runtime** —
+the "returned pointer" is whatever is in RAX. Read the header; do not infer the
+shape from the name.
