@@ -315,15 +315,19 @@ begin
       'NetTls: a TLS server needs a certificate (supplied, or self-signed ' +
       'generation, which is not implemented yet)');
 
-  { Client verification ON by default; a client that does not verify has
-    obfuscation, not TLS. The server side may optionally verify client certs. }
+  { CLIENT MODE IS NOT IMPLEMENTED, and says so.
+
+    CaPem is accepted but never passed to mbedtls_ssl_conf_ca_chain, so
+    VERIFY_REQUIRED would validate the server against an EMPTY chain and every
+    connection would fail verification. That fails safe but confusingly - the
+    error looks like a bad certificate rather than a missing feature.
+
+    Refusing up front is the honest form. Client TLS is deferred under the
+    fallback scope: this is a server-side capability for now. }
   if ACredentials.Role = trClient then
-  begin
-    if ACredentials.VerifyPeer then
-      mbedtls_ssl_conf_authmode(@FConf[0], MBEDTLS_SSL_VERIFY_REQUIRED)
-    else
-      mbedtls_ssl_conf_authmode(@FConf[0], MBEDTLS_SSL_VERIFY_NONE);
-  end;
+    raise Exception.Create(
+      'NetTls: client mode is not implemented (the CA chain is never wired). ' +
+      'Server-side TLS only, for now.');
 
   mbedtls_ssl_init(@FSsl[0]);
   FBio.Fd := AFd;

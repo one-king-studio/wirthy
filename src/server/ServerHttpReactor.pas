@@ -336,6 +336,15 @@ type
       continue; False when it has been parked, failed or closed. }
     function DriveTls(ASlot: Integer): Boolean;
     procedure CloseTls(ASlot: Integer);
+    { TLS-AWARE I/O. Every read and write goes through these, which fall back to
+      fpRecv/fpSend on a plaintext connection and to session.Read/Write once the
+      handshake is done.
+
+      This is the difference between TLS that works and TLS that merely
+      negotiates: without it a connection completes a handshake and then sends
+      PLAINTEXT, advertising encryption it does not provide. }
+    function ConnRecv(ASlot: Integer; ABuf: Pointer; ALen: Integer): Integer;
+    function ConnSend(ASlot: Integer; ABuf: Pointer; ALen: Integer): Integer;
     function EnsureConnScope(ASlot: Integer): TServiceScope;
     procedure FinishConnScope(ASlot: Integer);
   public
@@ -927,6 +936,73 @@ begin
     except
     end;
     FTlsSessions[ASlot] := nil;
+  end;
+end;
+
+{ The only place a connection's bytes are read.
+
+  Plaintext takes the direct path and costs one comparison. Under TLS the session
+  owns the framing, so there is no raw socket access at all once it is ready.
+
+  Returns the same shape as fpRecv: >0 bytes, 0 on clean EOF, -1 on would-block
+  or error, with fpgeterrno set so the caller's existing branches still work. }
+function TReactor.ConnRecv(ASlot: Integer; ABuf: Pointer; ALen: Integer): Integer;
+var
+  P: PConnection;
+  St: TTlsStep;
+  Count: Integer;
+begin
+  P := @FConns[ASlot];
+  if P^.TlsState <> tlsReady then
+  begin
+    { Plaintext, OR not yet handshaken. A caller that reaches here mid-handshake
+      is a bug, but reading raw bytes then would be worse than refusing. }
+    if P^.TlsState <> tlsPlain then
+      Exit(0);
+    Exit(fpRecv(P^.Fd, ABuf, ALen, 0));
+  end;
+
+  Count := 0;
+  St := FTlsSessions[ASlot].Read(ABuf, ALen, Count);
+  case St of
+    tsDone: Result := Count;
+    tsWantRead, tsWantWrite:
+      begin
+        { Report would-block the way the plaintext path does, so the caller's
+          EAGAIN branch needs no special case. }
+        Result := -1;
+        errno := ESysEAGAIN;
+      end;
+  else
+    Result := 0;   { failure reads as EOF: the caller closes }
+  end;
+end;
+
+function TReactor.ConnSend(ASlot: Integer; ABuf: Pointer; ALen: Integer): Integer;
+var
+  P: PConnection;
+  St: TTlsStep;
+  Count: Integer;
+begin
+  P := @FConns[ASlot];
+  if P^.TlsState <> tlsReady then
+  begin
+    if P^.TlsState <> tlsPlain then
+      Exit(-1);
+    Exit(fpSend(P^.Fd, ABuf, ALen, 0));
+  end;
+
+  Count := 0;
+  St := FTlsSessions[ASlot].Write(ABuf, ALen, Count);
+  case St of
+    tsDone: Result := Count;
+    tsWantRead, tsWantWrite:
+      begin
+        Result := -1;
+        errno := ESysEAGAIN;
+      end;
+  else
+    Result := -1;   { a write failure must not look like success }
   end;
 end;
 
@@ -1841,7 +1917,7 @@ begin
       Space := P^.ReadCap - P^.ReadLen;
     end;
 
-    N := fpRecv(P^.Fd, P^.ReadBuf + P^.ReadLen, Space, 0);
+    N := ConnRecv(ASlot, P^.ReadBuf + P^.ReadLen, Space);
     if N > 0 then
     begin
       Inc(P^.ReadLen, N);
@@ -1910,7 +1986,7 @@ begin
 
   while P^.WriteLen > 0 do
   begin
-    N := fpSend(P^.Fd, P^.WriteBuf, P^.WriteLen, 0);
+    N := ConnSend(ASlot, P^.WriteBuf, P^.WriteLen);
     if N > 0 then
     begin
       if N < P^.WriteLen then
@@ -1960,12 +2036,12 @@ begin
           WireLen := EncodeChunkWire(@WireBuf[0], SizeOf(WireBuf),
             @StreamChunk[0], Produced);
           if WireLen = 0 then Exit;   { cannot frame this chunk }
-          Sent := fpSend(P^.Fd, @WireBuf[0], WireLen, 0);
+          Sent := ConnSend(ASlot, @WireBuf[0], WireLen);
           if Sent < 0 then Exit;
         end
         else
         begin
-          Sent := fpSend(P^.Fd, @StreamChunk[0], Produced, 0);
+          Sent := ConnSend(ASlot, @StreamChunk[0], Produced);
           if Sent < 0 then Exit;
         end;
       end;
@@ -1979,7 +2055,7 @@ begin
     begin
       WireLen := EncodeLastChunkWire(@WireBuf[0], SizeOf(WireBuf));
       if WireLen > 0 then
-        fpSend(P^.Fd, @WireBuf[0], WireLen, 0);
+        ConnSend(ASlot, @WireBuf[0], WireLen);
     end;
     P^.StreamBody := False;
   end;
