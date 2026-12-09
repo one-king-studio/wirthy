@@ -1500,6 +1500,32 @@ begin
         end;
       end;
     end
+    else if Assigned(FContextHandler) then
+    begin
+      { ContextHandler WITHOUT a router. It must work here too: otherwise
+        assigning it is a silent no-op that falls through to ResponseHandler,
+        which is the same "setting silently absent" bug the cluster had with the
+        router. Params stay empty because nothing matched. }
+      FRequestArena.Reset;
+      FResp.ReleaseBody;
+      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+      if KeepAlive then
+        FResp.SetHeader('Connection', 'keep-alive')
+      else
+        FResp.SetHeader('Connection', 'close');
+      Ctx.Scope := FRequestScopes[ASlot];
+      Ctx.Params.Count := 0;
+      if not FContextHandler(Req, FResp, Ctx) then
+      begin
+        Result := False;
+        Exit;
+      end;
+      if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end
     else if Assigned(FResponseHandler) then
     begin
       FRequestArena.Reset;

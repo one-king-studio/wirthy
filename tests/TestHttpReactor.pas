@@ -26,7 +26,7 @@ interface
 uses
   Classes, SysUtils, SyncObjs, fpcunit, testregistry, BaseUnix, Sockets,
   SupportSlice, HttpTypes, HttpParser, HttpResponse, HttpLifecycle,
-  ServerHttpReactor;
+  HttpRouter, HttpContext, ContainerRegistry, ServerHttpReactor;
 
 type
   { Runs the reactor loop on its own thread so the test can talk to it. }
@@ -63,6 +63,19 @@ type
     function Names: string;
   end;
 
+  { A request-scoped service that records its own lifecycle, so a test can
+    assert that it was BUILT per request and SHUT DOWN at completion. Without
+    the shutdown count the test would pass on a server that never disposed
+    anything. }
+  TTrackedService = class(TService)
+  public
+    class var Created: Integer;
+    class var Shut: Integer;
+    Tag: Integer;
+    constructor Create;
+    procedure Shutdown; override;
+  end;
+
   { Test handler: answers a fixed body per path so responses are checkable. }
   TTestHandler = class
   public
@@ -95,6 +108,10 @@ type
     function ProduceFixed(ABuf: PByte; AMax: Integer;
       out AWritten: Integer): TBodyState;
     function FixedLength(out ASize: Int64): Boolean;
+    { Resolves a request-scoped service and echoes its tag, so a test can tell
+      which instance served the request and whether it was shut down. }
+    function HandleWithContext(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
   end;
 
   THttpReactorTest = class(TTestCase)
@@ -103,7 +120,10 @@ type
     FRunner: TReactorRunner;
     FHandler: TTestHandler;
     FStages: TStageRecorder;
+    FContainer: TServiceContainer;
     FPort: Integer;
+    { Start with a container wired, so request scopes are created. }
+    procedure StartServerWithContainer;
     procedure StartServer(AWithOffload: Boolean = False;
       AWithObserver: Boolean = True);
     procedure StopServer;
@@ -160,6 +180,8 @@ type
     procedure ServesABodyLargerThanTheArena;
     procedure ServesTwoLargeBodiesOnOneConnection;
     procedure EveryResponseModeSurvivesKeepAliveReuse;
+    procedure RequestScopeIsDisposedAtRequestEnd;
+    procedure RequestScopeIsFreshPerRequest;
   end;
 
 implementation
@@ -281,6 +303,19 @@ begin
   finally
     FLock.Release;
   end;
+end;
+
+constructor TTrackedService.Create;
+begin
+  inherited Create;
+  Inc(Created);
+  Tag := Created;
+end;
+
+procedure TTrackedService.Shutdown;
+begin
+  inherited;
+  Inc(Shut);
 end;
 
 function TTestHandler.Handle(const ARequest: TRequest;
@@ -411,6 +446,18 @@ begin
   AResponse.SetBodyText(Bdy);
 end;
 
+function TTestHandler.HandleWithContext(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+var
+  Svc: TTrackedService;
+begin
+  Svc := TTrackedService(ACtx.Resolve('probe'));
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText('tag=' + IntToStr(Svc.Tag));
+  Result := True;
+end;
+
 { ---------- fixture ---------- }
 
 function TTestHandler.ProduceFixed(ABuf: PByte; AMax: Integer;
@@ -479,6 +526,32 @@ begin
   Sleep(120);
 end;
 
+{ Same fixture plus a container, so the reactor creates a scope per request.
+  The handler is a ContextHandler that resolves a scoped service and reports the
+  instance's tag, which is what lets a test see WHICH instance served it. }
+procedure THttpReactorTest.StartServerWithContainer;
+begin
+  FHandler := TTestHandler.Create;
+  FStages := TStageRecorder.Create;
+  FContainer := TServiceContainer.Create;
+  FContainer.RegisterScoped('probe',
+    function(const ACtx: IServiceContext): TService
+    begin
+      Result := TTrackedService.Create;
+    end);
+  FContainer.Boot;
+
+  FReactor := TReactor.Create(0, FHandler.Handle);
+  FReactor.Container := FContainer;
+  FReactor.ContextHandler := FHandler.HandleWithContext;
+  AssertTrue('Listen must succeed', FReactor.Listen);
+  FPort := FReactor.BoundPort;
+
+  FRunner := TReactorRunner.Create(FReactor);
+  FRunner.Start;
+  Sleep(120);
+end;
+
 procedure THttpReactorTest.StopServer;
 begin
   if FReactor <> nil then
@@ -495,6 +568,8 @@ begin
   FStages := nil;
   FHandler.Free;
   FHandler := nil;
+  FContainer.Free;
+  FContainer := nil;
 end;
 
 function THttpReactorTest.ConnectToServer: Integer;
@@ -1450,6 +1525,75 @@ begin
             ': body arrived after the headers',
             Length(Resp) > HdrEnd);
         end;
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.RequestScopeIsDisposedAtRequestEnd;
+var
+  Got: AnsiString;
+begin
+  TTrackedService.Created := 0;
+  TTrackedService.Shut := 0;
+  StartServerWithContainer;
+  try
+    Got := Exchange('GET /anything HTTP/1.1'#13#10'Host: t'#13#10#13#10, 40);
+    AssertTrue('served, got: [' + Got + ']', Pos('HTTP/1.1 200', Got) = 1);
+    { Wait for completion, since disposal happens at rsCompleted which is after
+      the bytes are flushed - not when the handler returns. }
+    Sleep(200);
+    { THE ASSERTION THIS PHASE EXISTS FOR: a scoped service is built for the
+      request and shut down when the request ends. Without the Shut count this
+      would pass on a server that never disposed anything. }
+    AssertEquals('the scoped service was built', 1, TTrackedService.Created);
+    AssertEquals('and was shut down at request end', 1, TTrackedService.Shut);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.RequestScopeIsFreshPerRequest;
+var
+  Fd: Integer;
+  R1, R2: AnsiString;
+  Raw: AnsiString;
+begin
+  TTrackedService.Created := 0;
+  TTrackedService.Shut := 0;
+  StartServerWithContainer;
+  try
+    { TWO requests on ONE connection. A scope is per REQUEST, so the second must
+      get a NEW instance - if it reuses the first, the scope is per-connection
+      and the first request's services were retained for the second. }
+    Fd := ConnectToServer;
+    AssertTrue('connect', Fd >= 0);
+    try
+      Raw := 'GET /anything HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      fpSend(Fd, @Raw[1], Length(Raw), 0);
+      R1 := ReadOneResponse(Fd);
+      AssertTrue('first served', Pos('HTTP/1.1 200', R1) = 1);
+
+      fpSend(Fd, @Raw[1], Length(Raw), 0);
+      R2 := ReadOneResponse(Fd);
+      AssertTrue('second served', Pos('HTTP/1.1 200', R2) = 1);
+
+      AssertTrue('first response reports a tag', Pos('tag=', R1) > 0);
+      AssertTrue('second response reports a tag', Pos('tag=', R2) > 0);
+      AssertTrue('the two requests saw DIFFERENT instances - ' +
+        'got [' + Copy(R1, Pos('tag=', R1), 8) + '] and [' +
+        Copy(R2, Pos('tag=', R2), 8) + ']',
+        Pos('tag=1', R1) > 0);
+      AssertTrue('second is tag=2', Pos('tag=2', R2) > 0);
+      Sleep(200);
+      AssertEquals('two instances built', 2, TTrackedService.Created);
+      { Both disposed: the first at its own request end, despite the socket
+        staying open. This is the keep-alive case that a single finish point
+        would have got wrong. }
+      AssertEquals('both disposed despite keep-alive', 2, TTrackedService.Shut);
     finally
       fpClose(Fd);
     end;
