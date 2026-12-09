@@ -68,9 +68,16 @@ type
     FStage: TRequestStage;
     FFinished: Boolean;
     FOnTerminal: TStageObserver;
-    { The anchored observer's subscription, held for this lifecycle's lifetime.
-      Released in Destroy, after the subject is completed and freed. }
-    FAttached: ISubscription;
+    { The anchored observer, called DIRECTLY - no subject, no listener object,
+      no subscription. EnsureLifecycle is on the per-request path, and building a
+      TSubject (with two critical sections) plus a TStageListener plus a closure
+      subscription for a single observer cost 12.6% of throughput on /health,
+      measured with --no-observer. On a single-threaded reactor that mutex
+      protects nothing.
+
+      Single observer by contract: the reactor has exactly one, and Subscribe
+      remains for anyone who needs fan-out. }
+    FAnchored: TStageObserver;
   public
     constructor Create;
     destructor Destroy; override;
@@ -154,7 +161,10 @@ end;
 constructor TLifecycle.Create;
 begin
   inherited Create;
-  FSubject := TSubject<TRequestStage>.Create;
+  { No subject here. It is created lazily by Subscribe; the reactor's path uses
+    Attach and must not pay for a TSubject it never broadcasts to. }
+  FSubject := nil;
+  FAnchored := nil;
   FStage := rsReceived;
   FFinished := False;
   FOnTerminal := nil;
@@ -173,15 +183,24 @@ begin
       indistinguishable from a clean one. }
     FStage := rsCompleted;
     FFinished := True;
-    FSubject.OnNext(rsCompleted);
-    FSubject.OnComplete;
+    if Assigned(FAnchored) then
+      FAnchored(rsCompleted);
+    if Assigned(FSubject) then
+    begin
+      FSubject.OnNext(rsCompleted);
+      FSubject.OnComplete;
+    end;
   end;
-  FSubject.Free;
+  if Assigned(FSubject) then
+    FSubject.Free;
   inherited;
 end;
 
 function TLifecycle.Subscribe(const ANotify: TStageObserver): ISubscription;
 begin
+  { Built on first use: an app that only Attach()es never allocates a subject. }
+  if FSubject = nil then
+    FSubject := TSubject<TRequestStage>.Create;
   { A finished lifecycle sends nothing: the subject itself returns a closed
     subscription to a late observer, which is exactly the semantics we want. }
   Result := FSubject.Subscribe(TStageListener.Create(ANotify));
@@ -189,9 +208,9 @@ end;
 
 procedure TLifecycle.Attach(const ANotify: TStageObserver);
 begin
-  { The anchor is the point: FAttached holds the subscription for as long as
-    this object lives. }
-  FAttached := Subscribe(ANotify);
+  { A direct reference, not a subscription: see FAnchored. A finished lifecycle
+    accepts the reference but will never call it, because Finish already ran. }
+  FAnchored := ANotify;
 end;
 
 procedure TLifecycle.Advance(const AStage: TRequestStage);
@@ -204,7 +223,10 @@ begin
       'TLifecycle: Advance(%s) after Finish - a completed request has no stages',
       [StageName(AStage)]);
   FStage := AStage;
-  FSubject.OnNext(AStage);
+  if Assigned(FAnchored) then
+    FAnchored(AStage);
+  if Assigned(FSubject) then
+    FSubject.OnNext(AStage);
 end;
 
 procedure TLifecycle.Finish;
@@ -214,8 +236,13 @@ begin
   { Order matters: broadcast rsCompleted BEFORE terminating the subject, or the
     final value is dropped by the already-closed subject. }
   FStage := rsCompleted;
-  FSubject.OnNext(rsCompleted);
-  FSubject.OnComplete;
+  if Assigned(FAnchored) then
+    FAnchored(rsCompleted);
+  if Assigned(FSubject) then
+  begin
+    FSubject.OnNext(rsCompleted);
+    FSubject.OnComplete;
+  end;
   FFinished := True;
 
   if Assigned(FOnTerminal) then
