@@ -46,9 +46,14 @@ type
     var AResponse: TResponse): Boolean of object;
 
   TRouteParam = record
-    { From the PATTERN, e.g. 'id'. Owned by this unit, not by the request. }
-    Name: string;
-    { A slice INTO the request path. No copy. }
+    { The name from the PATTERN, as a slice into the node's own string storage -
+      NOT a `string` field. A managed field here makes TRouteParams managed,
+      which makes TRouteMatch managed, so every Match return would do refcount
+      initialise and finalise over an 8-element array of strings. POD keeps a
+      match a plain copy. Valid for the life of the router: the node owns the
+      storage and never reassigns it. }
+    Name: TSlice;
+    { A slice INTO the request path. No copy either. }
     Value: TSlice;
   end;
 
@@ -128,9 +133,12 @@ type
       real routes, not a delegate. }
     procedure Mount(const APrefix: string; ARouter: TRouter);
 
-    { Resolve a path. Fills AParams with slices into APath. }
-    function Match(const APath: TSlice; const AMethod: THttpMethod;
-      out AParams: TRouteParams): TRouteMatch; overload;
+    { Resolve a path. Params are bound as slices into APath and returned inside
+      the match - there is exactly ONE params record, not an out-param copy plus
+      a copy in the result. Passing params only through the out param and also
+      copying them into the result made every match pay two ~260-byte record
+      copies, and the reactor discarded both. }
+    function Match(const APath: TSlice; const AMethod: THttpMethod): TRouteMatch; overload;
     function Match(const ARequest: TRequest): TRouteMatch; overload;
 
     property RouteCount: Integer read FLogCount;
@@ -473,15 +481,13 @@ begin
       ARouter.FLog[I].Action, True);
 end;
 
-function TRouter.Match(const APath: TSlice; const AMethod: THttpMethod;
-  out AParams: TRouteParams): TRouteMatch;
+function TRouter.Match(const APath: TSlice; const AMethod: THttpMethod): TRouteMatch;
 var
   Node, Kid: Integer;
   Off: PtrUInt;
   Seg, Name: TSlice;
-  NameText: string;
 begin
-  AParams.Count := 0;
+  { Result.Params IS the single params record. Nothing is copied out of it. }
   Result.PathMatched := False;
   Result.Action := nil;
   Result.Allowed := [];
@@ -499,25 +505,27 @@ begin
     end;
     if FNodes[Node].ParamKid <> NoNode then
     begin
-      if AParams.Count >= MaxRouteParams then
+      if Result.Params.Count >= MaxRouteParams then
         Exit;   { too many: fail the match rather than bind a partial set }
-      NameText := FNodes[Node].ParamName;
-      AParams.Items[AParams.Count].Name := NameText;
-      AParams.Items[AParams.Count].Value := Seg;
-      Inc(AParams.Count);
+      Result.Params.Items[Result.Params.Count].Name :=
+        SliceOf(PChar(FNodes[Node].ParamName),
+          PtrUInt(Length(FNodes[Node].ParamName)));
+      Result.Params.Items[Result.Params.Count].Value := Seg;
+      Inc(Result.Params.Count);
       Node := FNodes[Node].ParamKid;
       Continue;
     end;
     if FNodes[Node].WildKid <> NoNode then
     begin
-      if AParams.Count >= MaxRouteParams then
+      if Result.Params.Count >= MaxRouteParams then
         Exit;
-      NameText := FNodes[Node].WildName;
-      AParams.Items[AParams.Count].Name := NameText;
+      Result.Params.Items[Result.Params.Count].Name :=
+        SliceOf(PChar(FNodes[Node].WildName),
+          PtrUInt(Length(FNodes[Node].WildName)));
       { The remainder from the CURRENT segment onward, separators intact. }
       Name := SliceOf(Seg.P, APath.Len - PtrUInt(Seg.P - APath.P));
-      AParams.Items[AParams.Count].Value := Name;
-      Inc(AParams.Count);
+      Result.Params.Items[Result.Params.Count].Value := Name;
+      Inc(Result.Params.Count);
       Node := FNodes[Node].WildKid;
       Break;
     end;
@@ -533,14 +541,11 @@ begin
   Result.Allowed := FNodes[Node].HasAction;
   if AMethod in FNodes[Node].HasAction then
     Result.Action := FNodes[Node].Actions[AMethod];
-  Result.Params := AParams;
 end;
 
 function TRouter.Match(const ARequest: TRequest): TRouteMatch;
-var
-  P: TRouteParams;
 begin
-  Result := Match(ARequest.Path, ARequest.Verb, P);
+  Result := Match(ARequest.Path, ARequest.Verb);
 end;
 
 end.

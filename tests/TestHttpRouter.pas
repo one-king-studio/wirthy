@@ -85,7 +85,7 @@ var
   P: TRouteParams;
 begin
   S := SliceOf(PChar(APath), PtrUInt(Length(APath)));
-  Result := FRouter.Match(S, AMethod, P);
+  Result := FRouter.Match(S, AMethod);
 end;
 
 function THttpRouterTest.ParamOf(const AM: TRouteMatch; AIndex: Integer): string;
@@ -165,7 +165,7 @@ begin
   AssertTrue('action selected', Assigned(M.Action));
   AssertEquals('one param bound', 1, ParamCount(M));
   AssertEquals('param name comes from the pattern', 'id',
-    M.Params.Items[0].Name);
+    SliceText(M.Params.Items[0].Name));
   AssertEquals('param value comes from the path', '42', ParamOf(M, 0));
 end;
 
@@ -193,7 +193,7 @@ begin
   AssertEquals('one param bound', 1, ParamCount(M));
   AssertEquals('wildcard keeps the separators', 'a/b/c.txt', ParamOf(M, 0));
   AssertEquals('wildcard name from the pattern', 'rest',
-    M.Params.Items[0].Name);
+    SliceText(M.Params.Items[0].Name));
 end;
 
 procedure THttpRouterTest.ParametersAreSlicesNotCopies;
@@ -206,7 +206,7 @@ begin
   FRouter.Get('/users/:id', FActions.Serve);
   Path := '/users/7';
   S := SliceOf(PChar(Path), PtrUInt(Length(Path)));
-  M := FRouter.Match(S, mGet, P);
+  M := FRouter.Match(S, mGet);
   AssertTrue('matched', M.PathMatched);
   { The bound slice must point INTO the request path, not into a copy: the whole
     zero-copy claim for params rests on this. }
