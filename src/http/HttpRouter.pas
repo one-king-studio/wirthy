@@ -101,6 +101,14 @@ type
     FNodes: array of TRouteNode;
     FLog: array of TRouteRecord;
     FLogCount: Integer;
+    { Compiled lookup, built once by Compile. Fields must precede methods in a
+      visibility section - FPC rejects a field after a method declaration. }
+    FHashKey: array of UInt64;
+    FHashVal: array of Integer;
+    { Integer: used as an ARRAY INDEX, and indexing with UInt64 raises ERangeError
+      under this project's -Cr. }
+    FHashMask: Integer;
+    FCompiled: Boolean;
     function NewNode: Integer;
     procedure AddRecord(const AMethod: THttpMethod; const APattern: string;
       const AAction: TRouteAction; ALog: Boolean);
@@ -114,6 +122,8 @@ type
     function FindStatic(ANode: Integer; const AName: string): Integer;
     { Allocation-free variant used by the match path. }
     function FindStaticSlice(ANode: Integer; const ASeg: TSlice): Integer;
+    { Compiled lookup: one probe per segment, regardless of sibling count. }
+    function HashLookup(ANode: Integer; const ASeg: TSlice): Integer;
   public
     constructor Create;
     destructor Destroy; override;
@@ -132,6 +142,12 @@ type
     { Replay ARouter's routes under APrefix. Flattened at boot: the parent gets
       real routes, not a delegate. }
     procedure Mount(const APrefix: string; ARouter: TRouter);
+
+    { Build the compiled lookup table: precomputed child-name hashes plus an
+      open-addressed index. Call once after all routes are registered. Optional -
+      Match calls it on first use - but calling it at boot keeps the first real
+      request cheap and says explicitly that the table is now frozen. }
+    procedure Compile;
 
     { Resolve a path. Params are bound as slices into APath and returned inside
       the match - there is exactly ONE params record, not an out-param copy plus
@@ -291,6 +307,58 @@ begin
   end;
 end;
 
+{$PUSH}{$Q-}{$R-}
+{ HASH ARITHMETIC. FNV and the key mix are DEFINED to wrap; -Crtio would raise
+  EIntOverflow/ERangeError on every byte. One directive pair around the whole
+  block, not per function: doing it piecemeal is how this was half-applied
+  before and cost several rounds of chasing the same exception. }
+
+function RouteHash(const ASeg: TSlice): UInt64;
+var
+  I: PtrUInt;
+  B: Byte;
+begin
+  Result := 1469598103934665603;   { FNV-1a offset basis }
+  for I := 0 to ASeg.Len - 1 do
+  begin
+    B := (ASeg.P + I)^;
+    if (B >= Ord('A')) and (B <= Ord('Z')) then
+      Inc(B, 32);                  { case fold, matching CompareText }
+    Result := Result xor B;
+    Result := Result * 1099511628211;
+  end;
+end;
+
+function RouteKey(ANode: Integer; const ASegHash: UInt64): UInt64;
+begin
+  { Mix the node in so two nodes with the same child name cannot collide. }
+  Result := (ASegHash xor (UInt64(ANode) * 2654435761)) or 1;
+end;
+{$POP}
+
+function TRouter.HashLookup(ANode: Integer; const ASeg: TSlice): Integer;
+var
+  Key, Slot: UInt64;
+  Idx: Integer;
+begin
+  Result := NoNode;
+  if FHashMask = 0 then
+    Exit;
+  { Key arithmetic wraps by design; the directives are in the hash block above,
+    so this function only reads the table. }
+  Key := RouteKey(ANode, RouteHash(ASeg));
+  Slot := Key and UInt64(FHashMask);
+  while True do
+  begin
+    Idx := Integer(Slot);
+    if FHashKey[Idx] = 0 then
+      Exit;                        { empty slot: not present }
+    if FHashKey[Idx] = Key then
+      Exit(FHashVal[Idx]);
+    Slot := (Slot + 1) and UInt64(FHashMask);   { linear probe }
+  end;
+end;
+
 function TRouter.FindStaticSlice(ANode: Integer; const ASeg: TSlice): Integer;
 var
   Lo, Hi, Mid, Cmp: Integer;
@@ -418,6 +486,11 @@ begin
       [VerbName(AMethod), APattern]);
   FNodes[Node].Actions[AMethod] := AAction;
   FNodes[Node].HasAction := FNodes[Node].HasAction + [AMethod];
+  { A new edge invalidates the compiled table; Match rebuilds it on next use.
+    Without this, a route added after Compile would be invisible to the hash -
+    the binary-search fallback would mask it, silently turning a compiled router
+    back into an uncompiled one. }
+  FCompiled := False;
   LogIt;
 end;
 
@@ -481,6 +554,48 @@ begin
       ARouter.FLog[I].Action, True);
 end;
 
+procedure TRouter.Compile;
+var
+  I, J, Cap, Ins: Integer;
+  Key: UInt64;
+begin
+  { PRECOMPUTE. Two things are computed here, once, that the match path would
+    otherwise recompute per request: the case-folded hash of every child name,
+    and an open-addressed table keyed by (node, name hash).
+
+    This is the "pre-caching" the design warranted: the route table is FROZEN
+    after registration, so every property derivable from it can be derived once
+    at boot instead of per request. That is the only kind of caching that is
+    free - it has no invalidation problem because the input never changes. }
+  Cap := 16;
+  while Cap < (Length(FNodes) * 2 + 16) do
+    Cap := Cap * 2;
+
+  SetLength(FHashKey, Cap);
+  SetLength(FHashVal, Cap);
+  for I := 0 to Cap - 1 do
+    FHashKey[I] := 0;
+  FHashMask := Cap - 1;
+
+  for I := 0 to High(FNodes) do
+  begin
+    for J := 0 to High(FNodes[I].StaticNames) do
+    begin
+      { A LOCAL hash, not a stored field: only Compile needs it, and storing it
+        per node would grow TRouteNode for every router to serve one boot-time
+        pass. }
+      Key := RouteKey(I, RouteHash(SliceOf(PChar(FNodes[I].StaticNames[J]),
+        PtrUInt(Length(FNodes[I].StaticNames[J])))));
+      Ins := Integer(Key and UInt64(FHashMask));
+      while FHashKey[Ins] <> 0 do
+        Ins := (Ins + 1) and FHashMask;
+      FHashKey[Ins] := Key;
+      FHashVal[Ins] := FNodes[I].StaticKids[J];
+    end;
+  end;
+  FCompiled := True;
+end;
+
 function TRouter.Match(const APath: TSlice; const AMethod: THttpMethod): TRouteMatch;
 var
   Node, Kid: Integer;
@@ -495,9 +610,16 @@ begin
 
   Node := 0;
   Off := 0;
+  { Build the compiled table on first match if the caller did not Compile at
+    boot. Registration sets FCompiled := False, so this is correct even if routes
+    were added after a previous Compile. }
+  if not FCompiled then
+    Compile;
   while NextSegment(APath, Off, Seg) do
   begin
-    Kid := FindStaticSlice(Node, Seg);
+    Kid := HashLookup(Node, Seg);
+    if Kid = NoNode then
+      Kid := FindStaticSlice(Node, Seg);
     if Kid <> NoNode then
     begin
       Node := Kid;
