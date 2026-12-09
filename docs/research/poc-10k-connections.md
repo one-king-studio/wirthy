@@ -325,6 +325,49 @@ the all-zero FAILED column are the meaningful parts. The earlier version of this
 table also showed `/big 64 KiB` and `/big 1 MiB` as **0 req/s** in one run
 because the server had died; see below.
 
+## Concurrency sweep, release build, and what the container cost
+
+`scripts/poc.sh` (now measuring the RELEASE binary — it had the same
+debug-binary bug `bench.sh` had). One thread, `/probe`, 60,000 requests:
+
+| CONNS | THREADS | ESTABLISHED | PEAK RSS | COMPLETED | FAILED | REQ/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | 1 | 1,000 | 6.7 MB | 60,000 | 0 | 89,115 |
+| 5,000 | 1 | 5,000 | 15.8 MB | 60,000 | 0 | 64,214 |
+| 10,000 | 1 | 10,000 | 27.6 MB | 60,000 | 0 | 32,545 |
+
+Zero failures at every level. Thread count stays at **1**: the reactor is
+single-threaded by design and the sampler confirms it under 10,000 concurrent
+connections.
+
+Throughput falls as concurrency rises (89k → 32k) — expected for one epoll loop
+with one thread: more sockets means more per-turn bookkeeping and more time in
+`epoll_wait` returning large ready sets. It is still 10,000 concurrent
+connections on one core.
+
+### What the service container costs at 10,000 connections
+
+Two runs, same binary, flags toggled:
+
+| | PEAK RSS | REQ/s | FAILED |
+| --- | --- | --- | --- |
+| `--no-container` | 25,528 KB | 41,577 | 0 |
+| container wired | 27,188 KB | 41,788 | 0 |
+
+**+1,660 KB at 10,000 concurrent connections — about 170 B/conn.** That is the
+connection scope: one `TServiceScope` per socket, since the chain is
+global → connection → request and the connection scope is created lazily on
+first dispatch. Throughput is unchanged (the 0.5% difference is noise).
+
+170 B/conn is the honest price of the middle of the chain. It is not free, and
+the earlier "−1.1%, not measurable" figure was measured BEFORE connection scopes
+existed — with one scope per request and none per socket. Worth stating because
+the two figures are not comparable and the newer one is worse.
+
+Note the baseline also moved: `--no-container` is 25.5 MB here against the 23.5 MB
+recorded earlier. That drift is the lifecycle, router and dispatch work, not the
+container.
+
 ## The memory result is the point
 
 At 1 MiB, three numbers rather than one — because peak alone cannot tell a

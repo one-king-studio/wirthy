@@ -13,10 +13,13 @@ set -eu
 
 PORT=${1:-18080}
 REQUESTS=${2:-100000}
-BIN=build/debug/bin
+# MEASURE WHAT SHIPS. The debug binary is -O- -Crtio: no optimisation plus
+# range/overflow/stack checks, so every figure from it understates the server.
+# bench.sh had the same bug; fixed there, fixed here.
+BIN=${POC_BIN:-build/release/bin}
 SERVER=$BIN/wirthy-server
 
-[ -x "$SERVER" ] || { echo "no $SERVER — run 'make server' first" >&2; exit 1; }
+[ -x "$SERVER" ] || { echo "no $SERVER — run 'make release' first" >&2; exit 1; }
 command -v ab >/dev/null 2>&1 || {
   echo "ab (Apache Bench) not found; it is the reference client." >&2
   echo "Install apache2-utils / httpd-tools, or use: $BIN/loadgen $PORT <conns> <reqs>" >&2
