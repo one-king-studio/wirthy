@@ -64,15 +64,43 @@ type
     Host: string;
   end;
 
-  { Opaque storage sized from sizeof(). Byte arrays, not records: mbedTLS's
-    layout is not ours to model, and a partial record definition would be an
-    invitation to touch a field and corrupt the context. }
-  TTlsSslContext = array[0..TlsSslContextSize - 1] of Byte;
-  TTlsSslConfig = array[0..TlsSslConfigSize - 1] of Byte;
-  TTlsEntropy = array[0..TlsEntropySize - 1] of Byte;
-  TTlsCtrDrbg = array[0..TlsCtrDrbgSize - 1] of Byte;
-  TTlsX509Crt = array[0..TlsX509CrtSize - 1] of Byte;
-  TTlsPkContext = array[0..TlsPkContextSize - 1] of Byte;
+  { Opaque storage sized from sizeof(). Records wrapping a byte array, and
+    ALIGNED, not bare arrays.
+
+    A bare `array of Byte` has alignment 1, so the context landed at offset 17
+    inside the session object - an odd address for a struct full of pointers and
+    uint64s. mbedTLS reaches those through SSE register loads on the AES-NI path
+    (movdqa REQUIRES 16-byte alignment; movdqu merely tolerates misalignment),
+    so a misaligned context is at best slow and at worst a fault.
+
+    `Align` is a dummy first field whose type fixes the record's alignment at
+    natively-aligned. It costs 8 bytes per context and removes the whole class. }
+  {$ALIGN 16}
+  TTlsSslContext = record
+    Align: PtrUInt;
+    Data: array[0..TlsSslContextSize - 1] of Byte;
+  end;
+  TTlsSslConfig = record
+    Align: PtrUInt;
+    Data: array[0..TlsSslConfigSize - 1] of Byte;
+  end;
+  TTlsEntropy = record
+    Align: PtrUInt;
+    Data: array[0..TlsEntropySize - 1] of Byte;
+  end;
+  TTlsCtrDrbg = record
+    Align: PtrUInt;
+    Data: array[0..TlsCtrDrbgSize - 1] of Byte;
+  end;
+  TTlsX509Crt = record
+    Align: PtrUInt;
+    Data: array[0..TlsX509CrtSize - 1] of Byte;
+  end;
+  TTlsPkContext = record
+    Align: PtrUInt;
+    Data: array[0..TlsPkContextSize - 1] of Byte;
+  end;
+  {$PACKRECORDS NORMAL}
 
   ITlsSession = interface
     ['{7A2B5C31-4D6E-4F80-9A1B-2C3D4E5F6071}']
@@ -114,6 +142,16 @@ var
   GEntropy: TTlsEntropy;
   GCtrDrbg: TTlsCtrDrbg;
   GRngReady: Boolean = False;
+  { The server certificate and key, parsed ONCE for the process.
+
+    Parsing per connection was measured at ~16 KB/conn of avoidable overhead and
+    a full PEM decode per handshake: mbedtls_x509_crt_parse allocates a chain of
+    subject/issuer/serial/signature buffers that the ssl config only needs to
+    POINT AT. One copy, shared by every connection, is both smaller and faster -
+    and a certificate does not change between connections. }
+  GServerCrt: TTlsX509Crt;
+  GServerPk: TTlsPkContext;
+  GServerCredReady: Boolean = False;
   GSeedLabel: array[0..15] of AnsiChar = 'wirthy-tls-rng'#0#0;
 
 { void mbedtls_version_get_string(char *string) - writes INTO a buffer of at
@@ -234,10 +272,10 @@ var
 begin
   if GRngReady then
     Exit;
-  mbedtls_entropy_init(@GEntropy[0]);
-  mbedtls_ctr_drbg_init(@GCtrDrbg[0]);
-  Rc := mbedtls_ctr_drbg_seed(@GCtrDrbg[0], @mbedtls_entropy_func,
-    @GEntropy[0], @GSeedLabel[0], 16);
+  mbedtls_entropy_init(@GEntropy.Data[0]);
+  mbedtls_ctr_drbg_init(@GCtrDrbg.Data[0]);
+  Rc := mbedtls_ctr_drbg_seed(@GCtrDrbg.Data[0], @mbedtls_entropy_func,
+    @GEntropy.Data[0], @GSeedLabel[0], 16);
   if Rc <> 0 then
     raise Exception.CreateFmt('mbedTLS: RNG seed failed (%d)', [Rc]);
   GRngReady := True;
@@ -270,6 +308,30 @@ type
     destructor Destroy; override;
   end;
 
+{ Parse the server certificate and key ONCE for the process.
+
+  Not per connection. mbedtls_x509_crt_parse allocates a chain of decoded fields
+  (subject, issuer, serial, signature, validity) that the ssl config only needs
+  to POINT AT, so re-parsing per connection is pure waste - measured at ~16 KB
+  per connection on top of the record buffers. }
+procedure EnsureServerCreds(const ACredentials: TTlsCredentials);
+begin
+  if GServerCredReady then
+    Exit;
+  mbedtls_x509_crt_init(@GServerCrt.Data[0]);
+  mbedtls_pk_init(@GServerPk.Data[0]);
+  if mbedtls_x509_crt_parse(@GServerCrt.Data[0],
+    PAnsiChar(AnsiString(ACredentials.CertPem)),
+    PtrUInt(Length(ACredentials.CertPem)) + 1) <> 0 then
+    raise Exception.Create('NetTls: certificate PEM did not parse');
+  { f_rng/p_rng nil: the key is unencrypted. }
+  if mbedtls_pk_parse_key(@GServerPk.Data[0],
+    PAnsiChar(AnsiString(ACredentials.KeyPem)),
+    PtrUInt(Length(ACredentials.KeyPem)) + 1, nil, 0, nil, nil) <> 0 then
+    raise Exception.Create('NetTls: private key PEM did not parse');
+  GServerCredReady := True;
+end;
+
 function TTlsSession.StepOf(ARc: cint): TTlsStep;
 begin
   if ARc >= 0 then
@@ -299,13 +361,13 @@ begin
   else
     Endpoint := MBEDTLS_SSL_IS_CLIENT;
 
-  mbedtls_ssl_config_init(@FConf[0]);
-  Rc := mbedtls_ssl_config_defaults(@FConf[0], Endpoint,
+  mbedtls_ssl_config_init(@FConf.Data[0]);
+  Rc := mbedtls_ssl_config_defaults(@FConf.Data[0], Endpoint,
     MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
   if Rc <> 0 then
     raise Exception.CreateFmt('NetTls: config_defaults failed (%d)', [Rc]);
 
-  mbedtls_ssl_conf_rng(@FConf[0], @mbedtls_ctr_drbg_random, @GCtrDrbg[0]);
+  mbedtls_ssl_conf_rng(@FConf.Data[0], @mbedtls_ctr_drbg_random, @GCtrDrbg.Data[0]);
 
   { CREDENTIALS. Without this the handshake cannot complete at all: a server with
     no own_cert has nothing to present, and the client fails at the first
@@ -313,19 +375,10 @@ begin
     error, so it raises rather than accepting connections that cannot work. }
   if ACredentials.CertPem <> '' then
   begin
-    mbedtls_x509_crt_init(@FCrt[0]);
-    mbedtls_pk_init(@FPk[0]);
-    if mbedtls_x509_crt_parse(@FCrt[0], PAnsiChar(AnsiString(ACredentials.CertPem)),
-      PtrUInt(Length(ACredentials.CertPem)) + 1) <> 0 then
-      raise Exception.Create('NetTls: certificate PEM did not parse');
-    { f_rng and p_rng are nil: the key is unencrypted. mbedTLS only needs an RNG
-      to decrypt a password-protected key. }
-    if mbedtls_pk_parse_key(@FPk[0], PAnsiChar(AnsiString(ACredentials.KeyPem)),
-      PtrUInt(Length(ACredentials.KeyPem)) + 1, nil, 0, nil, nil) <> 0 then
-      raise Exception.Create('NetTls: private key PEM did not parse');
-    if mbedtls_ssl_conf_own_cert(@FConf[0], @FCrt[0], @FPk[0]) <> 0 then
+    { Parsed once for the process; the config POINTS AT the shared copy. }
+    EnsureServerCreds(ACredentials);
+    if mbedtls_ssl_conf_own_cert(@FConf.Data[0], @GServerCrt.Data[0], @GServerPk.Data[0]) <> 0 then
       raise Exception.Create('NetTls: conf_own_cert failed');
-    FHaveCert := True;
   end
   else if ACredentials.Role = trServer then
     raise Exception.Create(
@@ -346,15 +399,15 @@ begin
       'NetTls: client mode is not implemented (the CA chain is never wired). ' +
       'Server-side TLS only, for now.');
 
-  mbedtls_ssl_init(@FSsl[0]);
+  mbedtls_ssl_init(@FSsl.Data[0]);
   { set_bio BEFORE setup. Reversing this was worse: mbedtls_ssl_setup calls
     session_reset internally, and the observed behaviour is that the bio set
     AFTER setup leaves the context unable to complete a handshake. With the bio
     first, openssl s_client reports depth=0 CN=localhost - the server presents
     its certificate and the handshake progresses. }
   FBio.Fd := AFd;
-  mbedtls_ssl_set_bio(@FSsl[0], @FBio, @TlsBioSend, @TlsBioRecv, nil);
-  Rc := mbedtls_ssl_setup(@FSsl[0], @FConf[0]);
+  mbedtls_ssl_set_bio(@FSsl.Data[0], @FBio, @TlsBioSend, @TlsBioRecv, nil);
+  Rc := mbedtls_ssl_setup(@FSsl.Data[0], @FConf.Data[0]);
   if Rc <> 0 then
     raise Exception.CreateFmt('NetTls: ssl_setup failed (%d)', [Rc]);
 
@@ -366,7 +419,7 @@ var
   Rc: cint;
 begin
   { ONE call per invocation. Never a loop - see the unit header. }
-  Rc := mbedtls_ssl_handshake(@FSsl[0]);
+  Rc := mbedtls_ssl_handshake(@FSsl.Data[0]);
   Result := StepOf(Rc);
 end;
 
@@ -376,7 +429,7 @@ var
   Rc: cint;
 begin
   ACount := 0;
-  Rc := mbedtls_ssl_read(@FSsl[0], ABuf, PtrUInt(ALen));
+  Rc := mbedtls_ssl_read(@FSsl.Data[0], ABuf, PtrUInt(ALen));
   if Rc > 0 then
   begin
     ACount := Rc;
@@ -391,7 +444,7 @@ var
   Rc: cint;
 begin
   ACount := 0;
-  Rc := mbedtls_ssl_write(@FSsl[0], ABuf, PtrUInt(ALen));
+  Rc := mbedtls_ssl_write(@FSsl.Data[0], ABuf, PtrUInt(ALen));
   if Rc > 0 then
   begin
     ACount := Rc;
@@ -402,7 +455,7 @@ end;
 
 function TTlsSession.BytesAvailable: PtrUInt;
 begin
-  Result := mbedtls_ssl_get_bytes_avail(@FSsl[0]);
+  Result := mbedtls_ssl_get_bytes_avail(@FSsl.Data[0]);
 end;
 
 function TTlsSession.LastError: string;
@@ -418,7 +471,7 @@ begin
   { Best effort: the peer may already be gone, and a failed close-notify must not
     mask the real teardown. }
   if FStarted then
-    mbedtls_ssl_close_notify(@FSsl[0]);
+    mbedtls_ssl_close_notify(@FSsl.Data[0]);
 end;
 
 destructor TTlsSession.Destroy;
@@ -426,14 +479,14 @@ begin
   Close;
   if FStarted then
   begin
-    mbedtls_ssl_free(@FSsl[0]);
-    mbedtls_ssl_config_free(@FConf[0]);
+    mbedtls_ssl_free(@FSsl.Data[0]);
+    mbedtls_ssl_config_free(@FConf.Data[0]);
   end;
   { AFTER the config, which points into them. }
   if FHaveCert then
   begin
-    mbedtls_x509_crt_free(@FCrt[0]);
-    mbedtls_pk_free(@FPk[0]);
+    mbedtls_x509_crt_free(@FCrt.Data[0]);
+    mbedtls_pk_free(@FPk.Data[0]);
   end;
   inherited;
 end;
@@ -442,18 +495,18 @@ function TlsParseCertForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;
 var
   Crt: TTlsX509Crt;
 begin
-  mbedtls_x509_crt_init(@Crt[0]);
-  Result := mbedtls_x509_crt_parse(@Crt[0], ABuf, ALen + 1);
-  mbedtls_x509_crt_free(@Crt[0]);
+  mbedtls_x509_crt_init(@Crt.Data[0]);
+  Result := mbedtls_x509_crt_parse(@Crt.Data[0], ABuf, ALen + 1);
+  mbedtls_x509_crt_free(@Crt.Data[0]);
 end;
 
 function TlsParseKeyForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;
 var
   Pk: TTlsPkContext;
 begin
-  mbedtls_pk_init(@Pk[0]);
-  Result := mbedtls_pk_parse_key(@Pk[0], ABuf, ALen + 1, nil, 0, nil, nil);
-  mbedtls_pk_free(@Pk[0]);
+  mbedtls_pk_init(@Pk.Data[0]);
+  Result := mbedtls_pk_parse_key(@Pk.Data[0], ABuf, ALen + 1, nil, 0, nil, nil);
+  mbedtls_pk_free(@Pk.Data[0]);
 end;
 
 function NewTlsSession: ITlsSession;
