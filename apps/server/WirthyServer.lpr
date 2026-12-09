@@ -16,7 +16,7 @@ uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
   NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
-  HttpLifecycle;
+  HttpLifecycle, HttpRouter;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -70,9 +70,31 @@ type
     { Observability counters, driven by the lifecycle stream rather than by
       hand-placed calls in each handler. }
     StageCounts: array[TRequestStage] of Int64;
+    { The route table. Built once at boot; the reactor dispatches through it. }
+    FRouter: TRouter;
     procedure OnStage(const AStage: TRequestStage);
     function HandleStreamFile(const ARequest: TRequest;
       var AResponse: TResponse): Boolean;
+    { Route actions. One method per route is the point of routing: the table
+      decides which runs, so none of them inspects the path. }
+    function ActHealth(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function ActStats(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function ActSlow(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function ActFile(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function ActBig(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function ActStream(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function ActStreamFile(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function ActNotFound(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    procedure BuildRoutes;
+    property Router: TRouter read FRouter;
     constructor Create;
     destructor Destroy; override;
     function Handle(const ARequest: TRequest;
@@ -175,6 +197,8 @@ begin
   inherited Create;
   FStreamLeft := 0;
   SFiles := TStringList.Create;
+  FRouter := TRouter.Create;
+  BuildRoutes;
 end;
 
 destructor TDemoApp.Destroy;
@@ -189,7 +213,141 @@ begin
       TFileStreamState(SFiles.Objects[I]).Free;
     FreeAndNil(SFiles);
   end;
+  FreeAndNil(FRouter);
   inherited;
+end;
+
+procedure TDemoApp.BuildRoutes;
+begin
+  { The whole dispatch table, in one place, instead of a chain of SliceEq calls
+    that every request walked in source order. Adding a route is one line. }
+  FRouter.Get('/health', ActHealth);
+  FRouter.Get('/stats', ActStats);
+  FRouter.Get('/slow', ActSlow);
+  FRouter.Get('/file', ActFile);
+  FRouter.Get('/big', ActBig);
+  FRouter.Get('/stream', ActStream);
+  FRouter.Get('/streamfile', ActStreamFile);
+end;
+
+function TDemoApp.ActHealth(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText('ok');
+  Result := True;
+end;
+
+function TDemoApp.ActStats(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  { Counts come from the lifecycle STREAM, not from hand-placed counters, so a
+    zero here would mean the OnStage wiring is broken. That makes this route a
+    live check on the observability path rather than decoration. }
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText(
+    'received=' + IntToStr(StageCounts[rsReceived]) +
+    ' matched=' + IntToStr(StageCounts[rsMatched]) +
+    ' handling=' + IntToStr(StageCounts[rsHandling]) +
+    ' responded=' + IntToStr(StageCounts[rsResponded]) +
+    ' followup=' + IntToStr(StageCounts[rsFollowup]) +
+    ' completed=' + IntToStr(StageCounts[rsCompleted]) + #10);
+  Result := True;
+end;
+
+function TDemoApp.ActSlow(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  { A simulated disk stall: deterministic, so the concurrency cost can be
+    measured without depending on page-cache state. }
+  Sleep(SlowMs);
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText('slept ' + IntToStr(SlowMs) + 'ms'#10);
+  Result := True;
+end;
+
+function TDemoApp.ActFile(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+var
+  Note: string;
+  Bdy: string;
+  St: Word;
+begin
+  { IDENTICAL WORK to the offloaded path, through the same exported function: an
+    earlier version read a different amount here and compared two workloads. }
+  St := 200;
+  Bdy := DeriveFromFile(FilePath, DirectRead, St, Note);
+  AResponse.Status := St;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText(Bdy + Note);
+  Result := True;
+end;
+
+function TDemoApp.ActBig(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+var
+  Want, P: Integer;
+  Query: string;
+  Bdy: string;
+begin
+  { /big?n=BYTES returns exactly that many bytes, so the response path can be
+    exercised past the 16 KiB pooled ceiling. }
+  Want := 64 * 1024;
+  Query := SliceText(ARequest.QueryString);
+  if Query <> '' then
+  begin
+    P := Pos('n=', Query);
+    if P > 0 then
+      Want := StrToIntDef(Copy(Query, P + 2, Length(Query)), Want);
+  end;
+  if Want < 0 then
+    Want := 0;
+  if Want > MaxBigBytes then
+    Want := MaxBigBytes;
+  SetLength(Bdy, Want);
+  if Want > 0 then
+    FillChar(Bdy[1], Want, Ord('x'));
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText(Bdy);
+  Result := True;
+end;
+
+function TDemoApp.ActStream(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  { 40 KiB in unknown-size chunks: no Content-Length is knowable, so this MUST be
+    chunked. }
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  FStreamLeft := 40 * 1024;
+  AResponse.Pipe(ProduceStream);
+  Result := True;
+end;
+
+function TDemoApp.ActStreamFile(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  if FilePath = '' then
+  begin
+    AResponse.Status := 404;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    AResponse.SetBodyText('no file configured');
+    Exit(True);
+  end;
+  Result := HandleStreamFile(ARequest, AResponse);
+end;
+
+function TDemoApp.ActNotFound(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  AResponse.Status := 404;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText('not found'#10);
+  Result := True;
 end;
 
 procedure TDemoApp.OnStage(const AStage: TRequestStage);
@@ -456,6 +614,11 @@ var
   OffloadMode: Boolean;
   OffloadThreads: Integer;
   DirectMode: Boolean;
+  { Measurement flags. The 2x2 that settles whether routing or the lifecycle
+    observer costs throughput: they were changed together in one commit and then
+    blamed on each other. }
+  NoRouter: Boolean;
+  NoObserver: Boolean;
   I: Integer;
   Arg: string;
   App: TDemoApp;
@@ -540,6 +703,18 @@ begin
         measured against. }
       OffloadMode := True;
     end
+    else if Arg = '--no-router' then
+    begin
+      { Dispatch through the legacy direct handler instead of the route table,
+        so the router's cost can be isolated from everything else. }
+      NoRouter := True;
+    end
+    else if Arg = '--no-observer' then
+    begin
+      { Skip attaching OnStage. With no observer the reactor creates no TLifecycle
+        at all, which is a different code path and must be measured separately. }
+      NoObserver := True;
+    end
     else if Arg = '--direct' then
     begin
       { Read offloaded files with O_DIRECT so the measurement reflects the disk
@@ -600,7 +775,14 @@ begin
       request now lands in App.StageCounts. Attached BEFORE Run because a
       lifecycle is only created for requests that arrive while an observer is
       set - an observer attached later would miss them. }
-    Reactor.OnStage := App.OnStage;
+    if not NoObserver then
+      Reactor.OnStage := App.OnStage;
+    { Dispatch through the compiled route table. Set AFTER OnStage so that a
+      route hit can publish rsMatched, and before Run so no request is served by
+      the legacy path. --no-router falls back to the string handler, which is how
+      the router's own cost gets isolated from the observer's. }
+    if not NoRouter then
+      Reactor.Router := App.Router;
     if OffloadMode then
     begin
       Reactor.Offload := App.Offload;

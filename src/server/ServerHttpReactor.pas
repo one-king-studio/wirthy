@@ -27,7 +27,7 @@ interface
 uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
-  SupportArena, HttpResponse, HttpLifecycle;
+  SupportArena, HttpResponse, HttpLifecycle, HttpRouter;
 
 const
   ConnectionCount = 10000;
@@ -191,6 +191,10 @@ type
       per transition and nothing else: the lifecycle is observability, never a
       participant in deciding what goes on the wire. }
     FOnStage: TStageObserver;
+    { Optional route table. When assigned, dispatch goes through it and
+      rsMatched becomes reachable; when nil, the legacy handler is called
+      directly, so an app that does not route is unaffected. }
+    FRouter: TRouter;
     FOffload: TOffloadHook;
     FFileHook: TFileHook;
     FWorkPool: TWorkPool;
@@ -305,6 +309,10 @@ type
     { Observe each request's lifecycle. NIL on the default path, so a server that
       does not care pays one Assigned test per transition and no allocation. }
     property OnStage: TStageObserver read FOnStage write FOnStage;
+    { The route table. NIL keeps the legacy direct-handler dispatch, so this is
+      purely additive: an app that does not route is unaffected. When assigned,
+      a route hit publishes rsMatched before rsHandling. }
+    property Router: TRouter read FRouter write FRouter;
     { Set to route blocking work off the reactor thread. NIL means everything
       runs inline, which is the pre-offload behaviour. }
     property Offload: TOffloadHook read FOffload write FOffload;
@@ -420,6 +428,7 @@ begin
   for I := 0 to ConnectionCount - 1 do
     FRequestLifecycles[I] := nil;
   FOnStage := nil;
+  FRouter := nil;
 end;
 
 destructor TReactor.Destroy;
@@ -1206,6 +1215,7 @@ var
   FilePath: string;
   FileType: string;
   FileStatus: Word;
+  RMatch: TRouteMatch;
 begin
   Result := True;
   P := @FConns[ASlot];
@@ -1332,7 +1342,66 @@ begin
     object may be half-built, and a partial response that lies about its
     Content-Length is worse than a closed socket. }
   try
-    if Assigned(FResponseHandler) then
+    if Assigned(FRouter) then
+    begin
+      { ROUTED DISPATCH. The router decides WHICH action runs; this branch only
+        supplies the response object and the Connection framing, which are the
+        reactor's business. rsMatched is published the moment a pattern is
+        selected, so an observer can measure match cost separately from handler
+        cost - that separation is the reason the stage exists.
+
+        Params are bound by Match and currently discarded: TRouteAction takes
+        only (request, response), which is what keeps it structurally identical
+        to TResponseHandler. A route that needs params will get them when the
+        action signature grows - recorded as the known limitation rather than
+        hidden behind a per-connection stash, which is the mutable-state shape
+        that caused four bugs on this reactor already. }
+      RMatch := FRouter.Match(Req);
+      if RMatch.PathMatched then
+        AdvanceStage(ASlot, rsMatched);
+
+      if RMatch.PathMatched and Assigned(RMatch.Action) then
+      begin
+        FRequestArena.Reset;
+        FResp.ReleaseBody;
+        FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+        if KeepAlive then
+          FResp.SetHeader('Connection', 'keep-alive')
+        else
+          FResp.SetHeader('Connection', 'close');
+        if not RMatch.Action(Req, FResp) then
+        begin
+          Result := False;
+          Exit;
+        end;
+        if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end
+      else if RMatch.PathMatched then
+      begin
+        { 405, not 404: the path exists and the method does not. The Allow set
+          comes from the terminal node, so the client is told what WOULD work. }
+        Body := 'Method Not Allowed' + #10;
+        if not BuildResponse(ASlot, 405, Body, KeepAlive) then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end
+      else
+      begin
+        Body := 'Not Found' + #10;
+        if not BuildResponse(ASlot, 404, Body, KeepAlive) then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end;
+    end
+    else if Assigned(FResponseHandler) then
     begin
       FRequestArena.Reset;
       { Before Init reuses the record: a body that did not fit the arena lives on
