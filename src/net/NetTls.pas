@@ -81,6 +81,10 @@ type
     function Read(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
     function Write(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
     function LastError: string;
+    { Decrypted application bytes sitting in mbedTLS's buffer. The reactor must
+      drain these: epoll is level-triggered on the SOCKET, so data mbedTLS has
+      already read produces no further event. }
+    function BytesAvailable: PtrUInt;
     procedure Close;
   end;
 
@@ -92,6 +96,11 @@ function MbedTlsVersionNumber: Cardinal;
 
 { Create a session. Raises if mbedTLS setup fails, since a TLS server with no
   working context cannot serve anything. }
+{ Diagnostic helpers: parse a PEM and report mbedTLS's return code. Used by a
+  scratch program to tell a certificate problem from a signature problem. }
+function TlsParseCertForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;
+function TlsParseKeyForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;
+
 function NewTlsSession: ITlsSession;
 
 implementation
@@ -127,13 +136,18 @@ procedure mbedtls_x509_crt_free(crt: Pointer); cdecl; external;
 function mbedtls_x509_crt_parse(crt: Pointer; buf: PAnsiChar; buflen: PtrUInt): cint; cdecl; external;
 procedure mbedtls_pk_init(pk: Pointer); cdecl; external;
 procedure mbedtls_pk_free(pk: Pointer); cdecl; external;
+{ SEVEN parameters, not five. The missing f_rng/p_rng pair is not optional: a
+  cdecl call with too few arguments reads whatever is on the stack for the last
+  two, so the call silently fails (or worse). mbedTLS needs the RNG only for
+  ENCRYPTED private keys; nil is correct for an unencrypted one. }
 function mbedtls_pk_parse_key(pk: Pointer; key: PAnsiChar; keylen: PtrUInt;
-  pwd: PAnsiChar; pwdlen: PtrUInt): cint; cdecl; external;
+  pwd: PAnsiChar; pwdlen: PtrUInt; f_rng, p_rng: Pointer): cint; cdecl; external;
 function mbedtls_ssl_conf_own_cert(conf, own_cert, pk_key: Pointer): cint; cdecl; external;
 procedure mbedtls_ssl_conf_authmode(conf: Pointer; authmode: cint); cdecl; external;
 procedure mbedtls_ssl_conf_ca_chain(conf, ca, ca_crl: Pointer); cdecl; external;
 { The peer's certificate after a completed handshake, for LastError context. }
 function mbedtls_ssl_get_verify_result(ssl: Pointer): cuint; cdecl; external;
+function mbedtls_ssl_get_bytes_avail(ssl: Pointer): PtrUInt; cdecl; external;
 function mbedtls_ssl_read(ssl: Pointer; buf: Pointer; len: PtrUInt): cint; cdecl; external;
 function mbedtls_ssl_write(ssl: Pointer; buf: Pointer; len: PtrUInt): cint; cdecl; external;
 procedure mbedtls_ssl_close_notify(ssl: Pointer); cdecl; external;
@@ -251,6 +265,7 @@ type
     function Read(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
     function Write(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
     function LastError: string;
+    function BytesAvailable: PtrUInt;
     procedure Close;
     destructor Destroy; override;
   end;
@@ -303,8 +318,10 @@ begin
     if mbedtls_x509_crt_parse(@FCrt[0], PAnsiChar(AnsiString(ACredentials.CertPem)),
       PtrUInt(Length(ACredentials.CertPem)) + 1) <> 0 then
       raise Exception.Create('NetTls: certificate PEM did not parse');
+    { f_rng and p_rng are nil: the key is unencrypted. mbedTLS only needs an RNG
+      to decrypt a password-protected key. }
     if mbedtls_pk_parse_key(@FPk[0], PAnsiChar(AnsiString(ACredentials.KeyPem)),
-      PtrUInt(Length(ACredentials.KeyPem)) + 1, nil, 0) <> 0 then
+      PtrUInt(Length(ACredentials.KeyPem)) + 1, nil, 0, nil, nil) <> 0 then
       raise Exception.Create('NetTls: private key PEM did not parse');
     if mbedtls_ssl_conf_own_cert(@FConf[0], @FCrt[0], @FPk[0]) <> 0 then
       raise Exception.Create('NetTls: conf_own_cert failed');
@@ -330,9 +347,13 @@ begin
       'Server-side TLS only, for now.');
 
   mbedtls_ssl_init(@FSsl[0]);
+  { set_bio BEFORE setup. Reversing this was worse: mbedtls_ssl_setup calls
+    session_reset internally, and the observed behaviour is that the bio set
+    AFTER setup leaves the context unable to complete a handshake. With the bio
+    first, openssl s_client reports depth=0 CN=localhost - the server presents
+    its certificate and the handshake progresses. }
   FBio.Fd := AFd;
   mbedtls_ssl_set_bio(@FSsl[0], @FBio, @TlsBioSend, @TlsBioRecv, nil);
-
   Rc := mbedtls_ssl_setup(@FSsl[0], @FConf[0]);
   if Rc <> 0 then
     raise Exception.CreateFmt('NetTls: ssl_setup failed (%d)', [Rc]);
@@ -379,6 +400,11 @@ begin
   Result := StepOf(Rc);
 end;
 
+function TTlsSession.BytesAvailable: PtrUInt;
+begin
+  Result := mbedtls_ssl_get_bytes_avail(@FSsl[0]);
+end;
+
 function TTlsSession.LastError: string;
 begin
   Result := FErr;
@@ -410,6 +436,24 @@ begin
     mbedtls_pk_free(@FPk[0]);
   end;
   inherited;
+end;
+
+function TlsParseCertForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;
+var
+  Crt: TTlsX509Crt;
+begin
+  mbedtls_x509_crt_init(@Crt[0]);
+  Result := mbedtls_x509_crt_parse(@Crt[0], ABuf, ALen + 1);
+  mbedtls_x509_crt_free(@Crt[0]);
+end;
+
+function TlsParseKeyForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;
+var
+  Pk: TTlsPkContext;
+begin
+  mbedtls_pk_init(@Pk[0]);
+  Result := mbedtls_pk_parse_key(@Pk[0], ABuf, ALen + 1, nil, 0, nil, nil);
+  mbedtls_pk_free(@Pk[0]);
 end;
 
 function NewTlsSession: ITlsSession;

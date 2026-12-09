@@ -902,6 +902,7 @@ begin
     Exit(False);
 
   St := FTlsSessions[ASlot].Step;   { ONE call. Never a loop. }
+
   case St of
     tsDone:
       begin
@@ -921,6 +922,8 @@ begin
       end;
     tsFailed:
       begin
+        if FTlsSessions[ASlot] <> nil then
+          WriteLn(StdErr, 'TLS STEP FAILED: ', FTlsSessions[ASlot].LastError);
         P^.TlsState := tlsFailed;
         CloseTls(ASlot);
         CloseConnection(ASlot);
@@ -1895,6 +1898,20 @@ var
 begin
   P := @FConns[ASlot];
 
+  { TLS HANDSHAKE FIRST. While it is in progress there are no HTTP bytes to read:
+    the readiness IS the next handshake message. DriveTls advances exactly one
+    step and re-arms interest; False means do not touch the connection.
+
+    This guard was MISSING from OnReadable and present only in OnWritable, so the
+    very first readable event went straight to ConnRecv, which refuses mid-
+    handshake by returning 0 - indistinguishable from EOF - and the connection
+    was closed before a single handshake step ran. }
+  if P^.TlsState <> tlsReady then
+  begin
+    if not DriveTls(ASlot) then
+      Exit;
+  end;
+
   { Lazy acquisition: the first byte is what causes the first allocation. }
   if P^.ReadBuf = nil then
     if not GrowReadBuffer(P) then
@@ -1922,6 +1939,7 @@ begin
     end;
 
     N := ConnRecv(ASlot, P^.ReadBuf + P^.ReadLen, Space);
+
     if N > 0 then
     begin
       Inc(P^.ReadLen, N);
@@ -1980,11 +1998,37 @@ begin
 
   { A handshake step may want to WRITE (tsWantWrite), which re-armed write
     interest on the socket. Without this the reactor would try to flush an empty
-    write buffer and never advance the handshake. }
-  if P^.TlsState <> tlsReady then
+    write buffer and never advance the handshake.
+
+    RETURNS after handling it. Falling through would run the response-completion
+    logic below on a connection that has not served a request yet: it would mark
+    the state csReading, finish a lifecycle that does not exist, and race the read
+    that is about to arrive. That is what reset the connection when curl - which
+    pipelines its Finished and HTTP request - connected, while openssl s_client
+    (interactive, so the two arrive separately) worked. }
+  { PLAINTEXT FALLS THROUGH. Only a non-plain, non-ready connection is parked
+    here. The earlier version exited unconditionally for anything other than
+    tlsReady, which meant a plaintext connection NEVER flushed its response -
+    the request was served and the bytes were never written. }
+  if (P^.TlsState <> tlsReady) and (P^.TlsState <> tlsPlain) then
   begin
     if not DriveTls(ASlot) then
       Exit;
+    { Handshake finished on this writable event. If mbedTLS already holds
+      decrypted application data, READ IT NOW: epoll is level-triggered on the
+      socket, and mbedTLS consumed the whole segment during the handshake, so no
+      further readable event will ever fire for it. curl pipelines its Finished
+      and its HTTP request into one segment, which is exactly this case - without
+      the drain the request sits in mbedTLS's buffer forever. }
+    if P^.TlsState = tlsReady then
+    begin
+      FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));
+      if (FTlsSessions[ASlot] <> nil) and
+         (FTlsSessions[ASlot].BytesAvailable > 0) then
+        OnReadable(ASlot);
+      Exit;
+    end;
+    Exit;
   end;
   WantClose := P^.CloseAfterWrite;
 

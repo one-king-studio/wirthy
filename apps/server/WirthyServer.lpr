@@ -16,7 +16,7 @@ uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
   NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
-  HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry;
+  HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -672,10 +672,42 @@ end;
   worker builds its own reactor, so a setting not explicitly carried was simply
   absent in the child - which does not fail, it changes behaviour. Factoring it
   here means the two paths cannot drift apart again. }
+{ Whole PEM file as text. Raises on failure: a TLS server whose certificate
+  cannot be read must not start, because every handshake it accepted would fail
+  after the socket was already open. }
+function ReadFileText(const APath: string): string;
+var
+  F: TFileStream;
+begin
+  F := TFileStream.Create(APath, fmOpenRead or fmShareDenyWrite);
+  try
+    SetLength(Result, F.Size);
+    if F.Size > 0 then
+      F.ReadBuffer(Result[1], F.Size);
+  finally
+    F.Free;
+  end;
+end;
+
 procedure WireReactor(AReactor: TReactor; AApp: TDemoApp;
   AOffload: Boolean; AOffloadThreads: Integer; ADirect: Boolean;
-  ANoObserver: Boolean; ANoRouter: Boolean; ANoContainer: Boolean);
+  ANoObserver, ANoRouter, ANoContainer: Boolean;
+  const ATlsCert, ATlsKey: string);
+var
+  Cred: TTlsCredentials;
 begin
+  { TLS is enabled only when BOTH a cert and a key are supplied. Half a
+    configuration is worse than none: the server would start and then fail every
+    handshake. }
+  if (ATlsCert <> '') and (ATlsKey <> '') then
+  begin
+    Cred := Default(TTlsCredentials);
+    Cred.Role := trServer;
+    Cred.CertPem := ReadFileText(ATlsCert);
+    Cred.KeyPem := ReadFileText(ATlsKey);
+    AReactor.TlsCredentials := Cred;
+    AReactor.TlsEnabled := True;
+  end;
   AReactor.FileHook := AApp.FileHook;
   AReactor.ResponseHandler := AApp.Respond;
   { NOTE: ContextHandler is deliberately NOT set here. When a router is assigned
@@ -715,6 +747,10 @@ var
   { Measurement flag: wire a container to measure what request scopes cost. The
     demo wires one by default so the DI path is what gets benchmarked. }
   NoContainer: Boolean;
+  { TLS: --tls-cert / --tls-key point at PEM files. TLS is OFF unless both are
+    given, per the FEATURE's default-off decision. }
+  TlsCertPath: string;
+  TlsKeyPath: string;
   I: Integer;
   Arg: string;
   App: TDemoApp;
@@ -805,6 +841,16 @@ begin
         so the router's cost can be isolated from everything else. }
       NoRouter := True;
     end
+    else if (Arg = '--tls-cert') and (I < ParamCount) then
+    begin
+      Inc(I);
+      TlsCertPath := ParamStr(I);
+    end
+    else if (Arg = '--tls-key') and (I < ParamCount) then
+    begin
+      Inc(I);
+      TlsKeyPath := ParamStr(I);
+    end
     else if Arg = '--no-container' then
     begin
       { Skip the service container, so the allocation cost of a request scope can
@@ -882,7 +928,7 @@ begin
       OnStage before Router: a route hit publishes rsMatched through the
       observer, so the observer must already be attached. }
     WireReactor(Reactor, App, OffloadMode, OffloadThreads, DirectMode,
-      NoObserver, NoRouter, NoContainer);
+      NoObserver, NoRouter, NoContainer, TlsCertPath, TlsKeyPath);
     try
       if not Reactor.Listen then
       begin
