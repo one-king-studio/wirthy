@@ -67,6 +67,18 @@ type
     assert that it was BUILT per request and SHUT DOWN at completion. Without
     the shutdown count the test would pass on a server that never disposed
     anything. }
+  { Counts construction and shutdown for CONNECTION-lifetime services, kept
+    separate from TTrackedService so the two lifetimes' counts cannot be mixed up
+    the way a single shared counter did in the container's own tests. }
+  TConnTracked = class(TService)
+  public
+    class var Created: Integer;
+    class var Shut: Integer;
+    Tag: Integer;
+    constructor Create;
+    procedure Shutdown; override;
+  end;
+
   TTrackedService = class(TService)
   public
     class var Created: Integer;
@@ -182,6 +194,7 @@ type
     procedure EveryResponseModeSurvivesKeepAliveReuse;
     procedure RequestScopeIsDisposedAtRequestEnd;
     procedure RequestScopeIsFreshPerRequest;
+    procedure ConnectionScopeIsSharedAndDiesWithTheSocket;
   end;
 
 implementation
@@ -303,6 +316,19 @@ begin
   finally
     FLock.Release;
   end;
+end;
+
+constructor TConnTracked.Create;
+begin
+  inherited Create;
+  Inc(Created);
+  Tag := Created;
+end;
+
+procedure TConnTracked.Shutdown;
+begin
+  inherited;
+  Inc(Shut);
 end;
 
 constructor TTrackedService.Create;
@@ -450,11 +476,15 @@ function TTestHandler.HandleWithContext(const ARequest: TRequest;
   var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 var
   Svc: TTrackedService;
+  Conn: TConnTracked;
 begin
   Svc := TTrackedService(ACtx.Resolve('probe'));
+  { Resolving this from a REQUEST scope must delegate upward to the connection
+    scope; with no connection scope above it would raise. }
+  Conn := TConnTracked(ACtx.Resolve('conn.svc'));
   AResponse.Status := 200;
   AResponse.SetHeader('Content-Type', 'text/plain');
-  AResponse.SetBodyText('tag=' + IntToStr(Svc.Tag));
+  AResponse.SetBodyText('tag=' + IntToStr(Svc.Tag) + ' conn=' + IntToStr(Conn.Tag));
   Result := True;
 end;
 
@@ -538,6 +568,12 @@ begin
     function(const ACtx: IServiceContext): TService
     begin
       Result := TTrackedService.Create;
+    end);
+  { A CONNECTION-lifetime service, to prove the middle of the chain exists. }
+  FContainer.RegisterConnection('conn.svc',
+    function(const ACtx: IServiceContext): TService
+    begin
+      Result := TConnTracked.Create;
     end);
   FContainer.Boot;
 
@@ -1597,6 +1633,60 @@ begin
     finally
       fpClose(Fd);
     end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.ConnectionScopeIsSharedAndDiesWithTheSocket;
+var
+  Fd: Integer;
+  R1, R2: AnsiString;
+  Raw: AnsiString;
+  ShutAfterSocket: Integer;
+begin
+  TTrackedService.Created := 0;
+  TTrackedService.Shut := 0;
+  TConnTracked.Created := 0;
+  TConnTracked.Shut := 0;
+  StartServerWithContainer;
+  try
+    { Two requests on ONE keep-alive connection. The chain is
+      global -> connection -> request, so:
+        - the request-scoped probe is FRESH each time (tag 1, then 2)
+        - the connection-scoped service is SHARED (conn=1 both times) }
+    Fd := ConnectToServer;
+    AssertTrue('connect', Fd >= 0);
+    try
+      Raw := 'GET /anything HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      fpSend(Fd, @Raw[1], Length(Raw), 0);
+      R1 := ReadOneResponse(Fd);
+      fpSend(Fd, @Raw[1], Length(Raw), 0);
+      R2 := ReadOneResponse(Fd);
+
+      AssertTrue('first served, got [' + R1 + ']', Pos('HTTP/1.1 200', R1) = 1);
+      AssertTrue('second served', Pos('HTTP/1.1 200', R2) = 1);
+      { THE CHAIN, both halves. }
+      AssertTrue('request scope is fresh per request: ' + R1 + ' / ' + R2,
+        Pos('tag=1', R1) > 0);
+      AssertTrue('and again on the second request', Pos('tag=2', R2) > 0);
+      AssertTrue('connection scope is SHARED across both requests: ' + R1 + ' / ' + R2,
+        Pos('conn=1', R1) > 0);
+      AssertTrue('still the same instance on the second', Pos('conn=1', R2) > 0);
+      AssertEquals('connection service built exactly once', 1, TConnTracked.Created);
+      AssertEquals('and NOT disposed by either request', 0, TConnTracked.Shut);
+
+      { Closing the socket is what ends the connection scope. }
+      fpClose(Fd);
+      Fd := -1;
+      Sleep(250);
+      ShutAfterSocket := TConnTracked.Shut;
+    finally
+      if Fd >= 0 then
+        fpClose(Fd);
+    end;
+    AssertEquals('connection service disposed when the socket closed',
+      1, ShutAfterSocket);
   finally
     StopServer;
   end;

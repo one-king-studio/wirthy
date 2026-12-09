@@ -203,6 +203,15 @@ type
       Nil when no container is configured, so an app that uses no DI pays one
       nil pointer per slot and nothing else. }
     FRequestScopes: array of TServiceScope;
+    { Per-CONNECTION scope, per slot. The chain is
+        global -> connection -> request
+      so a connection-lifetime service is shared by every request on this socket
+      and is disposed when the socket is, not when a request ends.
+
+      Created LAZILY, at first dispatch: an accepted connection that never sends
+      a byte must cost its record and nothing else, which is the same discipline
+      the read buffers follow. }
+    FConnScopes: array of TServiceScope;
     { Optional container. When assigned, each request gets a scope and handlers
       may resolve services through TRequestContext. Nil keeps the no-DI path. }
     FContainer: TServiceContainer;
@@ -299,6 +308,9 @@ type
     { Create/dispose the request's service scope. Both null-safe and idempotent. }
     function EnsureScope(ASlot: Integer): TServiceScope;
     procedure FinishScope(ASlot: Integer);
+    { The connection scope above the request's. Lazily created. }
+    function EnsureConnScope(ASlot: Integer): TServiceScope;
+    procedure FinishConnScope(ASlot: Integer);
   public
     constructor Create(APort: Integer; AHandler: TRequestHandler);
     destructor Destroy; override;
@@ -456,8 +468,12 @@ begin
     all until a request actually arrives. }
   SetLength(FRequestLifecycles, ConnectionCount);
   SetLength(FRequestScopes, ConnectionCount);
+  SetLength(FConnScopes, ConnectionCount);
   for I := 0 to ConnectionCount - 1 do
+  begin
     FRequestScopes[I] := nil;
+    FConnScopes[I] := nil;
+  end;
   FContainer := nil;
   for I := 0 to ConnectionCount - 1 do
     FRequestLifecycles[I] := nil;
@@ -507,6 +523,14 @@ begin
         FRequestScopes[I].Dispose;
         FRequestScopes[I].Free;
         FRequestScopes[I] := nil;
+      end;
+  if FConnScopes <> nil then
+    for I := 0 to High(FConnScopes) do
+      if FConnScopes[I] <> nil then
+      begin
+        FConnScopes[I].Dispose;
+        FConnScopes[I].Free;
+        FConnScopes[I] := nil;
       end;
   { The last response may hold a heap-backed body if its size exceeded the
     arena. Without this the process leaks exactly one body at shutdown - small,
@@ -768,14 +792,46 @@ end;
   Nil when it is not: an app that uses no DI must pay nothing, the same rule
   EnsureLifecycle follows for the observer. The scope is per SLOT because a slot
   is reused by many connections and a scope serves exactly one request. }
+function TReactor.EnsureConnScope(ASlot: Integer): TServiceScope;
+begin
+  Result := FConnScopes[ASlot];
+  if Result <> nil then
+    Exit;
+  if FContainer = nil then
+    Exit(nil);
+  { slConnection, parented to global. This is the middle of the chain. }
+  Result := FContainer.EnterScope(slConnection);
+  FConnScopes[ASlot] := Result;
+end;
+
+procedure TReactor.FinishConnScope(ASlot: Integer);
+var
+  Sc: TServiceScope;
+begin
+  Sc := FConnScopes[ASlot];
+  if Sc = nil then
+    Exit;
+  FConnScopes[ASlot] := nil;
+  Sc.Dispose;
+  Sc.Free;
+end;
+
 function TReactor.EnsureScope(ASlot: Integer): TServiceScope;
+var
+  Conn: TServiceScope;
 begin
   Result := FRequestScopes[ASlot];
   if Result <> nil then
     Exit;
   if FContainer = nil then
     Exit(nil);
-  Result := FContainer.EnterScope;
+  { THE CHAIN: global -> connection -> request. A request scope is parented to
+    the CONNECTION scope, which is what lets a connection-lifetime service be
+    resolved from a handler and shared by every request on this socket. Without
+    this parent, resolving one would raise - by design, since a connection
+    service with no connection above it has no correct lifetime. }
+  Conn := EnsureConnScope(ASlot);
+  Result := FContainer.EnterScope(slScoped, Conn);
   FRequestScopes[ASlot] := Result;
 end;
 
@@ -844,6 +900,11 @@ begin
     response was flushed is not completed twice. }
   FinishLifecycle(ASlot);
   FinishScope(ASlot);
+  { The connection scope dies with the SOCKET, not with a request - this is the
+    only place in the close funnel that matches its lifetime. Placed after the
+    request scope so a request service is shut down before the connection
+    service it may depend on. }
+  FinishConnScope(ASlot);
   P^.State := csFree;
   P^.Fd := -1;
   FFreeNext[ASlot] := FFreeHead;
