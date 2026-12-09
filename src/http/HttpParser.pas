@@ -181,7 +181,7 @@ var
   ColonFound: Boolean;
   HName, HValue: TSlice;
   ContentLen: Int64;
-  HasContentLen, HasTransferEnc, TransferChunked: Boolean;
+  HasContentLen, HasTransferEnc, TransferChunked, HasHost: Boolean;
   BodyStart, BodyEnd: PtrUInt;
   VersionMinor: Integer;
   { The Connection header is tri-state: absent, explicit keep-alive, or close. }
@@ -322,6 +322,7 @@ begin
   ConnMode := cmAbsent;
   HasTransferEnc := False;
   TransferChunked := False;
+  HasHost := False;
   ContentLen := 0;
 
   while True do
@@ -391,6 +392,15 @@ begin
     for I := 0 to HValue.Len - 1 do
       if HValue.P[I] = 0 then
         Exit(Rejected(Status400BadRequest, 'NUL in header value'));
+
+    { RFC 7230 5.4: an HTTP/1.1 request MUST contain exactly one Host. Tracked
+      here, enforced after the loop once duplicates are visible. }
+    if EqNoCaseBuf(HName.P, HName.Len, 'host') then
+    begin
+      if HasHost then
+        Exit(Rejected(Status400BadRequest, 'duplicate host'));
+      HasHost := True;
+    end;
 
     { Track the framing headers. }
     if EqNoCaseBuf(HName.P, HName.Len, 'content-length') then
@@ -465,6 +475,15 @@ begin
     BodyEnd := BodyStart;
     ARequest.Body := SliceEmpty;
   end;
+
+  { ---- Host: required for HTTP/1.1 ----
+    Checked LAST, on purpose. A missing Host must not mask a more specific
+    answer: a chunked body reports 501 (not implemented), an over-cap body 413,
+    a truncated body Incomplete - and only an otherwise-valid hostless request
+    gets 400. Ordering this first shifted three tests from 501/413/Incomplete to
+    400, which was the check doing real damage rather than the tests being wrong. }
+  if (ARequest.VersionMajor = 1) and (ARequest.VersionMinor = 1) and not HasHost then
+    Exit(Rejected(Status400BadRequest, 'HTTP/1.1 requires a Host header'));
 
   { ---- keep-alive resolution ---- }
   { The Connection header is a TRI-STATE, not a boolean: absent, explicit

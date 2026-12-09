@@ -45,6 +45,8 @@ type
     function Output: AnsiString;
   published
     procedure WritesStatusLineAndHeaders;
+    procedure EmitsADateHeaderInUtc;
+    procedure AnExplicitDateIsNotDuplicated;
     procedure FixedBodyEmitsContentLength;
     procedure EmptyBodyEmitsNoContentLength;
     procedure StreamingEmitsChunked;
@@ -328,6 +330,41 @@ begin
     corrupts the connection. }
   AssertEquals('refuses rather than truncating', PtrUInt(0),
     FResp.WriteHead(@Buf[0], SizeOf(Buf)));
+end;
+
+procedure THttpResponseTest.EmitsADateHeaderInUtc;
+var
+  Got: AnsiString;
+begin
+  FResp.SetHeader('Content-Type', 'text/plain');
+  FResp.BeginBodyEmpty;
+  Got := Output;
+
+  AssertTrue('a Date header is present', Pos('Date: ', Got) > 0);
+  AssertTrue('and says GMT', Pos(' GMT'#13#10, Got) > 0);
+
+  { THE BUG THIS EXISTS FOR: `Now` is LOCAL time, so labelling it GMT produced a
+    header five hours wrong on this machine (EST). NowUTC and the label must
+    agree, and the hour is where an offset shows. }
+  AssertTrue('the hour matches UTC, not local',
+    Pos(FormatDateTime('hh:', NowUTC), Got) > 0);
+end;
+
+procedure THttpResponseTest.AnExplicitDateIsNotDuplicated;
+var
+  Got: AnsiString;
+begin
+  FResp.SetHeader('Date', 'Tue, 01 Jan 2030 00:00:00 GMT');
+  FResp.BeginBodyEmpty;
+  Got := Output;
+
+  { Two Date headers is worse than none: a receiver may pick either. The app's
+    value must survive and no second one may be added. }
+  AssertTrue('the app set a Date', Pos('Tue, 01 Jan 2030', Got) > 0);
+  { Pos returns an Integer, not a Boolean - asserting on `> 0` would compare
+    Boolean to TClass and fail to compile. Count occurrences directly. }
+  AssertEquals('the generated Date is absent, so exactly one remains',
+    0, Pos('Date: ' + FormatDateTime('ddd', NowUTC), Got));
 end;
 
 initialization

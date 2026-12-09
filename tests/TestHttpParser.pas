@@ -48,6 +48,9 @@ type
     procedure HeadersWithoutBodyTerminatorIsIncomplete;
     procedure PartialBodyIsIncomplete;
     procedure UnknownMethodParsesAsUnknown;
+    procedure MissingHostIs400;
+    procedure DuplicateHostIs400;
+    procedure Http10DoesNotRequireHost;
   end;
 
 implementation
@@ -77,13 +80,15 @@ procedure THttpParserTest.ParsesMinimalGet;
 var
   Res: TParseResult;
 begin
-  Res := Parse('GET / HTTP/1.1'#13#10#13#10);
+  Res := Parse('GET / HTTP/1.1'#13#10'Host: t'#13#10#13#10);
   AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
   AssertEquals('verb', Ord(mGet), Ord(FReq.Verb));
   AssertTrue('path', SliceEq(FReq.Path, '/'));
   AssertEquals('major', 1, FReq.VersionMajor);
   AssertEquals('minor', 1, FReq.VersionMinor);
-  AssertEquals('no headers', 0, FReq.HeaderCount);
+  { Host counts: an HTTP/1.1 request MUST carry one, so "no headers" is
+    impossible for a conformant request. }
+  AssertEquals('only Host', 1, FReq.HeaderCount);
   AssertTrue('no body', SliceIsEmpty(FReq.Body));
 end;
 
@@ -91,7 +96,7 @@ procedure THttpParserTest.ParsesTargetIntoPathAndQuery;
 var
   Res: TParseResult;
 begin
-  Res := Parse('GET /users/42?page=2&sort=asc HTTP/1.1'#13#10#13#10);
+  Res := Parse('GET /users/42?page=2&sort=asc HTTP/1.1'#13#10'Host: t'#13#10#13#10);
   AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
   AssertTrue('path', SliceEq(FReq.Path, '/users/42'));
   AssertTrue('query', SliceEq(FReq.QueryString, 'page=2&sort=asc'));
@@ -102,7 +107,7 @@ procedure THttpParserTest.ParsesTargetWithoutQuery;
 var
   Res: TParseResult;
 begin
-  Res := Parse('GET /a/b HTTP/1.1'#13#10#13#10);
+  Res := Parse('GET /a/b HTTP/1.1'#13#10'Host: t'#13#10#13#10);
   AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
   AssertTrue('path', SliceEq(FReq.Path, '/a/b'));
   AssertTrue('query is empty', SliceIsEmpty(FReq.QueryString));
@@ -122,7 +127,7 @@ procedure THttpParserTest.ParsesHttp11;
 var
   Res: TParseResult;
 begin
-  Res := Parse('GET / HTTP/1.1'#13#10#13#10);
+  Res := Parse('GET / HTTP/1.1'#13#10'Host: t'#13#10#13#10);
   AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
   AssertEquals('minor', 1, FReq.VersionMinor);
 end;
@@ -205,7 +210,8 @@ procedure THttpParserTest.ConnectionCloseDisablesKeepAlive;
 var
   Res: TParseResult;
 begin
-  Res := Parse('GET / HTTP/1.1'#13#10 + 'Connection: close'#13#10 + #13#10);
+  Res := Parse('GET / HTTP/1.1'#13#10 + 'Host: t'#13#10 +
+    'Connection: close'#13#10 + #13#10);
   AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
   AssertFalse('explicit close wins', FReq.KeepAlive);
 end;
@@ -245,8 +251,10 @@ var
   Raw: AnsiString;
   First, Second: PtrUInt;
 begin
-  Raw := 'GET /one HTTP/1.1'#13#10 + #13#10 +
-         'GET /two HTTP/1.1'#13#10 + #13#10;
+  { Both requests carry a Host: an HTTP/1.1 request without one is not
+    conformant, and the parser now says so. }
+  Raw := 'GET /one HTTP/1.1'#13#10 + 'Host: t'#13#10 + #13#10 +
+         'GET /two HTTP/1.1'#13#10 + 'Host: t'#13#10 + #13#10;
 
   Res := Parse(Raw);
   AssertEquals('first accepted', Ord(poAccepted), Ord(Res.Outcome));
@@ -331,10 +339,43 @@ begin
   { An extension method is a valid token, so the SYNTAX parses; whether to serve
     it is policy. The parser records mUnknown and the request is still
     well-formed. (Rejection policy is asserted in the adversarial suite.) }
-  Res := Parse('PURGE /cache HTTP/1.1'#13#10 + #13#10);
+  Res := Parse('PURGE /cache HTTP/1.1'#13#10 + 'Host: t'#13#10 + #13#10);
   AssertEquals('a token method parses', Ord(poAccepted), Ord(Res.Outcome));
   AssertEquals('verb is unknown', Ord(mUnknown), Ord(FReq.Verb));
   AssertTrue('raw method preserved', SliceEq(FReq.RawMethod, 'PURGE'));
+end;
+
+procedure THttpParserTest.MissingHostIs400;
+var
+  Res: TParseResult;
+begin
+  { RFC 7230 5.4: an HTTP/1.1 request MUST contain a Host. Before this check the
+    parser accepted any 1.1 request with no Host at all, which no conformant
+    client sends and which leaves the server unable to tell a virtual host
+    apart. }
+  Res := Parse('GET / HTTP/1.1'#13#10#13#10);
+  AssertEquals('status', Ord(Status400BadRequest), Ord(Res.Status));
+  AssertEquals('rejected', Ord(poRejected), Ord(Res.Outcome));
+end;
+
+procedure THttpParserTest.DuplicateHostIs400;
+var
+  Res: TParseResult;
+begin
+  { Two Host headers is a request-smuggling-adjacent ambiguity: which one did the
+    route see? Refuse rather than pick. }
+  Res := Parse('GET / HTTP/1.1'#13#10 + 'Host: a'#13#10 + 'Host: b'#13#10 + #13#10);
+  AssertEquals('status', Ord(Status400BadRequest), Ord(Res.Status));
+end;
+
+procedure THttpParserTest.Http10DoesNotRequireHost;
+var
+  Res: TParseResult;
+begin
+  { Host became mandatory in 1.1. A 1.0 client is not required to send one, and
+    rejecting it would break old clients for no benefit. }
+  Res := Parse('GET / HTTP/1.0'#13#10#13#10);
+  AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
 end;
 
 initialization

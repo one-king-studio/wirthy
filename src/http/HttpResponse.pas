@@ -126,6 +126,11 @@ type
   end;
 
 { CR/LF in a name or value is response splitting. Exposed for tests. }
+{ RFC 7231 IMF-fixdate, always GMT, locale-independent. Exported because the
+  reactor has its own serialisers (BuildResponse, ServeFromFile); a second copy of
+  the date formatting is a second thing to get wrong. }
+function HttpDateNow: string;
+
 function HeaderTextIsSafe(const AText: string): Boolean;
 
 { Chunk framing WITHOUT any TResponse state.
@@ -340,18 +345,59 @@ begin
   FChunked := False;
 end;
 
+{ An RFC 7231 IMF-fixdate, e.g. "Tue, 09 Dec 2026 03:50:56 GMT".
+
+  Hand-formatted, NOT FormatDateTime: the RTL formatter is LOCALE-DEPENDENT, so
+  on a non-English locale it would emit month or day names no HTTP parser
+  accepts. HTTP dates are a wire format, not a presentation choice.
+
+  Always GMT, per the RFC - never local time. }
+function HttpDateNow: string;
+const
+  DayNames: array[1..7] of string =
+    ('Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat');
+  MonthNames: array[1..12] of string =
+    ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec');
+var
+  Y, M, D, W: Word;
+  H, Mi, S, Ms: Word;
+  Dow: Integer;
+begin
+  { NowUTC, NOT Now. `Now` returns LOCAL time, so on this machine (EST, UTC-5)
+    labelling it "GMT" produced a header five hours wrong - verified against
+    `date -u` before and after. HTTP dates are always GMT; the value and the
+    label have to agree. }
+  DecodeDate(NowUTC, Y, M, D);
+  DecodeTime(NowUTC, H, Mi, S, Ms);
+  { DayOfWeek: 1 = Sunday. Derived from the UTC instant for the same reason. }
+  Dow := DayOfWeek(NowUTC);
+  Result := Format('%s, %.2d %s %.4d %.2d:%.2d:%.2d GMT',
+    [DayNames[Dow], D, MonthNames[M], Y, H, Mi, S]);
+end;
+
 function TResponse.WriteHead(ADest: PByte; ACapacity: PtrUInt): PtrUInt;
 var
   Head: AnsiString;
   I: Integer;
   N: PtrUInt;
+  HasDate: Boolean;
 begin
   Head := 'HTTP/1.1 ' + IntToStr(FStatus) + ' ' + ReasonPhrase(FStatus) + #13#10;
+  HasDate := False;
   for I := 0 to FHeaderCount - 1 do
   begin
+    if SliceEqNoCase(FHeaders[I].Name, 'date') then
+      HasDate := True;
     Head := Head + SliceText(FHeaders[I].Name) + ': ' +
       SliceText(FHeaders[I].Value) + #13#10;
   end;
+  { RFC 7231 7.1.1.2: a server SHOULD send Date on every response. Emitted here
+    rather than set as a header so a response the app built cannot forget it -
+    and skipped when the app set one explicitly, since two Date headers is worse
+    than none. }
+  if not HasDate then
+    Head := Head + 'Date: ' + HttpDateNow + #13#10;
   if FMode = bmFixed then
     Head := Head + 'Content-Length: ' + IntToStr(FFixedLen) + #13#10
   else if FMode = bmStreaming then

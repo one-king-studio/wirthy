@@ -1113,6 +1113,7 @@ begin
   end;
 
   Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
+    + 'Date: ' + HttpDateNow + #13#10
     + 'Content-Length: ' + IntToStr(BodyLen) + #13#10
     + 'Content-Type: text/plain'#13#10
     + 'Connection: ' + Conn + #13#10
@@ -1300,6 +1301,7 @@ begin
     That is the point of sendfile: no buffering, so no need to know the body up
     front. }
   Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
+    + 'Date: ' + HttpDateNow + #13#10
     + 'Content-Length: ' + IntToStr(Size) + #13#10
     + 'Content-Type: ' + AContentType + #13#10
     + 'Connection: ' + Conn + #13#10
