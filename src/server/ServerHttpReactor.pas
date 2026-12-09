@@ -1455,11 +1455,14 @@ begin
           FResp.SetHeader('Connection', 'keep-alive')
         else
           FResp.SetHeader('Connection', 'close');
-        { The context carries the scope and the MATCHED PARAMS - which is what
-          finally gives route params somewhere to live, since TRouteAction has
-          no parameter for them. }
+        { The context carries the scope and the MATCHED PARAMS. TRouteAction now
+          takes the context too, so a ROUTED handler can use DI and params - it
+          could not before, which meant container-aware code could only run on an
+          unrouted path. }
         Ctx.Scope := FRequestScopes[ASlot];
         Ctx.Params := RMatch.Params;
+        { ContextHandler, when assigned, takes precedence over the route action -
+          both now receive the same context. }
         if Assigned(FContextHandler) then
         begin
           if not FContextHandler(Req, FResp, Ctx) then
@@ -1468,7 +1471,7 @@ begin
             Exit;
           end;
         end
-        else if not RMatch.Action(Req, FResp) then
+        else if not RMatch.Action(Req, FResp, Ctx) then
         begin
           Result := False;
           Exit;

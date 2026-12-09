@@ -27,7 +27,7 @@ unit HttpContext;
 interface
 
 uses
-  SysUtils, SupportSlice, HttpTypes, HttpResponse, HttpRouter, ContainerRegistry;
+  SysUtils, SupportSlice, HttpTypes, HttpResponse, ContainerRegistry;
 
 type
   { POD. Holds a scope the reactor creates and disposes; the record does NOT own

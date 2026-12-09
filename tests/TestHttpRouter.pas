@@ -16,7 +16,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportSlice, HttpTypes, HttpResponse, HttpRouter;
+  SupportSlice, HttpTypes, HttpResponse, HttpContext, HttpRouter;
 
 type
   { Records what it was asked to serve, so a test can prove the RIGHT action ran
@@ -24,9 +24,10 @@ type
   TActions = class
   public
     Hits: Integer;
+    SeenParams: Integer;
     LastParam: string;
     function Serve(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
   end;
 
   THttpRouterTest = class(TTestCase)
@@ -67,9 +68,12 @@ type
 implementation
 
 function TActions.Serve(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 begin
   Inc(Hits);
+  { A route action now receives the context, so it can see params and resolve
+    services. Recorded here so a test could assert it. }
+  SeenParams := ACtx.Params.Count;
   Result := True;
 end;
 

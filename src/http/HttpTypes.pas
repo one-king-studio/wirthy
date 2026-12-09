@@ -12,6 +12,12 @@ interface
 uses
   SysUtils, SupportSlice;
 
+const
+  { Beyond this a route match FAILS rather than silently dropping a parameter: a
+    route needing more should take a structured body. It must precede the type
+    section because it is used in an array bound. }
+  MaxRouteParams = 8;
+
 type
   { Named so the parser can reject precisely rather than lumping into mUnknown. }
   THttpMethod = (mUnknown, mGet, mHead, mPost, mPut, mDelete, mOptions, mPatch,
@@ -46,6 +52,25 @@ type
     Status: Word;
     Consumed: PtrUInt;
     Detail: TSlice;
+  end;
+
+  { Route parameters live here rather than in HttpRouter because BOTH the router
+    and the request context need them, and HttpContext cannot use HttpRouter - it
+    would be circular. HttpTypes is the common floor. }
+  TRouteParam = record
+    { The name from the PATTERN, as a slice into the router's own storage - NOT
+      a `string` field. A managed field here makes TRouteParams managed, which
+      makes TRouteMatch managed, so every Match return would do refcount
+      initialise and finalise over an 8-element array. POD keeps a match a plain
+      copy. }
+    Name: TSlice;
+    { A slice INTO the request path. No copy either. }
+    Value: TSlice;
+  end;
+
+  TRouteParams = record
+    Count: Integer;
+    Items: array[0..MaxRouteParams - 1] of TRouteParam;
   end;
 
   { Every bound exists to fail closed before unbounded memory is consumed. }

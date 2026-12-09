@@ -27,12 +27,7 @@ unit HttpRouter;
 interface
 
 uses
-  SysUtils, SupportSlice, HttpTypes, HttpResponse;
-
-const
-  { Beyond this a match FAILS rather than silently dropping a parameter: a route
-    that needs more is a route that should take a structured body. }
-  MaxRouteParams = 8;
+  SysUtils, SupportSlice, HttpTypes, HttpResponse, HttpContext;
 
 type
   { The set of verbs a path accepts. Declared here rather than in HttpTypes
@@ -40,27 +35,15 @@ type
     concerns. }
   THttpMethodSet = set of THttpMethod;
 
-  { Structurally identical to the reactor's TResponseHandler. Declared here
-    because src/http may not use src/server. }
+  { A route action RECEIVES THE CONTEXT, which is what lets a routed handler use
+    DI and path params. It was 2-arg until now, and that limitation was real: a
+    context action could not be a route, so container-aware code could only run
+    on an unrouted path.
+
+    This does NOT make it identical to the reactor's TResponseHandler, and it
+    cannot: src/http may not use src/server. The reactor adapts. }
   TRouteAction = function(const ARequest: TRequest;
-    var AResponse: TResponse): Boolean of object;
-
-  TRouteParam = record
-    { The name from the PATTERN, as a slice into the node's own string storage -
-      NOT a `string` field. A managed field here makes TRouteParams managed,
-      which makes TRouteMatch managed, so every Match return would do refcount
-      initialise and finalise over an 8-element array of strings. POD keeps a
-      match a plain copy. Valid for the life of the router: the node owns the
-      storage and never reassigns it. }
-    Name: TSlice;
-    { A slice INTO the request path. No copy either. }
-    Value: TSlice;
-  end;
-
-  TRouteParams = record
-    Count: Integer;
-    Items: array[0..MaxRouteParams - 1] of TRouteParam;
-  end;
+    var AResponse: TResponse; const ACtx: TRequestContext): Boolean of object;
 
   TRouteMatch = record
     { A pattern matched. False is a 404. }

@@ -96,21 +96,21 @@ type
     { Route actions. One method per route is the point of routing: the table
       decides which runs, so none of them inspects the path. }
     function ActHealth(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActStats(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActSlow(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActFile(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActBig(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActStream(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActStreamFile(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActNotFound(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     procedure BuildRoutes;
     property Router: TRouter read FRouter;
     property Container: TServiceContainer read FContainer;
@@ -267,16 +267,15 @@ begin
   FRouter.Get('/big', ActBig);
   FRouter.Get('/stream', ActStream);
   FRouter.Get('/streamfile', ActStreamFile);
-  { NOTE: ActCtx is NOT registered here. TRouteAction is
-    function(const TRequest; var TResponse) of object, while TContextHandler adds
-    a third parameter, so the two are not interchangeable and a context action
-    cannot be a route. Widening the router's action type is the fix; recorded as
-    a known gap rather than forced. ActCtx is reachable through the reactor's
-    ContextHandler only when no router is assigned. }
+  { A ROUTED, context-aware action. This is what the TRouteAction widening
+    bought: a route can now use DI and path params. Before, container-aware code
+    could only run on an unrouted path, which made the router and the container
+    mutually exclusive in practice. }
+  FRouter.Get('/ctx', ActCtx);
 end;
 
 function TDemoApp.ActHealth(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 begin
   AResponse.Status := 200;
   AResponse.SetHeader('Content-Type', 'text/plain');
@@ -285,7 +284,7 @@ begin
 end;
 
 function TDemoApp.ActStats(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 begin
   { Counts come from the lifecycle STREAM, not from hand-placed counters, so a
     zero here would mean the OnStage wiring is broken. That makes this route a
@@ -303,7 +302,7 @@ begin
 end;
 
 function TDemoApp.ActSlow(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 begin
   { A simulated disk stall: deterministic, so the concurrency cost can be
     measured without depending on page-cache state. }
@@ -315,7 +314,7 @@ begin
 end;
 
 function TDemoApp.ActFile(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 var
   Note: string;
   Bdy: string;
@@ -332,7 +331,7 @@ begin
 end;
 
 function TDemoApp.ActBig(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 var
   Want, P: Integer;
   Query: string;
@@ -362,7 +361,7 @@ begin
 end;
 
 function TDemoApp.ActStream(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 begin
   { 40 KiB in unknown-size chunks: no Content-Length is knowable, so this MUST be
     chunked. }
@@ -374,7 +373,7 @@ begin
 end;
 
 function TDemoApp.ActStreamFile(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 begin
   if FilePath = '' then
   begin
@@ -404,7 +403,7 @@ begin
 end;
 
 function TDemoApp.ActNotFound(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 begin
   AResponse.Status := 404;
   AResponse.SetHeader('Content-Type', 'text/plain');
