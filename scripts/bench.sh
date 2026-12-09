@@ -75,7 +75,35 @@ if ! curl -s -m 5 "http://127.0.0.1:$PORT/health" >/dev/null; then
 fi
 
 # --- one measurement --------------------------------------------------------
-# Sets: RESULT_RPS RESULT_BYTES_PER_SEC RESULT_P95 RESULT_FAIL RESULT_RSS
+# Total resident KB for SPID and all its descendants.
+#
+# The parent alone is NOT enough: in cluster mode the listeners are children, so
+# sampling only $SPID measures the supervisor - a process that holds no
+# connection state at all. A single-worker run has no children, so this is
+# correct for both shapes.
+rss_tree() {
+  T=0
+  for P in "$SPID" $(pgrep -P "$SPID" 2>/dev/null); do
+    R=$(awk '/^VmRSS:/{print $2}' "/proc/$P/status" 2>/dev/null)
+    [ -n "$R" ] && T=$((T + R))
+  done
+  echo "$T"
+}
+
+# High-water mark, summed over the same tree. This catches peaks the 50 ms
+# sampler can step over: VmHWM is maintained by the kernel on every page fault,
+# so it cannot miss a transient.
+hwm_tree() {
+  T=0
+  for P in "$SPID" $(pgrep -P "$SPID" 2>/dev/null); do
+    R=$(awk '/^VmHWM:/{print $2}' "/proc/$P/status" 2>/dev/null)
+    [ -n "$R" ] && T=$((T + R))
+  done
+  echo "$T"
+}
+
+# Sets: RESULT_RPS RESULT_BYTES_PER_SEC RESULT_P95 RESULT_FAIL
+#       RESULT_RSS (sampled peak)  RESULT_SETTLED (after the client stops)
 run_one() {
   LABEL=$1
   URL=$2
@@ -84,7 +112,7 @@ run_one() {
   : >/tmp/wirthy-samples.txt
   (
     while :; do
-      R=$(grep VmRSS "/proc/$SPID/status" 2>/dev/null | awk '{print $2}')
+      R=$(rss_tree)
       [ -n "$R" ] && echo "$R" >>/tmp/wirthy-samples.txt
       sleep 0.05
     done
@@ -105,6 +133,15 @@ run_one() {
   SAMPLER=
 
   RESULT_RSS=$(awk '{if($1>m)m=$1} END{print m+0}' /tmp/wirthy-samples.txt)
+  # Kernel-maintained high-water mark: cannot step over a transient the way a
+  # 50 ms sample can. Reported alongside the sampled peak so they can be
+  # cross-checked - if HWM is far above the sampled peak, the sampler missed it.
+  RESULT_HWM=$(hwm_tree)
+  # Settled: after the client stopped. Peak alone cannot distinguish "this route
+  # needs more memory while working" from "this route RETURNS the memory".
+  # Transient vs retained is the whole question for a file-serving path.
+  sleep 0.5
+  RESULT_SETTLED=$(rss_tree)
 
   if [ "$CLIENT" = wrk ]; then
     # wrk: "Requests/sec:  12345.67" ; "Transfer/sec:  1.23MB" ; "  95%   12.34ms"
@@ -135,8 +172,9 @@ run_one() {
   RESULT_P95=${RESULT_P95:-?}
   RESULT_FAIL=${RESULT_FAIL:-?}
 
-  printf '%-26s %10s %12s %10s %8s %10s\n' \
-    "$LABEL" "$RESULT_RPS" "$RESULT_BPS" "$RESULT_P95" "${RESULT_FAIL}" "$RESULT_RSS"
+  printf '%-26s %10s %12s %10s %8s %12s %12s %12s\n' \
+    "$LABEL" "$RESULT_RPS" "$RESULT_BPS" "$RESULT_P95" "${RESULT_FAIL}" \
+    "${RESULT_RSS}" "${RESULT_HWM}" "${RESULT_SETTLED}"
 }
 
 echo "wirthy benchmark"
@@ -144,8 +182,8 @@ echo "  server  $SERVER (pid $SPID, port $PORT)"
 echo "  client  $CLIENT$([ "$CLIENT" = wrk ] && echo ' (multi-threaded, -t2)')"
 echo "  duration ${DUR}s per measurement, c=50"
 echo
-printf '%-26s %10s %12s %10s %8s %10s\n' \
-  MEASUREMENT REQ/s BYTES/s p95 FAILURES PEAK_RSS_KB
+printf '%-26s %10s %12s %10s %8s %12s %12s %12s\n' \
+  MEASUREMENT REQ/s BYTES/s p95 FAILURES PEAK_KB HWM_KB SETTLED_KB
 
 # --- 1. request rate --------------------------------------------------------
 run_one "/health (constant)"    "http://127.0.0.1:$PORT/health" 50
@@ -190,5 +228,11 @@ echo "  - REQ/s is the reactor. /health vs /probe shows what parsing costs."
 echo "  - BYTES/s is the file path. Compare /big and /static at the SAME size:"
 echo "    equal BYTES/s with sendfile means zero copies bought no throughput -"
 echo "    which is expected on a loopback, where the kernel copy is cheap."
-echo "  - PEAK_RSS is sampled during the run. Watch it as size grows: /big should"
-echo "    climb with the body size, /static should not move at all."
+echo "  - Three memory columns, because one is not enough:"
+echo "      PEAK_KB     sampled every 50 ms during the run (may step over a spike)"
+echo "      HWM_KB      kernel high-water mark, cannot miss a transient"
+echo "      SETTLED_KB  0.5 s AFTER the client stops - what was RETAINED"
+echo "    PEAK vs SETTLED is the question that matters for a data path: a route"
+echo "    that climbs while working and drops back is fine; one that climbs and"
+echo "    STAYS is a leak. Watch it as size grows: /big should climb with the body"
+echo "    size, /static should not move at all."
