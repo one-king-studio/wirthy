@@ -32,6 +32,32 @@ type
     procedure Shutdown; override;
   end;
 
+  { A DEPENDENCY with a virtual method, and a fake that overrides it. This pair
+    exists to demonstrate the reason a container is worth having at all: a test
+    can substitute the fake and assert the consumer does the right thing without
+    touching a database. }
+  TGreeter = class(TService)
+  public
+    { Virtual is the prerequisite. A non-virtual call cannot be substituted,
+      which is the most common reason "we use a container" still does not give
+      testable code. }
+    function Greet(const AName: string): string; virtual;
+  end;
+
+  TFakeGreeter = class(TGreeter)
+  public
+    function Greet(const AName: string): string; override;
+  end;
+
+  { The CONSUMER. It receives its dependency through its constructor, so the
+    container is the only thing that decides which implementation it gets. }
+  TWelcome = class(TService)
+  public
+    Greeter: TGreeter;
+    constructor Create(AGreeter: TGreeter);
+    function ForName(const AName: string): string;
+  end;
+
   { Records the order services were shut down in, to prove reverse creation
     order. }
   TOrderLog = class
@@ -70,9 +96,34 @@ type
     procedure ConnectionServiceIsSharedByRequests;
     procedure RequestScopedIsStillFreshUnderAConnection;
     procedure ConnectionServiceNeedsAConnectionScope;
+    procedure ASwappedRegistrationChangesTheConsumer;
+    procedure TheSameConsumerWorksWithTheRealDependency;
   end;
 
 implementation
+
+function TGreeter.Greet(const AName: string): string;
+begin
+  { The "real" implementation. It could hit a database or a network; the point
+    is that a test never has to. }
+  Result := 'Hello, ' + AName + ', from the real greeter';
+end;
+
+function TFakeGreeter.Greet(const AName: string): string;
+begin
+  Result := 'fake:' + AName;
+end;
+
+constructor TWelcome.Create(AGreeter: TGreeter);
+begin
+  inherited Create;
+  Greeter := AGreeter;
+end;
+
+function TWelcome.ForName(const AName: string): string;
+begin
+  Result := Greeter.Greet(AName);
+end;
 
 constructor TTracked.Create;
 begin
@@ -628,6 +679,81 @@ begin
       Raised);
   finally
     R.Dispose; R.Free;
+  end;
+end;
+
+{ THE POINT OF THE CONTAINER, as a test.
+
+  A consumer is written once against a virtual dependency. The TEST decides which
+  implementation it gets by registering a different builder - no database, no
+  network, no conditional code inside the consumer. This is what "unit testing
+  services is easier" actually means, and it is worth having an example of it in
+  the repo rather than asserting the claim in a document. }
+procedure TContainerTest.ASwappedRegistrationChangesTheConsumer;
+var
+  C: TServiceContainer;
+  Sc: TServiceScope;
+begin
+  C := TServiceContainer.Create;
+  try
+    { THE SUBSTITUTION: one line, in the test, and nothing in TWelcome knows. }
+    C.RegisterSingleton('greeter',
+      function(const ACtx: IServiceContext): TService
+      begin
+        Result := TFakeGreeter.Create;
+      end);
+    C.RegisterScoped('welcome',
+      function(const ACtx: IServiceContext): TService
+      begin
+        Result := TWelcome.Create(TGreeter(ACtx.Resolve('greeter')));
+      end);
+    C.Boot;
+
+    Sc := C.EnterScope;
+    try
+      AssertEquals('the consumer used the FAKE',
+        'fake:Ada', TWelcome(Sc.Resolve('welcome')).ForName('Ada'));
+    finally
+      Sc.Dispose;
+      Sc.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TContainerTest.TheSameConsumerWorksWithTheRealDependency;
+var
+  C: TServiceContainer;
+  Sc: TServiceScope;
+begin
+  C := TServiceContainer.Create;
+  try
+    { The SAME TWelcome, unchanged. Only the registration differs - which is the
+      property that makes the substitution trustworthy. }
+    C.RegisterSingleton('greeter',
+      function(const ACtx: IServiceContext): TService
+      begin
+        Result := TGreeter.Create;
+      end);
+    C.RegisterScoped('welcome',
+      function(const ACtx: IServiceContext): TService
+      begin
+        Result := TWelcome.Create(TGreeter(ACtx.Resolve('greeter')));
+      end);
+    C.Boot;
+
+    Sc := C.EnterScope;
+    try
+      AssertEquals('the same consumer used the REAL implementation',
+        'Hello, Ada, from the real greeter',
+        TWelcome(Sc.Resolve('welcome')).ForName('Ada'));
+    finally
+      Sc.Dispose;
+      Sc.Free;
+    end;
+  finally
+    C.Free;
   end;
 end;
 
