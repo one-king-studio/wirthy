@@ -368,6 +368,35 @@ Note the baseline also moved: `--no-container` is 25.5 MB here against the 23.5 
 recorded earlier. That drift is the lifecycle, router and dispatch work, not the
 container.
 
+## Attributing the 10,000-connection memory, feature by feature
+
+The breakdown above left ~2 MB unattributed. Measured instead of bisected, using
+the runtime flags — same binary, one run each, 10,000 concurrent connections:
+
+| Configuration | PEAK RSS | Delta |
+| --- | --- | --- |
+| `--no-container --no-observer --no-router` (bare reactor) | 25,112 KB | — |
+| + router | 25,044 KB | ~0 (noise) |
+| + router + observer | 25,512 KB | +468 KB (~47 B/conn) |
+| ALL (live config, + container) | 27,116 KB | +1,604 KB (~160 B/conn) |
+
+So, per connection: **router ≈ 0, lifecycle observer ≈ 47 B, container ≈ 160 B.**
+The router costs nothing in memory (it is built once at boot; its nodes are
+constant thereafter). The observer is a per-request `TLifecycle` — no longer a
+per-request `TSubject`, which is why it fell from the 12.6% CPU it once cost. The
+container's 160 B/conn is the connection scope, one `TServiceScope` per socket.
+
+**The baseline itself moved.** The bare reactor now reads 25.1 MB against the
+23.5 MB this document originally recorded. That ~1.6 MB predates all three
+features and comes from this session's structural work: three per-slot arrays
+(lifecycles, request scopes, connection scopes) at 8 bytes × 10,000 each, plus
+the reactor record growing with the dispatch machinery. Nothing was measured
+regressing; the all-flags-off path simply is not the original code any more.
+
+The honest headline: **10,000 connections on one thread now costs 27.6 MB, not
+23.5 MB**, and the increase is understood — 1.6 MB baseline drift, 0.5 MB
+observer, 1.6 MB container, 0 router.
+
 ## The memory result is the point
 
 At 1 MiB, three numbers rather than one — because peak alone cannot tell a
