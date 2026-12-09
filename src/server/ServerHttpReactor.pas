@@ -27,7 +27,8 @@ interface
 uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
-  SupportArena, HttpResponse, HttpLifecycle, HttpRouter;
+  SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
+  ContainerRegistry;
 
 const
   ConnectionCount = 10000;
@@ -78,6 +79,13 @@ type
     for error responses, so existing handlers keep working unchanged. }
   TResponseHandler = function(const ARequest: TRequest;
     var AResponse: TResponse): Boolean of object;
+
+  { The context-aware handler: same shape plus the request's service scope and
+    matched route params. Added ALONGSIDE TResponseHandler - the same additive
+    way ResponseHandler was added alongside Handler - so no existing handler
+    breaks. When assigned it takes precedence over ResponseHandler. }
+  TContextHandler = function(const ARequest: TRequest;
+    var AResponse: TResponse; const ACtx: TRequestContext): Boolean of object;
 
   { Consulted BEFORE the inline handler. Returning True means this request must
     be offloaded: the reactor hands APath to the work pool and the connection
@@ -174,6 +182,7 @@ type
     FAcceptRetryMs: Int64;
     FHandler: TRequestHandler;
     FResponseHandler: TResponseHandler;
+    FContextHandler: TContextHandler;
     { Per-parse response scratch: headers live in the request arena, reset per
       request. One array serves all connections, like FScratch. }
     FRespHeaders: array[0..31] of THeader;
@@ -187,6 +196,16 @@ type
       An array of pointers, not objects inline, so 10,000 idle slots cost 80 KB
       of pointers and no subjects at all. }
     FRequestLifecycles: array of TLifecycle;
+    { Per-request service scope, indexed by slot and nil between requests. Held
+      per SLOT for the same reason as the lifecycle: a slot is reused by many
+      connections, and a scope serves exactly one request.
+
+      Nil when no container is configured, so an app that uses no DI pays one
+      nil pointer per slot and nothing else. }
+    FRequestScopes: array of TServiceScope;
+    { Optional container. When assigned, each request gets a scope and handlers
+      may resolve services through TRequestContext. Nil keeps the no-DI path. }
+    FContainer: TServiceContainer;
     { Optional observer. NIL on the default path, which costs one Assigned test
       per transition and nothing else: the lifecycle is observability, never a
       participant in deciding what goes on the wire. }
@@ -277,6 +296,9 @@ type
     { Finish and release. Idempotent, so every close path can call it without
       checking first - which is what makes the completion invariant real. }
     procedure FinishLifecycle(ASlot: Integer);
+    { Create/dispose the request's service scope. Both null-safe and idempotent. }
+    function EnsureScope(ASlot: Integer): TServiceScope;
+    procedure FinishScope(ASlot: Integer);
   public
     constructor Create(APort: Integer; AHandler: TRequestHandler);
     destructor Destroy; override;
@@ -313,12 +335,20 @@ type
       purely additive: an app that does not route is unaffected. When assigned,
       a route hit publishes rsMatched before rsHandling. }
     property Router: TRouter read FRouter write FRouter;
+    { Optional service container. When assigned, each request gets its own scope,
+      disposed at completion, and handlers receive it via TRequestContext.
+      Nil keeps the no-DI path: no scope is created and nothing allocates. }
+    property Container: TServiceContainer read FContainer write FContainer;
     { Set to route blocking work off the reactor thread. NIL means everything
       runs inline, which is the pre-offload behaviour. }
     property Offload: TOffloadHook read FOffload write FOffload;
     { When assigned, takes precedence over the string handler. }
     property ResponseHandler: TResponseHandler read FResponseHandler
       write FResponseHandler;
+    { When assigned, takes precedence over ResponseHandler and receives the
+      request's service scope plus any matched route params. }
+    property ContextHandler: TContextHandler read FContextHandler
+      write FContextHandler;
     { Set to serve static files with sendfile: the body goes from the page cache
       straight to the socket, so the file never enters process memory. }
     property FileHook: TFileHook read FFileHook write FFileHook;
@@ -425,6 +455,10 @@ begin
   { One nil pointer per slot: 80 KB at 10,000 connections, and no subjects at
     all until a request actually arrives. }
   SetLength(FRequestLifecycles, ConnectionCount);
+  SetLength(FRequestScopes, ConnectionCount);
+  for I := 0 to ConnectionCount - 1 do
+    FRequestScopes[I] := nil;
+  FContainer := nil;
   for I := 0 to ConnectionCount - 1 do
     FRequestLifecycles[I] := nil;
   FOnStage := nil;
@@ -462,6 +496,17 @@ begin
         FRequestLifecycles[I].Finish;
         FRequestLifecycles[I].Free;
         FRequestLifecycles[I] := nil;
+      end;
+  { Same backstop for scopes: an undisposed scope leaks every service it adopted.
+    Dispose is idempotent, so a scope already disposed at request completion is
+    harmless here. }
+  if FRequestScopes <> nil then
+    for I := 0 to High(FRequestScopes) do
+      if FRequestScopes[I] <> nil then
+      begin
+        FRequestScopes[I].Dispose;
+        FRequestScopes[I].Free;
+        FRequestScopes[I] := nil;
       end;
   { The last response may hold a heap-backed body if its size exceeded the
     arena. Without this the process leaks exactly one body at shutdown - small,
@@ -718,6 +763,40 @@ begin
   L.Free;
 end;
 
+{ Create the request's service scope if a container is configured.
+
+  Nil when it is not: an app that uses no DI must pay nothing, the same rule
+  EnsureLifecycle follows for the observer. The scope is per SLOT because a slot
+  is reused by many connections and a scope serves exactly one request. }
+function TReactor.EnsureScope(ASlot: Integer): TServiceScope;
+begin
+  Result := FRequestScopes[ASlot];
+  if Result <> nil then
+    Exit;
+  if FContainer = nil then
+    Exit(nil);
+  Result := FContainer.EnterScope;
+  FRequestScopes[ASlot] := Result;
+end;
+
+{ Dispose the slot's scope. Idempotent, so every close path can call it without
+  checking first - the same discipline FinishLifecycle follows. Disposing here
+  rather than at CloseConnection is what makes request-scoped services die with
+  the REQUEST, not with the socket. }
+procedure TReactor.FinishScope(ASlot: Integer);
+var
+  Sc: TServiceScope;
+begin
+  Sc := FRequestScopes[ASlot];
+  if Sc = nil then
+    Exit;
+  { Clear before disposing: a service Shutdown that resolves through the scope
+    must not find a half-disposed one. }
+  FRequestScopes[ASlot] := nil;
+  Sc.Dispose;
+  Sc.Free;
+end;
+
 procedure TReactor.ReleaseSlot(ASlot: Integer);
 var
   P: PConnection;
@@ -764,6 +843,7 @@ begin
     than a habit. Finish is idempotent, so a request already completed when its
     response was flushed is not completed twice. }
   FinishLifecycle(ASlot);
+  FinishScope(ASlot);
   P^.State := csFree;
   P^.Fd := -1;
   FFreeNext[ASlot] := FFreeHead;
@@ -1216,6 +1296,7 @@ var
   FileType: string;
   FileStatus: Word;
   RMatch: TRouteMatch;
+  Ctx: TRequestContext;
 begin
   Result := True;
   P := @FConns[ASlot];
@@ -1234,6 +1315,7 @@ begin
     { A rejected request still has a lifecycle: its response goes through the
       same write path, and a request that never completes leaks its subject. }
     EnsureLifecycle(ASlot);
+    EnsureScope(ASlot);
     AdvanceStage(ASlot, rsReceived);
     BuildResponse(ASlot, Res.Status, ReasonPhrase(Res.Status) + #10, False);
     P^.State := csWriting;
@@ -1252,6 +1334,9 @@ begin
     nowhere earlier: an incomplete request (poIncomplete) is not a request yet,
     and giving it a lifecycle would leave one dangling on every slow trickle. }
   EnsureLifecycle(ASlot);
+  { The scope is created alongside the lifecycle and disposed alongside it, so a
+    request-scoped service dies with the REQUEST rather than with the socket. }
+  EnsureScope(ASlot);
   AdvanceStage(ASlot, rsReceived);
 
   { FILE FIRST. Serving a static file needs no worker at all: the body goes from
@@ -1360,7 +1445,8 @@ begin
       if RMatch.PathMatched then
         AdvanceStage(ASlot, rsMatched);
 
-      if RMatch.PathMatched and Assigned(RMatch.Action) then
+      if RMatch.PathMatched and
+         (Assigned(RMatch.Action) or Assigned(FContextHandler)) then
       begin
         FRequestArena.Reset;
         FResp.ReleaseBody;
@@ -1369,7 +1455,20 @@ begin
           FResp.SetHeader('Connection', 'keep-alive')
         else
           FResp.SetHeader('Connection', 'close');
-        if not RMatch.Action(Req, FResp) then
+        { The context carries the scope and the MATCHED PARAMS - which is what
+          finally gives route params somewhere to live, since TRouteAction has
+          no parameter for them. }
+        Ctx.Scope := FRequestScopes[ASlot];
+        Ctx.Params := RMatch.Params;
+        if Assigned(FContextHandler) then
+        begin
+          if not FContextHandler(Req, FResp, Ctx) then
+          begin
+            Result := False;
+            Exit;
+          end;
+        end
+        else if not RMatch.Action(Req, FResp) then
         begin
           Result := False;
           Exit;
@@ -1683,6 +1782,7 @@ begin
     as long as the client kept the socket alive. The next request creates its own
     because TSubject is one-shot. }
   FinishLifecycle(ASlot);
+  FinishScope(ASlot);
 
   P^.State := csReading;
   FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));

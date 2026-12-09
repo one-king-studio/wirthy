@@ -31,7 +31,7 @@ interface
 
 uses
   SysUtils, Classes, SyncObjs, BaseUnix,
-  AsyncBase, AsyncScheduler, AsyncConcurrency;
+  AsyncBase, AsyncScheduler, AsyncConcurrency, ContainerRegistry;
 
 const
   { Bounded: a slow disk must apply backpressure, not grow the queue. }
@@ -79,6 +79,12 @@ type
     FRefused: Int64;
     { Read files with O_DIRECT, bypassing the page cache. Set before Run. }
     FDirect: Boolean;
+    { Optional service container. When set, each work item gets its OWN scope,
+      parented to GLOBAL - not the request's. A worker is a different thread and
+      a different lifetime, so nothing request-scoped may cross that boundary;
+      keeping the scope separate is what lets the pool stay ignorant of request
+      state (board decision #21). }
+    FContainer: TServiceContainer;
     procedure PushOutcome(const AOutcome: TWorkOutcome);
   public
     constructor Create(AThreads: Integer);
@@ -100,6 +106,9 @@ type
     { O_DIRECT on file reads: defeats the page cache so a measurement reflects
       the disk rather than memcpy. Set before the reactor runs. }
     property Direct: Boolean read FDirect write FDirect;
+    { Set to give each offloaded work item its own service scope. Nil means the
+      pool holds no container and work items resolve nothing. }
+    property Container: TServiceContainer read FContainer write FContainer;
   end;
 
 { Derive a summary from a file: read it chunk by chunk (optionally with O_DIRECT
@@ -275,22 +284,42 @@ var
   Body: string;
   Note: string;
   Outcome: TWorkOutcome;
+  Sc: TServiceScope;
 begin
-  { The blocking part, running on a pool thread where blocking is legal. }
-  if FBusyMs > 0 then
-    Sleep(FBusyMs);
+  { THE OFFLOAD SCOPE. One per work item, parented to GLOBAL by EnterScope - not
+    to the request's. A worker thread cannot see request state, so sharing the
+    request scope is impossible; giving the item its own is what keeps the pool
+    ignorant of HTTP (board decision #21).
 
-  if FPath = '' then
-  begin
-    { A pure delay: the stand-in for a slow dependency (database, upstream API).
-      No file to derive from, so report the wait rather than 404-ing on ''. }
-    Status := 200;
-    Body := 'slept ' + IntToStr(FBusyMs) + 'ms off-thread'#10;
-    Note := '';
-  end
-  else
-    Body := DeriveFromFile(FPath, FOwner.Direct, Status, Note);
-  Body := Body + Note;
+    Disposed in the finally below, after the work but before the outcome is
+    published, so a service Shutdown runs while the result is still local. }
+  Sc := nil;
+  try
+    if FOwner.Container <> nil then
+      Sc := FOwner.Container.EnterScope;
+
+    { The blocking part, running on a pool thread where blocking is legal. }
+    if FBusyMs > 0 then
+      Sleep(FBusyMs);
+
+    if FPath = '' then
+    begin
+      { A pure delay: the stand-in for a slow dependency (database, upstream
+        API). No file to derive from, so report the wait rather than 404-ing. }
+      Status := 200;
+      Body := 'slept ' + IntToStr(FBusyMs) + 'ms off-thread'#10;
+      Note := '';
+    end
+    else
+      Body := DeriveFromFile(FPath, FOwner.Direct, Status, Note);
+    Body := Body + Note;
+  finally
+    if Sc <> nil then
+    begin
+      Sc.Dispose;
+      Sc.Free;
+    end;
+  end;
 
   Outcome.Slot := FSlot;
   Outcome.Status := Status;
