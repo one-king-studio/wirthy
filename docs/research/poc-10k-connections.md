@@ -408,7 +408,7 @@ Release build, TLS 1.3 (AES-256-GCM), self-signed cert, `ab` over HTTPS.
 | plaintext | 78,669 | 0 | 4,736 KB |
 | **TLS 1.3** | **34,627** | **0** | 7,808 KB |
 
-TLS runs at **44% of plaintext throughput**. That is the encryption cost, and it
+TLS runs at **~50% of plaintext throughput** after the alignment fix (was 44%). That is the encryption cost, and it
 is in the expected range for a userspace TLS stack — every byte passes through
 mbedTLS rather than the kernel, plus a per-connection handshake on first use.
 
@@ -417,18 +417,36 @@ mbedTLS rather than the kernel, plus a per-connection handshake on first use.
 | | Peak RSS | Per connection |
 | --- | --- | --- |
 | plaintext | 6,904 KB | ~7 KB |
-| **TLS** | **54,240 KB** | **~54 KB** |
+| **TLS** (as first measured) | 54,240 KB | ~54 KB |
+| **TLS** (after the two fixes below) | **51,096 KB** | **~51 KB** |
 
-**~48 KB per TLS connection, against the ~32 KiB predicted** from mbedTLS's fixed
-16 KiB in + 16 KiB out record buffers. The gap is real and not yet explained:
-candidates are additional mbedTLS contexts per connection (ssl, config, x509,
-pk), the reactor's own 16 KiB TLS file bounce buffer (already allocated per
-reactor, not per connection), and allocator overhead on many small blocks.
+**~44 KB per TLS connection** after fixing two avoidable costs:
 
-Prediction for 10,000 TLS connections at this rate: **~540 MB**, against 27.6 MB
-plaintext. That is the accepted trade recorded in the TLS FEATURE, but the
-accepted figure was 320 MB; the measured figure is 70% higher and should be
-treated as the real number until the gap is attributed.
+- **Certificates were re-parsed per connection** (54,240 → 51,088 KB, ~3.2 KB
+  each). `mbedtls_x509_crt_parse` allocates a chain of decoded fields the ssl
+  config only needs to *point at*. Now parsed once per process.
+- **The contexts were byte-aligned** — bare `array of Byte` has alignment 1, so
+  the `ssl_context` sat at offset 17 in the session object, an odd address for a
+  struct of pointers and uint64s that mbedTLS reaches with SSE loads on the
+  AES-NI path. Wrapping each in an 8-byte-aligned record cost +8 B/conn and
+  bought **~12% throughput** (34,627 → ~39,000 rps).
+
+The remaining ~44 KB is the record buffers (16 KiB in + 16 KiB out) plus the
+per-connection mbedTLS contexts, which is close to the floor for a userspace TLS
+stack at this record size.
+
+**Measured and rejected:** `MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH` plus
+`IN_CONTENT_LEN=4096` changed nothing (54,444 vs 54,240 KB).
+
+Prediction for 10,000 TLS connections at this rate: **~510 MB**, against 27.6 MB
+plaintext. The FEATURE assumed 320 MB; the measured figure is ~59% higher and is
+the number to quote.
+
+**This is a function of CONCURRENT CONNECTIONS ONLY.** Measured with the
+connection count fixed at 50 and the request count varied 500 → 20,000 (40x),
+peak RSS stayed flat at ~7,8xx KB. Per-request TLS work is CPU (record framing
+and AEAD), not memory, so a connection serving 1,000 requests costs the same as
+one serving 1.
 
 **TLS figures are reported separately and never merged into the plaintext
 headline**, per the FEATURE's own rule.
