@@ -304,16 +304,20 @@ the previous version of this table did not track failures, and two of these rows
 were silently failing half their requests when it was written. A benchmark that
 reports throughput without failures can be measuring a broken server.
 
-| Measurement | req/s | bytes/s | p95 | FAILED | Peak RSS |
-| --- | --- | --- | --- | --- | --- |
-| `/health` (constant) | 76,334 | 6.9 MB/s | 1 ms | 0 | 5.4 MB |
-| `/probe` (echo) | 79,427 | 10.6 MB/s | 1 ms | 0 | 5.4 MB |
-| `/big` 1 KiB buffered | 85,209 | 95.0 MB/s | 1 ms | 0 | 5.6 MB |
-| `/big` 64 KiB buffered | 32,689 | **2.1 GB/s** | 2 ms | 0 | 9.2 MB |
-| `/big` 1 MiB buffered | 697 | 731 MB/s | 75 ms | 0 | **59.3 MB** |
-| `/static` 1 KiB sendfile | 39,623 | 44.7 MB/s | 2 ms | 0 | 5.3 MB |
-| `/static` 64 KiB sendfile | 36,567 | 2.4 GB/s | 2 ms | 0 | 5.4 MB |
-| `/static` 1 MiB sendfile | 2,842 | **3.0 GB/s** | 18 ms | 0 | **5.3 MB** |
+| Measurement | req/s | bytes/s | p95 | FAILED | PEAK | HWM | SETTLED |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `/health` (constant) | 70,418 | 6.3 MB/s | 1 ms | 0 | 5.4 MB | 5.4 MB | 5.4 MB |
+| `/probe` (echo) | 53,902 | 5.7 MB/s | 1 ms | 0 | 5.4 MB | 5.4 MB | 5.4 MB |
+| `/big` 1 KiB buffered | 51,359 | 57.3 MB/s | 1 ms | 0 | 5.6 MB | 5.6 MB | 5.6 MB |
+| `/big` 64 KiB buffered | 28,596 | **1.9 GB/s** | 3 ms | 0 | 9.3 MB | 9.0 MB | **6.0 MB** |
+| `/big` 1 MiB buffered | 702 | 736 MB/s | 73 ms | 0 | **59.4 MB** | 59.0 MB | **6.9 MB** |
+| `/static` 1 KiB sendfile | 38,810 | 43.8 MB/s | 2 ms | 0 | 5.3 MB | 5.3 MB | 5.3 MB |
+| `/static` 64 KiB sendfile | 33,509 | 2.2 GB/s | 2 ms | 0 | 5.4 MB | 5.4 MB | 5.4 MB |
+| `/static` 1 MiB sendfile | 2,984 | **3.1 GB/s** | 18 ms | 0 | **5.4 MB** | 5.4 MB | 5.4 MB |
+
+Read SETTLED against PEAK: the buffered large-body rows are the only ones where
+they diverge, which is the "spike that subsides" signature. Everything else is
+flat across all three, including `/static` at every size.
 
 These are `ab` (single-threaded) on a debug build, so the absolute req/s are not
 comparable to the release-build figures elsewhere in this document. The RSS and
@@ -323,25 +327,45 @@ because the server had died; see below.
 
 ## The memory result is the point
 
-At 1 MiB:
+At 1 MiB, three numbers rather than one — because peak alone cannot tell a
+working set from a leak:
 
 ```
-buffered  57,936 KB peak RSS
-sendfile   5,028 KB peak RSS     <- 11.5x less, and flat
+                    PEAK    HWM     SETTLED (after the client stops)
+/big   buffered    59.4 MB  59.0 MB   6.9 MB
+/static sendfile    5.4 MB   5.4 MB   5.4 MB
 ```
 
-The buffered path holds the body in the write buffer, so RSS scales with response
-size. The zero-copy path never puts the body in process memory, so RSS stays flat
-at every size. That is exactly what `sendfile` is for, now measured rather than
-asserted.
+**The 59 MB is transient.** The buffered path climbs while 50 connections each
+hold a 1 MiB write buffer, then returns to **6.9 MB** once the load stops. An
+earlier version of this document reported the peak alone, which reads as if the
+memory were retained — it is not. The correct statement is that buffering a large
+body costs a large *working set*, not a leak.
 
-Throughput also favours it: 3.0 GB/s against 779 MB/s at 1 MiB, and 2,862 req/s
-against 743 — because the buffered path spends CPU copying bytes the kernel can
+`/static` is identical in all three columns at every size, which is the zero-copy
+claim holding under the stricter measurement: the body never enters process
+memory at any point, so there is nothing to spike and nothing to settle.
+
+Throughput also favours it: 3.1 GB/s against 731 MB/s at 1 MiB, and 2,984 req/s
+against 702 — because the buffered path spends CPU copying bytes the kernel can
 move itself.
 
-So the honest summary changed: it is not only "less memory", it is **faster too**,
-at every size above 1 KiB. My earlier expectation that zero-copy would buy no
-throughput on loopback was wrong.
+So the honest summary changed twice: it is not only "less memory", it is **faster
+too**, at every size above 1 KiB; and the memory advantage is larger than it
+looked, because buffering's cost is a spike that subsides rather than a permanent
+occupation.
+
+### How the three numbers are taken
+
+- `PEAK_KB` — sampled every 50 ms during the run. Can step over a spike.
+- `HWM_KB` — the kernel's high-water mark. Cannot miss a transient.
+- `SETTLED_KB` — taken 0.5 s *after* the client stops. This is the retention
+  column, and it is the one that answers "did we give it back".
+
+Memory samples sum over the **process tree**, not just the parent pid. In cluster
+mode the parent is a supervisor that holds no connection state, so sampling only
+it reports a couple of megabytes no matter what the load is — a measurement that
+looks plausible and means nothing.
 
 ## The bug this found: TCP_NODELAY was never set
 
