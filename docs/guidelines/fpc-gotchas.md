@@ -286,3 +286,42 @@ A static array decays, so the compiler accepts forms the real signature forbids.
 - **Rule:** confirm the build succeeded before drawing a conclusion from a
   measurement. Never suppress build output with `2>&1 | tail` and assume success -
   check the exit status or the presence of the fresh artifact.
+
+## ADDITION: management operators work, and are a footgun for record arrays
+
+FPC 3.3.1 supports the four **management operators** on advanced records
+(`Initialize`, `Finalize`, `AddRef`, `Copy`). VERIFIED in this build: a record
+implementing `Initialize`/`Finalize` gets real RAII — the finalizer runs
+automatically when a local leaves scope, and for globals at program exit.
+
+They were considered for the container (`TService` ownership) and for RAII
+wrappers, and **rejected for any type stored in a record array or touched by
+`FillChar`/`Move`**. Three verified failures, each of which is silent until it
+is an access violation:
+
+1. **`Copy` aliases and double-frees.** A record whose `Copy` copies the pointer
+   and whose `Finalize` frees it — the obvious implementation — frees the same
+   object twice when two locals are assigned. Result: `EAccessViolation` at
+   `end.` (verified, with a plain `B := A`).
+
+2. **`FillChar` leaks silently.** `FillChar(R, SizeOf(R), 0)` zeroes the pointer
+   *without* running `Finalize`, so the owned object leaks with no error at all.
+   This matters here because the reactor resets connection state with `FillChar`.
+
+3. **`Move` aliases.** `Move(A, Dst, SizeOf(A))` copies the pointer without
+   finalising the source, so both records own it and the finalizer runs twice
+   (verified `EAccessViolation`).
+
+**Rule:** a record that implements management operators is a MANAGED type. Do not
+put one in a flat array, `FillChar` it, `Move` it, or store it in a buffer pool.
+For the reactor's POD types (`TRequest`, `TConnection`, `TSlice`) it is out of
+question — the whole zero-copy design rests on those having no hidden lifecycle.
+
+**Where they are still worth it:** a narrow RAII wrapper type held only as a
+local variable and never bulk-copied — e.g. a `TScopeGuard` that disposes a
+service scope when a handler returns. That is a real win and cannot double-free
+if it is never assigned.
+
+Note the wiki revision referenced (`125793`, 2018) predates later changes to
+`Copy`/`AddRef` semantics; these results are from THIS compiler, not from the
+page.
