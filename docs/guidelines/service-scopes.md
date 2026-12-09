@@ -65,6 +65,39 @@ holding request state. Disposed automatically when the request completes.
 scoped service resolved inside a worker is a *different instance* from the one
 the handler sees. That is deliberate: nothing request-scoped crosses a thread.
 
+## `slConnection` — one instance per connection, shared by its requests
+
+```pascal
+Container.RegisterConnection('conn.codec',
+  function(const ACtx: IServiceContext): TService
+  begin
+    { A negotiated compression dictionary, a counter, a protocol parameter. }
+    Result := TCodec.Create;
+  end);
+```
+
+Built on first resolve in a **connection** scope, disposed when the connection
+ends. A request scope delegates this resolve to its parent, so every request on
+that connection shares the one instance.
+
+### USE ONLY FOR NON-IDENTITY STATE
+
+This is the one lifetime that can leak between *users*, so the rule is absolute:
+
+**Safe:** compression dictionaries, connection-established protocol parameters,
+per-connection counters and metrics.
+
+**Never:** the current user, a cart, a tenant, a permission set.
+
+Why: **a reverse proxy can carry several clients over one upstream keep-alive
+connection.** Connection-scoped identity would then be shared between different
+users — the most serious failure this container can have. Identity is also
+established per *request* from a cookie or token; at connection time you have
+verified nothing.
+
+Test it by asking: *if a proxy multiplexed another user onto this connection,
+would they see this?* If yes, it belongs in `slScoped`.
+
 ## `slFactory` — new instance every time, caller owns it
 
 ```pascal
@@ -130,3 +163,8 @@ TMailer(ACtx.Resolve('mailer')).Send(ACtx.Resolve('request.user'), Msg);
    there so it runs in the right order, before dependencies are freed.
 5. **Do not call `Free` on a service.** The container disposes it. (Pascal cannot
    stop you; the leak check will.)
+6. **Request-scoping guarantees DISPOSAL, not NON-RETENTION.** The container
+   frees what it holds; it cannot stop your code copying a pointer out. A
+   singleton that stores a scoped service passed as an argument still retains it
+   forever, and no guard sees it — that leak is invisible by construction. The
+   guard only catches the case where a *builder* resolves a scoped service.
