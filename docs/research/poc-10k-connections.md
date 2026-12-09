@@ -397,6 +397,42 @@ The honest headline: **10,000 connections on one thread now costs 27.6 MB, not
 23.5 MB**, and the increase is understood — 1.6 MB baseline drift, 0.5 MB
 observer, 1.6 MB container, 0 router.
 
+## TLS: measured, and it costs more than predicted
+
+Release build, TLS 1.3 (AES-256-GCM), self-signed cert, `ab` over HTTPS.
+
+### Throughput, /health, c=50
+
+| | REQ/s | FAILED | Peak RSS |
+| --- | --- | --- | --- |
+| plaintext | 78,669 | 0 | 4,736 KB |
+| **TLS 1.3** | **34,627** | **0** | 7,808 KB |
+
+TLS runs at **44% of plaintext throughput**. That is the encryption cost, and it
+is in the expected range for a userspace TLS stack — every byte passes through
+mbedTLS rather than the kernel, plus a per-connection handshake on first use.
+
+### Memory at 1,000 concurrent connections
+
+| | Peak RSS | Per connection |
+| --- | --- | --- |
+| plaintext | 6,904 KB | ~7 KB |
+| **TLS** | **54,240 KB** | **~54 KB** |
+
+**~48 KB per TLS connection, against the ~32 KiB predicted** from mbedTLS's fixed
+16 KiB in + 16 KiB out record buffers. The gap is real and not yet explained:
+candidates are additional mbedTLS contexts per connection (ssl, config, x509,
+pk), the reactor's own 16 KiB TLS file bounce buffer (already allocated per
+reactor, not per connection), and allocator overhead on many small blocks.
+
+Prediction for 10,000 TLS connections at this rate: **~540 MB**, against 27.6 MB
+plaintext. That is the accepted trade recorded in the TLS FEATURE, but the
+accepted figure was 320 MB; the measured figure is 70% higher and should be
+treated as the real number until the gap is attributed.
+
+**TLS figures are reported separately and never merged into the plaintext
+headline**, per the FEATURE's own rule.
+
 ## The memory result is the point
 
 At 1 MiB, three numbers rather than one — because peak alone cannot tell a
