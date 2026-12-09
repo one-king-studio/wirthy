@@ -605,6 +605,30 @@ begin
   Result := True;
 end;
 
+{ ONE wiring procedure, used by BOTH the single-worker and cluster paths.
+
+  These were duplicated, and the cluster path silently lost the router: each
+  worker builds its own reactor, so a setting not explicitly carried was simply
+  absent in the child - which does not fail, it changes behaviour. Factoring it
+  here means the two paths cannot drift apart again. }
+procedure WireReactor(AReactor: TReactor; AApp: TDemoApp;
+  AOffload: Boolean; AOffloadThreads: Integer; ADirect: Boolean;
+  ANoObserver: Boolean; ANoRouter: Boolean);
+begin
+  AReactor.FileHook := AApp.FileHook;
+  AReactor.ResponseHandler := AApp.Respond;
+  if not ANoObserver then
+    AReactor.OnStage := AApp.OnStage;
+  if not ANoRouter then
+    AReactor.Router := AApp.Router;
+  if AOffload then
+  begin
+    AReactor.Offload := AApp.Offload;
+    AReactor.OffloadThreads := AOffloadThreads;
+    AReactor.OffloadDirect := ADirect;
+  end;
+end;
+
 var
   Port: Integer;
   OnceMs: Int64;
@@ -745,9 +769,16 @@ begin
         shared inherited fd) is chosen per platform inside TCluster - the
         operator is not asked. }
       Cluster := TCluster.Create(Port, Workers, App.Handle);
-      { Carry the offload settings across the fork. Without this,
-        `--workers N --offload` would silently not offload, because each worker
-        builds its own reactor. }
+      { Carry EVERY reactor setting across the fork. Each worker builds its own
+        reactor, so anything not set here is simply absent in the child - and an
+        absent setting does not fail, it silently changes behaviour. The router
+        was dropped exactly this way: `--workers N` quietly reverted to
+        string-handler dispatch. }
+      Cluster.FileHook := App.FileHook;
+      Cluster.ResponseHandler := App.Respond;
+      Cluster.Router := App.Router;
+      if not NoObserver then
+        Cluster.OnStage := App.OnStage;
       if OffloadMode then
       begin
         Cluster.Offload := App.Offload;
@@ -767,28 +798,11 @@ begin
 
     { Single worker: no fork, no supervisor, exactly the pre-cluster path. }
     Reactor := TReactor.Create(Port, App.Handle);
-    { Always available: serving a static file needs no configuration and no
-      worker, so it is wired unconditionally. }
-    Reactor.FileHook := App.FileHook;
-    Reactor.ResponseHandler := App.Respond;
-    { The observability wiring: one method reference, and every stage of every
-      request now lands in App.StageCounts. Attached BEFORE Run because a
-      lifecycle is only created for requests that arrive while an observer is
-      set - an observer attached later would miss them. }
-    if not NoObserver then
-      Reactor.OnStage := App.OnStage;
-    { Dispatch through the compiled route table. Set AFTER OnStage so that a
-      route hit can publish rsMatched, and before Run so no request is served by
-      the legacy path. --no-router falls back to the string handler, which is how
-      the router's own cost gets isolated from the observer's. }
-    if not NoRouter then
-      Reactor.Router := App.Router;
-    if OffloadMode then
-    begin
-      Reactor.Offload := App.Offload;
-      Reactor.OffloadThreads := OffloadThreads;
-      Reactor.OffloadDirect := DirectMode;
-    end;
+    { ONE wiring procedure, shared with the cluster path so the two cannot drift.
+      OnStage before Router: a route hit publishes rsMatched through the
+      observer, so the observer must already be attached. }
+    WireReactor(Reactor, App, OffloadMode, OffloadThreads, DirectMode,
+      NoObserver, NoRouter);
     try
       if not Reactor.Listen then
       begin

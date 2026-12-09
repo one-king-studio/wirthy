@@ -39,9 +39,14 @@ interface
 
 uses
   SysUtils, Classes, BaseUnix, Sockets, NetMultiplexer,
-  HttpTypes, ServerHttpReactor;
+  HttpTypes, HttpRouter, HttpContext, HttpLifecycle, ContainerRegistry,
+  ServerHttpReactor;
 
 type
+  { Called on a worker's reactor after the built-in propagation and before Run,
+    so an app can apply settings the cluster does not model. }
+  TReactorConfigure = procedure(AReactor: TReactor);
+
   { Chosen per platform; not user-selectable. }
   TClusterStrategy = (csReusePort, csSharedFd);
 
@@ -56,6 +61,22 @@ type
     FOffloadThreads: Integer;
     FOffloadDirect: Boolean;
     FOffloadEnabled: Boolean;
+    { Dispatch settings that MUST reach every worker reactor. These were
+      missing: the cluster carried only the offload settings, so `--workers N`
+      silently fell back to string-handler dispatch and ignored the router,
+      the response handler and the container. Each worker builds its own
+      reactor after the fork, so anything not carried here is simply absent. }
+    FRouter: TRouter;
+    FResponseHandler: TResponseHandler;
+    FContextHandler: TContextHandler;
+    FContainer: TServiceContainer;
+    FFileHook: TFileHook;
+    FOnStage: TStageObserver;
+    { App-supplied hook, called on every worker reactor before it runs. This is
+      the fix for the CLASS of bug rather than the instance: the next reactor
+      setting added does not need a new field here, and cannot be silently
+      dropped the way Router was. }
+    FConfigure: TReactorConfigure;
     FStrategy: TClusterStrategy;
     FSharedFd: Integer;
     FChildren: array of TPid;
@@ -83,6 +104,19 @@ type
     property OffloadEnabled: Boolean read FOffloadEnabled write FOffloadEnabled;
     property OffloadThreads: Integer read FOffloadThreads write FOffloadThreads;
     property OffloadDirect: Boolean read FOffloadDirect write FOffloadDirect;
+    { Dispatch settings, applied to every worker's reactor. }
+    property Router: TRouter read FRouter write FRouter;
+    property ResponseHandler: TResponseHandler read FResponseHandler
+      write FResponseHandler;
+    property ContextHandler: TContextHandler read FContextHandler
+      write FContextHandler;
+    property Container: TServiceContainer read FContainer write FContainer;
+    property FileHook: TFileHook read FFileHook write FFileHook;
+    property OnStage: TStageObserver read FOnStage write FOnStage;
+    { Called on each worker reactor before Run, after the built-in propagation.
+      Use for anything not modelled above; it cannot be forgotten because it is
+      invoked unconditionally. }
+    property Configure: TReactorConfigure read FConfigure write FConfigure;
   end;
 
 { The strategy this platform should use. Called by the constructor; exposed so a
@@ -180,6 +214,13 @@ begin
   FOffloadThreads := 4;
   FOffloadDirect := False;
   FOffloadEnabled := False;
+  FRouter := nil;
+  FResponseHandler := nil;
+  FContextHandler := nil;
+  FContainer := nil;
+  FFileHook := nil;
+  FOnStage := nil;
+  FConfigure := nil;
 end;
 
 destructor TCluster.Destroy;
@@ -231,14 +272,27 @@ begin
   { In the child. A fresh reactor: after fork, this process has its own copy of
     everything, and no thread is shared. }
   Reactor := TReactor.Create(FPort, FHandler);
-  { Carry the offload settings across the fork. Each worker builds its own
-    reactor, so without this `--workers N --offload` would silently do nothing. }
+  { CARRY EVERYTHING ACROSS THE FORK. Each worker builds its own reactor from
+    scratch, so any setting not applied here is simply absent in the child - and
+    an absent setting does not fail, it silently changes behaviour. The router
+    was dropped this way: `--workers N` quietly fell back to string-handler
+    dispatch, which is only noticeable if a route exists that the handler does
+    not also serve. }
+  Reactor.FileHook := FFileHook;
+  Reactor.ResponseHandler := FResponseHandler;
+  Reactor.ContextHandler := FContextHandler;
+  Reactor.Router := FRouter;
+  Reactor.Container := FContainer;
+  Reactor.OnStage := FOnStage;
   if FOffloadEnabled and Assigned(FOffload) then
   begin
     Reactor.Offload := FOffload;
     Reactor.OffloadThreads := FOffloadThreads;
     Reactor.OffloadDirect := FOffloadDirect;
   end;
+  { App hook last, so it can override anything above. }
+  if Assigned(FConfigure) then
+    FConfigure(Reactor);
   try
     if FStrategy = csSharedFd then
     begin
