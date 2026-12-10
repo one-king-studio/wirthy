@@ -29,7 +29,7 @@ interface
 
 uses
   SysUtils, HttpTypes, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
-  ContainerRegistry, NetTls, ServerHttpReactor;
+  ContainerRegistry, NetTls, ServerHttpReactor, ConfigStore;
 
 type
   { Everything an app sets on a reactor. Defaults are the do-nothing defaults, so
@@ -68,6 +68,26 @@ type
 
   { The reactor-shaped hook TCluster calls per worker, after the fork. }
 procedure ApplySettings(AReactor: TReactor; const ASettings: TReactorSettings);
+
+{ The configuration keys this unit reads, in ONE place so a declaration and its
+  consumer cannot drift. The STORE knows nothing of these - it resolves strings
+  by key - so the names live here, above it, which is what the one-way rule
+  requires.
+  ponytail: only TLS is ported so far, because TLS is the setting whose silent
+  absence caused a shipped bug. The remaining reactor fields keep their flags
+  until Server_Kernel owns boot. }
+const
+  CfgTlsCert = 'tls.cert-pem';
+  CfgTlsKey  = 'tls.key-pem';
+
+{ Fill the TLS half of ASettings from AStore. Declares nothing: the caller
+  declares the keys, so a deployment that does not use TLS never has to supply
+  them. Absent keys simply leave TLS off, and HALF a configuration is caught by
+  Validate exactly as it is for flags - which is the point: the guard is on the
+  settings record, so it cannot be bypassed by changing where the values came
+  from. }
+procedure LoadTlsFromConfig(var ASettings: TReactorSettings;
+  AStore: TConfigStore; AWithTls: Boolean);
 
 implementation
 
@@ -121,6 +141,15 @@ end;
 procedure ApplySettings(AReactor: TReactor; const ASettings: TReactorSettings);
 begin
   ASettings.ApplyTo(AReactor);
+end;
+
+procedure LoadTlsFromConfig(var ASettings: TReactorSettings;
+  AStore: TConfigStore; AWithTls: Boolean);
+begin
+  if not AWithTls then
+    Exit;
+  ASettings.TlsCertPem := AStore.AsString(CfgTlsCert);
+  ASettings.TlsKeyPem := AStore.AsString(CfgTlsKey);
 end;
 
 end.

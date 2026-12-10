@@ -20,7 +20,7 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry, SupportSlice, HttpTypes,
   HttpResponse, HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry,
-  NetTls, ServerHttpReactor, ServerSettings, ServerCluster;
+  NetTls, ServerHttpReactor, ServerSettings, ServerCluster, ConfigStore;
 
 type
   TSettingsTest = class(TTestCase)
@@ -30,6 +30,10 @@ type
       serve. It exists because TReactorSettings.Handler is required. }
     function DummyHandler(const ARequest: TRequest; out AStatus: Word;
       out ABody: string): Boolean;
+    { The two TLS keys, declared exactly as an app would. Helpers rather than
+      inline records so the pairing of name and kind has one definition. }
+    function _CertDef: TConfigDefinition;
+    function _KeyDef: TConfigDefinition;
   protected
     procedure TearDown; override;
   published
@@ -60,6 +64,12 @@ type
     { The cluster path validates too, so a worker refuses a configuration it
       cannot honour rather than accepting plaintext connections on a TLS port. }
     procedure ClusterWorkerRefusesHalfATlsConfiguration;
+    { The CONFIGURATION path reaches the same guard as the flag path. This is the
+      acceptance criterion that ties the Configuration feature to the bug class
+      it exists to prevent: the half-TLS refusal lives on the settings record, so
+      changing where the values COME FROM cannot bypass it. }
+    procedure TlsConfigProducesTlsSettings;
+    procedure HalfATlsConfigIsRefusedThroughTheConfigPath;
   end;
 
 implementation
@@ -70,6 +80,20 @@ begin
   AStatus := 200;
   ABody := '';
   Result := True;
+end;
+
+function TSettingsTest._CertDef: TConfigDefinition;
+begin
+  Result := Default(TConfigDefinition);
+  Result.Name := CfgTlsCert;
+  Result.Kind := ckString;
+end;
+
+function TSettingsTest._KeyDef: TConfigDefinition;
+begin
+  Result := Default(TConfigDefinition);
+  Result.Name := CfgTlsKey;
+  Result.Kind := ckString;
 end;
 
 procedure TSettingsTest.TearDown;
@@ -264,6 +288,66 @@ begin
         Raised := True;
     end;
     AssertTrue('a worker refuses a half-TLS configuration', Raised);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TSettingsTest.TlsConfigProducesTlsSettings;
+var
+  S: TReactorSettings;
+  C: TConfigStore;
+begin
+  C := TConfigStore.Create;
+  try
+    C.Declare(_CertDef);
+    C.Declare(_KeyDef);
+    C.SetOverride(CfgTlsCert, 'CERT-TEXT');
+    C.SetOverride(CfgTlsKey, 'KEY-TEXT');
+    C.Boot;
+
+    S := Default(TReactorSettings);
+    S.Handler := DummyHandler;
+    LoadTlsFromConfig(S, C, True);
+    S.Validate;
+
+    FReactor := TReactor.Create(0, DummyHandler);
+    S.ApplyTo(FReactor);
+    AssertTrue('TLS is on', FReactor.TlsEnabled);
+    AssertEquals('certificate reached the reactor', 'CERT-TEXT',
+      FReactor.TlsCredentials.CertPem);
+    AssertEquals('key reached the reactor', 'KEY-TEXT',
+      FReactor.TlsCredentials.KeyPem);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TSettingsTest.HalfATlsConfigIsRefusedThroughTheConfigPath;
+var
+  S: TReactorSettings;
+  C: TConfigStore;
+  Raised: Boolean;
+begin
+  C := TConfigStore.Create;
+  try
+    C.Declare(_CertDef);
+    C.Declare(_KeyDef);
+    C.SetOverride(CfgTlsCert, 'CERT-ONLY');
+    C.Boot;
+
+    S := Default(TReactorSettings);
+    S.Handler := DummyHandler;
+    LoadTlsFromConfig(S, C, True);
+
+    Raised := False;
+    try
+      S.Validate;
+    except
+      on E: Exception do
+        Raised := True;
+    end;
+    AssertTrue('the SAME guard fires, whatever supplied the values', Raised);
   finally
     C.Free;
   end;
