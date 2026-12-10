@@ -17,7 +17,7 @@ uses
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
   NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
   HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls,
-  ServerSettings;
+  ServerSettings, ConfigStore;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -700,22 +700,18 @@ end;
 
   TLS is validated here, before any reactor exists: a half configuration raises
   during setup rather than producing a server that cannot complete a handshake. }
-function BuildSettings(AApp: TDemoApp;
+function BuildSettings(AApp: TDemoApp; AConfig: TConfigStore;
   AOffload: Boolean; AOffloadThreads: Integer; ADirect: Boolean;
-  ANoObserver, ANoRouter, ANoContainer: Boolean;
-  const ATlsCert, ATlsKey: string): TReactorSettings;
+  ANoObserver, ANoRouter, ANoContainer: Boolean): TReactorSettings;
 begin
   Result := Default(TReactorSettings);
   Result.Handler := AApp.Handle;
   Result.FileHook := AApp.FileHook;
   Result.ResponseHandler := AApp.Respond;
-  { Read as TEXT, not as paths: the forked path carries the PEMs to each child,
-    which never touches the disk again. An unreadable file raises here, before
-    the server starts. }
-  if ATlsCert <> '' then
-    Result.TlsCertPem := ReadFileText(ATlsCert);
-  if ATlsKey <> '' then
-    Result.TlsKeyPem := ReadFileText(ATlsKey);
+  { TLS comes from the STORE, as PEM TEXT, whichever layer supplied it. The
+    forked path carries the PEMs to each child, so a child never touches the
+    disk again. }
+  LoadTlsFromConfig(Result, AConfig, True);
   Result.Validate;
   { ContextHandler is NOT set here, but no longer because setting it would break
     routing - that precedence bug is fixed. A matched route action now wins, an
@@ -738,7 +734,50 @@ begin
   end;
 end;
 
+{ Declaration helpers. A TConfigDefinition is five fields and only two of them
+  usually matter, so every declaration site would otherwise repeat the boilerplate
+  and one of them would eventually be left uninitialised. }
+function DeclareString(const AName, ADefault, ADesc: string): TConfigDefinition;
+begin
+  Result := Default(TConfigDefinition);
+  Result.Name := AName;
+  Result.Kind := ckString;
+  Result.Default := ADefault;
+  Result.Description := ADesc;
+end;
+
+function DeclareInt(const AName: string; ADefault: Integer;
+  const ADesc: string): TConfigDefinition;
+begin
+  Result := Default(TConfigDefinition);
+  Result.Name := AName;
+  Result.Kind := ckInteger;
+  Result.Default := IntToStr(ADefault);
+  Result.Description := ADesc;
+end;
+
+{ The real environment. A plain function rather than an inline closure because
+  TConfigEnvSource is a method pointer type and an anonymous function would bind
+  to a lifetime this needs none of.
+
+  This was MISSING on the first wiring pass: the store's environment layer
+  existed and was tested, but the app never supplied a source, so FEnv stayed nil
+  and WIRTHY_* variables were silently ignored. Found by running the binary -
+  the unit tests inject a fake source, so no test could see it. }
+{ TConfigEnvSource is `... of object`, so the environment reader is a METHOD.
+  A plain function looks interchangeable and is not, which the compiler caught. }
+type
+  TEnvReader = class
+    function Read(const AName: string): string;
+  end;
+
+function TEnvReader.Read(const AName: string): string;
+begin
+  Result := GetEnvironmentVariable(AName);
+end;
+
 var
+  EnvReader: TEnvReader;
   Port: Integer;
   OnceMs: Int64;
   Workers: Integer;
@@ -757,8 +796,13 @@ var
   NoContainer: Boolean;
   { TLS: --tls-cert / --tls-key point at PEM files. TLS is OFF unless both are
     given, per the FEATURE's default-off decision. }
-  TlsCertPath: string;
-  TlsKeyPath: string;
+  { The configuration store. Flags become its OVERRIDE layer, so a deployment
+    can supply the same settings from a file or the environment and a flag still
+    wins for a one-off run. Two sources of truth was the bug shape this
+    replaces: a setting known to flags but not to the file is a setting that
+    silently differs depending on how the server was started. }
+  Config: TConfigStore;
+  ConfigPath: string;
   I: Integer;
   Arg: string;
   App: TDemoApp;
@@ -790,6 +834,54 @@ begin
   fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
   {$endif}
 
+  { THE CONFIG STORE. Every setting the app reads is DECLARED here, once, with
+    its type and default. A flag is then an OVERRIDE on that declaration rather
+    than a separate source - which is what stops a setting existing in two
+    places and differing by how the server was started.
+
+    Ordered so the file cannot beat an explicit flag: the file loads first, then
+    flags are applied as overrides.
+
+    The store resolves strings by key and knows nothing about any of them; the
+    names and their kinds are declared here, above it, which is what the one-way
+    rule requires. }
+  Config := TConfigStore.Create;
+  { WIRED, not assumed: without this the environment layer is dead and every
+    WIRTHY_* variable is silently ignored. }
+  EnvReader := TEnvReader.Create;
+  Config.SetEnvironmentSource(EnvReader.Read);
+  { --config must be found BEFORE anything reads the file. }
+  I := 1;
+  while I <= ParamCount do
+  begin
+    if (ParamStr(I) = '--config') and (I < ParamCount) then
+      ConfigPath := ParamStr(I + 1);
+    Inc(I);
+  end;
+
+  Config.Declare(DeclareInt('server.port', 8080,
+    'listening port'));
+  Config.Declare(DeclareInt('server.workers', 1,
+    'worker processes; 0 means auto (online CPU count)'));
+  Config.Declare(DeclareString('server.file', '/tmp/wirthy-demo-file.bin',
+    'file served by the demo static route'));
+  Config.Declare(DeclareInt('server.slow-ms', 50,
+    'the demo blocking handler''s latency'));
+  Config.Declare(DeclareString(CfgTlsCert, '',
+    'server certificate PEM, inline'));
+  Config.Declare(DeclareString(CfgTlsKey, '',
+    'server private key PEM, inline'));
+  try
+    Config.LoadFile(ConfigPath);
+  except
+    on E: Exception do
+    begin
+      WriteLn(StdErr, 'wirthy-server: ', E.Message);
+      ExitCode := 2;
+      Exit;
+    end;
+  end;
+
   I := 1;
   while I <= ParamCount do
   begin
@@ -812,15 +904,17 @@ begin
     if (Arg = '--port') and (I < ParamCount) then
     begin
       Inc(I);
-      Port := StrToIntDef(ParamStr(I), 8080);
+      { An OVERRIDE, not a parallel value: this is the explicit layer of the
+        store, so precedence is one rule rather than two code paths. }
+      Config.SetOverride('server.port', ParamStr(I));
     end
     else if (Arg = '--workers') and (I < ParamCount) then
     begin
       Inc(I);
       if SameText(ParamStr(I), 'auto') then
-        Workers := 0            { ResolveWorkerCount maps <= 0 to nproc }
+        Config.SetOverride('server.workers', '0')
       else
-        Workers := StrToIntDef(ParamStr(I), 1);
+        Config.SetOverride('server.workers', ParamStr(I));
     end
     else if (Arg = '--once-ms') and (I < ParamCount) then
     begin
@@ -830,12 +924,12 @@ begin
     else if (Arg = '--file') and (I < ParamCount) then
     begin
       Inc(I);
-      DemoFile := ParamStr(I);
+      Config.SetOverride('server.file', ParamStr(I));
     end
     else if (Arg = '--slow') and (I < ParamCount) then
     begin
       Inc(I);
-      SlowMs := StrToIntDef(ParamStr(I), 50);
+      Config.SetOverride('server.slow-ms', ParamStr(I));
     end
     else if Arg = '--offload' then
     begin
@@ -853,12 +947,22 @@ begin
     else if (Arg = '--tls-cert') and (I < ParamCount) then
     begin
       Inc(I);
-      TlsCertPath := ParamStr(I);
+      { Sugar for the PEM key: the file is read HERE, so the store carries one
+        representation (PEM text) whether the value came from a file, the
+        environment or a flag. Two representations would be two parse paths,
+        which is the drift this feature exists to remove. }
+      Config.SetOverride(CfgTlsCert, ReadFileText(ParamStr(I)));
     end
     else if (Arg = '--tls-key') and (I < ParamCount) then
     begin
       Inc(I);
-      TlsKeyPath := ParamStr(I);
+      Config.SetOverride(CfgTlsKey, ReadFileText(ParamStr(I)));
+    end
+    else if Arg = '--config' then
+    begin
+      { Consumed during the pre-scan; skipping its value keeps the loop honest
+        rather than treating the path as an unknown option. }
+      Inc(I);
     end
     else if Arg = '--no-container' then
     begin
@@ -889,6 +993,35 @@ begin
     Inc(I);
   end;
 
+  { RESOLVE. Every declared key is now resolved from its layer, and any problem
+    - a missing required key, a non-numeric port, a malformed file line - is
+    reported as one line with exit 2. That is the same shape as the TLS refusal,
+    because an operator should not have to tell "bad invocation" and "server
+    bug" apart by reading a stack trace. }
+  try
+    Config.Boot;
+  except
+    on E: Exception do
+    begin
+      WriteLn(StdErr, 'wirthy-server: ', E.Message);
+      ExitCode := 2;
+      Exit;
+    end;
+  end;
+  try
+    Port := Config.AsInteger('server.port');
+    Workers := Config.AsInteger('server.workers');
+    DemoFile := Config.AsString('server.file');
+    SlowMs := Config.AsInteger('server.slow-ms');
+  except
+    on E: Exception do
+    begin
+      WriteLn(StdErr, 'wirthy-server: ', E.Message);
+      ExitCode := 2;
+      Exit;
+    end;
+  end;
+
   App := TDemoApp.Create;
   App.FilePath := DemoFile;
   App.SlowMs := SlowMs;
@@ -905,8 +1038,8 @@ begin
       exception would print a stack trace and exit 217, which reads as a bug in
       the server rather than a mistake in the invocation. }
     try
-      Settings := BuildSettings(App, OffloadMode, OffloadThreads, DirectMode,
-        NoObserver, NoRouter, NoContainer, TlsCertPath, TlsKeyPath);
+      Settings := BuildSettings(App, Config, OffloadMode, OffloadThreads, DirectMode,
+        NoObserver, NoRouter, NoContainer);
     except
       on E: Exception do
       begin
