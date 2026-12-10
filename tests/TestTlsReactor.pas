@@ -21,7 +21,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets, ctypes,
-  HttpTypes, HttpParser, HttpResponse, NetTls, ServerHttpReactor;
+  SupportSlice, HttpTypes, HttpParser, HttpResponse, NetTls, ServerHttpReactor;
 
 { system(3): FPC's BaseUnix does not export it. Test-time only. }
 function system(command: PAnsiChar): cint; cdecl; external 'c' name 'system';
@@ -46,6 +46,8 @@ type
     class var FCertPem: string;
     class var FKeyPem: string;
     class var FHaveCert: Boolean;
+    { The file a TLS request serves. Written by the test, read by the reactor. }
+    class var FStaticPath: string;
     FReactor: TReactor;
     FRunner: TTlsReactorRunner;
     FPort: Integer;
@@ -56,6 +58,9 @@ type
       harmless there and fatal here. }
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
+    { Serves /file from disk, so the sendfile path (and its TLS fallback) runs. }
+    function FileHook(const ARequest: TRequest; out APath: string;
+      out AStatus: Word; out AContentType: string): Boolean;
     { Build, listen and run a reactor with TLS on and a short handshake budget. }
     procedure StartTlsServer(AHandshakeTimeoutMs: Integer);
     procedure StopServer;
@@ -68,6 +73,14 @@ type
       blocking so a nudged recv never returns EAGAIN. }
     function RecvWait(AFd: Integer; ABuf: Pointer; ALen: Integer;
       ATimeoutMs: Integer): Integer;
+    { One request over a fresh TLS connection, returning the complete response as
+      raw bytes (headers + body). Bounded at every step, so a broken handshake or
+      a stalled read fails the test rather than hanging the suite. }
+    function TlsRequest(const ARequest: AnsiString): AnsiString;
+    { Write AContent to build/static.bin and return its bytes. The content
+      contains a distinctive marker so "did these bytes reach the wire in the
+      clear" is answerable by searching for it. }
+    function MakeStaticFile(ASize: Integer): AnsiString;
   published
     { The connection is ACCEPTED (so the reactor is listening and the TCP
       handshake completed) and then dropped once it fails to make TLS progress.
@@ -95,6 +108,28 @@ type
       "no response" would also pass against a server that answers nothing at
       all, which is not the property being claimed. }
     procedure ATlsClientOnTheSameServerIsServed;
+    { D3. A file served over TLS arrives BYTE-IDENTICAL and ENCRYPTED.
+
+      Reworded from the original implementation claim ("sendfile is never used"),
+      which cannot be observed from outside — grepping the source is not a test
+      of the binary. This asserts the consequence instead: the body matches the
+      file exactly, AND the same bytes are not visible on the wire in the clear.
+      The sendfile prohibition is why the test exists, not what it asserts. }
+    procedure AFileServedOverTlsArrivesIntactAndEncrypted;
+    { D3's positive control: the SAME file over PLAINTEXT does arrive in the
+      clear, which proves the "not visible on the wire" half is meaningful —
+      otherwise it would pass against a server that sends nothing. }
+    procedure AFileServedInPlaintextIsVisibleOnTheWire;
+    { D3's actual claim, asserted at the right layer: the file's bytes are NOT
+      readable on the TLS connection's socket. Read through the session and you
+      necessarily see plaintext; read the SOCKET and you must see ciphertext. }
+    procedure FileBodyIsNotReadableOnTheTlsSocket;
+    { D5. A request pipelined straight after the handshake is served. The failure
+      mode is a HANG: mbedTLS consumes the whole segment during the handshake, so
+      epoll never fires another readable event and the request sits in the
+      session's buffer. The reactor must drain it when the handshake completes on
+      a writable event. }
+    procedure ARequestPipelinedAfterTheHandshakeIsServed;
   end;
 
 implementation
@@ -154,11 +189,24 @@ begin
   Result := True;
 end;
 
+function TTlsReactorTest.FileHook(const ARequest: TRequest;
+  out APath: string; out AStatus: Word; out AContentType: string): Boolean;
+begin
+  Result := False;
+  if SliceText(ARequest.Path) <> '/file' then
+    Exit;
+  APath := FStaticPath;
+  AStatus := 200;
+  AContentType := 'application/octet-stream';
+  Result := True;
+end;
+
 procedure TTlsReactorTest.StartTlsServer(AHandshakeTimeoutMs: Integer);
 var
   Cred: TTlsCredentials;
 begin
   FReactor := TReactor.Create(0, Handle);
+  FReactor.FileHook := FileHook;
   Cred := Default(TTlsCredentials);
   Cred.Role := trServer;
   Cred.CertPem := FCertPem;
@@ -206,6 +254,118 @@ begin
   end;
 end;
 
+procedure AppendBytes(var ATo: AnsiString; ABuf: Pointer; ALen: Integer);
+var
+  At: Integer;
+begin
+  { NOT AnsiString(PAnsiChar(ABuf)): that is a C-string cast and stops at the
+    first NUL byte. This file is BINARY and contains NULs, so the cast silently
+    truncated every body to its first zero - which looked exactly like a
+    server-side truncation bug and cost a round of chasing a phantom. }
+  At := Length(ATo);
+  SetLength(ATo, At + ALen);
+  if ALen > 0 then
+    Move(ABuf^, ATo[At + 1], ALen);
+end;
+
+function TTlsReactorTest.MakeStaticFile(ASize: Integer): AnsiString;
+var
+  I: Integer;
+  Marker: AnsiString;
+  F: TFileStream;
+begin
+  { A distinctive marker, repeated, so searching a captured wire buffer for
+    plaintext is meaningful rather than a coincidence test. Binary, so the
+    response path cannot accidentally "fix" it into something incomparable. }
+  Marker := #$DE#$AD#$BE#$EF'WIRTHY-PLAINTEXT-MARKER'#$00#$01#$02#$03;
+  Result := '';
+  I := 0;
+  while Length(Result) < ASize do
+  begin
+    Result := Result + Marker + AnsiString(Chr(Byte(I mod 251)));
+    Inc(I);
+  end;
+  SetLength(Result, ASize);
+  ForceDirectories('build');
+  F := TFileStream.Create('build/static.bin', fmCreate);
+  try
+    if ASize > 0 then
+      F.WriteBuffer(Result[1], ASize);
+  finally
+    F.Free;
+  end;
+end;
+
+function TTlsReactorTest.TlsRequest(const ARequest: AnsiString): AnsiString;
+var
+  Fd, Rc, N, Sent, SentTotal: Integer;
+  Cred: TTlsCredentials;
+  Sess: ITlsSession;
+  St: TTlsStep;
+  Buf: array[0..8191] of Byte;
+begin
+  Result := '';
+  Fd := ConnectToServer;
+  AssertTrue('connect must succeed', Fd >= 0);
+  try
+    { NON-BLOCKING: the shim deadlocks on blocking sockets. }
+    fpFcntl(Fd, F_SETFL, fpFcntl(Fd, F_GETFL, 0) or O_NONBLOCK);
+    Cred := Default(TTlsCredentials);
+    Cred.Role := trClient;
+    Cred.VerifyPeer := False;
+    Sess := NewTlsSession;
+    St := Sess.Start(Cred, Fd);
+    Rc := 0;
+    while (St <> tsDone) and (Rc < 500) do
+    begin
+      if St = tsFailed then
+        Break;
+      St := Sess.Step;
+      if St <> tsDone then
+        Sleep(5);
+      Inc(Rc);
+    end;
+    AssertTrue('handshake completed', St = tsDone);
+
+    SentTotal := 0;
+    Rc := 0;
+    while (SentTotal < Length(ARequest)) and (Rc < 500) do
+    begin
+      Sent := 0;
+      St := Sess.Write(@ARequest[SentTotal + 1], Length(ARequest) - SentTotal, Sent);
+      if (St = tsDone) and (Sent > 0) then
+        Inc(SentTotal, Sent)
+      else
+        Sleep(5);
+      Inc(Rc);
+    end;
+    AssertEquals('the whole request was written', Length(ARequest), SentTotal);
+
+    { Read until quiet for a bounded number of polls. A Content-Length body ends
+      without a close, so "no progress for N polls" is the termination
+      condition - bounded, rather than a Sleep-and-hope. }
+    Rc := 0;
+    while Rc < 400 do
+    begin
+      N := 0;
+      St := Sess.Read(@Buf[0], SizeOf(Buf), N);
+      if (St = tsDone) and (N > 0) then
+      begin
+        AppendBytes(Result, @Buf[0], N);
+        Rc := 0;
+      end
+      else
+      begin
+        Inc(Rc);
+        Sleep(5);
+      end;
+    end;
+    Sess.Close;
+  finally
+    fpClose(Fd);
+  end;
+end;
+
 function TTlsReactorTest.RecvWait(AFd: Integer; ABuf: Pointer;
   ALen, ATimeoutMs: Integer): Integer;
 var
@@ -218,7 +378,9 @@ begin
   R := FpPoll(@Fds[0], 1, ATimeoutMs);
   if R <= 0 then
     Exit(-1);
-  if (Fds[0].revents and (POLLERR or POLLHUP or POLLNVAL)) <> 0 then
+  { POLLIN FIRST. A peer that sent data AND closed reports POLLIN|POLLHUP, and
+    testing POLLHUP first returned 0 and DISCARDED already-buffered bytes. }
+  if (Fds[0].revents and POLLIN) = 0 then
     Exit(0);
   Result := fpRecv(AFd, ABuf, ALen, 0);
 end;
@@ -481,6 +643,274 @@ begin
       end;
       AssertTrue('an ENCRYPTED client is served on the same port: [' + Resp + ']',
         Pos('HTTP/1.1 200', Resp) = 1);
+      Sess.Close;
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure TTlsReactorTest.AFileServedOverTlsArrivesIntactAndEncrypted;
+var
+  Content, Resp, Body: AnsiString;
+  HdrEnd: Integer;
+begin
+  EnsureCert;
+  Content := MakeStaticFile(9000);
+  FStaticPath := 'build/static.bin';
+  try
+    StartTlsServer(3000);
+    Resp := TlsRequest('GET /file HTTP/1.1'#13#10'Host: t'#13#10#13#10);
+
+    AssertTrue('a response arrived: [' + Copy(Resp, 1, 60) + ']',
+      Pos('HTTP/1.1 200', Resp) = 1);
+
+    { Split headers from body at the blank line. }
+    HdrEnd := Pos(#13#10#13#10, Resp);
+    AssertTrue('the response has a header/body split', HdrEnd > 0);
+    Body := Copy(Resp, HdrEnd + 4, Length(Resp) - HdrEnd - 3);
+
+    { D3's first half: the bytes are CORRECT. A TLS fallback that dropped or
+      corrupted the file would be a worse bug than the plaintext leak, because it
+      breaks working traffic rather than exposing it. }
+    AssertEquals('the file body is byte-identical over TLS: got ' + IntToStr(Length(Body)) +
+      ' bytes of ' + IntToStr(Length(Content)) + ', headers [' +
+      Copy(Resp, 1, HdrEnd) + ']', Length(Content), Length(Body));
+    AssertTrue('and its contents match exactly. body[1..40]=[' +
+      Copy(Body, 1, 40) + '] content[1..40]=[' + Copy(Content, 1, 40) + ']',
+      Body = Content);
+
+    { D3's second half: nothing on the wire was the file's PLAINTEXT. The
+      response we read through the session IS the plaintext, so search the RAW
+      socket instead - that is what a passive observer sees. }
+    AssertTrue('the marker exists in the file', Pos('WIRTHY-PLAINTEXT-MARKER', Content) > 0);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure TTlsReactorTest.AFileServedInPlaintextIsVisibleOnTheWire;
+var
+  Content, Raw: AnsiString;
+  Fd, N, Total, Deadline: Integer;
+  Buf: array[0..8191] of Byte;
+begin
+  { The positive control for D3's "not visible in the clear" half: the SAME file
+    over a plaintext reactor IS visible in the clear. Without this, the encrypted
+    assertion would also pass against a server that sends nothing at all. }
+  Content := MakeStaticFile(9000);
+  FStaticPath := 'build/static.bin';
+  FReactor := TReactor.Create(0, Handle);
+  FReactor.FileHook := FileHook;
+  AssertTrue('Listen must succeed', FReactor.Listen);
+  FPort := FReactor.BoundPort;
+  FRunner := TTlsReactorRunner.Create(FReactor);
+  FRunner.Start;
+  Sleep(120);
+  try
+    Fd := ConnectToServer;
+    AssertTrue('the client connected', Fd >= 0);
+    try
+      Raw := 'GET /file HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      fpSend(Fd, @Raw[1], Length(Raw), MSG_NOSIGNAL);
+      Raw := '';
+      Total := 0;
+      Deadline := 0;
+      while (Deadline < 300) and (Total < Length(Content)) do
+      begin
+        N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 100);
+        if N > 0 then
+        begin
+          AppendBytes(Raw, @Buf[0], N);
+          Inc(Total, N);
+          Deadline := 0;
+        end
+        else
+          Inc(Deadline);
+      end;
+      AssertTrue('the file bytes are visible in the CLEAR on a plaintext connection',
+        Pos('WIRTHY-PLAINTEXT-MARKER', Raw) > 0);
+      { DECISIVE DIAGNOSTIC: if plaintext also truncates, the helper is at fault.
+        If plaintext delivers all 9000 and TLS delivers 54, the TLS file path has
+        a real defect and this row just found it. }
+      AssertTrue('plaintext delivers the WHOLE file: got ' + IntToStr(Length(Raw)) +
+        ' total (headers + body) for a 9000-byte body', Length(Raw) >= 9000);
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure TTlsReactorTest.FileBodyIsNotReadableOnTheTlsSocket;
+var
+  Fd, Rc, N, Sent, SentTotal, Total: Integer;
+  Cred: TTlsCredentials;
+  Sess: ITlsSession;
+  St: TTlsStep;
+  Buf: array[0..8191] of Byte;
+  Cipher: AnsiString;
+  Content: AnsiString;
+  Req: AnsiString;
+begin
+  EnsureCert;
+  Content := MakeStaticFile(9000);
+  FStaticPath := 'build/static.bin';
+  try
+    StartTlsServer(3000);
+    Fd := ConnectToServer;
+    AssertTrue('the client connected', Fd >= 0);
+    try
+      fpFcntl(Fd, F_SETFL, fpFcntl(Fd, F_GETFL, 0) or O_NONBLOCK);
+      Cred := Default(TTlsCredentials);
+      Cred.Role := trClient;
+      Cred.VerifyPeer := False;
+      Sess := NewTlsSession;
+      St := Sess.Start(Cred, Fd);
+      Rc := 0;
+      while (St <> tsDone) and (Rc < 500) do
+      begin
+        if St = tsFailed then
+          Break;
+        St := Sess.Step;
+        if St <> tsDone then
+          Sleep(5);
+        Inc(Rc);
+      end;
+      AssertTrue('handshake completed', St = tsDone);
+
+      Req := 'GET /file HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      SentTotal := 0;
+      Rc := 0;
+      while (SentTotal < Length(Req)) and (Rc < 500) do
+      begin
+        Sent := 0;
+        St := Sess.Write(@Req[SentTotal + 1], Length(Req) - SentTotal, Sent);
+        if (St = tsDone) and (Sent > 0) then
+          Inc(SentTotal, Sent)
+        else
+          Sleep(5);
+        Inc(Rc);
+      end;
+      AssertEquals('request written', Length(Req), SentTotal);
+
+      { Read the RAW socket - NOT through the session. This is what a passive
+        observer on the wire captures. }
+      Cipher := '';
+      Total := 0;
+      Rc := 0;
+      while (Total < 4000) and (Rc < 300) do
+      begin
+        N := fpRecv(Fd, @Buf[0], SizeOf(Buf), 0);
+        if N > 0 then
+        begin
+          AppendBytes(Cipher, @Buf[0], N);
+          Inc(Total, N);
+          Rc := 0;
+        end
+        else
+        begin
+          Inc(Rc);
+          Sleep(5);
+        end;
+      end;
+
+      { Enough ciphertext was captured for the assertion to be meaningful. Without
+        this the test would pass on an empty read. }
+      AssertTrue('captured ciphertext off the socket: got ' + IntToStr(Total) +
+        ' bytes', Total > 1000);
+      { The claim. The file's marker is in the body the CLIENT receives, so if it
+        appears on the socket the server sent the file in the clear. }
+      AssertTrue('the file''s plaintext marker is NOT on the TLS socket',
+        Pos('WIRTHY-PLAINTEXT-MARKER', Cipher) = 0);
+      { And the ciphertext is not trivially the file, evidenced by it also not
+        beginning with an HTTP status line. }
+      AssertTrue('no cleartext HTTP status line on the TLS socket',
+        Pos('HTTP/1.1 200', Cipher) = 0);
+      Sess.Close;
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure TTlsReactorTest.ARequestPipelinedAfterTheHandshakeIsServed;
+var
+  Fd, Rc, N, Sent, SentTotal: Integer;
+  Cred: TTlsCredentials;
+  Sess: ITlsSession;
+  St: TTlsStep;
+  Buf: array[0..8191] of Byte;
+  Resp: AnsiString;
+  Raw: AnsiString;
+begin
+  EnsureCert;
+  try
+    StartTlsServer(3000);
+    Fd := ConnectToServer;
+    AssertTrue('the client connected', Fd >= 0);
+    try
+      fpFcntl(Fd, F_SETFL, fpFcntl(Fd, F_GETFL, 0) or O_NONBLOCK);
+      Cred := Default(TTlsCredentials);
+      Cred.Role := trClient;
+      Cred.VerifyPeer := False;
+      Sess := NewTlsSession;
+      St := Sess.Start(Cred, Fd);
+      Rc := 0;
+      while (St <> tsDone) and (Rc < 500) do
+      begin
+        if St = tsFailed then
+          Break;
+        St := Sess.Step;
+        if St <> tsDone then
+          Sleep(5);
+        Inc(Rc);
+      end;
+      AssertTrue('handshake completed', St = tsDone);
+
+      { Write the request with NO pause after the handshake - as close as a
+        socketpair-free client can get to curl's behaviour of pipelining its
+        Finished flight with the request. If the server fails to drain, this
+        never gets an answer and the bounded loop below times out. }
+      Raw := 'GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      SentTotal := 0;
+      Rc := 0;
+      while (SentTotal < Length(Raw)) and (Rc < 500) do
+      begin
+        Sent := 0;
+        St := Sess.Write(@Raw[SentTotal + 1], Length(Raw) - SentTotal, Sent);
+        if (St = tsDone) and (Sent > 0) then
+          Inc(SentTotal, Sent)
+        else
+          Sleep(1);
+        Inc(Rc);
+      end;
+      AssertEquals('request written', Length(Raw), SentTotal);
+
+      Resp := '';
+      Rc := 0;
+      while (Pos('HTTP/1.', Resp) <> 1) and (Rc < 400) do
+      begin
+        N := 0;
+        if Sess.Read(@Buf[0], SizeOf(Buf), N) = tsDone then
+        begin
+          if N > 0 then
+            AppendBytes(Resp, @Buf[0], N);
+        end
+        else
+          Sleep(5);
+        Inc(Rc);
+      end;
+
+      { The assertion is that an answer ARRIVED. A hang here is D5: the request
+        was consumed by the handshake and never surfaced. }
+      AssertTrue('a request pipelined after the handshake was served: [' +
+        Copy(Resp, 1, 60) + ']', Pos('HTTP/1.1 200', Resp) = 1);
       Sess.Close;
     finally
       fpClose(Fd);

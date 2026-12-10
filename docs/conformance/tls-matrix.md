@@ -50,9 +50,9 @@ Every row is a requirement on **our** code. `Test` is a fpcunit method in
 | --- | --- | --- |
 | D1 | Application bytes survive the round trip in both directions | `TNetTlsTest.DataSurvivesTheRoundTrip` |
 | D2 | A connection mid-handshake never answers HTTP in the clear: a plaintext request to a TLS port gets no HTTP bytes | `TTlsReactorTest.PlaintextOnATlsPortNeverGetsAnHttpResponse`, with `ATlsClientOnTheSameServerIsServed` as the positive control |
-| D3 | `sendfile` is never used on a TLS connection — kernel-to-kernel bytes cannot be encrypted | `untested` (reactor-level) |
+| D3 | A file served over TLS arrives **byte-identical** and its plaintext is **not readable on the socket** (the observable consequence of never using `sendfile` there) | `TTlsReactorTest.AFileServedOverTlsArrivesIntactAndEncrypted`, `FileBodyIsNotReadableOnTheTlsSocket`; positive control `AFileServedInPlaintextIsVisibleOnTheWire` |
 | D4 | A plaintext connection still flushes its response (the over-broad guard bug) | `THttpReactorTest.ServesTwoRequestsOnOneConnection` |
-| D5 | After the handshake, buffered application data is drained rather than waiting for an epoll event that will not fire | `untested` (reactor-level) |
+| D5 | A request pipelined straight after the handshake is served, rather than sitting in the session's buffer forever | `TTlsReactorTest.ARequestPipelinedAfterTheHandshakeIsServed` — **asserts the observable property only; it does NOT exercise the drain** (see below) |
 
 ## Known reactor-level gaps
 
@@ -65,21 +65,28 @@ one `ApplyTo`, consumed by both paths — and verified end to end (cluster on
 only asserted end to end after the fact because the fix came first; that is
 recorded rather than glossed.
 
-**The socket-level suite now exists** for the handshake rows: `tests/TestTlsReactor.pas`
-starts a real TLS reactor on an ephemeral port and drives it with dumb blocking
-sockets. Rows D2, D3 and D5 still belong in it and are not yet written — the
-suite's fixture is in place, which is the part that was missing.
+**The socket-level suite now exists** (`tests/TestTlsReactor.pas`, 9 tests) and
+all three data-path rows are written.
 
-Two of those three need rewording before they can be honest tests:
+- **D3 was reworded and is genuinely verified.** The implementation claim
+  ("`sendfile` is never used") became the observable consequence, and it is
+  asserted at the right layer: `FileBodyIsNotReadableOnTheTlsSocket` reads the
+  RAW socket rather than through the session (reading through the session
+  necessarily shows plaintext, which would prove nothing). Mutation-verified:
+  inverting the TLS file-fallback condition to use `sendfile` under TLS fails
+  both D3 tests — the body arrives empty and the marker appears on the socket.
+  The plaintext positive control proves the marker IS visible without TLS.
 
-- **D3** ("`sendfile` is never used") is an implementation claim. From outside,
-  the observable consequence is "the file's bytes arrive correct and encrypted,
-  and a plaintext peer sees nothing usable". Asserting the consequence is a real
-  test; grepping the source is not.
-- **D5** (buffered application data drained after the handshake) needs the
-  client's final handshake flight and its first application bytes in one segment,
-  which a stock client will not produce. Either drive a client session by hand or
-  label the row verified-by-hand-at-commit. It must not be quietly counted.
+- **D5 asserts the property but NOT the drain, and this is established by
+  mutation, not assumed.** `ARequestPipelinedAfterTheHandshakeIsServed` passes
+  with the `BytesAvailable` drain deleted entirely. The reason is structural: a
+  real client's request arrives in a LATER TCP segment than its Finished flight,
+  so the socket reports readable and ordinary dispatch handles it — the drain
+  only matters when both land in ONE segment, which a client built on this shim
+  cannot deterministically produce (it writes after `Step` reports `tsDone`, by
+  which time the Finished has already been sent). The row is therefore recorded
+  as property-tested, not drain-tested. Making it a real drain test needs a
+  hand-crafted segment, and that is the honest remaining gap.
 
 ### What D2 does and does not prove
 
