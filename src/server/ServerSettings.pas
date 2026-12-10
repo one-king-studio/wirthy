@@ -1,0 +1,126 @@
+unit ServerSettings;
+{ The reactor wiring an app hands over, in ONE place.
+
+  Why this exists. The same settings were applied twice: once by the app's
+  WireReactor for the single-process path, and once field by field onto TCluster
+  for the forked path. Two copies of one truth drift, and they did - twice. The
+  router was dropped first, then TLS: `--workers N` with a certificate started
+  four PLAINTEXT servers and printed "listening" with no hint that the encryption
+  it was configured with was absent. A server that advertises TLS and serves
+  plaintext is worse than one without TLS.
+
+  Two things make the class of bug unrepeatable rather than the instance:
+
+  1. ApplyTo is the ONLY writer of a reactor's settings, and both paths call it -
+     the single-process reactor directly, the cluster's per-worker reactor through
+     TCluster.Configure, which is invoked in the child after the fork.
+  2. It is a record with a name, so a test can build one and assert the wiring
+     without forking, listening, or spawning anything. A procedure living in the
+     app's .lpr cannot be tested at all, which is why the drift went unnoticed.
+
+  NOT configuration, deliberately: this is reactor wiring, and every field must
+  cross a fork. The Configuration feature sources these VALUES from env/files
+  later; it does not replace this record. Keep the boundary - otherwise this
+  grows into a config library with a fork-shaped API. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, HttpTypes, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
+  ContainerRegistry, NetTls, ServerHttpReactor;
+
+type
+  { Everything an app sets on a reactor. Defaults are the do-nothing defaults, so
+    a caller fills in only what it uses. }
+  TReactorSettings = record
+    { The plain handler. Required: it is what answers a request nothing else
+      claims. }
+    Handler: TRequestHandler;
+    FileHook: TFileHook;
+    ResponseHandler: TResponseHandler;
+    ContextHandler: TContextHandler;
+    Router: TRouter;
+    Container: TServiceContainer;
+    OnStage: TStageObserver;
+    Offload: TOffloadHook;
+    OffloadEnabled: Boolean;
+    OffloadThreads: Integer;
+    OffloadDirect: Boolean;
+    { TLS, as PEM TEXT rather than paths. The app reads the files (raising if it
+      cannot, before any reactor exists); what crosses the fork is the material
+      itself, so a child never re-reads the disk. }
+    TlsCertPem: string;
+    TlsKeyPem: string;
+    { True when both halves of a TLS configuration are present. }
+    function TlsOn: Boolean;
+    { Refuse a configuration that cannot serve the traffic it advertises.
+
+      Half a certificate is the dangerous case: enabling TLS with no key would
+      start a server that completes no handshake, and enabling nothing while the
+      operator believes they enabled TLS is worse still. Both are boot failures,
+      not warnings - a server must not start unable to do what it was told. }
+    procedure Validate;
+    { Write these settings onto a reactor. The only writer, for every path. }
+    procedure ApplyTo(AReactor: TReactor);
+  end;
+
+  { The reactor-shaped hook TCluster calls per worker, after the fork. }
+procedure ApplySettings(AReactor: TReactor; const ASettings: TReactorSettings);
+
+implementation
+
+function TReactorSettings.TlsOn: Boolean;
+begin
+  Result := (TlsCertPem <> '') and (TlsKeyPem <> '');
+end;
+
+procedure TReactorSettings.Validate;
+begin
+  { Accepted: neither half, meaning no TLS. Refused: exactly one half. }
+  if (TlsCertPem = '') <> (TlsKeyPem = '') then
+    raise Exception.Create(
+      'ServerSettings: TLS needs BOTH a certificate and a key; only one was ' +
+      'supplied. Refusing to start, because the alternative is a server that ' +
+      'advertises TLS and either serves plaintext or completes no handshake.');
+end;
+
+procedure TReactorSettings.ApplyTo(AReactor: TReactor);
+var
+  Cred: TTlsCredentials;
+begin
+  if AReactor = nil then
+    Exit;
+  Validate;
+  AReactor.FileHook := FileHook;
+  AReactor.ResponseHandler := ResponseHandler;
+  AReactor.ContextHandler := ContextHandler;
+  AReactor.Router := Router;
+  AReactor.Container := Container;
+  AReactor.OnStage := OnStage;
+  if OffloadEnabled then
+  begin
+    AReactor.Offload := Offload;
+    AReactor.OffloadThreads := OffloadThreads;
+    AReactor.OffloadDirect := OffloadDirect;
+  end;
+  { Only when BOTH halves are present: Validate has already refused the mixed
+    case, so reaching here with one half is impossible. }
+  if TlsOn then
+  begin
+    Cred := Default(TTlsCredentials);
+    Cred.Role := trServer;
+    Cred.CertPem := TlsCertPem;
+    Cred.KeyPem := TlsKeyPem;
+    AReactor.TlsCredentials := Cred;
+    AReactor.TlsEnabled := True;
+  end;
+end;
+
+procedure ApplySettings(AReactor: TReactor; const ASettings: TReactorSettings);
+begin
+  ASettings.ApplyTo(AReactor);
+end;
+
+end.

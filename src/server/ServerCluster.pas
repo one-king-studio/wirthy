@@ -40,7 +40,7 @@ interface
 uses
   SysUtils, Classes, BaseUnix, Sockets, NetMultiplexer,
   HttpTypes, HttpRouter, HttpContext, HttpLifecycle, ContainerRegistry,
-  ServerHttpReactor;
+  ServerHttpReactor, ServerSettings;
 
 type
   { Called on a worker's reactor after the built-in propagation and before Run,
@@ -54,28 +54,18 @@ type
   private
     FPort: Integer;
     FWorkers: Integer;
-    FHandler: TRequestHandler;
-    { Offload plumbing for workers. Nil/disabled means every route runs inline,
-      which is the pre-offload behaviour. }
-    FOffload: TOffloadHook;
-    FOffloadThreads: Integer;
-    FOffloadDirect: Boolean;
-    FOffloadEnabled: Boolean;
-    { Dispatch settings that MUST reach every worker reactor. These were
-      missing: the cluster carried only the offload settings, so `--workers N`
-      silently fell back to string-handler dispatch and ignored the router,
-      the response handler and the container. Each worker builds its own
-      reactor after the fork, so anything not carried here is simply absent. }
-    FRouter: TRouter;
-    FResponseHandler: TResponseHandler;
-    FContextHandler: TContextHandler;
-    FContainer: TServiceContainer;
-    FFileHook: TFileHook;
-    FOnStage: TStageObserver;
-    { App-supplied hook, called on every worker reactor before it runs. This is
-      the fix for the CLASS of bug rather than the instance: the next reactor
-      setting added does not need a new field here, and cannot be silently
-      dropped the way Router was. }
+    { EVERY setting a worker reactor needs, as ONE record. This used to be a set
+      of hand-assigned fields, and each addition could be forgotten: the router
+      was, silently reverting `--workers N` to string dispatch, and then TLS was,
+      which made `--workers N --tls-cert ... --tls-key ...` start PLAINTEXT
+      servers that printed "listening" with no hint of it.
+
+      One record applied by one procedure (TReactorSettings.ApplyTo, the same one
+      the single-process path uses) means a new setting cannot be forgotten here
+      - it is a field of the record, and the record is what crosses the fork. }
+    FSettings: TReactorSettings;
+    { App-supplied hook, called on every worker reactor AFTER the settings are
+      applied, so an app can override anything the record does not model. }
     FConfigure: TReactorConfigure;
     FStrategy: TClusterStrategy;
     FSharedFd: Integer;
@@ -95,24 +85,21 @@ type
       code. Single-worker mode (FWorkers = 1) runs the reactor in-process with no
       fork at all. }
     function Run: Integer;
+    { Build and configure a worker's reactor WITHOUT forking or listening.
+
+      Extracted from RunWorker so the propagation is ASSERTABLE. It is the part
+      that kept being wrong - the router, then TLS - and while it lived inline in
+      a procedure that ends in Halt(0) after a fork, no test could reach it, so
+      each omission was found in production. The caller owns the result. }
+    function BuildWorkerReactor: TReactor;
     property Strategy: TClusterStrategy read FStrategy;
     property Restarts: Integer read FRestarts;
-    { Offload settings, applied to every worker's reactor. Without these,
-      `--workers N --offload` would silently not offload: each worker builds its
-      own reactor, so the hook has to be carried across the fork. }
-    property Offload: TOffloadHook read FOffload write FOffload;
-    property OffloadEnabled: Boolean read FOffloadEnabled write FOffloadEnabled;
-    property OffloadThreads: Integer read FOffloadThreads write FOffloadThreads;
-    property OffloadDirect: Boolean read FOffloadDirect write FOffloadDirect;
-    { Dispatch settings, applied to every worker's reactor. }
-    property Router: TRouter read FRouter write FRouter;
-    property ResponseHandler: TResponseHandler read FResponseHandler
-      write FResponseHandler;
-    property ContextHandler: TContextHandler read FContextHandler
-      write FContextHandler;
-    property Container: TServiceContainer read FContainer write FContainer;
-    property FileHook: TFileHook read FFileHook write FFileHook;
-    property OnStage: TStageObserver read FOnStage write FOnStage;
+    { The settings every worker reactor is built with. Written as a WHOLE
+      record, because a record read from a property cannot have its fields
+      assigned individually and that limitation is the point: there is exactly
+      one way to configure a worker, and it is the same way the single-process
+      reactor is configured. }
+    property Settings: TReactorSettings read FSettings write FSettings;
     { Called on each worker reactor before Run, after the built-in propagation.
       Use for anything not modelled above; it cannot be forgotten because it is
       invoked unconditionally. }
@@ -204,22 +191,14 @@ begin
   inherited Create;
   FPort := APort;
   FWorkers := ResolveWorkerCount(AWorkers);
-  FHandler := AHandler;
+  FSettings := Default(TReactorSettings);
+  FSettings.Handler := AHandler;
+  FSettings.OffloadThreads := 4;
   FStrategy := DefaultClusterStrategy;
   FSharedFd := -1;
   FChildren := nil;
   FRestarts := 0;
   FStopping := False;
-  FOffload := nil;
-  FOffloadThreads := 4;
-  FOffloadDirect := False;
-  FOffloadEnabled := False;
-  FRouter := nil;
-  FResponseHandler := nil;
-  FContextHandler := nil;
-  FContainer := nil;
-  FFileHook := nil;
-  FOnStage := nil;
   FConfigure := nil;
 end;
 
@@ -271,28 +250,7 @@ var
 begin
   { In the child. A fresh reactor: after fork, this process has its own copy of
     everything, and no thread is shared. }
-  Reactor := TReactor.Create(FPort, FHandler);
-  { CARRY EVERYTHING ACROSS THE FORK. Each worker builds its own reactor from
-    scratch, so any setting not applied here is simply absent in the child - and
-    an absent setting does not fail, it silently changes behaviour. The router
-    was dropped this way: `--workers N` quietly fell back to string-handler
-    dispatch, which is only noticeable if a route exists that the handler does
-    not also serve. }
-  Reactor.FileHook := FFileHook;
-  Reactor.ResponseHandler := FResponseHandler;
-  Reactor.ContextHandler := FContextHandler;
-  Reactor.Router := FRouter;
-  Reactor.Container := FContainer;
-  Reactor.OnStage := FOnStage;
-  if FOffloadEnabled and Assigned(FOffload) then
-  begin
-    Reactor.Offload := FOffload;
-    Reactor.OffloadThreads := FOffloadThreads;
-    Reactor.OffloadDirect := FOffloadDirect;
-  end;
-  { App hook last, so it can override anything above. }
-  if Assigned(FConfigure) then
-    FConfigure(Reactor);
+  Reactor := BuildWorkerReactor;
   try
     if FStrategy = csSharedFd then
     begin
@@ -309,6 +267,35 @@ begin
     Reactor.Free;
   end;
   Halt(0);
+end;
+
+function TCluster.BuildWorkerReactor: TReactor;
+begin
+  Result := TReactor.Create(FPort, FSettings.Handler);
+  { CARRY EVERYTHING ACROSS THE FORK, through the SAME procedure the
+    single-process path uses. Each worker builds its own reactor after fork, so
+    anything not applied here is simply absent in the child - and an absent
+    setting does not fail, it silently changes behaviour. That is how the router
+    was lost, and then TLS: a worker that never receives TlsCredentials accepts
+    plaintext on a port the operator configured for HTTPS.
+
+    ApplyTo validates first, so a worker refuses to start on a half-TLS
+    configuration rather than serving something it cannot encrypt. }
+  try
+    FSettings.ApplyTo(Result);
+    { App hook last, so it can override anything the record does not model. }
+    if Assigned(FConfigure) then
+      FConfigure(Result);
+  except
+    { A refused configuration must not leak the reactor it was refused for. The
+      reactor is a large object - a 64 KiB request arena, the per-slot arrays, a
+      buffer pool, an async bridge - and the refusal is the path an operator is
+      most likely to take while setting TLS up. Caught here rather than relying
+      on the child process exiting, because the same function is called by a test
+      and by anything else that wants a configured reactor. }
+    FreeAndNil(Result);
+    raise;
+  end;
 end;
 
 function TCluster.SpawnWorker(AIndex: Integer): TPid;

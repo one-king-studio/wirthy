@@ -1,0 +1,275 @@
+unit TestServerSettings;
+{ The reactor wiring, asserted WITHOUT a socket, a fork or a listener.
+
+  Why this suite exists: the wiring used to live in the app's .lpr, applied twice
+  by hand - once for the single-process reactor and once, field by field, onto
+  TCluster for the forked path. That duplication silently dropped the router
+  first, and then TLS: `--workers N` with a certificate started four plaintext
+  servers. Nothing could catch it, because a procedure in an .lpr is not
+  reachable from a test.
+
+  So the assertions here are about the WIRING, which is the part that was wrong.
+  They need no descriptor: a TReactor can be constructed, wired and inspected
+  without Listen. That is what makes the class of bug repeatable to detect rather
+  than the one instance. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  Classes, SysUtils, fpcunit, testregistry, SupportSlice, HttpTypes,
+  HttpResponse, HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry,
+  NetTls, ServerHttpReactor, ServerSettings, ServerCluster;
+
+type
+  TSettingsTest = class(TTestCase)
+  private
+    FReactor: TReactor;
+    { A handler that does nothing. Never invoked: these tests wire, they do not
+      serve. It exists because TReactorSettings.Handler is required. }
+    function DummyHandler(const ARequest: TRequest; out AStatus: Word;
+      out ABody: string): Boolean;
+  protected
+    procedure TearDown; override;
+  published
+    { The bug that produced this feature: a TLS configuration must reach the
+      reactor it is applied to. Wiring used to be duplicated per path, and the
+      forked path never got this at all. }
+    procedure TlsCredentialsReachTheReactor;
+    { The certificate material crosses, not a path. A child that re-read the disk
+      would fail after the fork with nowhere to report it. }
+    procedure TlsMaterialCrossesAsPemText;
+    { Half a TLS configuration is a boot failure. The alternative is a server
+      that advertises encryption and completes no handshake - or, worse, one
+      that serves plaintext while the operator believes otherwise. }
+    procedure HalfATlsConfigurationIsRefused;
+    { No TLS at all is valid: that is the default deployment. }
+    procedure NoTlsConfigurationIsAccepted;
+    { A router and a context handler both reach the reactor. The cluster used to
+      drop the router this way, silently reverting to string dispatch. }
+    procedure DispatchSettingsReachTheReactor;
+    { Offload is applied only when enabled, so a disabled pool cannot be armed by
+      a hook left over from a default. }
+    procedure OffloadIsAppliedOnlyWhenEnabled;
+    { THE ONE THAT MATTERS: a forked worker must be configured exactly like the
+      single-process reactor. This is the assertion the old code would have
+      failed - it re-applied a hand-written SUBSET of the settings, so TLS
+      reached the single path and never the workers. }
+    procedure ClusterWorkerReceivesEverySetting;
+    { The cluster path validates too, so a worker refuses a configuration it
+      cannot honour rather than accepting plaintext connections on a TLS port. }
+    procedure ClusterWorkerRefusesHalfATlsConfiguration;
+  end;
+
+implementation
+
+function TSettingsTest.DummyHandler(const ARequest: TRequest;
+  out AStatus: Word; out ABody: string): Boolean;
+begin
+  AStatus := 200;
+  ABody := '';
+  Result := True;
+end;
+
+procedure TSettingsTest.TearDown;
+begin
+  FreeAndNil(FReactor);
+  inherited TearDown;
+end;
+
+procedure TSettingsTest.TlsCredentialsReachTheReactor;
+var
+  S: TReactorSettings;
+begin
+  S := Default(TReactorSettings);
+  S.Handler := DummyHandler;
+  S.TlsCertPem := 'CERT';
+  S.TlsKeyPem := 'KEY';
+  FReactor := TReactor.Create(0, DummyHandler);
+  S.ApplyTo(FReactor);
+  AssertTrue('TLS is enabled on the reactor', FReactor.TlsEnabled);
+  AssertEquals('the certificate reached it', 'CERT',
+    FReactor.TlsCredentials.CertPem);
+  AssertEquals('and so did the key', 'KEY', FReactor.TlsCredentials.KeyPem);
+  { Server role, not client: a reactor is the accepting side. Getting this wrong
+    would make every handshake fail in a way that looks like a bad certificate. }
+  AssertTrue('as a server', FReactor.TlsCredentials.Role = trServer);
+end;
+
+procedure TSettingsTest.TlsMaterialCrossesAsPemText;
+var
+  S: TReactorSettings;
+begin
+  { A PEM has newlines, and the record carries it through unchanged. This is the
+    property that lets the cluster hand credentials to a child after fork
+    without either side touching the filesystem again. }
+  S := Default(TReactorSettings);
+  S.Handler := DummyHandler;
+  S.TlsCertPem := '-----BEGIN CERTIFICATE-----'#10 + 'MIIB'#10 +
+    '-----END CERTIFICATE-----';
+  S.TlsKeyPem := '-----BEGIN PRIVATE KEY-----'#10 + 'MIIE'#10 +
+    '-----END PRIVATE KEY-----';
+  FReactor := TReactor.Create(0, DummyHandler);
+  S.ApplyTo(FReactor);
+  AssertEquals('multi-line certificate survives verbatim', S.TlsCertPem,
+    FReactor.TlsCredentials.CertPem);
+  AssertEquals('multi-line key survives verbatim', S.TlsKeyPem,
+    FReactor.TlsCredentials.KeyPem);
+end;
+
+procedure TSettingsTest.HalfATlsConfigurationIsRefused;
+var
+  S: TReactorSettings;
+  Raised: Boolean;
+begin
+  S := Default(TReactorSettings);
+  S.Handler := DummyHandler;
+  S.TlsCertPem := 'CERT';
+  { No key. }
+  Raised := False;
+  try
+    S.Validate;
+  except
+    on E: Exception do
+      Raised := True;
+  end;
+  AssertTrue('a certificate with no key is refused', Raised);
+
+  { And the mirror, because a key with no certificate is the same error and the
+    symmetry is what a hand-written check usually gets wrong. }
+  S := Default(TReactorSettings);
+  S.Handler := DummyHandler;
+  S.TlsKeyPem := 'KEY';
+  Raised := False;
+  try
+    S.Validate;
+  except
+    on E: Exception do
+      Raised := True;
+  end;
+  AssertTrue('a key with no certificate is refused', Raised);
+end;
+
+procedure TSettingsTest.NoTlsConfigurationIsAccepted;
+var
+  S: TReactorSettings;
+begin
+  { Plaintext is the default deployment and must not raise. }
+  S := Default(TReactorSettings);
+  S.Handler := DummyHandler;
+  S.Validate;
+  AssertFalse('TLS is off', S.TlsOn);
+  FReactor := TReactor.Create(0, DummyHandler);
+  S.ApplyTo(FReactor);
+  AssertFalse('and stays off on the reactor', FReactor.TlsEnabled);
+end;
+
+procedure TSettingsTest.DispatchSettingsReachTheReactor;
+var
+  S: TReactorSettings;
+  R: TRouter;
+begin
+  R := TRouter.Create;
+  try
+    S := Default(TReactorSettings);
+    S.Handler := DummyHandler;
+    S.Router := R;
+    FReactor := TReactor.Create(0, DummyHandler);
+    S.ApplyTo(FReactor);
+    AssertTrue('the router reached the reactor', FReactor.Router = R);
+  finally
+    { The reactor does not own the router, so this test must free it. }
+    R.Free;
+  end;
+end;
+
+procedure TSettingsTest.OffloadIsAppliedOnlyWhenEnabled;
+var
+  S: TReactorSettings;
+begin
+  { A hook set but not enabled must not arm the pool: the reactor would then
+    thread every route for an app that asked for none. }
+  S := Default(TReactorSettings);
+  S.Handler := DummyHandler;
+  S.OffloadThreads := 4;
+  FReactor := TReactor.Create(0, DummyHandler);
+  S.ApplyTo(FReactor);
+  AssertFalse('offload is off by default', Assigned(FReactor.Offload));
+
+  S.OffloadEnabled := True;
+  S.OffloadThreads := 3;
+  S.OffloadDirect := True;
+  S.ApplyTo(FReactor);
+  AssertEquals('the thread count is carried when enabled', 3,
+    FReactor.OffloadThreads);
+  AssertTrue('and the O_DIRECT flag', FReactor.OffloadDirect);
+end;
+
+procedure TSettingsTest.ClusterWorkerReceivesEverySetting;
+var
+  S: TReactorSettings;
+  C: TCluster;
+  W: TReactor;
+  R: TRouter;
+begin
+  R := TRouter.Create;
+  C := TCluster.Create(0, 2, DummyHandler);
+  try
+    S := Default(TReactorSettings);
+    S.Handler := DummyHandler;
+    S.Router := R;
+    S.TlsCertPem := 'CERT';
+    S.TlsKeyPem := 'KEY';
+    S.OffloadEnabled := True;
+    S.OffloadThreads := 2;
+    C.Settings := S;
+
+    { No fork, no listener: the propagation is the thing under test, and it is
+      reachable without either. }
+    W := C.BuildWorkerReactor;
+    try
+      AssertTrue('the worker got TLS', W.TlsEnabled);
+      AssertEquals('with the certificate', 'CERT', W.TlsCredentials.CertPem);
+      AssertEquals('and the key', 'KEY', W.TlsCredentials.KeyPem);
+      AssertTrue('and the router', W.Router = R);
+      AssertEquals('and the offload thread count', 2, W.OffloadThreads);
+    finally
+      W.Free;
+    end;
+  finally
+    C.Free;
+    R.Free;
+  end;
+end;
+
+procedure TSettingsTest.ClusterWorkerRefusesHalfATlsConfiguration;
+var
+  S: TReactorSettings;
+  C: TCluster;
+  Raised: Boolean;
+begin
+  C := TCluster.Create(0, 2, DummyHandler);
+  try
+    S := Default(TReactorSettings);
+    S.Handler := DummyHandler;
+    S.TlsCertPem := 'CERT';
+    { No key. The worker must refuse to exist rather than serve plaintext. }
+    C.Settings := S;
+    Raised := False;
+    try
+      C.BuildWorkerReactor.Free;
+    except
+      on E: Exception do
+        Raised := True;
+    end;
+    AssertTrue('a worker refuses a half-TLS configuration', Raised);
+  finally
+    C.Free;
+  end;
+end;
+
+initialization
+  RegisterTest(TSettingsTest);
+
+end.

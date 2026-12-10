@@ -20,8 +20,9 @@ Every row is a requirement on **our** code. `Test` is a fpcunit method in
 | --- | --- | --- |
 | C1 | A PEM certificate and key parse | `TNetTlsTest.CertificatePemParses` |
 | C2 | A non-PEM certificate is refused, not silently accepted | `TNetTlsTest.GarbagePemIsRejected` |
-| C3 | A server with no certificate refuses to start rather than accepting connections that cannot work | `untested` (Start raises; not asserted) |
+| C3 | A server given HALF a TLS configuration refuses to start rather than serving something it cannot encrypt | `TSettingsTest.HalfATlsConfigurationIsRefused` (config) + `ClusterWorkerRefusesHalfATlsConfiguration` (worker); the app exits 2 with one line, verified by hand |
 | C4 | Credentials are parsed ONCE per process, shared by every connection | `untested` (measured at -3.2 KB/conn, not asserted) |
+| C5 | **A forked worker receives EVERY setting the single-process reactor does** — the wiring is one record applied by one procedure, so a setting cannot be dropped for the cluster path | `TSettingsTest.ClusterWorkerReceivesEverySetting` |
 
 ## The handshake
 
@@ -51,6 +52,31 @@ Every row is a requirement on **our** code. `Test` is a fpcunit method in
 | D5 | After the handshake, buffered application data is drained rather than waiting for an epoll event that will not fire | `untested` (reactor-level) |
 
 ## Known reactor-level gaps
+
+**Closed this round: the cluster path.** `--workers N --tls-cert … --tls-key …`
+used to start N PLAINTEXT servers: the wiring existed only in the single-process
+path. Fixed by `src/server/ServerSettings.pas` — a `TReactorSettings` record with
+one `ApplyTo`, consumed by both paths — and verified end to end (cluster on
+`--workers 2`: HTTPS 200, plaintext refused) as well as by
+`ClusterWorkerReceivesEverySetting`, which fails against the old shape. It was
+only asserted end to end after the fact because the fix came first; that is
+recorded rather than glossed.
+
+**The socket-level suite now exists** for the handshake rows: `tests/TestTlsReactor.pas`
+starts a real TLS reactor on an ephemeral port and drives it with dumb blocking
+sockets. Rows D2, D3 and D5 still belong in it and are not yet written — the
+suite's fixture is in place, which is the part that was missing.
+
+Two of those three need rewording before they can be honest tests:
+
+- **D3** ("`sendfile` is never used") is an implementation claim. From outside,
+  the observable consequence is "the file's bytes arrive correct and encrypted,
+  and a plaintext peer sees nothing usable". Asserting the consequence is a real
+  test; grepping the source is not.
+- **D5** (buffered application data drained after the handshake) needs the
+  client's final handshake flight and its first application bytes in one segment,
+  which a stock client will not produce. Either drive a client session by hand or
+  label the row verified-by-hand-at-commit. It must not be quietly counted.
 
 D2, D3 and D5 are asserted only by hand this session — each was a real bug found
 by running the server. They belong in a socket-level suite that starts a TLS

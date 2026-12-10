@@ -16,7 +16,8 @@ uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
   NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
-  HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls;
+  HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls,
+  ServerSettings;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -689,44 +690,51 @@ begin
   end;
 end;
 
-procedure WireReactor(AReactor: TReactor; AApp: TDemoApp;
+{ Build the ONE settings record both paths hand to their reactors.
+
+  This used to be a procedure that wrote onto a reactor - and it was only ever
+  called by the single-process path, while the cluster path re-applied a subset
+  field by field. TLS was in the part the cluster never saw, so `--workers N`
+  with a certificate started plaintext servers. Returning a record instead means
+  there is a value to hand to the cluster, to the single reactor, and to a test.
+
+  TLS is validated here, before any reactor exists: a half configuration raises
+  during setup rather than producing a server that cannot complete a handshake. }
+function BuildSettings(AApp: TDemoApp;
   AOffload: Boolean; AOffloadThreads: Integer; ADirect: Boolean;
   ANoObserver, ANoRouter, ANoContainer: Boolean;
-  const ATlsCert, ATlsKey: string);
-var
-  Cred: TTlsCredentials;
+  const ATlsCert, ATlsKey: string): TReactorSettings;
 begin
-  { TLS is enabled only when BOTH a cert and a key are supplied. Half a
-    configuration is worse than none: the server would start and then fail every
-    handshake. }
-  if (ATlsCert <> '') and (ATlsKey <> '') then
-  begin
-    Cred := Default(TTlsCredentials);
-    Cred.Role := trServer;
-    Cred.CertPem := ReadFileText(ATlsCert);
-    Cred.KeyPem := ReadFileText(ATlsKey);
-    AReactor.TlsCredentials := Cred;
-    AReactor.TlsEnabled := True;
-  end;
-  AReactor.FileHook := AApp.FileHook;
-  AReactor.ResponseHandler := AApp.Respond;
-  { NOTE: ContextHandler is deliberately NOT set here. When a router is assigned
-    it takes PRECEDENCE over the route action in the reactor, so setting it would
+  Result := Default(TReactorSettings);
+  Result.Handler := AApp.Handle;
+  Result.FileHook := AApp.FileHook;
+  Result.ResponseHandler := AApp.Respond;
+  { Read as TEXT, not as paths: the forked path carries the PEMs to each child,
+    which never touches the disk again. An unreadable file raises here, before
+    the server starts. }
+  if ATlsCert <> '' then
+    Result.TlsCertPem := ReadFileText(ATlsCert);
+  if ATlsKey <> '' then
+    Result.TlsKeyPem := ReadFileText(ATlsKey);
+  Result.Validate;
+  { NOTE: ContextHandler is deliberately NOT set. When a router is assigned it
+    takes PRECEDENCE over the route action in the reactor, so setting it would
     bypass routing entirely. The container is still wired, which is what makes
     each request allocate a scope - the cost being measured. A context-aware
     dispatch that also routes is a gap: TRouteAction is 2-arg and
     TContextHandler is 3-arg. }
   if not ANoContainer then
-    AReactor.Container := AApp.Container;
+    Result.Container := AApp.Container;
   if not ANoObserver then
-    AReactor.OnStage := AApp.OnStage;
+    Result.OnStage := AApp.OnStage;
   if not ANoRouter then
-    AReactor.Router := AApp.Router;
+    Result.Router := AApp.Router;
   if AOffload then
   begin
-    AReactor.Offload := AApp.Offload;
-    AReactor.OffloadThreads := AOffloadThreads;
-    AReactor.OffloadDirect := ADirect;
+    Result.Offload := AApp.Offload;
+    Result.OffloadEnabled := True;
+    Result.OffloadThreads := AOffloadThreads;
+    Result.OffloadDirect := ADirect;
   end;
 end;
 
@@ -756,6 +764,7 @@ var
   App: TDemoApp;
   Reactor: TReactor;
   Cluster: TCluster;
+  Settings: TReactorSettings;
   Started: Int64;
   StopAt: Int64;
 
@@ -886,6 +895,26 @@ begin
   App.OffloadEnabled := OffloadMode;
   App.DirectRead := DirectMode;
   try
+    { Built ONCE, before the branch. Both paths consume this same value, which is
+      what makes "the cluster path applies everything the single path does" a
+      property of the code rather than a comment. Validate is called inside, so a
+      half-TLS configuration fails here, before any socket is bound.
+
+      A REFUSED CONFIGURATION IS A STARTUP ERROR, not a crash: the operator gets
+      one line naming the problem and a non-zero exit code. An unhandled
+      exception would print a stack trace and exit 217, which reads as a bug in
+      the server rather than a mistake in the invocation. }
+    try
+      Settings := BuildSettings(App, OffloadMode, OffloadThreads, DirectMode,
+        NoObserver, NoRouter, NoContainer, TlsCertPath, TlsKeyPath);
+    except
+      on E: Exception do
+      begin
+        WriteLn(StdErr, 'wirthy-server: ', E.Message);
+        ExitCode := 2;
+        Exit;
+      end;
+    end;
     if Workers > 1 then
     begin
       { Cluster mode: the supervisor spawns N single-threaded reactor processes
@@ -893,25 +922,12 @@ begin
         shared inherited fd) is chosen per platform inside TCluster - the
         operator is not asked. }
       Cluster := TCluster.Create(Port, Workers, App.Handle);
-      { Carry EVERY reactor setting across the fork. Each worker builds its own
-        reactor, so anything not set here is simply absent in the child - and an
-        absent setting does not fail, it silently changes behaviour. The router
-        was dropped exactly this way: `--workers N` quietly reverted to
-        string-handler dispatch. }
-      Cluster.FileHook := App.FileHook;
-      Cluster.ResponseHandler := App.Respond;
-      Cluster.Router := App.Router;
-      if not NoContainer then
-        Cluster.Container := App.Container;
-      if not NoObserver then
-        Cluster.OnStage := App.OnStage;
-      if OffloadMode then
-      begin
-        Cluster.Offload := App.Offload;
-        Cluster.OffloadEnabled := True;
-        Cluster.OffloadThreads := OffloadThreads;
-        Cluster.OffloadDirect := DirectMode;
-      end;
+      { Carry EVERY reactor setting across the fork - as the SAME record the
+        single-process path applies. This used to be a copy of the field
+        assignments, and every setting the copy missed was silently absent in
+        every worker. The router went first; TLS was still missing, which made
+        `--workers N --tls-cert ... --tls-key ...` serve PLAINTEXT. }
+      Cluster.Settings := Settings;
       try
         WriteLn('wirthy-server ', WirthyVersion, ' listening on port ', Port);
         WriteLn('  ', ResolveWorkerCount(Workers), ' worker processes, 1 thread each');
@@ -924,11 +940,9 @@ begin
 
     { Single worker: no fork, no supervisor, exactly the pre-cluster path. }
     Reactor := TReactor.Create(Port, App.Handle);
-    { ONE wiring procedure, shared with the cluster path so the two cannot drift.
-      OnStage before Router: a route hit publishes rsMatched through the
-      observer, so the observer must already be attached. }
-    WireReactor(Reactor, App, OffloadMode, OffloadThreads, DirectMode,
-      NoObserver, NoRouter, NoContainer, TlsCertPath, TlsKeyPath);
+    { The SAME record the cluster hands its workers, applied by the same
+      procedure. There is no second copy of the wiring to drift. }
+    Settings.ApplyTo(Reactor);
     try
       if not Reactor.Listen then
       begin
