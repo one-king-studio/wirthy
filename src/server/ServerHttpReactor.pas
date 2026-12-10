@@ -1831,8 +1831,22 @@ begin
       if RMatch.PathMatched then
         AdvanceStage(ASlot, rsMatched);
 
-      if RMatch.PathMatched and
-         (Assigned(RMatch.Action) or Assigned(FContextHandler)) then
+      { PRECEDENCE, in one place and stated once:
+
+          1. A matched ROUTE ACTION wins. The route table is the app's declared
+             intent; a catch-all context handler must not shadow it.
+          2. A path that matched but not for this method is 405. This must stay
+             reachable WITH a context handler assigned, which is what a
+             `PathMatched and (Action or ContextHandler)` test broke: with Action
+             nil it fell into dispatch and the context handler answered 200 to a
+             method the path does not accept.
+          3. Only an UNMATCHED path reaches the context handler - that is where a
+             container-aware 404 or a catch-all page belongs.
+
+        Before this, assigning both meant routing and 405 detection were both
+        dead, which is why the app never set both and container-aware code could
+        only run on an unrouted path. }
+      if RMatch.PathMatched and Assigned(RMatch.Action) then
       begin
         FRequestArena.Reset;
         FResp.ReleaseBody;
@@ -1847,17 +1861,8 @@ begin
           unrouted path. }
         Ctx.Scope := FRequestScopes[ASlot];
         Ctx.Params := RMatch.Params;
-        { ContextHandler, when assigned, takes precedence over the route action -
-          both now receive the same context. }
-        if Assigned(FContextHandler) then
-        begin
-          if not FContextHandler(Req, FResp, Ctx) then
-          begin
-            Result := False;
-            Exit;
-          end;
-        end
-        else if not RMatch.Action(Req, FResp, Ctx) then
+        { The route action, unconditionally: it is the matched handler. }
+        if not RMatch.Action(Req, FResp, Ctx) then
         begin
           Result := False;
           Exit;
@@ -1874,6 +1879,30 @@ begin
           comes from the terminal node, so the client is told what WOULD work. }
         Body := 'Method Not Allowed' + #10;
         if not BuildResponse(ASlot, 405, Body, KeepAlive) then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end
+      else if Assigned(FContextHandler) then
+      begin
+        { Nothing matched. The context handler gets it with NO params, which is
+          where a container-aware 404 or a catch-all page belongs. }
+        FRequestArena.Reset;
+        FResp.ReleaseBody;
+        FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+        if KeepAlive then
+          FResp.SetHeader('Connection', 'keep-alive')
+        else
+          FResp.SetHeader('Connection', 'close');
+        Ctx.Scope := FRequestScopes[ASlot];
+        Ctx.Params.Count := 0;
+        if not FContextHandler(Req, FResp, Ctx) then
+        begin
+          Result := False;
+          Exit;
+        end;
+        if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
         begin
           Result := False;
           Exit;

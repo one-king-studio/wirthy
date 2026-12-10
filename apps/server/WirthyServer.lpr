@@ -717,12 +717,12 @@ begin
   if ATlsKey <> '' then
     Result.TlsKeyPem := ReadFileText(ATlsKey);
   Result.Validate;
-  { NOTE: ContextHandler is deliberately NOT set. When a router is assigned it
-    takes PRECEDENCE over the route action in the reactor, so setting it would
-    bypass routing entirely. The container is still wired, which is what makes
-    each request allocate a scope - the cost being measured. A context-aware
-    dispatch that also routes is a gap: TRouteAction is 2-arg and
-    TContextHandler is 3-arg. }
+  { ContextHandler is NOT set here, but no longer because setting it would break
+    routing - that precedence bug is fixed. A matched route action now wins, an
+    unmatched path falls through to the context handler, and 405 stays reachable
+    with one assigned. It is left unset because this app routes everything and
+    has nothing for a catch-all handler to do; the container is still wired, so
+    each request allocates a scope (the cost being measured). }
   if not ANoContainer then
     Result.Container := AApp.Container;
   if not ANoObserver then

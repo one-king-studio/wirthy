@@ -124,6 +124,11 @@ type
       which instance served the request and whether it was shut down. }
     function HandleWithContext(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { A route action. Distinct from HandleWithContext so a test can tell WHICH
+      path served the request: routing and context dispatch used to be mutually
+      exclusive, and the precedence between them is the thing under test. }
+    function RouteGet(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
   end;
 
   THttpReactorTest = class(TTestCase)
@@ -133,9 +138,14 @@ type
     FHandler: TTestHandler;
     FStages: TStageRecorder;
     FContainer: TServiceContainer;
+    FRouter: TRouter;
     FPort: Integer;
     { Start with a container wired, so request scopes are created. }
     procedure StartServerWithContainer;
+    { Router AND ContextHandler together. This combination was never tested, and
+      it is the one where dispatch precedence decides whether a request is routed,
+      rejected as 405, or silently answered by the context handler. }
+    procedure StartServerWithRouterAndContext;
     procedure StartServer(AWithOffload: Boolean = False;
       AWithObserver: Boolean = True);
     procedure StopServer;
@@ -195,6 +205,17 @@ type
     procedure RequestScopeIsDisposedAtRequestEnd;
     procedure RequestScopeIsFreshPerRequest;
     procedure ConnectionScopeIsSharedAndDiesWithTheSocket;
+    { A matched route action WINS over the ContextHandler. Before this, assigning
+      both meant the context handler answered everything and the route table was
+      never consulted - which is why the app deliberately never set both. }
+    procedure ARouteActionWinsOverTheContextHandler;
+    { 405 SURVIVES a ContextHandler. With one assigned, `PathMatched and
+      (Action or ContextHandler)` entered the dispatch branch and the context
+      handler answered 200 to a method the path does not accept. }
+    procedure MethodNotAllowedSurvivesAContextHandler;
+    { The ContextHandler still handles what the router did NOT match, so it can
+      produce a container-aware 404. }
+    procedure TheContextHandlerHandlesUnmatchedPaths;
   end;
 
 implementation
@@ -488,6 +509,15 @@ begin
   Result := True;
 end;
 
+function TTestHandler.RouteGet(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+begin
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText('route=' + SliceText(ARequest.Path));
+  Result := True;
+end;
+
 { ---------- fixture ---------- }
 
 function TTestHandler.ProduceFixed(ABuf: PByte; AMax: Integer;
@@ -588,6 +618,41 @@ begin
   Sleep(120);
 end;
 
+procedure THttpReactorTest.StartServerWithRouterAndContext;
+begin
+  FHandler := TTestHandler.Create;
+  FStages := TStageRecorder.Create;
+  FContainer := TServiceContainer.Create;
+  FContainer.RegisterScoped('probe',
+    function(const ACtx: IServiceContext): TService
+    begin
+      Result := TTrackedService.Create;
+    end);
+  FContainer.RegisterConnection('conn.svc',
+    function(const ACtx: IServiceContext): TService
+    begin
+      Result := TConnTracked.Create;
+    end);
+  FContainer.Boot;
+
+  FRouter := TRouter.Create;
+  { GET only. A POST to this path must therefore be 405, not 200. }
+  FRouter.Get('/routed', FHandler.RouteGet);
+  FRouter.Compile;
+
+  FReactor := TReactor.Create(0, FHandler.Handle);
+  FReactor.Container := FContainer;
+  FReactor.Router := FRouter;
+  { BOTH. This is the combination that decides precedence. }
+  FReactor.ContextHandler := FHandler.HandleWithContext;
+  AssertTrue('Listen must succeed', FReactor.Listen);
+  FPort := FReactor.BoundPort;
+
+  FRunner := TReactorRunner.Create(FReactor);
+  FRunner.Start;
+  Sleep(120);
+end;
+
 procedure THttpReactorTest.StopServer;
 begin
   if FReactor <> nil then
@@ -606,6 +671,8 @@ begin
   FHandler := nil;
   FContainer.Free;
   FContainer := nil;
+  FRouter.Free;
+  FRouter := nil;
 end;
 
 function THttpReactorTest.ConnectToServer: Integer;
@@ -1687,6 +1754,59 @@ begin
     end;
     AssertEquals('connection service disposed when the socket closed',
       1, ShutAfterSocket);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.ARouteActionWinsOverTheContextHandler;
+var
+  R: AnsiString;
+begin
+  try
+    StartServerWithRouterAndContext;
+    R := Exchange('GET /routed HTTP/1.1'#13#10'Host: t'#13#10#13#10, 64);
+    AssertTrue('a matched route is served: ' + R, Pos('HTTP/1.1 200', R) = 1);
+    { WHICH handler answered. The route's body starts 'route=', the context
+      handler's starts 'tag='. Without this the test would pass on a server where
+      both handlers agree, which is exactly the case that hid the bug. }
+    AssertTrue('the ROUTE action answered, not the context handler: ' + R,
+      Pos('route=/routed', R) > 0);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.MethodNotAllowedSurvivesAContextHandler;
+var
+  R: AnsiString;
+begin
+  try
+    StartServerWithRouterAndContext;
+    { POST to a GET-only path. Before the fix this returned 200 from the context
+      handler, because `PathMatched and (Action or ContextHandler)` entered the
+      dispatch branch with Action = nil. }
+    R := Exchange('POST /routed HTTP/1.1'#13#10'Host: t'#13#10
+      + 'Content-Length: 0'#13#10#13#10, 64);
+    AssertTrue('405 for a method the path does not accept: ' + R,
+      Pos('HTTP/1.1 405', R) = 1);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.TheContextHandlerHandlesUnmatchedPaths;
+var
+  R: AnsiString;
+begin
+  try
+    StartServerWithRouterAndContext;
+    { Nothing routes this path, so the context handler answers it - which is what
+      lets an app produce a container-aware 404 (or a catch-all page). }
+    R := Exchange('GET /nowhere HTTP/1.1'#13#10'Host: t'#13#10#13#10, 64);
+    AssertTrue('served by the context handler: ' + R, Pos('HTTP/1.1 200', R) = 1);
+    AssertTrue('and it is the CONTEXT handler that answered: ' + R,
+      Pos('tag=', R) > 0);
   finally
     StopServer;
   end;
