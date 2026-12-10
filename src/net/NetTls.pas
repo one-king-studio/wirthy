@@ -186,6 +186,7 @@ procedure mbedtls_ssl_conf_ca_chain(conf, ca, ca_crl: Pointer); cdecl; external;
 { The peer's certificate after a completed handshake, for LastError context. }
 function mbedtls_ssl_get_verify_result(ssl: Pointer): cuint; cdecl; external;
 function mbedtls_ssl_get_bytes_avail(ssl: Pointer): PtrUInt; cdecl; external;
+function mbedtls_ssl_set_hostname(ssl: Pointer; hostname: PAnsiChar): cint; cdecl; external;
 function mbedtls_ssl_read(ssl: Pointer; buf: Pointer; len: PtrUInt): cint; cdecl; external;
 function mbedtls_ssl_write(ssl: Pointer; buf: Pointer; len: PtrUInt): cint; cdecl; external;
 procedure mbedtls_ssl_close_notify(ssl: Pointer); cdecl; external;
@@ -291,7 +292,11 @@ type
       config pointing at freed memory. }
     FCrt: TTlsX509Crt;
     FPk: TTlsPkContext;
+    { Client-side CA bundle. Parsed per session because it is only used by a
+      client, and a server never allocates it. }
+    FCa: TTlsX509Crt;
     FHaveCert: Boolean;
+    FHaveCa: Boolean;
     FBio: TTlsBio;
     FStarted: Boolean;
     FClosed: Boolean;
@@ -385,19 +390,37 @@ begin
       'NetTls: a TLS server needs a certificate (supplied, or self-signed ' +
       'generation, which is not implemented yet)');
 
-  { CLIENT MODE IS NOT IMPLEMENTED, and says so.
+  { CLIENT CA CHAIN.
 
-    CaPem is accepted but never passed to mbedtls_ssl_conf_ca_chain, so
-    VERIFY_REQUIRED would validate the server against an EMPTY chain and every
-    connection would fail verification. That fails safe but confusingly - the
-    error looks like a bad certificate rather than a missing feature.
+    Was previously unimplemented and refused outright: VERIFY_REQUIRED against an
+    EMPTY chain fails every connection, which looks like a bad certificate rather
+    than a missing feature. Wiring the chain makes in-process handshake tests
+    possible - a server and a client over a socketpair, the client trusting the
+    server's own certificate.
 
-    Refusing up front is the honest form. Client TLS is deferred under the
-    fallback scope: this is a server-side capability for now. }
+    Verification stays ON unless explicitly disabled. A client that does not
+    verify has obfuscation, not TLS, so VerifyPeer=False is only for a test with
+    a self-signed cert it already trusts. }
   if ACredentials.Role = trClient then
-    raise Exception.Create(
-      'NetTls: client mode is not implemented (the CA chain is never wired). ' +
-      'Server-side TLS only, for now.');
+  begin
+    if ACredentials.CaPem <> '' then
+    begin
+      mbedtls_x509_crt_init(@FCa.Data[0]);
+      if mbedtls_x509_crt_parse(@FCa.Data[0], PAnsiChar(AnsiString(ACredentials.CaPem)),
+        PtrUInt(Length(ACredentials.CaPem)) + 1) <> 0 then
+        raise Exception.Create('NetTls: CA PEM did not parse');
+      FHaveCa := True;
+      mbedtls_ssl_conf_ca_chain(@FConf.Data[0], @FCa.Data[0], nil);
+    end
+    else if ACredentials.VerifyPeer then
+      raise Exception.Create(
+        'NetTls: a verifying client needs CaPem. Either supply the CA bundle, or ' +
+        'pass VerifyPeer=False and accept that the connection is unauthenticated.');
+    if ACredentials.VerifyPeer then
+      mbedtls_ssl_conf_authmode(@FConf.Data[0], MBEDTLS_SSL_VERIFY_REQUIRED)
+    else
+      mbedtls_ssl_conf_authmode(@FConf.Data[0], MBEDTLS_SSL_VERIFY_NONE);
+  end;
 
   mbedtls_ssl_init(@FSsl.Data[0]);
   { set_bio BEFORE setup. Reversing this was worse: mbedtls_ssl_setup calls
@@ -407,6 +430,15 @@ begin
     its certificate and the handshake progresses. }
   FBio.Fd := AFd;
   mbedtls_ssl_set_bio(@FSsl.Data[0], @FBio, @TlsBioSend, @TlsBioRecv, nil);
+
+  { THE NAME BEING VERIFIED. Without this the client verifies the chain but
+    never checks that the certificate actually belongs to the host it asked for -
+    so any validly-signed certificate passes, which defeats the point of
+    verification entirely. A server has no hostname to assert. }
+  if (ACredentials.Role = trClient) and (ACredentials.Host <> '') then
+    if mbedtls_ssl_set_hostname(@FSsl.Data[0],
+      PAnsiChar(AnsiString(ACredentials.Host))) <> 0 then
+      raise Exception.Create('NetTls: set_hostname failed');
   Rc := mbedtls_ssl_setup(@FSsl.Data[0], @FConf.Data[0]);
   if Rc <> 0 then
     raise Exception.CreateFmt('NetTls: ssl_setup failed (%d)', [Rc]);
@@ -488,6 +520,8 @@ begin
     mbedtls_x509_crt_free(@FCrt.Data[0]);
     mbedtls_pk_free(@FPk.Data[0]);
   end;
+  if FHaveCa then
+    mbedtls_x509_crt_free(@FCa.Data[0]);
   inherited;
 end;
 

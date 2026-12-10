@@ -1,0 +1,321 @@
+unit TestNetTls;
+{ Tests for the mbedTLS shim.
+
+  WHY THESE EXIST. Every TLS bug this session was found BY HAND: the missing
+  OnReadable guard, the over-broad OnWritable guard, the seven-parameter
+  pk_parse_key, the misaligned contexts. None would have survived a test that
+  drives a handshake. That is the whole argument for this unit.
+
+  The load-bearing test is HandshakeCompletesOverSocketpair: it runs a real
+  server and client session against each other over a socketpair and asserts
+  both reach tsDone. It needs the client CA chain, which was previously
+  unimplemented and refused outright - wiring it was a prerequisite for testing
+  anything at all. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets, ctypes,
+  NetTls;
+
+{ system(3). FPC's BaseUnix does not export the C entry point, so declare it:
+  openssl is a TEST-time tool only and the framework needs none at build or run
+  time. }
+function system(command: PAnsiChar): cint; cdecl; external 'c' name 'system';
+
+type
+  TNetTlsTest = class(TTestCase)
+  private
+    { CLASS variables, all three. FHaveCert was a class var while the PEMs were
+      instance fields: the first test populated its own copy and set the flag, so
+      every LATER test instance saw "already done" and used EMPTY strings - which
+      surfaced as "a TLS server needs a certificate". The cache flag and the data
+      it guards must live at the same scope. }
+    class var FCertPem: string;
+    class var FKeyPem: string;
+    class var FHaveCert: Boolean;
+    procedure EnsureCert;
+    function ServerCred: TTlsCredentials;
+    function ClientCred(VerifyPeer: Boolean): TTlsCredentials;
+    { Drive a server and client session against each other over AF_UNIX sockets
+      until both finish or the step budget runs out. Returns True when both
+      reached tsDone. }
+    function RunHandshake(AVerifyPeer: Boolean;
+      out AServerSteps, AClientSteps: Integer): Boolean;
+  published
+    procedure LinksAndCallsMbedtls;
+    procedure CertificatePemParses;
+    procedure GarbagePemIsRejected;
+    procedure HandshakeCompletesOverSocketpair;
+    procedure HandshakeYieldsRatherThanSpins;
+    procedure DataSurvivesTheRoundTrip;
+    procedure VerifyingClientWithoutCaRaises;
+  end;
+
+implementation
+
+function ReadWholeFile(const APath: string): string;
+var
+  F: TFileStream;
+begin
+  F := TFileStream.Create(APath, fmOpenRead or fmShareDenyWrite);
+  try
+    SetLength(Result, F.Size);
+    if F.Size > 0 then
+      F.ReadBuffer(Result[1], F.Size);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TNetTlsTest.EnsureCert;
+var
+  Rc: Integer;
+begin
+  if FHaveCert then
+    Exit;
+  { A throwaway pair in the build tree. openssl is a TEST-time tool only. }
+  { system(3) via ctypes: FPC exposes no fpSystem. openssl is a TEST-time tool
+    only; the framework needs none at build or run time. }
+  { subjectAltName is REQUIRED, not decoration. Modern verification ignores the
+    legacy CN entirely and matches only SAN entries, so a CN-only certificate
+    fails every verifying client - which looked like a broken handshake for
+    several runs. }
+  Rc := system('mkdir -p build/tls 2>/dev/null && rm -f build/tls/cert.pem ' +
+    'build/tls/key.pem && ' +
+    'openssl req -x509 -newkey rsa:2048 -keyout build/tls/key.pem ' +
+    '-out build/tls/cert.pem -days 365 -nodes -subj "/CN=localhost" ' +
+    '-addext "subjectAltName=DNS:localhost,IP:127.0.0.1" ' +
+    '> /dev/null 2>&1');
+  if (Rc <> 0) or (not FileExists('build/tls/cert.pem')) then
+    raise Exception.Create(
+      'TestNetTls: could not generate a test certificate with openssl');
+  FCertPem := ReadWholeFile('build/tls/cert.pem');
+  FKeyPem := ReadWholeFile('build/tls/key.pem');
+  FHaveCert := True;
+end;
+
+function TNetTlsTest.ServerCred: TTlsCredentials;
+begin
+  EnsureCert;
+  Result := Default(TTlsCredentials);
+  Result.Role := trServer;
+  Result.CertPem := FCertPem;
+  Result.KeyPem := FKeyPem;
+end;
+
+function TNetTlsTest.ClientCred(VerifyPeer: Boolean): TTlsCredentials;
+begin
+  EnsureCert;
+  Result := Default(TTlsCredentials);
+  Result.Role := trClient;
+  Result.VerifyPeer := VerifyPeer;
+  if VerifyPeer then
+  begin
+    { The server's certificate is self-signed, so the server IS its own CA. }
+    Result.CaPem := FCertPem;
+    Result.Host := 'localhost';
+  end;
+end;
+
+function TNetTlsTest.RunHandshake(AVerifyPeer: Boolean;
+  out AServerSteps, AClientSteps: Integer): Boolean;
+var
+  Pair: array[0..1] of cint;
+  Srv, Cli: ITlsSession;
+  SrvSt, CliSt: TTlsStep;
+  I: Integer;
+begin
+  Result := False;
+  AServerSteps := 0;
+  AClientSteps := 0;
+
+  if fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @Pair[0]) <> 0 then
+    Exit;
+  try
+    { NON-BLOCKING, because the shim is built for non-blocking sockets: with
+      blocking ones the two ends deadlock on the first step waiting for each
+      other. That cost an hour of confusion in scratch work. }
+    fpFcntl(Pair[0], F_SETFL, fpFcntl(Pair[0], F_GETFL, 0) or O_NONBLOCK);
+    fpFcntl(Pair[1], F_SETFL, fpFcntl(Pair[1], F_GETFL, 0) or O_NONBLOCK);
+
+    Srv := NewTlsSession;
+    Cli := NewTlsSession;
+
+    SrvSt := Srv.Start(ServerCred, Pair[0]);
+    CliSt := Cli.Start(ClientCred(AVerifyPeer), Pair[1]);
+
+    for I := 1 to 200 do
+    begin
+      if SrvSt <> tsDone then
+      begin
+        SrvSt := Srv.Step;
+        Inc(AServerSteps);
+      end;
+      if CliSt <> tsDone then
+      begin
+        CliSt := Cli.Step;
+        Inc(AClientSteps);
+      end;
+      if (SrvSt = tsDone) and (CliSt = tsDone) then
+        Exit(True);
+      if (SrvSt = tsFailed) or (CliSt = tsFailed) then
+        Exit(False);
+    end;
+  finally
+    fpClose(Pair[0]);
+    fpClose(Pair[1]);
+  end;
+end;
+
+procedure TNetTlsTest.LinksAndCallsMbedtls;
+begin
+  { CALLS the functions, not merely declares them. A program that omits the call
+    links cleanly and contains zero mbedTLS symbols - a false positive that
+    nearly passed for success during the first link experiment. }
+  AssertEquals('mbedTLS version number', Cardinal(50726656), MbedTlsVersionNumber);
+  AssertEquals('mbedTLS version text', '3.6.7', MbedTlsVersionText);
+end;
+
+procedure TNetTlsTest.CertificatePemParses;
+begin
+  EnsureCert;
+  AssertTrue('a certificate was produced', Length(FCertPem) > 0);
+  AssertTrue('and a key', Length(FKeyPem) > 0);
+  AssertTrue('it is PEM', Pos('-----BEGIN CERTIFICATE-----', FCertPem) = 1);
+  { Parse directly rather than via Start: Start needs a real descriptor, and the
+    process-wide credential cache means a second Start would not re-parse at all. }
+  AssertEquals('the certificate parses',
+    0, TlsParseCertForTest(PAnsiChar(AnsiString(FCertPem)), Length(FCertPem)));
+  AssertEquals('the key parses',
+    0, TlsParseKeyForTest(PAnsiChar(AnsiString(FKeyPem)), Length(FKeyPem)));
+end;
+
+procedure TNetTlsTest.GarbagePemIsRejected;
+var
+  Cred: TTlsCredentials;
+  Raised: Boolean;
+begin
+  Cred := ServerCred;
+  Cred.CertPem := 'not a certificate at all';
+  { Parse directly: the credential cache is process-global and parsed once, so
+    corrupting a credential and calling Start would exercise the CACHE, not the
+    parser. }
+  Raised := TlsParseCertForTest(PAnsiChar(AnsiString(Cred.CertPem)),
+    Length(Cred.CertPem)) <> 0;
+  { Silently accepting a bad certificate would fail at the first handshake
+    instead, where the cause is far less obvious. }
+  AssertTrue('a non-PEM certificate is rejected by the parser', Raised);
+end;
+
+procedure TNetTlsTest.HandshakeCompletesOverSocketpair;
+var
+  SrvSteps, CliSteps: Integer;
+begin
+  { THE test. A real server session and a real client session, exchanging real
+    records over a socketpair, until both report tsDone. }
+  AssertTrue('both sessions reach tsDone',
+    RunHandshake(True, SrvSteps, CliSteps));
+  AssertTrue('the server took at least one step', SrvSteps >= 1);
+  AssertTrue('the client took at least one step', CliSteps >= 1);
+end;
+
+procedure TNetTlsTest.HandshakeYieldsRatherThanSpins;
+var
+  SrvSteps, CliSteps: Integer;
+begin
+  AssertTrue('handshake completed', RunHandshake(True, SrvSteps, CliSteps));
+  { YIELDS, it does not spin. The reference shim loops on handshake() until it
+    returns non-want, which on a non-blocking fd is a 100% CPU spin. A step-driven
+    handshake finishes in a small, bounded number of calls; a spin would either
+    never finish or take orders of magnitude more. Asserting the COUNT rather
+    than wall time keeps the test deterministic on a loaded machine. }
+  AssertTrue('server steps are bounded, got ' + IntToStr(SrvSteps),
+    SrvSteps < 40);
+  AssertTrue('client steps are bounded, got ' + IntToStr(CliSteps),
+    CliSteps < 40);
+end;
+
+procedure TNetTlsTest.DataSurvivesTheRoundTrip;
+var
+  Pair: array[0..1] of cint;
+  Srv, Cli: ITlsSession;
+  SrvSt, CliSt: TTlsStep;
+  I, N: Integer;
+  Plain, Back: array[0..63] of Byte;
+  PlainLen: Integer;
+  Sent, Got: Integer;
+begin
+  Plain[0] := Ord('h'); Plain[1] := Ord('i');
+  PlainLen := 2;
+  Sent := 0;
+  Got := 0;
+
+  AssertTrue('socketpair', fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @Pair[0]) = 0);
+  try
+    fpFcntl(Pair[0], F_SETFL, fpFcntl(Pair[0], F_GETFL, 0) or O_NONBLOCK);
+    fpFcntl(Pair[1], F_SETFL, fpFcntl(Pair[1], F_GETFL, 0) or O_NONBLOCK);
+    Srv := NewTlsSession;
+    Cli := NewTlsSession;
+    SrvSt := Srv.Start(ServerCred, Pair[0]);
+    CliSt := Cli.Start(ClientCred(True), Pair[1]);
+    for I := 1 to 200 do
+    begin
+      if SrvSt <> tsDone then SrvSt := Srv.Step;
+      if CliSt <> tsDone then CliSt := Cli.Step;
+      if (SrvSt = tsDone) and (CliSt = tsDone) then Break;
+      if (SrvSt = tsFailed) or (CliSt = tsFailed) then
+        Fail('handshake failed before the round trip');
+    end;
+    AssertTrue('handshake done', (SrvSt = tsDone) and (CliSt = tsDone));
+
+    { Client writes, server reads, both stepping as needed. }
+    for I := 1 to 50 do
+    begin
+      if Sent < PlainLen then
+        if Cli.Write(@Plain[Sent], PlainLen - Sent, N) = tsDone then
+          Inc(Sent, N);
+      if Got < PlainLen then
+        if Srv.Read(@Back[Got], SizeOf(Back) - Got, N) = tsDone then
+          Inc(Got, N);
+      if (Sent >= PlainLen) and (Got >= PlainLen) then
+        Break;
+      SrvSt := Srv.Step;
+      CliSt := Cli.Step;
+    end;
+
+    AssertEquals('server received the whole payload', PlainLen, Got);
+    AssertEquals('and it matches', Integer(Plain[0]), Integer(Back[0]));
+    AssertEquals('byte for byte', Integer(Plain[1]), Integer(Back[1]));
+  finally
+    fpClose(Pair[0]);
+    fpClose(Pair[1]);
+  end;
+end;
+
+procedure TNetTlsTest.VerifyingClientWithoutCaRaises;
+var
+  Cred: TTlsCredentials;
+  Raised: Boolean;
+begin
+  Cred := Default(TTlsCredentials);
+  Cred.Role := trClient;
+  Cred.VerifyPeer := True;   { but no CaPem }
+  Raised := False;
+  try
+    NewTlsSession.Start(Cred, -1);
+  except
+    on E: Exception do
+      Raised := True;
+  end;
+  { Verifying against an EMPTY chain fails every connection, and the error looks
+    like a bad server certificate rather than a missing CA. Refuse up front. }
+  AssertTrue('a verifying client with no CA raises', Raised);
+end;
+
+initialization
+  RegisterTest(TNetTlsTest);
+
+end.

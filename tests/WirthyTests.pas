@@ -19,7 +19,7 @@ uses
   TestSupportVersion, TestSupportArena, TestSupportSlice,
   TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
   TestNetBufferPool, TestHttpReactor, TestNetAsyncBridge, TestHttpResponse,
-  TestHttpLifecycle, TestHttpRouter, TestContainerRegistry,
+  TestHttpLifecycle, TestHttpRouter, TestContainerRegistry, TestNetTls,
   { The Async Core's OWN suites, vendored with the library. These cover the
     11,000 lines we depend on most, which were previously verified only
     indirectly through code that wraps them. }
