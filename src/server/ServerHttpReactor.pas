@@ -45,6 +45,21 @@ const
     idle timeout. }
   HeaderTimeoutMs = 10000;
 
+  { A TLS handshake must COMPLETE within this long of the connection being
+    accepted.
+
+    HeaderTimeoutMs cannot cover this: its clock starts at the first HTTP byte,
+    which by definition arrives after the handshake. Without a separate deadline a
+    client that completes a TCP connection and then sends nothing - or trickles a
+    handshake one byte at a time - holds a descriptor and ~44 KiB of mbedTLS
+    session state indefinitely. The idle reaper does not catch it either, because
+    DriveTls refreshes LastActiveMs on every want-read/want-write, so a drip
+    resets the very clock that would close it.
+
+    Much shorter than the idle timeout: a legitimate handshake is milliseconds on
+    a working network, and TLS has its own retry. }
+  HandshakeTimeoutMs = 10000;
+
   { The largest response the reactor will build in one buffer. Beyond this it
     fails closed with 503 rather than closing the connection silently. This is a
     POLICY limit (memory per connection), not an implementation ceiling - the
@@ -154,6 +169,13 @@ type
     { When this connection last did anything - the keep-alive idle reaper's
       input. }
     LastActiveMs: Int64;
+    { When the CONNECTION was accepted, and 0 when TLS is not in use.
+
+      Deliberately separate from LastActiveMs, which DriveTls refreshes on every
+      handshake step: a client sending one byte per interval would keep resetting
+      a shared clock and never time out. This one is written once, at accept, and
+      never refreshed - so it measures the handshake's total duration. }
+    HandshakeDeadlineMs: Int64;
   end;
   PConnection = ^TConnection;
 
@@ -267,6 +289,16 @@ type
     { Absolute millisecond deadline (GetTickCount64 base). 0 = run until Stop.
       Checked each loop turn, which the 100 ms Wait timeout already bounds. }
     FDeadlineMs: Int64;
+    { Set before Run. Settable rather than fixed so a test can use hundreds of
+      milliseconds instead of ten seconds. }
+    FHandshakeTimeoutMs: Integer;
+    { Throttle for the sweep. Running it on every loop turn would be pointless
+      work under load; running it only when the loop is idle would let a busy
+      server never reap anything. Once a second is neither - and a test needs a
+      short timeout to be observable in a short time, so the interval follows the
+      timeout down. }
+    FLastSweepMs: Int64;
+    FSweepIntervalMs: Integer;
     FScratch: array[0..MaxHeaders - 1] of THeader;
     FEvents: array[0..255] of TIoEvent;
     procedure AcceptAll;
@@ -276,6 +308,7 @@ type
       no events, so under load it costs nothing; at 10k idle connections it is
       one linear pass a few times a second. }
     procedure SweepTimeouts;
+    procedure SetHandshakeTimeout(AValue: Integer);
     function GetBridged: Int64;
     function GetWorkCompleted: Int64;
     function GetWorkRefused: Int64;
@@ -423,6 +456,13 @@ type
     property WorkRefused: Int64 read GetWorkRefused;
     { Absolute GetTickCount64 deadline. 0 means run until Stop. }
     property DeadlineMs: Int64 read FDeadlineMs write FDeadlineMs;
+    { How long a TLS handshake may take before the connection is dropped. Set
+      before Run; defaults to HandshakeTimeoutMs.
+
+      Also drives the sweep interval, so a test can use hundreds of milliseconds
+      and see the reaper act within a second rather than waiting ten. }
+    property HandshakeTimeoutMs_: Integer read FHandshakeTimeoutMs
+      write SetHandshakeTimeout;
   end;
 
 { Ask the running reactor to stop, and clear the request.
@@ -472,6 +512,9 @@ begin
   { 250 ms: at worst 4 wakeups a second while descriptors are exhausted, versus
     the 99% CPU busy-spin this replaces. }
   FAcceptRetryMs := 250;
+  FHandshakeTimeoutMs := HandshakeTimeoutMs;
+  FSweepIntervalMs := 1000;
+  FLastSweepMs := 0;
   FMultiplexer := CreateMultiplexer;
   FPool := TBufferPool.Create;
   SetLength(FConns, ConnectionCount);
@@ -660,6 +703,20 @@ begin
   FRunning := False;
 end;
 
+procedure TReactor.SetHandshakeTimeout(AValue: Integer);
+begin
+  FHandshakeTimeoutMs := AValue;
+  { The sweep must be able to observe a sub-second timeout; a fixed 1 s interval
+    would make a 200 ms test take several seconds and look flaky. Bounded below
+    so a pathological value cannot turn the sweep into a per-turn scan. }
+  if AValue < 50 then
+    FSweepIntervalMs := 50
+  else if AValue > 1000 then
+    FSweepIntervalMs := 1000
+  else
+    FSweepIntervalMs := AValue;
+end;
+
 procedure TReactor.SweepTimeouts;
 var
   I: Integer;
@@ -675,6 +732,23 @@ begin
     { Never reap mid-write: an in-flight response must be flushed. }
     if P^.State <> csReading then
       Continue;
+
+    { TLS HANDSHAKE DEADLINE. Checked FIRST, because a connection mid-handshake
+      has not started a request: RequestStartMs is still 0, so the slowloris
+      guard below cannot see it, and DriveTls keeps refreshing LastActiveMs so
+      the idle reaper cannot either. Without this the connection is immortal,
+      holding a descriptor and the session's buffers.
+
+      HandshakeDeadlineMs is 0 for a plaintext connection and is cleared when the
+      handshake completes, so this is one comparison on a path that is already
+      walking every slot. }
+    if (P^.HandshakeDeadlineMs <> 0) and
+       (P^.TlsState = tlsHandshake) and
+       (Now64 - P^.HandshakeDeadlineMs > FHandshakeTimeoutMs) then
+    begin
+      CloseConnection(I);
+      Continue;
+    end;
 
     { Slowloris guard: a request that has STARTED but not completed within the
       header budget is dropped, however slowly it trickles. }
@@ -869,7 +943,12 @@ begin
     Exit;
   end;
   case St of
-    tsDone: P^.TlsState := tlsReady;
+    tsDone:
+      begin
+        P^.TlsState := tlsReady;
+        { Usable: the budget no longer applies. }
+        P^.HandshakeDeadlineMs := 0;
+      end;
     tsWantRead, tsWantWrite: P^.TlsState := tlsHandshake;
     tsFailed:
       begin
@@ -908,6 +987,8 @@ begin
       begin
         P^.TlsState := tlsReady;
         P^.LastActiveMs := Int64(GetTickCount64);
+        { Usable: the budget no longer applies. }
+        P^.HandshakeDeadlineMs := 0;
         Result := True;
       end;
     tsWantRead:
@@ -1244,6 +1325,14 @@ begin
     FConns[Slot].StreamDone := False;
     FConns[Slot].RequestStartMs := 0;
     FConns[Slot].LastActiveMs := Int64(GetTickCount64);
+    { The handshake budget starts HERE, at accept, and is never refreshed. A TLS
+      connection gets a fixed window to become usable; after that it is dropped
+      whether or not it is still trickling bytes. 0 means TLS is off, so the
+      comparison in the sweep is never reached. }
+    if FTlsEnabled then
+      FConns[Slot].HandshakeDeadlineMs := FConns[Slot].LastActiveMs
+    else
+      FConns[Slot].HandshakeDeadlineMs := 0;
     Inc(FConnCount);
     if FConnCount > FHighWater then
       FHighWater := FConnCount;
@@ -2222,6 +2311,7 @@ var
   Slot: Integer;
   Tag: PtrUInt;
   Ready: TIoReady;
+  Now64: Int64;
 begin
   { Create the offload pool only if the app actually uses it, and register its
     eventfd with the multiplexer so a completion arrives as an ordinary
@@ -2237,9 +2327,11 @@ begin
   FRunning := True;
   while FRunning do
   begin
+    { One clock read per turn, used by the deadline and the sweep alike. }
+    Now64 := Int64(GetTickCount64);
     { A deadline makes --once-ms real. Checked per turn; the 100 ms Wait timeout
       bounds how late it can fire. }
-    if (FDeadlineMs <> 0) and (Int64(GetTickCount64) >= FDeadlineMs) then
+    if (FDeadlineMs <> 0) and (Now64 >= FDeadlineMs) then
       Break;
     { The process-wide stop request, set by a signal handler. Without this check
       the handler's flag is written and never read, so SIGTERM is ignored and
@@ -2247,10 +2339,19 @@ begin
     if GStopRequested then
       Break;
     N := FMultiplexer.Wait(@FEvents[0], Length(FEvents), 100);
-    { No events means the loop was idle: the only time a timeout sweep is worth
-      doing. Under load this costs nothing. }
-    if N = 0 then
+    { Timeout sweep, at most once a second.
+
+      It used to run only when N = 0, i.e. only on a fully idle turn. That is
+      wrong for a stalled handshake: a client that holds a connection open while
+      trickling bytes keeps events arriving, so the loop is never idle and the
+      sweep never runs - the exact client the handshake deadline exists to catch.
+      Once a second bounds the work (10,000 slot checks a second is nothing) while
+      staying responsive; the 100 ms wait bounds how late it can fire. }
+    if (Now64 - FLastSweepMs >= FSweepIntervalMs) or (FLastSweepMs = 0) then
+    begin
+      FLastSweepMs := Now64;
       SweepTimeouts;
+    end;
 
     { THE BRIDGE. Every continuation posted from any thread runs here, on this
       thread, before the next wait. One call per loop turn is the whole contract:

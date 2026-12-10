@@ -31,6 +31,9 @@ Every row is a requirement on **our** code. `Test` is a fpcunit method in
 | H1 | A server and client session complete a handshake over real sockets | `TNetTlsTest.HandshakeCompletesOverSocketpair` |
 | H2 | The handshake YIELDS: the step count is bounded, proving it does not spin on a non-blocking fd | `TNetTlsTest.HandshakeYieldsRatherThanSpins` |
 | H3 | `tsWantRead`/`tsWantWrite` re-arm interest instead of blocking | `TNetTlsTest.HandshakeYieldsRatherThanSpins` |
+| H4 | **A handshake that makes no progress is abandoned on a per-connection deadline** — not the idle timeout (which `DriveTls` refreshes on every want-read) and not `HeaderTimeoutMs` (whose clock starts after the handshake) | `TTlsReactorTest.AbandonsAHandshakeThatMakesNoProgress` |
+| H5 | The deadline is per CONNECTION, not per byte: a peer trickling an incomplete handshake is still dropped | `TTlsReactorTest.ATrickledHandshakeIsStillAbandoned` |
+| H6 | The deadline is TLS-scoped: a silent PLAINTEXT connection is not reaped by it (a client may be thinking) | `TTlsReactorTest.APlaintextConnectionIsNotSubjectToTheHandshakeDeadline` |
 
 ## Verification (RFC 8446 §4.4.2.4, §4.4.2.2 — as *used*, not as implemented)
 
