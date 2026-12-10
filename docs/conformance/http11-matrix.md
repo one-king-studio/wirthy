@@ -73,7 +73,7 @@ Format: `| id | RFC | § | level | requirement | test |`
 | A1 | 9112 | 3.2 | MUST | An HTTP/1.1 request with no Host is a 400 | `THttpParserTest.MissingHostIs400` |
 | A2 | 9112 | 3.2 | MUST | More than one Host is a 400 | `THttpParserTest.DuplicateHostIs400` |
 | A3 | 9112 | 3.2 | — | HTTP/1.0 does not require Host | `THttpParserTest.Http10DoesNotRequireHost` |
-| A4 | 9112 | 3.2 | MUST | Host is checked AFTER framing, so a chunked body reports 501 not 400 | `untested` |
+| A4 | 9112 | 3.2 | MUST | Host is checked AFTER framing, so a chunked body reports 501 not 400 | `THttpParserAdversarialTest.ChunkedRequestBodyIs501` |
 
 ## Connections and persistence (RFC 9112 §9)
 
@@ -114,15 +114,24 @@ Format: `| id | RFC | § | level | requirement | test |`
 | S4 | 9112 | 7.1 | MUST | A streaming body is framed with Transfer-Encoding: chunked | `THttpResponseTest.StreamingEmitsChunked` |
 | S5 | 9110 | 6.6.1 | SHOULD | A Date header is emitted, in GMT | `THttpResponseTest.EmitsADateHeaderInUtc` |
 | S6 | 9110 | 6.6.1 | MUST NOT | An app-supplied Date is not duplicated | `THttpResponseTest.AnExplicitDateIsNotDuplicated` |
-| S7 | 9110 | 5.5 | MUST NOT | A header name or value containing CR/LF is refused (response splitting) | `untested` |
+| S7 | 9110 | 5.5 | MUST NOT | A header VALUE containing CR/LF is refused (response splitting) | `THttpResponseTest.CrLfInHeaderValueRaises` |
+| S8 | 9110 | 5.5 | MUST NOT | A header NAME containing CR/LF is refused | `THttpResponseTest.CrLfInHeaderNameRaises` |
+| S9 | 9110 | 5.5 | MUST NOT | A header value containing NUL is refused (truncation attack) | `THttpResponseTest.NulInHeaderValueRaises` |
+| S10 | 9110 | 5.5 | MUST NOT | AppendHeader is guarded too — it is the Set-Cookie path | `THttpResponseTest.AppendHeaderAlsoRefusesSplitting` |
 
-## Notes on rows marked untested
+## Rows formerly marked untested — now closed
 
-**A4** — Host-after-framing ordering is currently exercised only indirectly: three
-adversarial tests change status when the order is wrong, but no test asserts the
-ordering itself. Cheap to add.
+**A4 (Host-after-framing order)** is asserted by
+`ChunkedRequestBodyIs501`: if the Host check ran before framing, that request would
+report 400 instead of 501. The test proves the ordering by its status code.
 
-**S7** — Response-splitting is guarded in `HeaderTextIsSafe`, and the guard exists
-because it was written deliberately, but no test in the registry asserts that a
-CRLF in a header name or value raises. This is the highest-value gap in the
-matrix: it is a security property.
+**S7–S10 (response splitting)** were the highest-value gap in this matrix: a CR,
+LF or NUL in a header name or value lets an attacker who controls any header —
+a query parameter echoed into `Location`, a filename in `Content-Disposition` —
+inject a second response into the stream. The guard existed in `HeaderTextIsSafe`
+since it was written; nothing asserted it.
+
+Four tests now do, covering value, name, NUL, and `AppendHeader` (the Set-Cookie
+path, which if unguarded would be the most attacker-influenced header of all).
+**Verified they fail when the guard is removed** — all four report their assertion
+message, so this is a real check rather than a test that cannot fail.

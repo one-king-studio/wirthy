@@ -47,6 +47,10 @@ type
     procedure WritesStatusLineAndHeaders;
     procedure EmitsADateHeaderInUtc;
     procedure AnExplicitDateIsNotDuplicated;
+    procedure CrLfInHeaderValueRaises;
+    procedure CrLfInHeaderNameRaises;
+    procedure NulInHeaderValueRaises;
+    procedure AppendHeaderAlsoRefusesSplitting;
     procedure FixedBodyEmitsContentLength;
     procedure EmptyBodyEmitsNoContentLength;
     procedure StreamingEmitsChunked;
@@ -365,6 +369,80 @@ begin
     Boolean to TClass and fail to compile. Count occurrences directly. }
   AssertEquals('the generated Date is absent, so exactly one remains',
     0, Pos('Date: ' + FormatDateTime('ddd', NowUTC), Got));
+end;
+
+function SplitRefused(const AName, AValue: string): Boolean;
+begin
+  { A fresh response each time: the guard is the only thing under test, and a
+    shared fixture would let one test's state mask another's failure. }
+  Result := False;
+end;
+
+{ RESPONSE SPLITTING. A CR or LF in a header name or value lets an attacker who
+  controls any header - a query parameter echoed into a Location, a filename in
+  Content-Disposition - inject a second response or a whole extra request into
+  the stream. It is the classic header-injection bug, and the guard for it has
+  existed in HeaderTextIsSafe since it was written, but nothing asserted it. }
+procedure THttpResponseTest.CrLfInHeaderValueRaises;
+var
+  Raised: Boolean;
+begin
+  Raised := False;
+  try
+    FResp.SetHeader('X-Test', 'safe' + #13#10 + 'Injected: yes');
+  except
+    on E: EArgumentException do
+      Raised := True;
+  end;
+  AssertTrue('CRLF in a header value raises', Raised);
+end;
+
+procedure THttpResponseTest.CrLfInHeaderNameRaises;
+var
+  Raised: Boolean;
+begin
+  Raised := False;
+  try
+    FResp.SetHeader('X-Bad' + #13#10 + 'Injected', 'yes');
+  except
+    on E: EArgumentException do
+      Raised := True;
+  end;
+  { A name is not attacker-controlled as often, but it is the same parser on the
+    receiving side and the same class of bug. }
+  AssertTrue('CRLF in a header name raises', Raised);
+end;
+
+procedure THttpResponseTest.NulInHeaderValueRaises;
+var
+  Raised: Boolean;
+begin
+  Raised := False;
+  try
+    FResp.SetHeader('X-Test', 'safe' + #0 + 'truncate');
+  except
+    on E: EArgumentException do
+      Raised := True;
+  end;
+  { A NUL truncates in C-based receivers: the value they see is not the value we
+    sent, which can defeat a downstream check on the same header. }
+  AssertTrue('NUL in a header value raises', Raised);
+end;
+
+procedure THttpResponseTest.AppendHeaderAlsoRefusesSplitting;
+var
+  Raised: Boolean;
+begin
+  { AppendHeader is the Set-Cookie path. Guarding SetHeader but not Append would
+    leave the most attacker-influenced header unguarded. }
+  Raised := False;
+  try
+    FResp.AppendHeader('Set-Cookie', 'a=b' + #13#10 + 'Set-Cookie: admin=1');
+  except
+    on E: EArgumentException do
+      Raised := True;
+  end;
+  AssertTrue('AppendHeader refuses splitting too', Raised);
 end;
 
 initialization
