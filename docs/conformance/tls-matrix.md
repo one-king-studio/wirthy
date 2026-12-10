@@ -49,7 +49,7 @@ Every row is a requirement on **our** code. `Test` is a fpcunit method in
 | id | Requirement | test |
 | --- | --- | --- |
 | D1 | Application bytes survive the round trip in both directions | `TNetTlsTest.DataSurvivesTheRoundTrip` |
-| D2 | A connection mid-handshake refuses raw reads rather than leaking plaintext | `untested` (reactor-level) |
+| D2 | A connection mid-handshake never answers HTTP in the clear: a plaintext request to a TLS port gets no HTTP bytes | `TTlsReactorTest.PlaintextOnATlsPortNeverGetsAnHttpResponse`, with `ATlsClientOnTheSameServerIsServed` as the positive control |
 | D3 | `sendfile` is never used on a TLS connection — kernel-to-kernel bytes cannot be encrypted | `untested` (reactor-level) |
 | D4 | A plaintext connection still flushes its response (the over-broad guard bug) | `THttpReactorTest.ServesTwoRequestsOnOneConnection` |
 | D5 | After the handshake, buffered application data is drained rather than waiting for an epoll event that will not fire | `untested` (reactor-level) |
@@ -80,6 +80,32 @@ Two of those three need rewording before they can be honest tests:
   client's final handshake flight and its first application bytes in one segment,
   which a stock client will not produce. Either drive a client session by hand or
   label the row verified-by-hand-at-commit. It must not be quietly counted.
+
+### What D2 does and does not prove
+
+`PlaintextOnATlsPortNeverGetsAnHttpResponse` asserts the OBSERVABLE property: a
+clear-text HTTP request to the TLS port yields no HTTP bytes. It does **not**
+isolate the `ConnRecv` guard, and saying otherwise would be wrong — this was
+established by mutation, not assumed:
+
+Removing the `ConnRecv` guard alone → test still passes.
+Removing it plus the `ConnSend` guard → still passes.
+Removing those plus both `OnReadable`/`OnWritable` handshake gates → **still
+passes**, and the mutated server was run directly to see why: it RESETS the
+connection (`Connection reset by peer`, zero bytes) because mbedTLS rejects the
+plaintext bytes during the handshake step.
+
+So the load-bearing protection is the ORDERING — `DriveTls` runs before any read,
+and the session fails on non-TLS input. The `ConnRecv`/`ConnSend` guards are
+defence in depth: a second line that no end-to-end client can distinguish. That
+is a legitimate design, but it means D2 cannot be mutation-verified as a guard
+test. It is recorded this way so the row is not read as "the guard is tested"
+when what is tested is the consequence.
+
+The positive control is not decoration: without it, D2 would pass against a
+server that serves nothing at all. It also caught a real flaw in the fixture —
+the reactor had been created with a `nil` handler, which is harmless for the
+deadline tests (the server is supposed to stay silent) and fatal here.
 
 D2, D3 and D5 are asserted only by hand this session — each was a real bug found
 by running the server. They belong in a socket-level suite that starts a TLS

@@ -50,6 +50,12 @@ type
     FRunner: TTlsReactorRunner;
     FPort: Integer;
     class procedure EnsureCert;
+    { Answers a fixed body. The reactor needs SOME handler or it serves nothing,
+      which is what the positive control caught: the fixture was built for
+      deadline tests, where the server is expected to stay silent, so `nil` was
+      harmless there and fatal here. }
+    function Handle(const ARequest: TRequest;
+      out AStatus: Word; out ABody: string): Boolean;
     { Build, listen and run a reactor with TLS on and a short handshake budget. }
     procedure StartTlsServer(AHandshakeTimeoutMs: Integer);
     procedure StopServer;
@@ -57,6 +63,11 @@ type
     { Poll ConnCount until it reaches ATarget or the budget expires. Returns the
       value seen, so a failure message can say what it actually was. }
     function AwaitConnCount(ATarget: Integer; ATimeoutMs: Integer): Integer;
+    { poll + one recv. Returns >0 bytes, 0 on peer close, -1 on timeout.
+      POLL supplies the deadline a blocking recv cannot; the socket stays
+      blocking so a nudged recv never returns EAGAIN. }
+    function RecvWait(AFd: Integer; ABuf: Pointer; ALen: Integer;
+      ATimeoutMs: Integer): Integer;
   published
     { The connection is ACCEPTED (so the reactor is listening and the TCP
       handshake completed) and then dropped once it fails to make TLS progress.
@@ -73,6 +84,17 @@ type
       by the handshake deadline. Proves the guard is TLS-scoped rather than a
       global "close silent connections" rule, which would break keep-alive. }
     procedure APlaintextConnectionIsNotSubjectToTheHandshakeDeadline;
+    { D2. A client that speaks HTTP to a TLS port must NEVER get an HTTP
+      response. The degenerate "just read the socket anyway" implementation
+      would serve the request in the clear - the exact failure this row exists
+      to prevent, because it is indistinguishable from a working server to a
+      client that was never going to notice. }
+    procedure PlaintextOnATlsPortNeverGetsAnHttpResponse;
+    { D2, the other half, stated positively so the row cannot pass vacuously:
+      a REAL TLS client on the same server DOES get the response. Without this,
+      "no response" would also pass against a server that answers nothing at
+      all, which is not the property being claimed. }
+    procedure ATlsClientOnTheSameServerIsServed;
   end;
 
 implementation
@@ -124,11 +146,19 @@ begin
   FHaveCert := True;
 end;
 
+function TTlsReactorTest.Handle(const ARequest: TRequest;
+  out AStatus: Word; out ABody: string): Boolean;
+begin
+  AStatus := 200;
+  ABody := 'ok'#10;
+  Result := True;
+end;
+
 procedure TTlsReactorTest.StartTlsServer(AHandshakeTimeoutMs: Integer);
 var
   Cred: TTlsCredentials;
 begin
-  FReactor := TReactor.Create(0, nil);
+  FReactor := TReactor.Create(0, Handle);
   Cred := Default(TTlsCredentials);
   Cred.Role := trServer;
   Cred.CertPem := FCertPem;
@@ -174,6 +204,23 @@ begin
     fpClose(Result);
     Result := -1;
   end;
+end;
+
+function TTlsReactorTest.RecvWait(AFd: Integer; ABuf: Pointer;
+  ALen, ATimeoutMs: Integer): Integer;
+var
+  Fds: array[0..0] of TPollFd;
+  R: cint;
+begin
+  Fds[0].fd := AFd;
+  Fds[0].events := POLLIN;
+  Fds[0].revents := 0;
+  R := FpPoll(@Fds[0], 1, ATimeoutMs);
+  if R <= 0 then
+    Exit(-1);
+  if (Fds[0].revents and (POLLERR or POLLHUP or POLLNVAL)) <> 0 then
+    Exit(0);
+  Result := fpRecv(AFd, ABuf, ALen, 0);
 end;
 
 function TTlsReactorTest.AwaitConnCount(ATarget, ATimeoutMs: Integer): Integer;
@@ -285,7 +332,7 @@ begin
   { No TLS, and a short timeout value that would be fatal if it applied. The
     connection must still be open after several multiples of it: the idle reaper
     (60 s) governs this case, not the handshake budget. }
-  FReactor := TReactor.Create(0, nil);
+  FReactor := TReactor.Create(0, Handle);
   FReactor.HandshakeTimeoutMs_ := 100;
   AssertTrue('Listen must succeed', FReactor.Listen);
   FPort := FReactor.BoundPort;
@@ -307,6 +354,134 @@ begin
       end;
       AssertEquals('a silent PLAINTEXT connection is not reaped by the TLS deadline',
         1, FReactor.ConnCount);
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure TTlsReactorTest.PlaintextOnATlsPortNeverGetsAnHttpResponse;
+var
+  Fd, N: Integer;
+  Buf: array[0..1023] of Byte;
+  Raw: AnsiString;
+begin
+  EnsureCert;
+  try
+    StartTlsServer(2000);
+    Fd := ConnectToServer;
+    AssertTrue('the client connected', Fd >= 0);
+    try
+      { A complete, well-formed HTTP request, sent CLEAR. This is what a
+        confused client - or an attacker probing for a downgrade - sends. }
+      Raw := 'GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      fpSend(Fd, @Raw[1], Length(Raw), MSG_NOSIGNAL);
+
+      { The server must not answer with HTTP. It may close the connection (0) or
+        stay silent until the handshake deadline drops it (-1 after the wait
+        below). What it must NEVER do is send bytes that are an HTTP response.
+
+        Note what is asserted: the BYTES, not the error path. An implementation
+        that read the socket in the clear would produce "HTTP/1.1 200" here and
+        fail, which is the whole point of the row. }
+      N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 1500);
+      if N > 0 then
+      begin
+        SetString(Raw, PAnsiChar(@Buf[0]), N);
+        AssertFalse('a TLS port must not answer HTTP in the clear, got [' +
+          Raw + ']', Pos('HTTP/1.', Raw) > 0);
+      end
+      else
+      begin
+        { 0 = closed, -1 = the deadline had not fired yet. Both are correct. }
+        AssertTrue('no HTTP bytes reached a plaintext peer', N <= 0);
+      end;
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure TTlsReactorTest.ATlsClientOnTheSameServerIsServed;
+var
+  Fd, Rc, N: Integer;
+  Cred: TTlsCredentials;
+  Sess: ITlsSession;
+  St: TTlsStep;
+  Buf: array[0..1023] of Byte;
+  Resp: AnsiString;
+  Raw: AnsiString;
+begin
+  EnsureCert;
+  { The positive control. Without it, PlaintextOnATlsPortNeverGetsAnHttpResponse
+    would also pass against a server that serves nothing at all. }
+  try
+    StartTlsServer(2000);
+    Fd := ConnectToServer;
+    AssertTrue('the client connected', Fd >= 0);
+    try
+      { NON-BLOCKING. The shim is built for non-blocking sockets; given blocking
+        ones the two ends deadlock on the first step, each waiting for the other.
+        TestNetTls documents this costing an hour. The first version of this test
+        made exactly that mistake and failed with an empty response. }
+      fpFcntl(Fd, F_SETFL, fpFcntl(Fd, F_GETFL, 0) or O_NONBLOCK);
+
+      Cred := Default(TTlsCredentials);
+      Cred.Role := trClient;
+      Cred.VerifyPeer := False;
+      Sess := NewTlsSession;
+      St := Sess.Start(Cred, Fd);
+      { Drive the handshake. Bounded, and tolerant of want-read/want-write: on a
+        non-blocking socket MOST steps return want-read, so treating anything but
+        tsDone as failure would be wrong. }
+      Rc := 0;
+      while (St <> tsDone) and (Rc < 500) do
+      begin
+        if St = tsFailed then
+          Break;
+        St := Sess.Step;
+        if St <> tsDone then
+          Sleep(5);
+        Inc(Rc);
+      end;
+      AssertTrue('the handshake completed', St = tsDone);
+
+      Raw := 'GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      { Write may want-read too - it can drive handshake bookkeeping on a TLS 1.3
+        session - so retry rather than asserting one call. }
+      Rc := 0;
+      N := 0;
+      while (Rc < 500) do
+      begin
+        St := Sess.Write(@Raw[1], Length(Raw), N);
+        if (St = tsDone) and (N = Length(Raw)) then
+          Break;
+        Sleep(5);
+        Inc(Rc);
+      end;
+      AssertTrue('request sent through the session', N = Length(Raw));
+
+      Resp := '';
+      Rc := 0;
+      while (Pos('HTTP/1.', Resp) <> 1) and (Rc < 500) do
+      begin
+        N := 0;
+        if Sess.Read(@Buf[0], SizeOf(Buf), N) = tsDone then
+        begin
+          if N > 0 then
+            Resp := Resp + Copy(AnsiString(PAnsiChar(@Buf[0])), 1, N);
+        end
+        else
+          Sleep(5);
+        Inc(Rc);
+      end;
+      AssertTrue('an ENCRYPTED client is served on the same port: [' + Resp + ']',
+        Pos('HTTP/1.1 200', Resp) = 1);
+      Sess.Close;
     finally
       fpClose(Fd);
     end;
