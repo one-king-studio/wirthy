@@ -20,7 +20,7 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry, SyncObjs, BaseUnix, Sockets,
   SupportSlice, HttpTypes, HttpResponse, HttpUrl, HttpClient,
-  ServerHttpReactor;
+  NetTcpConnect, ServerHttpReactor;
 
 type
   { Runs our reactor so the client has a real server to talk to. }
@@ -49,6 +49,16 @@ type
     Size: Integer;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
+  end;
+
+  { A resolver that records it was called and delegates to the real one, so the
+    request still succeeds. Proves the seam is WIRED, not merely present: a
+    property that is set and ignored is the "setting silently absent" bug. }
+  TRecordingResolver = class
+  public
+    Calls: Integer;
+    function Resolve(const AHost: AnsiString; APort: Word;
+      out AAddr: TResolvedAddr): TResolveResult;
   end;
 
   THttpClientTest = class(TTestCase)
@@ -81,6 +91,9 @@ type
     procedure ABodyLargerThanTheReadBufferIsFullyReceived;
     { Close is idempotent, because a caller's finally block may run twice. }
     procedure CloseIsIdempotent;
+    { A wired resolver is actually used. Nil (the default) must keep resolving
+      inline, so both paths are asserted. }
+    procedure AWiredResolverIsUsed;
   end;
 
 implementation
@@ -90,6 +103,13 @@ begin
   inherited Create(True);
   FReactor := AReactor;
   FreeOnTerminate := False;
+end;
+
+function TRecordingResolver.Resolve(const AHost: AnsiString; APort: Word;
+  out AAddr: TResolvedAddr): TResolveResult;
+begin
+  Inc(Calls);
+  Result := ResolveAddr(AHost, APort, AAddr);
 end;
 
 procedure TServerThread.Execute;
@@ -316,6 +336,37 @@ begin
     AssertTrue('no exception from a double close', True);
   finally
     C.Free;
+  end;
+end;
+
+procedure THttpClientTest.AWiredResolverIsUsed;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+  Rec: TRecordingResolver;
+begin
+  StartServer;
+  Rec := TRecordingResolver.Create;
+  C := THttpClient.Create(3000);
+  try
+    { Default: inline resolution, so the recorded resolver sees nothing. }
+    Err := '';
+    Ok := C.Get(FBaseUrl + '/health', R, Err);
+    AssertTrue('the GET succeeded: ' + Err, Ok);
+    AssertEquals('no resolver wired means none called', 0, Rec.Calls);
+
+    { Wired: the seam is used. This is the assertion that catches a property
+      that is stored and ignored. }
+    C.Resolver := Rec.Resolve;
+    Err := '';
+    Ok := C.Get(FBaseUrl + '/health', R, Err);
+    AssertTrue('the GET succeeded with a resolver: ' + Err, Ok);
+    AssertEquals('the wired resolver was called once', 1, Rec.Calls);
+  finally
+    C.Free;
+    Rec.Free;
   end;
 end;
 

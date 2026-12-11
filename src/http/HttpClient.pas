@@ -42,10 +42,24 @@ type
     Headers: string;
   end;
 
+  { How a host becomes an address.
+
+    A SEAM rather than a pool reference, forced by the one-way rule: `src/http`
+    is index 15 and may not use `src/server`'s TWorkPool, so the client cannot
+    own an offload pool. It can, however, accept one.
+
+    Nil means "resolve inline", which is what every existing caller gets and what
+    a CLI process wants. A server wiring this to its work pool turns a blocking
+    getaddrinfo call into one that does not stop the reactor - without the client
+    knowing what a reactor is. }
+  THttpResolver = function(const AHost: AnsiString; APort: Word;
+    out AAddr: TResolvedAddr): TResolveResult of object;
+
   THttpClient = class
   private
     FConnectTimeoutMs: Integer;
     FReadTimeoutMs: Integer;
+    FResolver: THttpResolver;
     FMaxResponseBytes: Integer;
     FArena: TArena;
     FHeaders: array[0..127] of THeader;
@@ -71,6 +85,11 @@ type
     property ConnectTimeoutMs: Integer read FConnectTimeoutMs
       write FConnectTimeoutMs;
     property ReadTimeoutMs: Integer read FReadTimeoutMs write FReadTimeoutMs;
+    { Optional off-thread resolver. Nil resolves inline, which blocks the caller
+      for the resolver's duration - acceptable in a CLI, unacceptable on a
+      reactor. The caller above supplies the pool; the client never learns what
+      kind of threading, if any, is behind it. }
+    property Resolver: THttpResolver read FResolver write FResolver;
   end;
 
 implementation
@@ -320,7 +339,13 @@ begin
      (HostText[Length(HostText)] = ']') then
     HostText := Copy(HostText, 2, Length(HostText) - 2);
 
-  RR := ResolveAddr(AnsiString(HostText), Port, Addr);
+  { THE SEAM. With a resolver wired, name resolution happens wherever that
+    resolver puts it - typically a worker thread - and the caller is not blocked.
+    Without one, it is the direct call it always was. }
+  if Assigned(FResolver) then
+    RR := FResolver(AnsiString(HostText), Port, Addr)
+  else
+    RR := ResolveAddr(AnsiString(HostText), Port, Addr);
   if RR <> rrOk then
   begin
     AError := 'cannot resolve ' + SliceText(U.Host);
