@@ -734,6 +734,17 @@ begin
   end;
 end;
 
+{ Signal handler for the single-process path. Sets a flag only: a handler that
+  allocated or wrote would be unsafe, and one that closed the listener would race
+  the loop. RequestStop is the reactor's own signal-safe entry point. }
+procedure StopHandler(ASig: cint); cdecl;
+begin
+  case ASig of
+    SIGTERM, SIGINT:
+      RequestStop;
+  end;
+end;
+
 { Declaration helpers. A TConfigDefinition is five fields and only two of them
   usually matter, so every declaration site would otherwise repeat the boilerplate
   and one of them would eventually be left uninitialised. }
@@ -832,6 +843,17 @@ begin
     closes one connection instead of the whole server. The cluster supervisor
     already did this for its children; the single-process path did not. }
   fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
+
+  { SIGTERM/SIGINT on the SINGLE-PROCESS path. The cluster supervisor installed
+    these for its children; the path an operator actually deploys did not, so a
+    deploy killed the process outright - no drain, and the exit summary never
+    printed (an empty log is how this was found).
+
+    RequestStop only sets a flag; the reactor loop reads it and turns it into a
+    Stop(), which drains in-flight responses. Signal-handler-safe by
+    construction: no allocation, no I/O, one boolean write. }
+  fpSignal(SIGTERM, SignalHandler(@StopHandler));
+  fpSignal(SIGINT, SignalHandler(@StopHandler));
   {$endif}
 
   { THE CONFIG STORE. Every setting the app reads is DECLARED here, once, with

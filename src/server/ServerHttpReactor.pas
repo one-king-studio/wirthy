@@ -2580,9 +2580,16 @@ begin
       Break;
     { The process-wide stop request, set by a signal handler. Without this check
       the handler's flag is written and never read, so SIGTERM is ignored and
-      the process cannot be shut down - which is exactly what happened. }
+      the process cannot be shut down - which is exactly what happened.
+
+      IT MUST DRAIN, NOT BREAK. This used to `Break`, which left the loop
+      immediately and handed the connections to Destroy - truncating exactly the
+      in-flight responses the drain exists to finish. Turning the flag into a
+      Stop() call routes SIGTERM through the same phase transition as an
+      explicit shutdown, so there is one exit path rather than two with
+      different behaviour. }
     if GStopRequested then
-      Break;
+      Stop;
     N := FMultiplexer.Wait(@FEvents[0], Length(FEvents), 100);
     { Timeout sweep, at most once a second.
 
