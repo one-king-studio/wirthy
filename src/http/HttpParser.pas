@@ -158,6 +158,10 @@ begin
   if EqNoCaseBuf(ARaw.P, ARaw.Len, 'PATCH') then Exit(mPatch);
   if EqNoCaseBuf(ARaw.P, ARaw.Len, 'TRACE') then Exit(mTrace);
   if EqNoCaseBuf(ARaw.P, ARaw.Len, 'CONNECT') then Exit(mConnect);
+  { RFC 10008. Recognised so the router can route it and 405 can name it - an
+    unknown method would still be accepted, but routing it would be impossible
+    and the Allow set could never mention it. }
+  if EqNoCaseBuf(ARaw.P, ARaw.Len, 'QUERY') then Exit(mQuery);
   Result := mUnknown;
 end;
 

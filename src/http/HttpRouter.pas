@@ -121,6 +121,9 @@ type
     procedure Patch(const APattern: string; const AAction: TRouteAction);
     procedure Delete(const APattern: string; const AAction: TRouteAction);
     procedure Head(const APattern: string; const AAction: TRouteAction);
+    { RFC 10008. Safe and idempotent like GET, but with an enclosed body - so it
+      is a first-class verb here rather than being funnelled through POST. }
+    procedure Query(const APattern: string; const AAction: TRouteAction);
 
     { Replay ARouter's routes under APrefix. Flattened at boot: the parent gets
       real routes, not a delegate. }
@@ -487,6 +490,11 @@ end;
 procedure TRouter.Get(const APattern: string; const AAction: TRouteAction);
 begin
   Add(mGet, APattern, AAction);
+end;
+
+procedure TRouter.Query(const APattern: string; const AAction: TRouteAction);
+begin
+  Add(mQuery, APattern, AAction);
 end;
 
 procedure TRouter.Post(const APattern: string; const AAction: TRouteAction);

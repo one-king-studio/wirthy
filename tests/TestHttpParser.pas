@@ -51,6 +51,16 @@ type
     procedure MissingHostIs400;
     procedure DuplicateHostIs400;
     procedure Http10DoesNotRequireHost;
+    { RFC 10008: QUERY is a recognised method, not mUnknown. An unrecognised
+      method is ACCEPTED by the parser but cannot be routed and can never
+      appear in an Allow set - which would make QUERY second-class. }
+    procedure QueryMethodIsRecognised;
+    { QUERY carries an ENCLOSED body. Framing it like POST is the whole point of
+      the method: the request content describes how to process the target. }
+    procedure QueryCarriesAnEnclosedBody;
+    { A QUERY with no body is legal - an empty query is still a query - and must
+      not be rejected as malformed. }
+    procedure QueryWithoutABodyIsAccepted;
   end;
 
 implementation
@@ -376,6 +386,45 @@ begin
     rejecting it would break old clients for no benefit. }
   Res := Parse('GET / HTTP/1.0'#13#10#13#10);
   AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
+end;
+
+procedure THttpParserTest.QueryMethodIsRecognised;
+var
+  Res: TParseResult;
+begin
+  Res := Parse('QUERY /search HTTP/1.1'#13#10'Host: t'#13#10#13#10);
+  AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
+  { mQuery, not mUnknown. An unknown method is still ACCEPTED, so a test that
+    only checked the outcome would pass while QUERY stayed unroutable. }
+  AssertEquals('the verb is QUERY', Ord(mQuery), Ord(FReq.Verb));
+  AssertEquals('and it round-trips to its wire name', 'QUERY', VerbName(FReq.Verb));
+end;
+
+procedure THttpParserTest.QueryCarriesAnEnclosedBody;
+var
+  Res: TParseResult;
+  Body: AnsiString;
+begin
+  Res := Parse('QUERY /search HTTP/1.1'#13#10'Host: t'#13#10
+    + 'Content-Length: 11'#13#10#13#10'{"q":"foo"}');
+  AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
+  AssertEquals('the verb is QUERY', Ord(mQuery), Ord(FReq.Verb));
+  { The enclosed body is the whole reason the method exists - a query too large
+    or too structured to put in a URI. }
+  AssertEquals('the body length', 11, Integer(FReq.Body.Len));
+  SetString(Body, PAnsiChar(FReq.Body.P), FReq.Body.Len);
+  AssertEquals('and its content', '{"q":"foo"}', Body);
+end;
+
+procedure THttpParserTest.QueryWithoutABodyIsAccepted;
+var
+  Res: TParseResult;
+begin
+  { QUERY is not REQUIRED to carry a body; an empty query is still a query. }
+  Res := Parse('QUERY /search HTTP/1.1'#13#10'Host: t'#13#10#13#10);
+  AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
+  AssertEquals('the verb is QUERY', Ord(mQuery), Ord(FReq.Verb));
+  AssertEquals('and there is no body', 0, Integer(FReq.Body.Len));
 end;
 
 initialization

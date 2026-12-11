@@ -20,8 +20,20 @@ const
 
 type
   { Named so the parser can reject precisely rather than lumping into mUnknown. }
+  { mQuery is RFC 10008 (Standards Track, June 2026): a SAFE, IDEMPOTENT method
+    that encloses a request body describing how the target should process it.
+
+    Appended after mConnect rather than inserted, because the enum's order is
+    load-bearing: `TRouter` stores actions in `array[THttpMethod]`, so inserting
+    in the middle would silently shift every route table built against the old
+    order. New values go at the end.
+
+    Not to be confused with POST: the difference that matters is safe+idempotent,
+    which is what lets a client retry or a proxy restart it without worrying
+    about partial state changes. That is also why it must be routed and served
+    like GET rather than treated as a mutation. }
   THttpMethod = (mUnknown, mGet, mHead, mPost, mPut, mDelete, mOptions, mPatch,
-    mTrace, mConnect);
+    mTrace, mConnect, mQuery);
 
   THeader = record
     Name: TSlice;
@@ -133,6 +145,7 @@ begin
     mPatch: Result := 'PATCH';
     mTrace: Result := 'TRACE';
     mConnect: Result := 'CONNECT';
+    mQuery: Result := 'QUERY';
     mUnknown: Result := '';
   end;
 end;

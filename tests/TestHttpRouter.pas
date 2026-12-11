@@ -63,6 +63,12 @@ type
     procedure MountingTwiceUnderDifferentPrefixesWorks;
     procedure MatchCostIsIndependentOfRouteCount;
     procedure MatchAllocatesNothing;
+    { RFC 10008: QUERY routes like GET but with an enclosed body. It must be a
+      first-class verb in the router, not funnelled through POST. }
+    procedure RoutesQueryToItsOwnAction;
+    { A QUERY to a GET-only path is 405 and the Allow set NAMES QUERY - the
+      property that makes a method first-class rather than tolerated. }
+    procedure QueryIsNamedInTheAllowSet;
   end;
 
 implementation
@@ -410,6 +416,34 @@ begin
     AssertTrue('still matches on pass ' + IntToStr(I), M.PathMatched);
   end;
   AssertEquals('both params bound every time', 2, M.Params.Count);
+end;
+
+procedure THttpRouterTest.RoutesQueryToItsOwnAction;
+var
+  M: TRouteMatch;
+begin
+  FRouter.Query('/search', FActions.Serve);
+  FRouter.Compile;
+  M := MatchWith('/search', mQuery);
+  AssertTrue('the path matched', M.PathMatched);
+  AssertTrue('and an action was bound', Assigned(M.Action));
+end;
+
+procedure THttpRouterTest.QueryIsNamedInTheAllowSet;
+var
+  M: TRouteMatch;
+  Allow: string;
+begin
+  { GET and QUERY on the same path; a POST must be told what WOULD work. }
+  FRouter.Get('/search', FActions.Serve);
+  FRouter.Query('/search', FActions.Serve);
+  FRouter.Compile;
+  M := MatchWith('/search', mPost);
+  AssertTrue('the path matched', M.PathMatched);
+  AssertFalse('but not for POST', Assigned(M.Action));
+  Allow := MethodSetToText(M.Allowed);
+  AssertTrue('the Allow set names QUERY: ' + Allow, Pos('QUERY', Allow) > 0);
+  AssertTrue('and GET: ' + Allow, Pos('GET', Allow) > 0);
 end;
 
 initialization
