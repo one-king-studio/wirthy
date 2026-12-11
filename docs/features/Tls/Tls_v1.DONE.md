@@ -16,8 +16,8 @@ handshake over a socketpair, data round trip) and `tests/TestTlsReactor.pas`
 (handshake deadline, stall, trickle, plaintext rejection, D3 encryption on the
 wire, protocol upgrade).
 
-**What is still genuinely open** — server-side TLS at 10,000 connections
-(measured at 1,000, projected only). **Self-signed generation is now done**; see
+**What is still genuinely open** — nothing measured, now that TLS at 10,000
+connections has been tested (see "Measured at 10k" below). **Self-signed generation is now done**; see
 the section below.
 
 ## Self-signed generation (in process, no openssl)
@@ -47,6 +47,35 @@ Five things the vendored source taught, each after a wrong guess:
 Struct sizes and field offsets are measured (`x509write_cert` 112, `pk_context`
 16, `san_list` 88 with type/len/p/next at 0/16/24/80), never guessed — the same
 rule the TLS shim follows.
+
+## Measured at 10k connections (no longer projected)
+
+Method: `build/bench/tlsload.py` — asyncio + OpenSSL, sharing no code with the
+server, because an in-tree client measures our own bugs alongside our own server.
+`ab` cannot speak TLS, which is why this had never been measured.
+
+| requested | ramp | established | handshake wall | failures | peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| 1,000 | none | 1,000 | 3.2 s | 0 | 388 MB |
+| 2,000 | none | 2,000 | 6.4 s | 0 | 392 MB |
+| 4,000 | none | 3,560 | 11.5 s | 440 | 395 MB |
+| 10,000 | none | 3,054 | 12.0 s | 6,946 | 421 MB |
+| 10,000 | 40 s | **10,000** | 40.7 s | **0** | 458 MB |
+
+**10,000 concurrent TLS connections on one thread, 0 failures, 45.3 KB/conn** over
+a 4,920 KB idle baseline — inside the 44–51 KB estimate.
+
+**The ceiling is handshake CPU, not capacity.** RSA-2048 signing serialised on one
+thread yields ~310 handshakes/s (3.2 ms each). An unthrottled burst therefore cannot
+complete inside the 10 s `HandshakeTimeoutMs` and the reaper closes the backlog —
+which is the reaper working correctly, not a fault: it cannot distinguish "slow"
+from "many". No `TLS STEP FAILED` was logged and the server stayed responsive, so
+this is neither a crash nor an mbedTLS rejection.
+
+So the claim needs its wording kept honest: holding 10k TLS connections per thread
+is real, but a one-thread TLS server ADMITS ~310 new connections/s. Levers, in
+order of payoff: ECDSA certificates (P-256 signing is far cheaper than RSA-2048),
+session resumption, then more threads.
 
 **Reachable from the binary.** `--tls-self-signed` (or `tls.self-signed` in the
 config store) turns TLS on with a generated pair. `TReactorSettings` gained
