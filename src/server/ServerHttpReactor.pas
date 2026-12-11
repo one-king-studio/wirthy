@@ -28,7 +28,7 @@ uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
-  ContainerRegistry, NetTls, HttpMiddleware;
+  ContainerRegistry, NetTls, HttpMiddleware, NetProtocol;
 
 const
   ConnectionCount = 10000;
@@ -135,6 +135,14 @@ type
   TFileHook = function(const ARequest: TRequest; out APath: string;
     out AStatus: Word; out AContentType: string): Boolean of object;
   TConnEvent = procedure(AOpen: Boolean) of object;
+
+  { Creates the protocol for a NEW connection, or nil to leave the connection on
+    the built-in HTTP path.
+
+    A factory rather than a prototype because a protocol instance is per
+    connection: handing the same object to two connections would make one
+    connection's framing depend on another's bytes. }
+  TProtocolFactory = function: IConnectionProtocol of object;
 
   TConnection = record
     Fd: Integer;
@@ -257,6 +265,12 @@ type
 
       Nil when TLS is off, so a plaintext server allocates nothing here. }
     FTlsSessions: array of ITlsSession;
+    { Per-connection protocol, when a factory is set. A PARALLEL ARRAY for the
+      same reason the TLS session is one: an interface field inside TConnection
+      would make the record managed, breaking every bulk copy and memset in this
+      unit. }
+    FProtocols: array of IConnectionProtocol;
+    FProtocolFactory: TProtocolFactory;
     { Bounce buffer for files served over TLS: sendfile is unusable there (it
       never enters user space, so it cannot be encrypted), so the body is read
       and written through here instead. 16 KiB matches the pool's large class. }
@@ -352,6 +366,12 @@ type
     { The dispatch cascade as a callable, so middleware can wrap it. }
     function DispatchTerminal(ASlot: Integer; const AReq: TRequest;
       AKeepAlive: Boolean; const ACtx: TRequestContext): Boolean;
+    { Drive one turn of a protocol connection: read, hand the bytes over, queue
+      whatever it wants to send. Used instead of the HTTP path when a factory is
+      set - the reactor contributes no framing of its own. }
+    procedure DriveProtocol(ASlot: Integer);
+    function QueueProtocolOutput(ASlot: Integer; const AOut: TSlice;
+      ACloseAfter: Boolean): Boolean;
     function GetBridged: Int64;
     function GetWorkCompleted: Int64;
     function GetWorkRefused: Int64;
@@ -466,6 +486,11 @@ type
     { Middleware around the handler. Set BEFORE Listen: the chain is assembled
       once, and nil leaves the direct dispatch path untouched. }
     property Middleware: TMiddlewareChain read FMiddleware write FMiddleware;
+    { Drive connections through an IConnectionProtocol instead of the built-in
+      HTTP path. Set BEFORE Listen. Nil (the default) leaves every existing
+      behaviour untouched, which is what makes this additive. }
+    property ProtocolFactory: TProtocolFactory read FProtocolFactory
+      write FProtocolFactory;
     { Optional service container. When assigned, each request gets its own scope,
       disposed at completion, and handlers receive it via TRequestContext.
       Nil keeps the no-DI path: no scope is created and nothing allocates. }
@@ -615,11 +640,13 @@ begin
   SetLength(FRequestScopes, ConnectionCount);
   SetLength(FConnScopes, ConnectionCount);
   SetLength(FTlsSessions, ConnectionCount);
+  SetLength(FProtocols, ConnectionCount);
   for I := 0 to ConnectionCount - 1 do
   begin
     FRequestScopes[I] := nil;
     FConnScopes[I] := nil;
     FTlsSessions[I] := nil;
+    FProtocols[I] := nil;
   end;
   FTlsEnabled := False;
   FContainer := nil;
@@ -971,6 +998,56 @@ begin
       end;
     end;
   Result := True;
+end;
+
+procedure TReactor.DriveProtocol(ASlot: Integer);
+var
+  P: PConnection;
+  N: Integer;
+  Action: TProtocolAction;
+  OutSlice: TSlice;
+  Buf: array[0..16383] of Byte;
+begin
+  P := @FConns[ASlot];
+  if FProtocols[ASlot] = nil then
+    Exit;
+
+  N := ConnRecv(ASlot, @Buf[0], SizeOf(Buf));
+  if N = 0 then
+  begin
+    { EOF: the peer is gone. }
+    CloseConnection(ASlot);
+    Exit;
+  end;
+  if N < 0 then
+    Exit;   { would-block; the next readable event continues }
+
+  Action := FProtocols[ASlot].OnData(SliceOf(@Buf[0], PtrUInt(N)));
+
+  { Output FIRST, whatever the action: a protocol that answers and then closes
+    must have its answer flushed before the fd goes. }
+  OutSlice := FProtocols[ASlot].TakeOutput;
+  if OutSlice.Len > 0 then
+  begin
+    if not QueueProtocolOutput(ASlot, OutSlice, Action = paClose) then
+    begin
+      CloseConnection(ASlot);
+      Exit;
+    end;
+    P^.State := csWriting;
+    FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+    Exit;
+  end;
+
+  case Action of
+    paClose, paUpgrade:
+      { paUpgrade with no replacement protocol is a protocol that finished; the
+        reactor has nothing to swap in, so it closes. A real upgrade returns the
+        replacement from TakeUpgrade, which is not wired yet. }
+      CloseConnection(ASlot);
+    paContinue, paRespond:
+      ;   { keep watching for reads }
+  end;
 end;
 
 function TReactor.DispatchAsLink(const AReq: TRequest; var AResp: TResponse;
@@ -1475,6 +1552,14 @@ begin
     closed and before the slot is reused. Close, not free: the interface refcount
     frees it when the last reference goes. }
   CloseTls(ASlot);
+  { Tell the protocol the connection is gone, then drop the reference. OnClosed
+    is where a protocol releases its own resources; the nil assignment is what
+    frees it, since this array holds the only reference. }
+  if FProtocols[ASlot] <> nil then
+  begin
+    FProtocols[ASlot].OnClosed;
+    FProtocols[ASlot] := nil;
+  end;
   P^.State := csFree;
   P^.Fd := -1;
   FFreeNext[ASlot] := FFreeHead;
@@ -1609,6 +1694,11 @@ begin
       their second segment is big enough for Nagle to flush immediately. }
     Opt := 1;
     fpSetSockOpt(Fd, IPPROTO_TCP, TCP_NODELAY, @Opt, SizeOf(Opt));
+
+    { A PROTOCOL, if a factory is set. Created per connection, after the fd is
+      known and before any byte arrives. }
+    if Assigned(FProtocolFactory) then
+      FProtocols[Slot] := FProtocolFactory;
 
     { TLS FIRST, before any byte is read. StartTls may itself close the
       connection (bad credentials), so check the state before arming interest. }
@@ -1752,6 +1842,34 @@ begin
     Move(ABody[1], (P^.WriteBuf + Length(Head))^, BodyLen);
   P^.WriteLen := Integer(Total);
   P^.CloseAfterWrite := not AKeepAlive;
+  Result := True;
+end;
+
+{ Hand the protocol bytes to the socket's write queue.
+
+  A raw byte queue, not an HTTP response: the reactor must not add framing here.
+  CloseAfterWrite is set from the action, so the option to close is a protocol
+  decision the reactor merely executes. }
+function TReactor.QueueProtocolOutput(ASlot: Integer; const AOut: TSlice;
+  ACloseAfter: Boolean): Boolean;
+var
+  P: PConnection;
+begin
+  Result := False;
+  if AOut.Len = 0 then
+    Exit(True);
+  if AOut.Len > PtrUInt(MaxResponseBytes) then
+    Exit;
+  P := @FConns[ASlot];
+  P^.WriteBuf := GetMem(AOut.Len);
+  if P^.WriteBuf = nil then
+    Exit;
+  Move(AOut.P^, P^.WriteBuf^, AOut.Len);
+  P^.WriteLen := Integer(AOut.Len);
+  { Negative capacity marks a direct allocation, so ReleaseSlot frees rather
+    than releasing to the pool - the same convention BuildResponse uses. }
+  P^.WriteCap := -Integer(AOut.Len);
+  P^.CloseAfterWrite := ACloseAfter;
   Result := True;
 end;
 
@@ -2183,6 +2301,15 @@ begin
   begin
     if not DriveTls(ASlot) then
       Exit;
+  end;
+
+  { PROTOCOL PATH. When a factory is set, the reactor transports bytes and does
+    not interpret them: no HTTP parse, no response framing, no routing. This is
+    the seam made live for a connection. }
+  if FProtocols[ASlot] <> nil then
+  begin
+    DriveProtocol(ASlot);
+    Exit;
   end;
 
   { Lazy acquisition: the first byte is what causes the first allocation. }

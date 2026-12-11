@@ -26,7 +26,8 @@ interface
 uses
   Classes, SysUtils, SyncObjs, fpcunit, testregistry, BaseUnix, Sockets,
   SupportSlice, HttpTypes, HttpParser, HttpResponse, HttpLifecycle,
-  HttpRouter, HttpContext, ContainerRegistry, HttpMiddleware, ServerHttpReactor;
+  HttpRouter, HttpContext, ContainerRegistry, HttpMiddleware, NetProtocol,
+  ServerHttpReactor;
 
 type
   { Runs the reactor loop on its own thread so the test can talk to it. }
@@ -129,6 +130,27 @@ type
       exclusive, and the precedence between them is the thing under test. }
     function RouteGet(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+  end;
+
+  { A protocol with no HTTP in it: answers every chunk with a fixed reply. If
+    the reactor can serve this, the seam is live - the reactor is transporting
+    bytes it does not interpret. }
+  TEchoProtocol = class(TInterfacedObject, IConnectionProtocol)
+  private
+    FOut: AnsiString;
+    FPending: Boolean;
+  public
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+  end;
+
+  TProtocolMaker = class
+  public
+    Made: Integer;
+    function MakeOne: IConnectionProtocol;
   end;
 
   THttpReactorTest = class(TTestCase)
@@ -254,9 +276,54 @@ type
       the wait and the count must say a forced close happened - otherwise an
       operator cannot tell a clean deploy from one that cut traffic off. }
     procedure TheDeadlineForcesAStalledConnectionClosed;
+    { THE SEAM IS LIVE: a connection driven by an IConnectionProtocol gets its
+      bytes to the protocol and the protocol's output back to the socket. }
+    procedure AProtocolDrivenConnectionIsServed;
+    { With no factory the HTTP path is untouched: the feature is opt-in. }
+    procedure WithoutAProtocolFactoryHttpStillWorks;
   end;
 
 implementation
+
+function TEchoProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  if AIncoming.Len = 0 then
+    Exit(paContinue);
+  FOut := 'got ' + AnsiString(IntToStr(Integer(AIncoming.Len))) + #10;
+  FPending := True;
+  Result := paRespond;
+end;
+
+function TEchoProtocol.TakeOutput: TSlice;
+begin
+  if FPending then
+  begin
+    Result := SliceOf(PAnsiChar(FOut), PtrUInt(Length(FOut)));
+    FPending := False;
+  end
+  else
+    Result := SliceEmpty;
+end;
+
+procedure TEchoProtocol.OnClosed;
+begin
+end;
+
+function TEchoProtocol.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TEchoProtocol.IsLongLived: Boolean;
+begin
+  Result := False;
+end;
+
+function TProtocolMaker.MakeOne: IConnectionProtocol;
+begin
+  Inc(Made);
+  Result := TEchoProtocol.Create;
+end;
 
 constructor TReactorRunner.Create(AReactor: TReactor);
 begin
@@ -2110,6 +2177,72 @@ begin
     fpClose(Fd);
   end;
   StopServer;
+end;
+
+procedure THttpReactorTest.AProtocolDrivenConnectionIsServed;
+var
+  Maker: TProtocolMaker;
+  Fd, N, Tries: Integer;
+  Raw, Got: AnsiString;
+  Buf: array[0..511] of Byte;
+begin
+  Maker := TProtocolMaker.Create;
+  try
+    FHandler := TTestHandler.Create;
+    FStages := TStageRecorder.Create;
+    FReactor := TReactor.Create(0, FHandler.Handle);
+    FReactor.ProtocolFactory := Maker.MakeOne;
+    AssertTrue('Listen must succeed', FReactor.Listen);
+    FPort := FReactor.BoundPort;
+    FRunner := TReactorRunner.Create(FReactor);
+    FRunner.Start;
+    Sleep(120);
+    try
+      Fd := ConnectToServer;
+      AssertTrue('connected', Fd >= 0);
+      try
+        { Not HTTP: the protocol decides what these bytes mean. }
+        Raw := 'ping'#10;
+        fpSend(Fd, @Raw[1], Length(Raw), 0);
+
+        Got := '';
+        Tries := 0;
+        while (Pos('got ', Got) = 0) and (Tries < 100) do
+        begin
+          N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 100);
+          if N > 0 then
+            SetString(Raw, PAnsiChar(@Buf[0]), N);
+          if N > 0 then
+            Got := Got + Raw;
+          Inc(Tries);
+        end;
+        AssertTrue('the protocol answered through the reactor: [' + Got + ']',
+          Pos('got ', Got) > 0);
+        AssertEquals('one protocol per connection', 1, Maker.Made);
+      finally
+        fpClose(Fd);
+      end;
+    finally
+      StopServer;
+    end;
+  finally
+    Maker.Free;
+  end;
+end;
+
+procedure THttpReactorTest.WithoutAProtocolFactoryHttpStillWorks;
+var
+  R: AnsiString;
+begin
+  try
+    { No factory: the pre-existing HTTP path must be untouched. }
+    StartServer;
+    R := Exchange('GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10, 64);
+    AssertTrue('HTTP still served with no protocol factory: ' + R,
+      Pos('HTTP/1.1 200', R) = 1);
+  finally
+    StopServer;
+  end;
 end;
 
 initialization
