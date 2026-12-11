@@ -62,6 +62,26 @@ type
       client that does not verify has obfuscation, not TLS. }
     VerifyPeer: Boolean;
     Host: string;
+    { Client: verify the chain but NOT that the certificate names Host.
+
+      WHY A SEPARATE FIELD. mbedTLS ties SNI and the name check to the same value
+      (`mbedtls_ssl_set_hostname`), and with VERIFY_REQUIRED it REFUSES to verify
+      at all unless that function was called - `get_hostname_for_verification`
+      returns MBEDTLS_ERR_SSL_CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME. Verified
+      in ssl_tls.c:9897. So "check the chain, ignore the name" cannot be expressed
+      by simply omitting the call; it is expressed by calling it with NULL, which
+      sets a marker (`ssl_hostname_skip_cn_verification`, :2792) that satisfies the
+      requirement and skips the comparison.
+
+      THE TRADE-OFF: with NULL, no SNI is sent either. Fine for the intended case -
+      an internal peer with one certificate on a private address - and wrong for
+      name-based virtual hosting, where Host must be passed and the name must then
+      match. The alternative that keeps both is mbedtls_ssl_conf_verify with a
+      modified result mask; not built, because no caller has needed it yet.
+
+      FALSE means "check the name", so the zero value is the strict behaviour -
+      a caller who says nothing about it never gets a weaker check by accident. }
+    SkipHostnameCheck: Boolean;
   end;
 
   { Opaque storage sized from sizeof(). Records wrapping a byte array, and
@@ -502,11 +522,23 @@ begin
   { THE NAME BEING VERIFIED. Without this the client verifies the chain but
     never checks that the certificate actually belongs to the host it asked for -
     so any validly-signed certificate passes, which defeats the point of
-    verification entirely. A server has no hostname to assert. }
-  if (ACredentials.Role = trClient) and (ACredentials.Host <> '') then
-    if mbedtls_ssl_set_hostname(@FSsl.Data[0],
-      PAnsiChar(AnsiString(ACredentials.Host))) <> 0 then
-      raise Exception.Create('NetTls: set_hostname failed');
+    verification entirely. A server has no hostname to assert.
+
+    THE OTHER BRANCH IS NOT OPTIONAL. Under VERIFY_REQUIRED, mbedTLS refuses to
+    verify when set_hostname was never called at all, so a caller asking for
+    chain-only verification gets a hard failure unless we call it with NULL. NULL
+    is the documented way to say "verify, but do not compare the name". }
+  if ACredentials.Role = trClient then
+  begin
+    if (ACredentials.Host <> '') and (not ACredentials.SkipHostnameCheck) then
+    begin
+      if mbedtls_ssl_set_hostname(@FSsl.Data[0],
+        PAnsiChar(AnsiString(ACredentials.Host))) <> 0 then
+        raise Exception.Create('NetTls: set_hostname failed');
+    end
+    else if mbedtls_ssl_set_hostname(@FSsl.Data[0], nil) <> 0 then
+      raise Exception.Create('NetTls: set_hostname(NULL) failed');
+  end;
   Rc := mbedtls_ssl_setup(@FSsl.Data[0], @FConf.Data[0]);
   if Rc <> 0 then
     raise Exception.CreateFmt('NetTls: ssl_setup failed (%d)', [Rc]);

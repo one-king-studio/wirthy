@@ -58,6 +58,8 @@ type
     FBaseUrl: string;
     procedure EnsureCert;
     procedure StartServer;
+    { Start with specific material, for the name-mismatch case. }
+    procedure StartServerWith(const ACertPem, AKeyPem: string);
     procedure StopServer;
     { Ask the kernel for a port with nothing listening on it. }
     function ClosedPort: Word;
@@ -81,6 +83,13 @@ type
     { An explicit CA path that is unusable is an ERROR, not a silent fall back to
       the system bundle - a caller that named a file meant it. }
     procedure AUsableCaBundleMakesTheHandshakeSucceed;
+    { A name mismatch is refused under full verification, and ACCEPTED when only
+      the chain is checked. Both halves matter: the second proves the mode does
+      something, the first proves it is not sneaking in by default. }
+    procedure ANameMismatchIsRefusedUnderFullVerification;
+    procedure ANameMismatchIsAcceptedWhenOnlyTheChainIsChecked;
+    { Asking to verify the host without the chain is refused as incoherent. }
+    procedure HostVerificationWithoutChainVerificationIsRefused;
   end;
 
 implementation
@@ -152,6 +161,11 @@ begin
 end;
 
 procedure THttpClientTlsTest.StartServer;
+begin
+  StartServerWith(FCertPem, FKeyPem);
+end;
+
+procedure THttpClientTlsTest.StartServerWith(const ACertPem, AKeyPem: string);
 var
   Cred: TTlsCredentials;
 begin
@@ -159,8 +173,8 @@ begin
   FReactor := TReactor.Create(0, FProbe.Handle);
   Cred := Default(TTlsCredentials);
   Cred.Role := trServer;
-  Cred.CertPem := FCertPem;
-  Cred.KeyPem := FKeyPem;
+  Cred.CertPem := ACertPem;
+  Cred.KeyPem := AKeyPem;
   FReactor.TlsCredentials := Cred;
   FReactor.TlsEnabled := True;
   AssertTrue('Listen must succeed', FReactor.Listen);
@@ -256,7 +270,7 @@ begin
   StartServer;
   C := THttpClient.Create(5000, 5000);
   try
-    C.InsecureTLS := True;
+    C.TlsPolicy := InsecureTlsClientPolicy;
     { If https spoke plaintext, this listener would answer nothing at all - it
       waits for a ClientHello. So a 200 here is proof the handshake happened. }
     AssertTrue('the https GET succeeded: ' + Err, C.Get(FBaseUrl + '/health', R, Err));
@@ -278,7 +292,7 @@ begin
   StartServer;
   C := THttpClient.Create(5000, 5000);
   try
-    C.InsecureTLS := True;
+    C.TlsPolicy := InsecureTlsClientPolicy;
     AssertTrue('GET: ' + Err, C.Post(FBaseUrl + '/submit', 'payload=1', R, Err));
     AssertEquals('the server saw the path', '/submit', FProbe.SeenPath);
   finally
@@ -291,6 +305,7 @@ var
   C: THttpClient;
   R: THttpClientResponse;
   Err: string;
+  Pol: TTlsClientPolicy;
   Port: Word;
 begin
   Err := '';
@@ -301,7 +316,7 @@ begin
   StartServer;
   C := THttpClient.Create(3000, 3000);
   try
-    C.InsecureTLS := False;
+    C.TlsPolicy := DefaultTlsClientPolicy;
     AssertFalse('an untrusted certificate must be REFUSED',
       C.Get(FBaseUrl + '/health', R, Err));
     AssertTrue('with a reason', Err <> '');
@@ -313,7 +328,9 @@ begin
   Port := ClosedPort;
   C := THttpClient.Create(1000, 1000);
   try
-    C.CaBundlePath := '/nonexistent/ca.pem';
+    Pol := DefaultTlsClientPolicy;
+    Pol.CaPath := '/nonexistent/ca.pem';
+    C.TlsPolicy := Pol;
     AssertFalse('a named but missing CA bundle fails',
       C.Get('https://127.0.0.1:' + IntToStr(Port) + '/x', R, Err));
     AssertTrue('and says why: ' + Err, Err <> '');
@@ -331,7 +348,7 @@ begin
   StartServer;
   E := THttpExchange.Create(FBaseUrl + '/health', 5000);
   try
-    E.InsecureTLS := True;
+    E.TlsPolicy := InsecureTlsClientPolicy;
     S := DriveToEnd(E, 6000);
     AssertTrue('the exchange finished: ' + E.Error, S = hsDone);
     AssertEquals('status', 200, E.Response.Status);
@@ -354,7 +371,7 @@ begin
   SawHandshake := False;
   E := THttpExchange.Create(FBaseUrl + '/health', 5000);
   try
-    E.InsecureTLS := True;
+    E.TlsPolicy := InsecureTlsClientPolicy;
     Deadline := Int64(GetTickCount64) + 6000;
     S := E.State;
     while (Int64(GetTickCount64) < Deadline) and
@@ -390,6 +407,7 @@ var
   C: THttpClient;
   R: THttpClientResponse;
   Err: string;
+  Pol: TTlsClientPolicy;
 begin
   Err := '';
   { With the server's own certificate as the CA, verification SUCCEEDS - which
@@ -398,11 +416,95 @@ begin
   StartServer;
   C := THttpClient.Create(5000, 5000);
   try
-    C.InsecureTLS := False;
-    C.CaBundlePath := 'build/tls/cert.pem';
+    Pol := DefaultTlsClientPolicy;
+    Pol.CaPath := 'build/tls/cert.pem';
+    C.TlsPolicy := Pol;
     AssertTrue('a trusted self-signed cert verifies: ' + Err,
       C.Get('https://localhost:' + IntToStr(FPort) + '/health', R, Err));
     AssertEquals('status', 200, R.Status);
+  finally
+    C.Free;
+  end;
+end;
+
+{ A certificate whose SAN names ONLY 'localhost' - no IP entry - so dialling
+  127.0.0.1 is a name mismatch that no amount of trust store fixes. }
+procedure THttpClientTlsTest.ANameMismatchIsRefusedUnderFullVerification;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Pol: TTlsClientPolicy;
+  Rc: Integer;
+  CertPem, KeyPem: string;
+begin
+  Err := '';
+  Rc := system('openssl req -x509 -newkey rsa:2048 ' +
+    '-keyout build/tls/nosan-key.pem -out build/tls/nosan-cert.pem ' +
+    '-days 365 -nodes -subj "/CN=localhost" ' +
+    '-addext "subjectAltName=DNS:localhost" > /dev/null 2>&1');
+  AssertEquals('openssl generated a DNS-only certificate', 0, Rc);
+  CertPem := ReadWholeFile('build/tls/nosan-cert.pem');
+  KeyPem := ReadWholeFile('build/tls/nosan-key.pem');
+  StartServerWith(CertPem, KeyPem);
+
+  C := THttpClient.Create(4000, 4000);
+  try
+    Pol := DefaultTlsClientPolicy;
+    { PIN the certificate, so the chain check PASSES and only the name can fail.
+      That isolates the name check: if this failed for trust reasons the next test
+      would fail too, and the pair would prove nothing. }
+    Pol.CaPem := CertPem;
+    C.TlsPolicy := Pol;
+    AssertFalse('dialling an IP the certificate does not name must be REFUSED',
+      C.Get('https://127.0.0.1:' + IntToStr(FPort) + '/health', R, Err));
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTlsTest.ANameMismatchIsAcceptedWhenOnlyTheChainIsChecked;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  CertPem, KeyPem: string;
+begin
+  Err := '';
+  CertPem := ReadWholeFile('build/tls/nosan-cert.pem');
+  KeyPem := ReadWholeFile('build/tls/nosan-key.pem');
+  StartServerWith(CertPem, KeyPem);
+
+  C := THttpClient.Create(4000, 4000);
+  try
+    C.TlsPolicy := ChainOnlyTlsClientPolicy(CertPem);
+    AssertTrue('the chain is trusted and the name is not checked: ' + Err,
+      C.Get('https://127.0.0.1:' + IntToStr(FPort) + '/health', R, Err));
+    AssertEquals('status', 200, R.Status);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTlsTest.HostVerificationWithoutChainVerificationIsRefused;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Pol: TTlsClientPolicy;
+begin
+  Err := '';
+  C := THttpClient.Create(2000, 2000);
+  try
+    Pol := DefaultTlsClientPolicy;
+    Pol.VerifyChain := False;
+    Pol.VerifyHost := True;
+    C.TlsPolicy := Pol;
+    { An incoherent policy is refused rather than silently downgraded: checking a
+      name on an unverified certificate asserts nothing. }
+    AssertFalse('an incoherent TLS policy is refused',
+      C.Get('https://127.0.0.1:1/x', R, Err));
+    AssertTrue('and names the reason: ' + Err, Pos('chain', Err) > 0);
   finally
     C.Free;
   end;

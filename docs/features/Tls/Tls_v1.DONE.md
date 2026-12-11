@@ -52,6 +52,38 @@ suite, but the only way to exercise the REAL trust store rather than a fixture):
 The last three are the point: a client that accepted everything would also return
 200 on the first row. Verification is on by default and it demonstrably bites.
 
+## Trust policy: three modes, one record
+
+`TTlsClientPolicy` (`src/net/NetTlsClient.pas`) is shared by both HTTP clients and
+is deliberately free of HTTP, because the next consumer is a database or broker
+client rather than a web request.
+
+| Mode | Proves | Constructor |
+| --- | --- | --- |
+| chain + name | The peer is who the trust store says, and the certificate names the host dialled | `DefaultTlsClientPolicy` |
+| chain only | The certificate chains to something trusted; the NAME is not asserted | `ChainOnlyTlsClientPolicy(caPem)` |
+| neither | Nothing. Obfuscation, for a fixture only | `InsecureTlsClientPolicy` |
+
+**A self-signed peer belongs in the first two, not the third.** Pin it (`CaPem` or
+`CaPath`) and keep the chain check; that is what makes it authentication rather
+than encryption theatre. `ChainOnlyTlsClientPolicy` covers the remaining real gap
+— an internal certificate issued without a SAN for the address you dial.
+
+`VerifyHost` without `VerifyChain` is **refused**, before a socket is opened:
+matching a name against a certificate nobody established was trustworthy asserts
+nothing, and accepting it would let a caller believe they were still verifying.
+
+**What mbedTLS forced** (read from the vendored source, not guessed):
+`get_hostname_for_verification` (`ssl_tls.c:9897`) returns
+`MBEDTLS_ERR_SSL_CERTIFICATE_VERIFICATION_WITHOUT_HOSTNAME` when `set_hostname`
+was never called under `VERIFY_REQUIRED`. Chain-only verification is therefore
+`set_hostname(ssl, NULL)`, which sets the `ssl_hostname_skip_cn_verification`
+marker (`:2792`) — **not** an omitted call. The consequence is that `NULL` sends
+no SNI either: right for one internal certificate on a private address, wrong for
+name-based virtual hosting. Keeping both needs `mbedtls_ssl_conf_verify` with a
+mask filtering only `MBEDTLS_X509_BADCERT_CN_MISMATCH`; not built, since no caller
+has needed it.
+
 ## Delivered
 
 - [x] `scripts/fetch-mbedtls.sh` — pins 3.6.7 by SHA-256, refuses a mismatch,

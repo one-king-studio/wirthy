@@ -63,8 +63,7 @@ type
     FIsTls: Boolean;
     FTlsCred: TTlsCredentials;
     FReadTimeoutMs: Integer;
-    FCaBundlePath: string;
-    FInsecureTls: Boolean;
+    FTlsPolicy: TTlsClientPolicy;
     FFd: Integer;
     FNeedsWrite: Boolean;
     FRequestHeaders: array[0..7] of THeader;
@@ -107,12 +106,10 @@ type
     property State: THttpState read FState;
     property Response: THttpClientResponse read FResponse;
     property Error: string read FError;
-    { Forget TLS for this exchange. Only for a test that trusts a certificate it
-      generated itself; see THttpClient.InsecureTLS for why this is not a
-      convenience. }
-    property InsecureTLS: Boolean read FInsecureTls write FInsecureTls;
-    { An explicit CA bundle; empty searches the system locations. }
-    property CaBundlePath: string read FCaBundlePath write FCaBundlePath;
+    { What an https:// connection must prove; defaults to full verification.
+      Same record as THttpClient.TlsPolicy, so the two clients cannot disagree
+      about what "verify" means. }
+    property TlsPolicy: TTlsClientPolicy read FTlsPolicy write FTlsPolicy;
     { The read deadline. ATimeoutMs bounds the WHOLE exchange, which is right for
       a request; this bounds one read, so a slow trickle cannot consume the lot. }
     property ReadTimeoutMs: Integer read FReadTimeoutMs write FReadTimeoutMs;
@@ -137,8 +134,7 @@ begin
   FState := hsConnecting;
   FIsTls := False;
   FTls := nil;
-  FInsecureTls := False;
-  FCaBundlePath := '';
+  FTlsPolicy := DefaultTlsClientPolicy;
   { One read's budget: the whole-exchange deadline normally, since that is what
     the synchronous client uses. }
   FReadTimeoutMs := ATimeoutMs;
@@ -226,6 +222,13 @@ begin
     An https URL that connects on 443 and then speaks plaintext is the worst
     outcome available, so this flag is what makes the handshake mandatory. }
   FIsTls := SliceEqNoCase(FUrl.Scheme, 'https');
+  { An incoherent policy is a caller error, refused before a socket exists. }
+  if FIsTls then
+    if not ValidateTlsClientPolicy(FTlsPolicy, Detail) then
+    begin
+      Fail(Detail);
+      Exit(hsFailed);
+    end;
 
   if not UrlHostHeader(FUrl, @HostBuf[0], SizeOf(HostBuf), HostHdr) then
   begin
@@ -318,7 +321,7 @@ end;
 { The socket is connected. Handshake under TLS, otherwise send at once. }
 function THttpExchange.BeginTlsOrSend: THttpState;
 var
-  CaPem, CaSource, Detail: string;
+  Detail: string;
   St: TTlsStep;
 begin
   FState := hsSending;
@@ -326,22 +329,13 @@ begin
   if not FIsTls then
     Exit(hsSending);
 
-  if FInsecureTls then
+  { The trust store is read only for https, so a plaintext exchange never pays
+    for a CA file. }
+  if not ResolveClientCredentials(FTlsPolicy, SliceText(FUrl.Host), FTlsCred,
+    Detail) then
   begin
-    FTlsCred := Default(TTlsCredentials);
-    FTlsCred.Role := trClient;
-    FTlsCred.VerifyPeer := False;
-    FTlsCred.Host := SliceText(FUrl.Host);
-  end
-  else
-  begin
-    { Located only for https, so a plaintext exchange never reads a CA file. }
-    if not FindTrustStore(FCaBundlePath, CaPem, CaSource, Detail) then
-    begin
-      Fail(Detail);
-      Exit(hsFailed);
-    end;
-    FTlsCred := ClientCredentials(SliceText(FUrl.Host), CaPem);
+    Fail(Detail);
+    Exit(hsFailed);
   end;
 
   if not StartClientTls(FTlsCred, FFd, FTls, St, Detail) then

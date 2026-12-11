@@ -48,6 +48,77 @@ function ReadTextFile(const APath: string; out AText: string;
 function FindTrustStore(const APath: string; out APem, ASource: string;
   out AError: string): Boolean;
 
+type
+  { HOW A CLIENT DECIDES WHAT TO TRUST.
+
+  A POLICY RECORD, not three loose properties on each client, because the next
+  consumer of this unit is not HTTP: a database connection, a message broker, a
+  cache - anything with a TLS socket and a certificate. Those need the same four
+  decisions and none of the HTTP. Keeping the policy here means a second client
+  reuses the reasoning instead of re-deriving it, and a fix to it fixes every
+  client at once.
+
+  THE THREE MODES, in decreasing order of what they prove:
+
+  1. VerifyChain + VerifyHost (the default). The certificate must chain to a
+     trusted root AND its subjectAltName must cover the host asked for. This is
+     what "https://" means.
+
+  2. VerifyChain, no VerifyHost. The chain must be trusted but the NAME is not
+     checked - for an internal certificate issued without a SAN for the address
+     you dial, which is common for a database on a private IP. You still verify
+     the peer is the one whose certificate you trusted; you just stop asserting
+     which name it carries.
+
+  3. No VerifyChain. ANY certificate is accepted. This is OBFUSCATION, NOT TLS:
+     whoever can reach the socket can impersonate the peer. Permitted for a test
+     fixture and refused as a default, and it is not a synonym for "self-signed" -
+     a self-signed certificate is trusted by PINNING it (CaPem), which keeps mode
+     1 or 2 and keeps the assurance. }
+  TTlsClientPolicy = record
+    { A file to read. Empty means search the usual system locations. }
+    CaPath: string;
+    { Inline PEM, e.g. a certificate the operator shipped with the app. Wins
+      over CaPath, and is how a self-signed peer is PINNED. }
+    CaPem: string;
+    { The chain must be trusted. Turning this off turns TLS into obfuscation. }
+    VerifyChain: Boolean;
+    { The name must match. Meaningless without VerifyChain, and refused there. }
+    VerifyHost: Boolean;
+  end;
+
+{ Full verification: the default, and what every caller should get by saying
+  nothing. }
+function DefaultTlsClientPolicy: TTlsClientPolicy;
+
+{ Verify the chain, skip the name check. For an internal certificate with no SAN
+  for the address dialled. AHost is still used for SNI, so a server hosting many
+  certificates presents the right one. }
+function ChainOnlyTlsClientPolicy(const ACaPem: string): TTlsClientPolicy;
+
+{ Accept ANY certificate. Named so that it is impossible to reach by accident and
+  impossible to miss in review.
+
+  THIS IS NOT HOW A SELF-SIGNED PEER SHOULD BE TRUSTED. A self-signed certificate
+  is trusted by PINNING it - DefaultTlsClientPolicy then CaPem - which keeps the
+  chain check and therefore the assurance. This function exists for a test whose
+  fixture cannot know the certificate in advance, and for nothing else. }
+function InsecureTlsClientPolicy: TTlsClientPolicy;
+
+{ Credentials for AHost under APolicy. False with AError when the policy cannot
+  be honoured - an unusable CA file, or a name check that has no chain to check
+  against. }
+function ResolveClientCredentials(const APolicy: TTlsClientPolicy;
+  const AHost: string; out ACred: TTlsCredentials;
+  out AError: string): Boolean;
+
+{ Is the policy coherent? Checked SEPARATELY so a caller can reject a bad policy
+  BEFORE opening a socket: a request that is going to fail on configuration should
+  not first spend a connect on it, and the error should name the policy rather than
+  whatever the peer happened to say. }
+function ValidateTlsClientPolicy(const APolicy: TTlsClientPolicy;
+  out AError: string): Boolean;
+
 { Client credentials for AHost, verifying against ACaPem.
 
   VerifyPeer is TRUE and is not a parameter: a caller that wants to skip
@@ -169,6 +240,85 @@ begin
   Result.VerifyPeer := True;
   Result.CaPem := ACaPem;
   Result.Host := AHost;
+end;
+
+function DefaultTlsClientPolicy: TTlsClientPolicy;
+begin
+  Result.CaPath := '';
+  Result.CaPem := '';
+  Result.VerifyChain := True;
+  Result.VerifyHost := True;
+end;
+
+function ChainOnlyTlsClientPolicy(const ACaPem: string): TTlsClientPolicy;
+begin
+  Result := DefaultTlsClientPolicy;
+  Result.CaPem := ACaPem;
+  Result.VerifyHost := False;
+end;
+
+function InsecureTlsClientPolicy: TTlsClientPolicy;
+begin
+  Result := DefaultTlsClientPolicy;
+  Result.VerifyChain := False;
+  Result.VerifyHost := False;
+end;
+
+function ValidateTlsClientPolicy(const APolicy: TTlsClientPolicy;
+  out AError: string): Boolean;
+begin
+  AError := '';
+  { A NAME CHECK WITH NO CHAIN IS NOT A WEAKER CHECK, IT IS NO CHECK: "the name
+    matches" is a statement about a certificate nobody established was
+    trustworthy. Accepting this combination would invite a caller to believe they
+    were still verifying something. }
+  if APolicy.VerifyHost and (not APolicy.VerifyChain) then
+  begin
+    AError := 'a TLS policy cannot verify the host without verifying the chain';
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+function ResolveClientCredentials(const APolicy: TTlsClientPolicy;
+  const AHost: string; out ACred: TTlsCredentials;
+  out AError: string): Boolean;
+var
+  Pem, Source: string;
+begin
+  Result := False;
+  ACred := Default(TTlsCredentials);
+  AError := '';
+  ACred.Role := trClient;
+  ACred.VerifyPeer := APolicy.VerifyChain;
+
+  if not ValidateTlsClientPolicy(APolicy, AError) then
+    Exit;
+
+  if APolicy.VerifyChain then
+  begin
+    if APolicy.CaPem <> '' then
+    begin
+      Pem := APolicy.CaPem;
+      Source := 'inline PEM';
+    end
+    else if not FindTrustStore(APolicy.CaPath, Pem, Source, AError) then
+      Exit;
+    ACred.CaPem := Pem;
+  end;
+
+  { SNI AND THE NAME CHECK BOTH COME FROM Host, and they are not separable here:
+    mbedTLS sends Host as SNI and, when the mode requires it, matches the
+    certificate against it. What this caller controls is WHETHER that match is
+    required at all, which is what VerifyPeer above decided.
+
+    Empty means "send no SNI", which is correct for an address-only connection to
+    a server with a single certificate. }
+  ACred.Host := AHost;
+  { Negative means "verify the chain, do not compare the name". See
+    TTlsCredentials.SkipHostnameCheck for why this is not simply an empty Host. }
+  ACred.SkipHostnameCheck := not APolicy.VerifyHost;
+  Result := True;
 end;
 
 function StartClientTls(const ACred: TTlsCredentials; AFd: Integer;

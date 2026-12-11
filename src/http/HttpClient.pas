@@ -64,8 +64,7 @@ type
     FMaxResponseBytes: Integer;
     FFollowRedirects: Boolean;
     FMaxRedirects: Integer;
-    FCaBundlePath: string;
-    FInsecureTls: Boolean;
+    FTlsPolicy: TTlsClientPolicy;
     FArena: TArena;
     FHeaders: array[0..127] of THeader;
     FResponse: TResponse;
@@ -137,19 +136,13 @@ type
       reactor. The caller above supplies the pool; the client never learns what
       kind of threading, if any, is behind it. }
     property Resolver: THttpResolver read FResolver write FResolver;
-    { An explicit CA bundle for https://. Empty means "search the system
-      locations" - see NetTlsClient.CaSearchPaths. A path that does not parse is
-      an ERROR, never a silent fall back to the search list: a caller that named
-      a bundle meant it. }
-    property CaBundlePath: string read FCaBundlePath write FCaBundlePath;
-    { Skip certificate verification. OFF, and it exists only for a test that
-      trusts a self-signed certificate it generated itself.
+    { What an https:// connection must prove. Defaults to full verification -
+      chain AND name - and the record documents the three modes.
 
-      A client that does not verify has obfuscation, not TLS, and it is the same
-      failure as a server that advertises encryption and serves plaintext: the
-      operator believes something is protected that is not. Set this only when you
-      can say out loud what you are giving up. }
-    property InsecureTLS: Boolean read FInsecureTls write FInsecureTls;
+      ONE KNOB, deliberately: a bare "insecure" flag plus a separate CA path invites
+      the belief that a self-signed certificate needs verification switched off. It
+      does not; it needs PINNING (TlsPolicy.CaPem), which keeps the chain check. }
+    property TlsPolicy: TTlsClientPolicy read FTlsPolicy write FTlsPolicy;
   end;
 
 implementation
@@ -168,9 +161,8 @@ begin
   FMaxResponseBytes := MaxResponseBytesDefault;
   FFollowRedirects := True;
   FMaxRedirects := 5;
-  { Verification ON by default. InsecureTLS is the explicit way out. }
-  FInsecureTls := False;
-  FCaBundlePath := '';
+  { Verification ON by default; InsecureTlsClientPolicy is the explicit way out. }
+  FTlsPolicy := DefaultTlsClientPolicy;
   FArena.Init(64 * 1024);
 end;
 
@@ -626,7 +618,7 @@ var
   SendTls: ITlsSession;
   St: TTlsStep;
   Cred: TTlsCredentials;
-  CaPem, CaSource, TlsErr: string;
+  TlsErr: string;
 begin
   Result := False;
   AError := '';
@@ -668,6 +660,16 @@ begin
   end;
 
   { ---- connect ---- }
+  { AN HTTPS POLICY THAT CANNOT WORK IS REFUSED HERE, before a socket: spending a
+    connect on a request that will fail on configuration turns a clear error into
+    whatever the peer says. }
+  if SliceEqNoCase(U.Scheme, 'https') then
+    if not ValidateTlsClientPolicy(FTlsPolicy, Detail) then
+    begin
+      AError := Detail;
+      Exit;
+    end;
+
   { Host may still carry its URL brackets for an IPv6 literal; they are URL
     syntax, not address syntax, and getaddrinfo will not recognise '[::1]'. }
   HostText := SliceText(U.Host);
@@ -749,24 +751,13 @@ begin
       request is sent at all. }
     if SliceEqNoCase(U.Scheme, 'https') then
     begin
-      if FInsecureTls then
+      { The trust store is read LAZILY, only for an https request: a plaintext
+        client must not pay a 200 KiB file read, and a machine with no trust store
+        must still be able to speak http. }
+      if not ResolveClientCredentials(FTlsPolicy, HostText, Cred, TlsErr) then
       begin
-        Cred := Default(TTlsCredentials);
-        Cred.Role := trClient;
-        Cred.VerifyPeer := False;
-        Cred.Host := HostText;
-      end
-      else
-      begin
-        { Located LAZILY, only for an https request: a plaintext client must not
-          pay a 200 KiB file read, and a machine with no trust store must still
-          be able to speak http. }
-        if not FindTrustStore(FCaBundlePath, CaPem, CaSource, TlsErr) then
-        begin
-          AError := TlsErr;
-          Exit;
-        end;
-        Cred := ClientCredentials(HostText, CaPem);
+        AError := TlsErr;
+        Exit;
       end;
 
       if not StartClientTls(Cred, AFd, SendTls, St, TlsErr) then
