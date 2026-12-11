@@ -16,10 +16,43 @@ handshake over a socketpair, data round trip) and `tests/TestTlsReactor.pas`
 (handshake deadline, stall, trickle, plaintext rejection, D3 encryption on the
 wire, protocol upgrade).
 
-**What is still genuinely open** — the items at the bottom of this file that were
-never ticked: self-signed generation (a server with no cert still refuses to
-start), and server-side TLS at 10,000 connections (measured at 1,000, projected
-only).
+**What is still genuinely open** — server-side TLS at 10,000 connections
+(measured at 1,000, projected only). **Self-signed generation is now done**; see
+the section below.
+
+## Self-signed generation (in process, no openssl)
+
+`src/net/NetTlsCert.pas`. `TlsEnabled` with an empty `CertPem` mints a 2048-bit
+certificate at boot from `Listen`, once — a 2048-bit keygen costs ~450 ms, so per
+connection would add half a second to every first request and lazy-on-first-accept
+would stall the reactor thread. Before this the server raised per connection and
+accepted-then-closed: a configuration that looked enabled and served nothing.
+
+It is **ephemeral** (new key every start, so nothing can pin it across restarts)
+and **unauthenticated by anybody** (it stops passive eavesdropping and nothing
+else); both facts are printed to stderr rather than left for the operator to
+discover. Supplying `--tls-cert`/`--tls-key` always wins.
+
+Five things the vendored source taught, each after a wrong guess:
+
+| Symptom | Cause |
+| --- | --- |
+| Invalid ASN.1 version | `MBEDTLS_X509_CRT_VERSION_3` is **2**, not 3 — it indexes the encoding (`x509_crt.h:137`) |
+| SAN rejected `-8320` | the setter takes `mbedtls_x509_san_list*`, not a string; `IP:` entries want **raw address bytes**, not dotted text (`x509write.c:41`), so `inet_pton` fills them |
+| Access violation inside the PEM write | `mbedtls_x509write_crt_pem` takes **five** parameters; the trailing `f_rng`/`p_rng` pair, if omitted from a cdecl declaration, is read from registers and **called as a function pointer** — the same trap `NetTls` records for `pk_parse_key` |
+| Access violation with no recognisable frame | PSA crypto needs `psa_crypto_init()`; `MBEDTLS_PSA_CRYPTO_C` is on in this build and mbedTLS does not self-initialise |
+| "PEM came back empty" on a full buffer | the PEM text starts at **`buf[0]`**, not at the end — the DER goes at the end (`x509write_crt.c:678`) and is then the *source* for the PEM write |
+
+Struct sizes and field offsets are measured (`x509write_cert` 112, `pk_context`
+16, `san_list` 88 with type/len/p/next at 0/16/24/80), never guessed — the same
+rule the TLS shim follows.
+
+**The tests that matter** (`TestNetTlsCert`, 10): a real server+client handshake
+over a socketpair using the generated pair, a *verifying* client pinning it as its
+own CA, `openssl x509 -text` confirming X.509 v3 and the SANs, a 512-bit request
+raised to 2048, and a reactor booting with TLS on and no certificate. A generator
+that returns two non-empty strings would pass the obvious test and still produce
+material that parses nowhere.
 
 **CLIENT TLS IS NOW WIRED** (this item is closed). `src/net/NetTlsClient.pas` is
 the client half the shim deliberately did not have: trust-store discovery, client

@@ -28,7 +28,7 @@ uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
-  ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetListen;
+  ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetListen, NetTlsCert;
 
 const
   ConnectionCount = 10000;
@@ -283,6 +283,10 @@ type
       generate a self-signed pair once, in-process. }
     FTlsEnabled: Boolean;
     FTlsCred: TTlsCredentials;
+    { Owns the generated PEM for the reactor's life: FTlsCred's strings are copies,
+      and the mbedTLS shim keeps its own parsed copy, so this exists only to make
+      the ownership explicit. }
+    FGeneratedCert: TSelfSignedCert;
     { Optional container. When assigned, each request gets a scope and handlers
       may resolve services through TRequestContext. Nil keeps the no-DI path. }
     FContainer: TServiceContainer;
@@ -795,6 +799,34 @@ begin
     { No `@`: in Delphi mode a method name IS the method reference. `@` expects
       a variable and is rejected. }
     FDispatch := FMiddleware.Build(DispatchAsLink);
+
+  { SELF-SIGNED GENERATION, ONCE AT BOOT.
+
+    Here rather than in StartTls because a 2048-bit key generation costs ~450 ms:
+    doing it per connection would add half a second to every first request, and
+    doing it lazily on first accept would stall the reactor thread it runs on. Boot
+    is the only place where the cost is paid once and nobody is waiting.
+
+    Generating here also turns a HARD FAILURE into a working server: previously
+    enabling TLS with no certificate raised at Start and every connection died, so
+    "just turn on TLS" - the common case for a developer - produced a server that
+    accepted sockets and refused them all.
+
+    An operator-supplied certificate always wins; this only fills a gap. }
+  if FTlsEnabled and (FTlsCred.CertPem = '') then
+  begin
+    if not GenerateLocalhostCert(FGeneratedCert, Err) then
+    begin
+      WriteLn(StdErr, 'TLS: could not generate a self-signed certificate: ', Err);
+      Exit;
+    end;
+    FTlsCred.CertPem := FGeneratedCert.CertPem;
+    FTlsCred.KeyPem := FGeneratedCert.KeyPem;
+    WriteLn(StdErr, 'TLS: generated an EPHEMERAL self-signed certificate for ',
+      'localhost. It is not authenticated by anybody and changes on every ',
+      'restart - supply --tls-cert for anything a client must pin.');
+  end;
+
   Result := True;
 end;
 
