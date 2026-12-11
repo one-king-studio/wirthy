@@ -167,19 +167,38 @@ Release build, `ab` (wrk not installed), c=50, 3–5 s per row, three runs:
 
 | Route | rps | Note |
 | --- | --- | --- |
-| `/health` | ~84,200 | ±0.6% across runs |
-| `/probe` | ~86,600 | parsing vs constant |
+| `/health` | ~84,200 (as measured) | ±0.6% across runs — **later found to be a regression**, see below |
+| `/probe` | ~86,600 (as measured) | parsing vs constant |
 
 **No regression from the configuration work.** An interleaved A/B against
-`d6ea920` (this session's start) measured the baseline at ~83,800/85,500 — the
-current tree is level or marginally ahead, within run-to-run noise.
+`d6ea920` measured the baseline at ~83,800/85,500 — level within noise.
 
-**The archived figure in `FEATURES.md` (113,821 rps for `/health`) does not
-reproduce on this machine today, in either arm.** It is not a regression from
-this session: the baseline commit measures the same ~84k. The likely causes are
-a different machine state or a different `ab` sizing path; the exact cause is
-unrecorded and cannot be recovered from here. Recorded so the number is not
-quoted as current.
+**A first conclusion here was WRONG and is corrected.** This file originally
+claimed the archived 113,821 rps (for `/health`) did not reproduce on this
+machine. The operator pointed out the figure predates several architecture
+layers; checking took twenty minutes and disproved it: building `6891ac2` — the
+commit that recorded the number — measures **112k–115k today**. The figure was
+accurate all along. The A/B above was misleading because its "baseline" arm,
+`d6ea920`, was *already past* the regression, so both arms were slow.
+
+The regression is real and was in the tree:
+
+| Commit | rps |
+| --- | --- |
+| `6891ac2` (recorded 113,821) | 112,259 / 114,779 |
+| `2430d52` (before Date) | 109,148 / 107,639 |
+| `8d4334e` (Date emitted) | 84,792 / 84,813 |
+
+Interleaved A/B, two rounds each: pre 107,919 / 108,147 — date 85,152 / 84,697.
+**A 21% regression** caused by `HttpDateNow` running a varargs RTL `Format()`
+plus three `Decode*` passes per response, rebuilding the same one-second-granular
+string ~100,000×/s.
+
+Fixed by caching the header per integer second (`6804e2a`): **103,436 / 102,527
+rps**, ~+21% recovered, header verified still exact against `date -u`.
+
+**Quote ~103k rps for `/health`** (release, `ab`, c=50, interleaved). Not 84k
+(pre-fix) and not 113k (pre-Date).
 
 ### Deviations
 
@@ -188,6 +207,10 @@ quoted as current.
   checks (file/env precedence swapped; only the first missing key reported),
   both of which fail the suite. Recorded rather than glossed.
 - **The environment-layer bug**, above, was found only by running the binary.
+- **A wrong benchmark conclusion**, above, was caused by choosing the wrong
+  baseline and then explaining the result with a plausible mechanism instead of
+  testing it. The lesson worth keeping: an A/B proves something only when one arm
+  is the state you actually mean to compare against.
 
 ## Notes & Considerations
 
