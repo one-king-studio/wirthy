@@ -106,6 +106,11 @@ block on reads. Every naive "just wrap it" implementation deadlocks somewhere.
   blocking wrapper** — it wraps a socket and runs a blocking handshake. It is the
   wrong shape for a reactor, exactly as `fphttpserver` was the wrong shape for a
   server. The underlying `SSL_*` calls are usable; the convenience layer is not.
+- **Why `fphttpserver` was the wrong shape, concretely: it launches a new PROCESS
+  per connection.** That is a threading model rather than a reactor, and it
+  cannot meet the 10,000-connections-per-thread target by construction.
+  `TFPHTTPClient` has the mirror-image problem - it blocks the calling thread -
+  which is why the client is being written natively too.
 - **Host OpenSSL** means a runtime `.so` dependency, which contradicts
   "one binary, no runtime." mbedTLS vendored as static archives is the pattern
   the reference project already proved (`deps/mbedtls`, fetched, checksummed, a
