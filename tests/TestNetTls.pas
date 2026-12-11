@@ -52,6 +52,17 @@ type
     procedure HandshakeYieldsRatherThanSpins;
     procedure DataSurvivesTheRoundTrip;
     procedure VerifyingClientWithoutCaRaises;
+    { A handshake driven entirely from a NON-MAIN thread: proves the TLS path has
+      no thread affinity and that the locks around the process-global DRBG and
+      credential cache do not deadlock when taken off the main thread.
+
+      DELIBERATELY ONE WORKER. Concurrency beyond one thread is NOT currently
+      safe in this process - see the note on mbedTLS threading in NetTls.pas. A
+      test with eight workers crashed the heap on the refcount race that was
+      fixed, and then failed handshakes outright on the remaining shared-key
+      problem, which cannot be fixed in our code. }
+
+    procedure AHandshakeFromAWorkerThreadSucceeds;
   end;
 
 implementation
@@ -313,6 +324,127 @@ begin
   { Verifying against an EMPTY chain fails every connection, and the error looks
     like a bad server certificate rather than a missing CA. Refuse up front. }
   AssertTrue('a verifying client with no CA raises', Raised);
+end;
+
+type
+  { One worker thread, doing its own socketpair handshake from given material. }
+  THandshakeWorker = class(TThread)
+  private
+    FCertPem, FKeyPem: string;
+  protected
+    procedure Execute; override;
+  public
+    Ok: Boolean;
+    FailReason: string;
+    constructor Create(const ACertPem, AKeyPem: string);
+  end;
+
+constructor THandshakeWorker.Create(const ACertPem, AKeyPem: string);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FCertPem := ACertPem;
+  FKeyPem := AKeyPem;
+  Ok := False;
+  FailReason := '';
+end;
+
+procedure THandshakeWorker.Execute;
+var
+  Pair: array[0..1] of cint;
+  Srv, Cli: ITlsSession;
+  SrvCred, CliCred: TTlsCredentials;
+  SrvSt, CliSt: TTlsStep;
+  I: Integer;
+begin
+  if fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @Pair[0]) <> 0 then
+  begin
+    FailReason := 'socketpair failed';
+    Exit;
+  end;
+  fpFcntl(Pair[0], F_SETFL, fpFcntl(Pair[0], F_GETFL, 0) or O_NONBLOCK);
+  fpFcntl(Pair[1], F_SETFL, fpFcntl(Pair[1], F_GETFL, 0) or O_NONBLOCK);
+
+  SrvCred := Default(TTlsCredentials);
+  SrvCred.Role := trServer;
+  SrvCred.CertPem := FCertPem;
+  SrvCred.KeyPem := FKeyPem;
+
+  CliCred := Default(TTlsCredentials);
+  CliCred.Role := trClient;
+  CliCred.VerifyPeer := False;
+
+  Srv := NewTlsSession;
+  Cli := NewTlsSession;
+  try
+    SrvSt := Srv.Start(SrvCred, Pair[0]);
+    CliSt := Cli.Start(CliCred, Pair[1]);
+    for I := 0 to 400 do
+    begin
+      if SrvSt <> tsDone then
+        SrvSt := Srv.Step;
+      if CliSt <> tsDone then
+        CliSt := Cli.Step;
+      if (SrvSt = tsDone) and (CliSt = tsDone) then
+      begin
+        Ok := True;
+        Exit;
+      end;
+      if (SrvSt = tsFailed) or (CliSt = tsFailed) then
+      begin
+        FailReason := 'step failed: ' + Srv.LastError + ' / ' + Cli.LastError;
+        Exit;
+      end;
+    end;
+    FailReason := 'step budget exhausted';
+  finally
+    Srv.Close;
+    Cli.Close;
+    fpClose(Pair[0]);
+    fpClose(Pair[1]);
+  end;
+end;
+
+procedure TNetTlsTest.AHandshakeFromAWorkerThreadSucceeds;
+const
+  { One worker, repeated: a handshake per round on a NON-main thread. See the
+    comment above for why this is not a concurrency test. }
+  Workers = 1;
+  Rounds = 5;
+var
+  Threads: array[0..Workers - 1] of THandshakeWorker;
+  I, R, Failed: Integer;
+  First: string;
+begin
+  EnsureCert;
+  AssertTrue('TLS linking sanity', MbedTlsVersionNumber > 0);
+
+  { ROUNDS rather than one pass, because this exercises the off-main-thread path
+    repeatedly: the failure this would have caught is a DEADLOCK, which one round
+    could miss by luck. }
+  Failed := 0;
+  First := '';
+  for R := 1 to Rounds do
+  begin
+    for I := 0 to Workers - 1 do
+      Threads[I] := THandshakeWorker.Create(FCertPem, FKeyPem);
+    for I := 0 to Workers - 1 do
+      Threads[I].Start;
+    for I := 0 to Workers - 1 do
+    begin
+      Threads[I].WaitFor;
+      if not Threads[I].Ok then
+      begin
+        Inc(Failed);
+        if First = '' then
+          First := Threads[I].FailReason;
+      end;
+      Threads[I].Free;
+    end;
+  end;
+
+  AssertEquals('every thread-driven handshake completed; first failure: ' + First,
+    0, Failed);
 end;
 
 initialization

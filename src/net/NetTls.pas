@@ -1,6 +1,37 @@
 unit NetTls;
 { mbedTLS behind a step-driven seam, so the reactor never blocks on a handshake.
 
+  CONCURRENCY LIMIT - READ BEFORE ADDING THREADS.
+
+  ONE TLS session per thread is safe. TWO SESSIONS HANDSHAKING ON DIFFERENT THREADS
+  IN ONE PROCESS ARE NOT, and it cannot be fixed from our side:
+
+  1. mbedTLS is built with MBEDTLS_THREADING_C OFF (verified in the vendored
+     config), so it takes no internal locks: its private-key operations on a SHARED
+     key context are unsafe to enter concurrently.
+  2. The key context IS shared. GServerCrt/GServerPk are parsed once per process -
+     that is the point, see EnsureServerCreds - and the handshake uses it BY
+     POINTER: `ssl->handshake->key_cert = cur` (ssl_tls12_server.c:782), no copy.
+     Every handshake in the process signs with the same mbedtls_pk_context.
+
+  Observed at eight threads: heap corruption from a managed-string refcount race
+  (since fixed - the credential comparison now holds GInitLock), then
+  MBEDTLS_ERR_SSL_HANDSHAKE_FAILURE (-0x6E00) once that was fixed, from the shared
+  key itself. Both disappeared at one thread.
+
+  WHAT TO DO INSTEAD, cheapest first:
+    - one reactor per PROCESS, which is what `--workers N` already does: it forks,
+      and a forked child gets its own copy of everything. This is why the cluster
+      path has always been fine.
+    - two reactors in two THREADS needs per-thread parsed credentials AND a
+      rebuild of mbedTLS with MBEDTLS_THREADING_C + MBEDTLS_THREADING_PTHREAD. The
+      rebuild is a dependency change, and the credential cache would have to become
+      per-thread rather than process-global.
+
+  The DRBG lock (GRngLock) is still correct and still needed - it protects the ONE
+  process-global DRBG when a client on an offload worker and a reactor both draw
+  from it, WITHOUT concurrent handshakes. A prerequisite, not a solution.
+
   THE HAND-SHAKE IS DRIVEN, NEVER LOOPED. The obvious wrapper is:
 
     while mbedtls_ssl_handshake(ctx) <> 0 do
@@ -176,6 +207,27 @@ var
     flag is tested without the lock (the common case after startup), and re-tested
     inside it so the second thread does not initialise again. }
   GInitLock: TCriticalSection;
+  { Serialises every use of the ONE process-global DRBG.
+
+    WHY THIS IS NOT PARANOIA. mbedTLS was built with MBEDTLS_THREADING_C OFF
+    (verified in the vendored config), so it takes no internal locks - which is
+    fine while each thread has its own session, because session state is private.
+    The DRBG is NOT private: mbedtls_ctr_drbg_random runs
+    ctr_drbg_update_internal on every call, which overwrites ctx->V and ctx->K
+    and bumps reseed_counter. Two threads drawing at once can therefore interleave
+    a key-stream update, and the consequence is not a crash - it is CORRUPTED OR
+    REPEATED RANDOMNESS, which silently weakens the key material derived from it.
+
+    Reachable today: THttpClient's own header instructs callers to use it from an
+    offload worker, and it shares this DRBG with whatever reactor thread is
+    handshaking at the same time.
+
+    The cost is one uncontended critical section per random call, and random is
+    drawn only during a handshake or a key generation - not per byte, and never on
+    the request path. Measured safe to hold here because no mbedTLS call is made
+    while it is held except the DRBG itself, so it cannot deadlock against a
+    session lock. }
+  GRngLock: TCriticalSection;
   GEntropy: TTlsEntropy;
   GCtrDrbg: TTlsCtrDrbg;
   GRngReady: Boolean = False;
@@ -379,9 +431,19 @@ type
   per connection on top of the record buffers. }
 procedure EnsureServerCreds(const ACredentials: TTlsCredentials);
 begin
-  if GServerCredReady and (GServerCertPem = ACredentials.CertPem) and
-     (GServerKeyPem = ACredentials.KeyPem) then
-    Exit;
+  { THE LOCK IS TAKEN FOR THE COMPARISON TOO, and that is the whole fix.
+
+    The fast path compares two MANAGED (refcounted) strings against globals that
+    another thread may be ASSIGNING inside this same lock. Reading a managed
+    string touches its refcount-bearing header, so an unguarded comparison races
+    the assignment's refcount update and corrupts the heap. That is exactly what
+    surfaced as `corrupted size vs. prev_size while consolidating` with eight
+    threads handshaking at once - and it is why adding a lock around the DRBG
+    alone did not fix it: the corruption was here, not in the RNG.
+
+    The cost is a comparison: no mbedTLS call happens on the fast path, and the
+    handshake itself runs outside this lock, so handshakes still proceed in
+    parallel. }
   GInitLock.Acquire;
   try
     if GServerCredReady and (GServerCertPem = ACredentials.CertPem) and
@@ -411,6 +473,22 @@ begin
     GServerCredReady := True;
   finally
     GInitLock.Release;
+  end;
+end;
+
+{ The RNG mbedTLS calls, with the library's own signature, so the session hands
+  the DRBG an opaque pointer and never needs to know about the lock.
+
+  A WRAPPER rather than locking inside EnsureRng: the lock has to be held for the
+  DURATION OF EACH DRAW, not once at setup, because every draw mutates the shared
+  context. }
+function TlsLockedRandom(p_rng, output: Pointer; output_len: PtrUInt): cint; cdecl;
+begin
+  GRngLock.Acquire;
+  try
+    Result := mbedtls_ctr_drbg_random(p_rng, output, output_len);
+  finally
+    GRngLock.Release;
   end;
 end;
 
@@ -460,7 +538,8 @@ begin
   if Rc <> 0 then
     raise Exception.CreateFmt('NetTls: config_defaults failed (%d)', [Rc]);
 
-  mbedtls_ssl_conf_rng(@FConf.Data[0], @mbedtls_ctr_drbg_random, @GCtrDrbg.Data[0]);
+  { The LOCKED wrapper, never mbedtls_ctr_drbg_random directly: see GRngLock. }
+  mbedtls_ssl_conf_rng(@FConf.Data[0], @TlsLockedRandom, @GCtrDrbg.Data[0]);
 
   { CREDENTIALS. Without this the handshake cannot complete at all: a server with
     no own_cert has nothing to present, and the client fails at the first
@@ -650,7 +729,9 @@ end;
 
 initialization
   GInitLock := TCriticalSection.Create;
+  GRngLock := TCriticalSection.Create;
 
 finalization
   GInitLock.Free;
+  GRngLock.Free;
 end.
