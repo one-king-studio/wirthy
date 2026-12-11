@@ -370,6 +370,16 @@ type
       whatever it wants to send. Used instead of the HTTP path when a factory is
       set - the reactor contributes no framing of its own. }
     procedure DriveProtocol(ASlot: Integer);
+    { The writable half: flush queued protocol output, then ask the protocol for
+      more. Without this a protocol's SECOND response never reaches the socket -
+      the first flushes and the connection then waits for a read that may never
+      come. Found by the upgrade test, which saw the 101 but not the frame the
+      replacement queued. }
+    procedure DriveProtocolWritable(ASlot: Integer);
+    { Complete a paUpgrade: queue the OLD protocol's output, swap in the
+      replacement, then queue the NEW protocol's output. Both must reach the
+      socket and in that order - the 101 before the first frame. }
+    procedure SwapProtocol(ASlot: Integer; const AOldOutput: TSlice);
     function QueueProtocolOutput(ASlot: Integer; const AOut: TSlice;
       ACloseAfter: Boolean): Boolean;
     function GetBridged: Int64;
@@ -670,7 +680,17 @@ begin
       if FConns[I].ReadBuf <> nil then
         FPool.Release(FConns[I].ReadBuf, FConns[I].ReadCap);
       if FConns[I].WriteBuf <> nil then
-        FPool.Release(FConns[I].WriteBuf, FConns[I].WriteCap);
+      begin
+        { The SAME convention ReleaseSlot uses: a positive capacity means the
+          buffer came from the pool, a negative one means it was allocated
+          exactly (a large response, or a protocol's output). Releasing a
+          GetMem'd pointer to the pool leaks it - which is what the leak gate
+          caught here, one 10-byte protocol response at a time. }
+        if FConns[I].WriteCap > 0 then
+          FPool.Release(FConns[I].WriteBuf, FConns[I].WriteCap)
+        else
+          FreeMem(FConns[I].WriteBuf);
+      end;
       fpClose(FConns[I].Fd);
     end;
   if FListenFd >= 0 then
@@ -706,6 +726,17 @@ begin
         FConnScopes[I].Dispose;
         FConnScopes[I].Free;
         FConnScopes[I] := nil;
+      end;
+  { Same backstop for protocols. ReleaseSlot releases them on an ordinary close,
+    but Destroy may run with connections still active - the leak gate caught
+    exactly that: one protocol per unclosed connection, holding its own arena.
+    Dropping the reference is what frees it, since this array owns it. }
+  if FProtocols <> nil then
+    for I := 0 to High(FProtocols) do
+      if FProtocols[I] <> nil then
+      begin
+        FProtocols[I].OnClosed;
+        FProtocols[I] := nil;
       end;
   { The last response may hold a heap-backed body if its size exceeded the
     arena. Without this the process leaks exactly one body at shutdown - small,
@@ -1000,6 +1031,121 @@ begin
   Result := True;
 end;
 
+procedure TReactor.DriveProtocolWritable(ASlot: Integer);
+var
+  P: PConnection;
+  Sent: Integer;
+  OutSlice: TSlice;
+begin
+  P := @FConns[ASlot];
+
+  { Flush what is queued. }
+  while P^.WriteLen > 0 do
+  begin
+    Sent := ConnSend(ASlot, P^.WriteBuf, P^.WriteLen);
+    if Sent < 0 then
+      Exit;   { would-block: come back on the next writable event }
+    if Sent = 0 then
+    begin
+      CloseConnection(ASlot);
+      Exit;
+    end;
+    if Sent < P^.WriteLen then
+      Move((P^.WriteBuf + Sent)^, P^.WriteBuf^, P^.WriteLen - Sent);
+    Dec(P^.WriteLen, Sent);
+  end;
+
+  { The buffer is drained, so ask the protocol for more. This is what makes a
+    protocol able to answer more than once per connection. }
+  OutSlice := FProtocols[ASlot].TakeOutput;
+  if OutSlice.Len > 0 then
+  begin
+    if not QueueProtocolOutput(ASlot, OutSlice, False) then
+    begin
+      CloseConnection(ASlot);
+      Exit;
+    end;
+    { Stay in csWriting and keep write interest armed for the next flush. }
+    P^.State := csWriting;
+    FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+    Exit;
+  end;
+
+  { Nothing left: back to reading. Re-arm read interest, which is what the
+    protocol path needs after every flush. }
+  P^.State := csReading;
+  FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));
+end;
+
+procedure TReactor.SwapProtocol(ASlot: Integer; const AOldOutput: TSlice);
+var
+  P: PConnection;
+  Next: IConnectionProtocol;
+  NewOutput: TSlice;
+begin
+  P := @FConns[ASlot];
+
+  { The old protocol's parting output - a 101 response, for WebSocket. Queued
+    through the write buffer so it is flushed before anything the replacement
+    produces. }
+  if AOldOutput.Len > 0 then
+  begin
+    if not QueueProtocolOutput(ASlot, AOldOutput, False) then
+    begin
+      CloseConnection(ASlot);
+      Exit;
+    end;
+  end;
+
+  { THE SWAP. TakeUpgrade already released the old protocol's reference, so the
+    assignment below is the only owner; assigning over it frees the old one. }
+  Next := FProtocols[ASlot].TakeUpgrade;
+  FProtocols[ASlot].OnClosed;
+  FProtocols[ASlot] := Next;
+
+  if FProtocols[ASlot] = nil then
+  begin
+    { An upgrade with no replacement is a protocol that finished. Closing is
+      correct; swapping in nil would crash on the next byte. }
+    CloseConnection(ASlot);
+    Exit;
+  end;
+
+  { The replacement may have output ready immediately - a greeting frame, for
+    instance.
+
+    DO NOT TAKE IT YET WHEN THE OLD OUTPUT IS STILL QUEUED. An earlier version
+    called TakeOutput here and then returned without queueing it, which consumed
+    the replacement's first frame and dropped it: the client saw the 101 and then
+    nothing. TakeOutput is one-shot, so calling it "to see if there is anything"
+    is destructive.
+
+    With old output pending, DriveProtocolWritable asks on the next writable turn
+    - after flushing - which is the right moment anyway. }
+  if AOldOutput.Len = 0 then
+  begin
+    NewOutput := FProtocols[ASlot].TakeOutput;
+    if NewOutput.Len > 0 then
+    begin
+      if not QueueProtocolOutput(ASlot, NewOutput, False) then
+      begin
+        CloseConnection(ASlot);
+        Exit;
+      end;
+    end;
+  end;
+
+  P^.State := csWriting;
+  FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+
+  { KNOWN GAP, stated rather than hidden: bytes that arrived in the SAME read as
+    the upgrade request are held by the OLD protocol and are lost when it is
+    freed. The seam has no "hand your unread bytes over" method, so a client
+    that pipelines its first frame behind the upgrade request has that frame
+    dropped. Real clients wait for the 101, so it is not hit in practice - but
+    it is a seam defect, and the fix belongs on IConnectionProtocol, not here. }
+end;
+
 procedure TReactor.DriveProtocol(ASlot: Integer);
 var
   P: PConnection;
@@ -1024,6 +1170,22 @@ begin
 
   Action := FProtocols[ASlot].OnData(SliceOf(@Buf[0], PtrUInt(N)));
 
+  { THE UPGRADE MUST BE HANDLED BEFORE THE GENERIC OUTPUT PATH.
+
+    This is a bug I introduced and the socket test caught: taking output first
+    and returning meant paUpgrade - which by definition also produces output, the
+    101 response - never reached the swap. The client received "switching" and
+    then sat on a connection still driven by the OLD protocol.
+
+    Order here: queue the old protocol's output, swap, then queue the new
+    protocol's output. Both have to reach the socket, in that order. }
+  if Action = paUpgrade then
+  begin
+    OutSlice := FProtocols[ASlot].TakeOutput;
+    SwapProtocol(ASlot, OutSlice);
+    Exit;
+  end;
+
   { Output FIRST, whatever the action: a protocol that answers and then closes
     must have its answer flushed before the fd goes. }
   OutSlice := FProtocols[ASlot].TakeOutput;
@@ -1039,14 +1201,13 @@ begin
     Exit;
   end;
 
+  { paUpgrade already returned above; the arm is listed so -Sew's exhaustive
+    check passes and so a reader sees every action accounted for in one place. }
   case Action of
-    paClose, paUpgrade:
-      { paUpgrade with no replacement protocol is a protocol that finished; the
-        reactor has nothing to swap in, so it closes. A real upgrade returns the
-        replacement from TakeUpgrade, which is not wired yet. }
+    paClose:
       CloseConnection(ASlot);
-    paContinue, paRespond:
-      ;   { keep watching for reads }
+    paUpgrade, paContinue, paRespond:
+      ;   { upgrade handled earlier; the rest keep watching for reads }
   end;
 end;
 
@@ -1861,6 +2022,25 @@ begin
   if AOut.Len > PtrUInt(MaxResponseBytes) then
     Exit;
   P := @FConns[ASlot];
+
+  { RELEASE ANY EXISTING BUFFER FIRST. A flush empties WriteLen but leaves the
+    allocation in place, so a second response on the same connection would
+    otherwise overwrite the pointer and leak the first buffer. The leak gate
+    caught exactly that: one 10-byte protocol response per connection, which is
+    the size of the first frame the upgrade test sends.
+
+    Same capacity convention as ReleaseSlot: positive means pooled, negative
+    means a direct allocation. }
+  if P^.WriteBuf <> nil then
+  begin
+    if P^.WriteCap > 0 then
+      FPool.Release(P^.WriteBuf, P^.WriteCap)
+    else
+      FreeMem(P^.WriteBuf);
+    P^.WriteBuf := nil;
+    P^.WriteCap := 0;
+  end;
+
   P^.WriteBuf := GetMem(AOut.Len);
   if P^.WriteBuf = nil then
     Exit;
@@ -2395,6 +2575,14 @@ var
   WireBuf: array[0..16415] of Byte;
 begin
   P := @FConns[ASlot];
+
+  { PROTOCOL PATH, before the TLS handshake block: a protocol connection has its
+    own write/flush cycle and none of the HTTP response machinery below applies. }
+  if FProtocols[ASlot] <> nil then
+  begin
+    DriveProtocolWritable(ASlot);
+    Exit;
+  end;
 
   { A handshake step may want to WRITE (tsWantWrite), which re-armed write
     interest on the socket. Without this the reactor would try to flush an empty

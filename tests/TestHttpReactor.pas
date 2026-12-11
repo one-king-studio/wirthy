@@ -147,9 +147,46 @@ type
     function IsLongLived: Boolean;
   end;
 
+  { Answers "pre" until it sees "up", then upgrades to a protocol that answers
+    "post". Proves the swap happens AND that the replacement serves. }
+  TUpgradingProtocol = class(TInterfacedObject, IConnectionProtocol)
+  private
+    FOut: AnsiString;
+    FPending: Boolean;
+    FUpgraded: Boolean;
+  public
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+  end;
+
+  { The replacement. Recognisable output so a test can tell which is serving. }
+  TPostUpgradeProtocol = class(TInterfacedObject, IConnectionProtocol)
+  private
+    FOut: AnsiString;
+    FPending: Boolean;
+  public
+    constructor Create;
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+  end;
+
   TProtocolMaker = class
   public
     Made: Integer;
+    function MakeOne: IConnectionProtocol;
+  end;
+
+  { Produces the upgrading protocol. A separate maker because the factory's
+    return type is the protocol itself - the reactor has no opinion about which
+    one a connection gets, which is the point. }
+  TUpgradingMaker = class
+  public
     function MakeOne: IConnectionProtocol;
   end;
 
@@ -281,6 +318,10 @@ type
     procedure AProtocolDrivenConnectionIsServed;
     { With no factory the HTTP path is untouched: the feature is opt-in. }
     procedure WithoutAProtocolFactoryHttpStillWorks;
+    { paUpgrade SWAPS the protocol and keeps the connection: the fd, the slot and
+      the buffers survive, and the replacement serves the next byte. This is what
+      makes WebSocket a plugin rather than a branch in the accept loop. }
+    procedure AnUpgradedConnectionIsServedByTheReplacement;
   end;
 
 implementation
@@ -319,10 +360,104 @@ begin
   Result := False;
 end;
 
+function TUpgradingProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
+var
+  Txt: AnsiString;
+begin
+  if AIncoming.Len = 0 then
+    Exit(paContinue);
+  SetString(Txt, PAnsiChar(AIncoming.P), AIncoming.Len);
+  if (Pos('up', Txt) > 0) and (not FUpgraded) then
+  begin
+    FUpgraded := True;
+    { Output BEFORE the upgrade completes, as a real 101 response would be. }
+    FOut := 'switching'#10;
+    FPending := True;
+    Exit(paUpgrade);
+  end;
+  FOut := 'pre'#10;
+  FPending := True;
+  Result := paRespond;
+end;
+
+function TUpgradingProtocol.TakeOutput: TSlice;
+begin
+  if FPending then
+  begin
+    Result := SliceOf(PAnsiChar(FOut), PtrUInt(Length(FOut)));
+    FPending := False;
+  end
+  else
+    Result := SliceEmpty;
+end;
+
+procedure TUpgradingProtocol.OnClosed;
+begin
+end;
+
+function TUpgradingProtocol.TakeUpgrade: IConnectionProtocol;
+begin
+  if FUpgraded then
+    Result := TPostUpgradeProtocol.Create
+  else
+    Result := nil;
+end;
+
+function TUpgradingProtocol.IsLongLived: Boolean;
+begin
+  Result := False;
+end;
+
+constructor TPostUpgradeProtocol.Create;
+begin
+  inherited Create;
+  FOut := 'post'#10;
+  FPending := True;
+end;
+
+function TPostUpgradeProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  if AIncoming.Len = 0 then
+    Exit(paContinue);
+  FOut := 'post'#10;
+  FPending := True;
+  Result := paRespond;
+end;
+
+function TPostUpgradeProtocol.TakeOutput: TSlice;
+begin
+  if FPending then
+  begin
+    Result := SliceOf(PAnsiChar(FOut), PtrUInt(Length(FOut)));
+    FPending := False;
+  end
+  else
+    Result := SliceEmpty;
+end;
+
+procedure TPostUpgradeProtocol.OnClosed;
+begin
+end;
+
+function TPostUpgradeProtocol.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TPostUpgradeProtocol.IsLongLived: Boolean;
+begin
+  Result := True;
+end;
+
 function TProtocolMaker.MakeOne: IConnectionProtocol;
 begin
   Inc(Made);
   Result := TEchoProtocol.Create;
+end;
+
+function TUpgradingMaker.MakeOne: IConnectionProtocol;
+begin
+  Result := TUpgradingProtocol.Create;
 end;
 
 constructor TReactorRunner.Create(AReactor: TReactor);
@@ -2242,6 +2377,59 @@ begin
       Pos('HTTP/1.1 200', R) = 1);
   finally
     StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.AnUpgradedConnectionIsServedByTheReplacement;
+var
+  Maker: TUpgradingMaker;
+  Fd, N, Tries: Integer;
+  Raw, Got: AnsiString;
+  Buf: array[0..511] of Byte;
+begin
+  Maker := TUpgradingMaker.Create;
+  try
+    FHandler := TTestHandler.Create;
+    FStages := TStageRecorder.Create;
+    FReactor := TReactor.Create(0, FHandler.Handle);
+    FReactor.ProtocolFactory := Maker.MakeOne;
+    AssertTrue('Listen must succeed', FReactor.Listen);
+    FPort := FReactor.BoundPort;
+    FRunner := TReactorRunner.Create(FReactor);
+    FRunner.Start;
+    Sleep(120);
+    try
+      Fd := ConnectToServer;
+      AssertTrue('connected', Fd >= 0);
+      try
+        Raw := 'up'#10;
+        fpSend(Fd, @Raw[1], Length(Raw), 0);
+
+        Got := '';
+        Tries := 0;
+        while (Pos('post', Got) = 0) and (Tries < 100) do
+        begin
+          N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 60);
+          if N > 0 then
+          begin
+            SetString(Raw, PAnsiChar(@Buf[0]), N);
+            Got := Got + Raw;
+          end;
+          Inc(Tries);
+        end;
+
+        { The connection is still open and the REPLACEMENT answered. A reactor
+          that closed on paUpgrade would show nothing here. }
+        AssertTrue('the upgraded connection is still served: [' + Got + ']',
+          Pos('post', Got) > 0);
+      finally
+        fpClose(Fd);
+      end;
+    finally
+      StopServer;
+    end;
+  finally
+    Maker.Free;
   end;
 end;
 
