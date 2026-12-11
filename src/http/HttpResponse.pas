@@ -371,6 +371,7 @@ var
   H, Mi, S, Ms: Word;
   Dow: Integer;
   Sec: Int64;
+  NowU: TDateTime;
 begin
   { CACHED PER SECOND, and this is a measured fix rather than a guess.
 
@@ -391,7 +392,13 @@ begin
     value, because both would store a string for the second they just read.
     Deliberately NOT justified as "the reactor is single-threaded"; it is stated
     so a future multi-threaded reactor knows what it inherits. }
-  Sec := Int64(Trunc(NowUTC * 86400));
+  { ONE clock read. This was calling NowUTC four times - three Decode* passes
+    and the day-of-week each fetched the clock again, so a cache miss on a
+    boundary second could even mix two different instants into one header (a
+    date whose second and day disagree). One read removes both the syscall
+    redundancy and that inconsistency. }
+  NowU := NowUTC;
+  Sec := Int64(Trunc(NowU * 86400));
   if GDateCached and (Sec = GDateSec) then
     Exit(GDateText);
   GDateSec := Sec;
@@ -400,10 +407,10 @@ begin
     labelling it "GMT" produced a header five hours wrong - verified against
     `date -u` before and after. HTTP dates are always GMT; the value and the
     label have to agree. }
-  DecodeDate(NowUTC, Y, M, D);
-  DecodeTime(NowUTC, H, Mi, S, Ms);
+  DecodeDate(NowU, Y, M, D);
+  DecodeTime(NowU, H, Mi, S, Ms);
   { DayOfWeek: 1 = Sunday. Derived from the UTC instant for the same reason. }
-  Dow := DayOfWeek(NowUTC);
+  Dow := DayOfWeek(NowU);
   GDateText := Format('%s, %.2d %s %.4d %.2d:%.2d:%.2d GMT',
     [DayNames[Dow], D, MonthNames[M], Y, H, Mi, S]);
   GDateCached := True;
