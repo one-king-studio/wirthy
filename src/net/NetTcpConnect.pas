@@ -214,19 +214,29 @@ begin
     Exit(rrNotFound);
 
   try
-    { PREFER IPv6 when the system offers it, then fall back. Happy-eyeballs
-      (racing both) is a later optimisation; correct connectivity comes first. }
+    { TAKE THE FIRST ADDRESS, do not re-rank it.
+
+      getaddrinfo already sorts by RFC 6724, which weighs the DESTINATION
+      address, the SOURCE address and reachability - so on a host with no IPv6
+      route it returns IPv4 FIRST even though an AAAA record exists. An earlier
+      version scanned for IPv6 and overrode that, which made every request to a
+      dual-stack host fail with "host unreachable" on exactly this machine: the
+      AAAA record resolves, curl -4 works, curl -6 fails, and we were picking
+      the v6 address because it looked more modern.
+
+      Overriding a resolver's ordering is replacing its routing knowledge with a
+      guess. Happy-eyeballs (racing both) is the real answer for a host with a
+      flaky v6 path, and it is a later optimisation - but taking the first
+      address is CORRECT now, whereas preferring v6 was wrong. }
     Chosen := nil;
     P := Res;
     while P <> nil do
     begin
-      if P^.ai_family = AF_INET6 then
+      if (P^.ai_family = AF_INET) or (P^.ai_family = AF_INET6) then
       begin
         Chosen := P;
         Break;
       end;
-      if (Chosen = nil) and (P^.ai_family = AF_INET) then
-        Chosen := P;
       P := P^.ai_next;
     end;
 
