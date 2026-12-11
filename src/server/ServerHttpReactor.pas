@@ -813,6 +813,18 @@ begin
     accepted sockets and refused them all.
 
     An operator-supplied certificate always wins; this only fills a gap. }
+  { A REACTOR IS A SERVER, always. Forcing the role here rather than trusting the
+    caller fixes a bug whose symptom pointed nowhere near its cause: TTlsRole is
+    (trClient, trServer), so Default(TTlsCredentials).Role is trClient. A reactor
+    built with TlsEnabled := True and credentials left at their zero value ran a
+    CLIENT session on an accepted socket and answered a TLS ClientHello with one
+    of its own - "unexpected message" from curl AND from our own client, which
+    looks exactly like a broken handshake or a bad certificate and is neither.
+    ServerSettings already sets trServer, so only the direct construction path was
+    affected; making it unconditional removes the distinction. }
+  if FTlsEnabled then
+    FTlsCred.Role := trServer;
+
   if FTlsEnabled and (FTlsCred.CertPem = '') then
   begin
     if not GenerateLocalhostCert(FGeneratedCert, Err) then

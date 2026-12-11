@@ -22,7 +22,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets, ctypes,
-  HttpTypes, NetTls, NetTlsCert, ServerHttpReactor;
+  HttpTypes, NetTls, NetTlsCert, ServerHttpReactor, HttpClient, NetTlsClient;
 
 function system(command: PAnsiChar): cint; cdecl; external 'c' name 'system';
 
@@ -56,6 +56,9 @@ type
     { THE DEPLOYMENT CASE: enabling TLS with no certificate must produce a WORKING
       server, not one that accepts sockets and refuses them all. }
     procedure AReactorWithNoCertificateBootsAndServesTls;
+    { Listen succeeding is NOT the claim. This is: a real TLS client completes a
+      handshake against the GENERATED certificate and gets an HTTP answer. }
+    procedure AGeneratedCertificateActuallyServesHttps;
   end;
 
 implementation
@@ -288,6 +291,16 @@ begin
 end;
 
 type
+  { Runs the reactor so a client has a real TLS listener to talk to. }
+  TReactorRunner = class(TThread)
+  private
+    FReactor: TReactor;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(AReactor: TReactor);
+  end;
+
   { TRequestHandler is a method reference (`of object`), so the handler must be a
     method. A standalone function does not satisfy it - and the failure is a type
     error at the Create call, not at the call site a reader would expect. }
@@ -296,6 +309,22 @@ type
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
   end;
+
+constructor TReactorRunner.Create(AReactor: TReactor);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FReactor := AReactor;
+end;
+
+procedure TReactorRunner.Execute;
+begin
+  try
+    FReactor.Run;
+  except
+    { A terminating reactor may raise; the assertions are on the client. }
+  end;
+end;
 
 function THarnessHandler.Handle(const ARequest: TRequest;
   out AStatus: Word; out ABody: string): Boolean;
@@ -324,6 +353,55 @@ begin
       R.Listen);
     AssertTrue('and it must have minted a port', R.BoundPort > 0);
   finally
+    R.Free;
+    H.Free;
+  end;
+end;
+
+procedure TNetTlsCertTest.AGeneratedCertificateActuallyServesHttps;
+var
+  R: TReactor;
+  H: THarnessHandler;
+  Runner: TReactorRunner;
+  C: THttpClient;
+  Resp: THttpClientResponse;
+  Err: string;
+begin
+  Err := '';
+  H := THarnessHandler.Create;
+  R := TReactor.Create(0, H.Handle);
+  Runner := nil;
+  C := nil;
+  try
+    { TLS ON, certificate EMPTY: the reactor must mint one at boot. }
+    R.TlsEnabled := True;
+    AssertTrue('Listen', R.Listen);
+    AssertTrue('a port was bound', R.BoundPort > 0);
+
+    Runner := TReactorRunner.Create(R);
+    Runner.Start;
+    Sleep(200);
+
+    C := THttpClient.Create(4000, 4000);
+    { Insecure: the generated certificate is ephemeral, so a test cannot pin the
+      bytes in advance. What is being proved here is that the generated pair is
+      COHERENT ENOUGH TO SERVE - a key that did not match its certificate would
+      fail the handshake even with verification off, because the server cannot
+      complete CertificateVerify. }
+    C.TlsPolicy := InsecureTlsClientPolicy;
+    AssertTrue('an https request is answered with the GENERATED certificate: ' + Err,
+      C.Get('https://127.0.0.1:' + IntToStr(R.BoundPort) + '/health', Resp, Err));
+    AssertEquals('status', 200, Resp.Status);
+    AssertEquals('body', 'generated'#10, Resp.Body);
+  finally
+    C.Free;
+    if R <> nil then
+      R.Stop;
+    if Runner <> nil then
+    begin
+      Runner.WaitFor;
+      Runner.Free;
+    end;
     R.Free;
     H.Free;
   end;

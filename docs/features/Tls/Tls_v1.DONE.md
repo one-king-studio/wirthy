@@ -42,12 +42,28 @@ Five things the vendored source taught, each after a wrong guess:
 | Access violation inside the PEM write | `mbedtls_x509write_crt_pem` takes **five** parameters; the trailing `f_rng`/`p_rng` pair, if omitted from a cdecl declaration, is read from registers and **called as a function pointer** — the same trap `NetTls` records for `pk_parse_key` |
 | Access violation with no recognisable frame | PSA crypto needs `psa_crypto_init()`; `MBEDTLS_PSA_CRYPTO_C` is on in this build and mbedTLS does not self-initialise |
 | "PEM came back empty" on a full buffer | the PEM text starts at **`buf[0]`**, not at the end — the DER goes at the end (`x509write_crt.c:678`) and is then the *source* for the PEM write |
+| handshake `unexpected message` (`-0x7700`) from curl AND our client | `TTlsRole = (trClient, trServer)`, so `Default(TTlsCredentials).Role` is **`trClient`**: a reactor given credentials at their zero value ran a CLIENT session on an accepted socket and answered a ClientHello with one of its own. `ServerSettings` sets `trServer`, so only direct construction broke. The reactor now forces `trServer` when TLS is on — it is a server by definition |
 
 Struct sizes and field offsets are measured (`x509write_cert` 112, `pk_context`
 16, `san_list` 88 with type/len/p/next at 0/16/24/80), never guessed — the same
 rule the TLS shim follows.
 
-**The tests that matter** (`TestNetTlsCert`, 10): a real server+client handshake
+**Verified by hand with real curl** against a reactor started with TLS on and no
+certificate:
+
+```
+$ curl -sk https://127.0.0.1:$PORT/health        -> 200, "generated"
+$ curl -skv ...                                  -> TLSv1.3, subject CN=localhost, issuer CN=localhost
+$ openssl x509 -text | grep -A2 "Alternative"    -> IP Address:127.0.0.1, IP Address:::1, DNS:localhost
+$ curl -s http://127.0.0.1:$PORT/health          -> 000  (TLS-only, as intended)
+```
+
+The first end-to-end attempt failed with `-0x7700` from both curl and our own
+client — which is what exposed the role bug above. The socketpair test had passed
+all along, because it constructed the credentials explicitly and never exercised
+the reactor's default path. **Listening is not serving.**
+
+**The tests that matter** (`TestNetTlsCert`, 11): a real server+client handshake
 over a socketpair using the generated pair, a *verifying* client pinning it as its
 own CA, `openssl x509 -text` confirming X.509 v3 and the SANs, a 512-bit request
 raised to 2048, and a reactor booting with TLS on and no certificate. A generator
