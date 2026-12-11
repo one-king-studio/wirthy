@@ -70,6 +70,14 @@ type
       changing where the values COME FROM cannot bypass it. }
     procedure TlsConfigProducesTlsSettings;
     procedure HalfATlsConfigIsRefusedThroughTheConfigPath;
+    { GENERATE ON DEMAND: TLS with no certificate must turn on and produce a
+      working pair, so `--tls-self-signed` reaches the reactor. }
+    procedure TlsGenerateTurnsTlsOnWithoutACertificate;
+    { An operator certificate ALWAYS wins over generation. }
+    procedure AnExplicitCertificateBeatsGeneration;
+    { Generation is idempotent: ApplyTo calls it, and a caller that already
+      generated must not pay 450 ms again or, worse, get DIFFERENT material. }
+    procedure GenerationIsIdempotent;
   end;
 
 implementation
@@ -351,6 +359,58 @@ begin
   finally
     C.Free;
   end;
+end;
+
+procedure TSettingsTest.TlsGenerateTurnsTlsOnWithoutACertificate;
+var
+  S: TReactorSettings;
+begin
+  S := Default(TReactorSettings);
+  AssertFalse('off by default', S.TlsOn);
+  S.TlsGenerate := True;
+  AssertTrue('the generate flag alone turns TLS on', S.TlsOn);
+  FReactor := TReactor.Create(0, DummyHandler);
+  S.ApplyTo(FReactor);
+  AssertTrue('the reactor has TLS enabled', FReactor.TlsEnabled);
+  { A real pair reached the reactor, not an empty string. }
+  AssertTrue('a certificate was generated',
+    Pos('-----BEGIN CERTIFICATE-----', FReactor.TlsCredentials.CertPem) > 0);
+  AssertTrue('and its key',
+    Pos('-----BEGIN', FReactor.TlsCredentials.KeyPem) > 0);
+end;
+
+procedure TSettingsTest.AnExplicitCertificateBeatsGeneration;
+var
+  S: TReactorSettings;
+begin
+  S := Default(TReactorSettings);
+  S.TlsGenerate := True;
+  S.TlsCertPem := 'OPERATOR-CERT';
+  S.TlsKeyPem := 'OPERATOR-KEY';
+  FReactor := TReactor.Create(0, DummyHandler);
+  S.ApplyTo(FReactor);
+  { Generation must not overwrite what the operator supplied. }
+  AssertEquals('the operator certificate is used verbatim', 'OPERATOR-CERT',
+    FReactor.TlsCredentials.CertPem);
+  AssertEquals('and its key', 'OPERATOR-KEY', FReactor.TlsCredentials.KeyPem);
+end;
+
+procedure TSettingsTest.GenerationIsIdempotent;
+var
+  S: TReactorSettings;
+  FirstCert, FirstKey: string;
+begin
+  S := Default(TReactorSettings);
+  S.TlsGenerate := True;
+  S.EnsureCertificate;
+  FirstCert := S.TlsCertPem;
+  FirstKey := S.TlsKeyPem;
+  AssertTrue('generated', FirstCert <> '');
+  { A second call must be a no-op. If it regenerated, workers forked after the
+    first call would present DIFFERENT certificates for the same service. }
+  S.EnsureCertificate;
+  AssertEquals('the certificate is unchanged', FirstCert, S.TlsCertPem);
+  AssertEquals('the key is unchanged', FirstKey, S.TlsKeyPem);
 end;
 
 initialization

@@ -29,7 +29,7 @@ interface
 
 uses
   SysUtils, HttpTypes, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
-  ContainerRegistry, NetTls, ServerHttpReactor, ConfigStore;
+  ContainerRegistry, NetTls, NetTlsCert, ServerHttpReactor, ConfigStore;
 
 type
   { Everything an app sets on a reactor. Defaults are the do-nothing defaults, so
@@ -53,8 +53,20 @@ type
       itself, so a child never re-reads the disk. }
     TlsCertPem: string;
     TlsKeyPem: string;
-    { True when both halves of a TLS configuration are present. }
+    { Turn TLS on with a GENERATED self-signed certificate. No effect when both
+      PEMs are present: an operator certificate always wins. }
+    TlsGenerate: Boolean;
+    { True when TLS should be enabled: a real pair, or asked to generate one. }
     function TlsOn: Boolean;
+    { Mint a self-signed pair when TLS is on and no certificate was supplied.
+
+      CALL THIS BEFORE A FORK, never in a child. A 2048-bit generation costs ~450 ms
+      and produces DIFFERENT material every time, so generating per worker would
+      mean N workers each presenting a different certificate for the same service -
+      a load balancer or a client that pinned one would fail on every other
+      request, intermittently. Generating in the parent gives every worker the same
+      pair, and pays the cost once. }
+    procedure EnsureCertificate;
     { Refuse a configuration that cannot serve the traffic it advertises.
 
       Half a certificate is the dangerous case: enabling TLS with no key would
@@ -79,6 +91,10 @@ procedure ApplySettings(AReactor: TReactor; const ASettings: TReactorSettings);
 const
   CfgTlsCert = 'tls.cert-pem';
   CfgTlsKey  = 'tls.key-pem';
+  { Any non-empty value asks for a generated certificate. A boolean key would be
+    more natural, but the store's declaration helpers in the app are strings and
+    integers, and adding a third kind for one flag is not worth it. }
+  CfgTlsSelfSigned = 'tls.self-signed';
 
 { Fill the TLS half of ASettings from AStore. Declares nothing: the caller
   declares the keys, so a deployment that does not use TLS never has to supply
@@ -93,7 +109,22 @@ implementation
 
 function TReactorSettings.TlsOn: Boolean;
 begin
-  Result := (TlsCertPem <> '') and (TlsKeyPem <> '');
+  Result := ((TlsCertPem <> '') and (TlsKeyPem <> '')) or TlsGenerate;
+end;
+
+procedure TReactorSettings.EnsureCertificate;
+var
+  Pair: TSelfSignedCert;
+  Err: string;
+begin
+  { Already complete, or TLS is off: nothing to do. }
+  if (TlsCertPem <> '') or (not TlsGenerate) then
+    Exit;
+  if not GenerateLocalhostCert(Pair, Err) then
+    raise Exception.Create(
+      'ServerSettings: could not generate a self-signed certificate: ' + Err);
+  TlsCertPem := Pair.CertPem;
+  TlsKeyPem := Pair.KeyPem;
 end;
 
 procedure TReactorSettings.Validate;
@@ -129,6 +160,10 @@ begin
     case, so reaching here with one half is impossible. }
   if TlsOn then
   begin
+    { ApplyTo may be reached without EnsureCertificate having run - the single
+      process path and the tests both do - so the generation happens here too. It
+      is idempotent: a second call sees the PEMs it wrote and returns. }
+    EnsureCertificate;
     Cred := Default(TTlsCredentials);
     Cred.Role := trServer;
     Cred.CertPem := TlsCertPem;
@@ -150,6 +185,12 @@ begin
     Exit;
   ASettings.TlsCertPem := AStore.AsString(CfgTlsCert);
   ASettings.TlsKeyPem := AStore.AsString(CfgTlsKey);
+  { GUARDED, because an undeclared key is a hard error in the store - and it is
+    right that it is. A deployment that predates this flag, or a test that declares
+    only the two PEM keys, must not fail merely because a newer key exists; the
+    question "was it declared" is the caller's to answer. }
+  if AStore.IsDeclared(CfgTlsSelfSigned) then
+    ASettings.TlsGenerate := AStore.AsString(CfgTlsSelfSigned) <> '';
 end;
 
 end.

@@ -805,8 +805,9 @@ var
   { Measurement flag: wire a container to measure what request scopes cost. The
     demo wires one by default so the DI path is what gets benchmarked. }
   NoContainer: Boolean;
-  { TLS: --tls-cert / --tls-key point at PEM files. TLS is OFF unless both are
-    given, per the FEATURE's default-off decision. }
+  { TLS: --tls-cert / --tls-key point at PEM files, or --tls-self-signed generates
+    an ephemeral pair when neither is given. TLS is OFF by default, per the
+    FEATURE's decision. }
   { The configuration store. Flags become its OVERRIDE layer, so a deployment
     can supply the same settings from a file or the environment and a flag still
     wins for a one-off run. Two sources of truth was the bug shape this
@@ -893,6 +894,8 @@ begin
     'server certificate PEM, inline'));
   Config.Declare(DeclareString(CfgTlsKey, '',
     'server private key PEM, inline'));
+  Config.Declare(DeclareString(CfgTlsSelfSigned, '',
+    'generate an ephemeral self-signed certificate when no cert is given'));
   try
     Config.LoadFile(ConfigPath);
   except
@@ -979,6 +982,13 @@ begin
     begin
       Inc(I);
       Config.SetOverride(CfgTlsKey, ReadFileText(ParamStr(I)));
+    end
+    else if Arg = '--tls-self-signed' then
+    begin
+      { Turn TLS on without supplying a certificate. The pair is generated at boot
+        and is EPHEMERAL, so a client cannot pin it across a restart - the warning
+        printed by the reactor says so. An explicit --tls-cert always wins. }
+      Config.SetOverride(CfgTlsSelfSigned, '1');
     end
     else if Arg = '--config' then
     begin
@@ -1082,6 +1092,15 @@ begin
         assignments, and every setting the copy missed was silently absent in
         every worker. The router went first; TLS was still missing, which made
         `--workers N --tls-cert ... --tls-key ...` serve PLAINTEXT. }
+      { GENERATE THE CERTIFICATE HERE, IN THE PARENT, BEFORE ANY FORK.
+
+        A 2048-bit generation costs ~450 ms and yields different material every
+        run. Generating per worker would give each one a DIFFERENT certificate for
+        the same service, so a client that pinned one - or a load balancer checking
+        consistency - would fail on most requests, intermittently and confusingly.
+        Doing it once here means every worker inherits the same pair and the cost
+        is paid a single time. }
+      Settings.EnsureCertificate;
       Cluster.Settings := Settings;
       try
         WriteLn('wirthy-server ', WirthyVersion, ' listening on port ', Port);

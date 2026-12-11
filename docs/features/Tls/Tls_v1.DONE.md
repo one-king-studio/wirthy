@@ -48,6 +48,20 @@ Struct sizes and field offsets are measured (`x509write_cert` 112, `pk_context`
 16, `san_list` 88 with type/len/p/next at 0/16/24/80), never guessed — the same
 rule the TLS shim follows.
 
+**Reachable from the binary.** `--tls-self-signed` (or `tls.self-signed` in the
+config store) turns TLS on with a generated pair. `TReactorSettings` gained
+`TlsGenerate` and `EnsureCertificate`; the app calls it **in the parent, before
+the fork**, because a 2048-bit generation is ~450 ms and yields different material
+every run — generating per worker would give each one a DIFFERENT certificate for
+the same service, so a client that pinned one would fail intermittently. Verified:
+`--workers 2` returns identical SHA1 fingerprints across requests.
+
+`--tls-cert`/`--tls-key` still win when supplied; generation only fills a gap.
+Note this correction: an earlier note in this session claimed the app never wired
+TLS at all. **That was wrong** — TLS lives in `ServerSettings.ApplyTo`, which both
+the single-process and cluster paths call. The real gap was narrower: no way to
+enable TLS *without* supplying a certificate.
+
 **Verified by hand with real curl** against a reactor started with TLS on and no
 certificate:
 
