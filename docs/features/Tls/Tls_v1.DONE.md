@@ -3,11 +3,23 @@
 **Related Specification:** `Tls_v1.SPEC.md`
 **Related Feature:** `FEATURE.md`
 
-## Status: PARTIAL — plumbing complete, handshake UNVERIFIED
+## Status: WORKING — superseded by the notes below
 
-Read this before trusting anything else in the file: **no test proves a TLS
-handshake completes.** The seam, the linking and the reactor state machine exist
-and compile; nothing has driven them end to end.
+**This header was true when written and is now stale.** A TLS handshake does
+complete, end to end, and it is tested. Corrected here rather than rewritten so
+the original caution stays visible: at the time, nothing had driven it.
+
+Verified against the release binary: HTTPS `/health` returns **200** and a
+plaintext request to the same port is **refused** (curl status 000). 21 tests
+across `tests/TestNetTls.pas` (shim: linking, credential parsing, a real
+handshake over a socketpair, data round trip) and `tests/TestTlsReactor.pas`
+(handshake deadline, stall, trickle, plaintext rejection, D3 encryption on the
+wire, protocol upgrade).
+
+**What is still genuinely open** — the items at the bottom of this file that were
+never ticked: self-signed generation (a server with no cert still refuses to
+start), server-side TLS at 10,000 connections (measured at 1,000, projected
+only), and wiring the vendored mbedTLS shim into the client's `TTcpConnect`.
 
 ## Delivered
 
