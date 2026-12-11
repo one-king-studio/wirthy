@@ -772,15 +772,24 @@ begin
     Exit;
   FShutdownPhase := spDraining;
   FShutdownStartedMs := Int64(GetTickCount64);
-  { STOP ACCEPTING FIRST. Unwatching the listener means the kernel queues or
-    refuses new connections rather than this process accepting them and then
-    dropping them mid-response. }
-  if FListenFd >= 0 then
-  begin
-    FMultiplexer.Unwatch(FListenFd);
-    fpClose(FListenFd);
-    FListenFd := -1;
-  end;
+  { NOTHING ELSE HAPPENS HERE, and that is deliberate.
+
+    Stop is called from a SIGNAL HANDLER and from other threads. Closing the
+    listener here - which an earlier version did - is a data race: the reactor
+    thread may be inside epoll_wait or AcceptAll, holding that fd in the event
+    array it is walking. Closing the same fd concurrent with AcceptAll(2) is not
+    "occasionally wrong", it is undefined: the fd can be reused by another
+    accept, and the reactor then watches a descriptor it does not own.
+
+    The symptom was intermittent and would have been miserable to diagnose from
+    a bug report: 1 run in 5 hung, with no output. Found by repeating the leak
+    gate five times.
+
+    The listener is closed by the LOOP, on the reactor thread, the first turn it
+    sees spDraining - which is the same rule the rest of this reactor follows:
+    every reactor mutation happens on one thread. }
+  { FRunning stays True: the loop must keep turning to finish what is in
+    flight. Run exits on the phase, not on this flag. }
   { FRunning stays True: the loop must keep turning to finish what is in
     flight. Run exits on the phase, not on this flag. }
 end;
@@ -2490,6 +2499,17 @@ begin
   Result := False;
   Now64 := Int64(GetTickCount64);
   Active := 0;
+
+  { STOP ACCEPTING, on THIS thread. Stop() only sets the phase; closing the
+    listener there would race AcceptAll, which may be walking that fd in the
+    event array. Doing it here means every reactor mutation still happens on one
+    thread - the rule the rest of this unit already follows. }
+  if FListenFd >= 0 then
+  begin
+    FMultiplexer.Unwatch(FListenFd);
+    fpClose(FListenFd);
+    FListenFd := -1;
+  end;
 
   for I := 0 to ConnectionCount - 1 do
   begin
