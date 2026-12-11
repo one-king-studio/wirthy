@@ -95,6 +95,27 @@ with a message that read like a *name* problem.
 4. **`ResolveAddress6` is broken** on this FPC build — returns -1 for a name
    that has an AAAA record; `getaddrinfo` is used instead.
 
+## Phase 6 — Async exchange and an example (added)
+
+- [x] `src/http/HttpExchange.pas` — `THttpExchange`, the request as STEPS
+- [x] Red/Green `StepDoesNotBlockUntilDone` — the property that distinguishes it
+- [x] Red/Green `ADrivenExchangeCompletes`
+- [x] Red/Green `AnInvalidUrlFailsImmediately`
+- [x] Red/Green `TheSocketAndInterestAreExposed`
+- [x] Red/Green `CloseIsIdempotent` / `ATerminalStateStaysTerminal`
+- [x] `examples/http_client.pas` — both APIs in one file, verified by hand
+
+### Bugs found in the async exchange
+
+1. **`StepConnecting` never called `Advance`** — it only checked the deadline.
+   The exchange span in `hsConnecting` for the whole five-second test budget and
+   never reached `hsSending`. `CheckTimeout` reports a deadline; it does not
+   complete a connect.
+2. **Every request carried a NUL inside `User-Agent`.** I hand-counted a slice
+   length as 21 for a 20-character literal, so the slice swallowed the
+   terminator and our own server correctly answered 400. Lengths are now derived
+   from `Length()` at every call site.
+
 ### Deliberately NOT done
 
 Chunked response decode, redirects, connection reuse, TLS, happy-eyeballs,
