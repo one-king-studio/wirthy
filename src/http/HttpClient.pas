@@ -258,7 +258,7 @@ var
   U: TUrl;
   Detail: string;
   C: TTcpConnect;
-  Addr: TInetSockAddr;
+  Addr: TResolvedAddr;
   R: TConnectResult;
   Port: Word;
   HostBuf: array[0..511] of Byte;
@@ -272,6 +272,7 @@ var
   Deadline: Int64;
   AFd: Integer;
   RR: TResolveResult;
+  HostText: string;
 begin
   Result := False;
   AError := '';
@@ -312,7 +313,14 @@ begin
   end;
 
   { ---- connect ---- }
-  RR := ResolveHost(AnsiString(SliceText(U.Host)), Port, Addr);
+  { Host may still carry its URL brackets for an IPv6 literal; they are URL
+    syntax, not address syntax, and getaddrinfo will not recognise '[::1]'. }
+  HostText := SliceText(U.Host);
+  if (Length(HostText) >= 2) and (HostText[1] = '[') and
+     (HostText[Length(HostText)] = ']') then
+    HostText := Copy(HostText, 2, Length(HostText) - 2);
+
+  RR := ResolveAddr(AnsiString(HostText), Port, Addr);
   if RR <> rrOk then
   begin
     AError := 'cannot resolve ' + SliceText(U.Host);

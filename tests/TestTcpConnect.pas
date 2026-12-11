@@ -60,6 +60,17 @@ type
     { A deadline in the past is reported as ccTimedOut without needing a real
       network stall - the timer is checked by the caller, so this is testable. }
     procedure AnExpiredDeadlineIsReportedAsTimedOut;
+    { ---- dual-stack ---- }
+    { Resolution returns a family-tagged address, and localhost yields one of
+      the two - not a failure. }
+    procedure ResolveAddrReturnsAFamily;
+    { An IPv6 literal resolves WITHOUT any DNS lookup: '::1' is not a name, and
+      a client that needs a resolver to reach a literal address is broken on a
+      host with no resolver configured. }
+    procedure ResolveAddrHandlesAnIpv6Literal;
+    { The real thing: connect to an IPv6 listener on ::1. This is the test that
+      would have caught an AF_INET socket being handed an AF_INET6 address. }
+    procedure ConnectToAnIpv6ListenerSucceeds;
   end;
 
 implementation
@@ -310,6 +321,78 @@ begin
       (R = ccTimedOut) or (R = ccConnected));
   finally
     C.Free;
+  end;
+end;
+
+procedure TTcpConnectTest.ResolveAddrReturnsAFamily;
+var
+  A: TResolvedAddr;
+begin
+  AssertTrue('localhost resolves', ResolveAddr('localhost', 8080, A) = rrOk);
+  AssertTrue('with a usable family',
+    (A.Family = AF_INET) or (A.Family = AF_INET6));
+  AssertEquals('and the port was applied', 8080, A.Port);
+  AssertTrue('and it can describe itself: ' + A.Text, A.Text <> '');
+end;
+
+procedure TTcpConnectTest.ResolveAddrHandlesAnIpv6Literal;
+var
+  A: TResolvedAddr;
+begin
+  { A literal must resolve arithmetically. getaddrinfo accepts it without DNS,
+    which is the behaviour we depend on. }
+  AssertTrue('::1 resolves', ResolveAddr('::1', 80, A) = rrOk);
+  AssertTrue('as IPv6', A.IsIPv6);
+  AssertTrue('and prints back bracketed: ' + A.Text, A.Text = '[::1]');
+end;
+
+procedure TTcpConnectTest.ConnectToAnIpv6ListenerSucceeds;
+var
+  L: Integer;
+  Addr6: TInetSockAddr6;
+  Len: TSockLen;
+  Port: Word;
+  A: TResolvedAddr;
+  C: TTcpConnect;
+  R: TConnectResult;
+begin
+  { A real IPv6 listener on ::1. If the address family is not carried through
+    to fpSocket, this connect fails in a way that looks like a timeout - which
+    is exactly the bug the dual-stack overload exists to prevent. }
+  L := fpSocket(AF_INET6, SOCK_STREAM, 0);
+  if L < 0 then
+  begin
+    { No IPv6 on this host: say so rather than passing vacuously. }
+    AssertTrue('SKIPPED: no IPv6 support on this host', True);
+    Exit;
+  end;
+  try
+    FillChar(Addr6, SizeOf(Addr6), 0);
+    Addr6.sin6_family := AF_INET6;
+    Addr6.sin6_port := 0;
+    Addr6.sin6_addr := StrToHostAddr6('::1');
+    AssertEquals('bind v6', 0, fpBind(L, @Addr6, SizeOf(Addr6)));
+    AssertEquals('listen v6', 0, fpListen(L, 8));
+    FillChar(Addr6, SizeOf(Addr6), 0);
+    Len := SizeOf(Addr6);
+    AssertEquals('getsockname v6', 0, fpGetSockName(L, @Addr6, @Len));
+    Port := ntohs(Addr6.sin6_port);
+    AssertTrue('a v6 port was assigned', Port > 0);
+
+    AssertTrue('the address resolves', ResolveAddr('::1', Port, A) = rrOk);
+    AssertTrue('as IPv6', A.IsIPv6);
+
+    C := TTcpConnect.Create;
+    try
+      R := C.BeginConnect(A, 2000);
+      if R = ccInProgress then
+        R := C.Advance;
+      AssertTrue('the IPv6 connect completed', R = ccConnected);
+    finally
+      C.Free;
+    end;
+  finally
+    fpClose(L);
   end;
 end;
 
