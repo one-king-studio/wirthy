@@ -24,7 +24,9 @@ lifetime:
 - [ ] Each link receives the request, the response and the next link, and may
       return without calling it (short-circuit).
 - [ ] A short-circuited chain still yields a response; nothing "falls through".
-- [ ] A link may inspect and modify the response on the way back out.
+- [ ] A link may set headers and status BEFORE the terminal runs. It may read the
+      response after, but header mutation after the body starts RAISES — see the
+      correction below.
 - [ ] Global middleware and per-route middleware compose: global outermost.
 - [ ] An exception from a link becomes a 500 and does not escape to the reactor.
 
@@ -67,6 +69,24 @@ type
     function Count: Integer;
   end;
 ```
+
+### CORRECTION — headers cannot be set on the way back out
+
+This SPEC originally claimed a link could "modify the response on the way out".
+**That is wrong, and writing the test is what showed it.** `TResponse` closes its
+headers when the body starts, deliberately: HTTP cannot express a header after a
+body, so `SetHeader` raises rather than silently dropping it.
+
+The consequence for middleware design is real, not pedantic: a link that wants to
+add `X-Response-Time` must either
+
+- set it BEFORE calling next (so it cannot carry timing), or
+- have the terminal build its body lazily (a streaming producer), or
+- be the thing that serialises the response.
+
+The implemented tests assert both directions: a header set before the chain runs
+survives, and setting one after the body raises. `ASetHeaderAfterTheBodyRaises`
+pins the constraint so a future change to `TResponse` cannot quietly remove it.
 
 ### Why a chain and not lifecycle operators
 

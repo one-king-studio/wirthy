@@ -28,7 +28,7 @@ uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
-  ContainerRegistry, NetTls;
+  ContainerRegistry, NetTls, HttpMiddleware;
 
 const
   ConnectionCount = 10000;
@@ -268,6 +268,21 @@ type
       rsMatched becomes reachable; when nil, the legacy handler is called
       directly, so an app that does not route is unaffected. }
     FRouter: TRouter;
+    { The assembled middleware chain. FDispatch is nil unless middleware was
+      registered, so the default path is one Assigned test - no closure, no
+      per-request assembly. }
+    FDispatch: TNextLink;
+    FMiddleware: TMiddlewareChain;
+    { Bound for the duration of ONE synchronous dispatch, because a TNextLink
+      signature cannot carry the slot or the keep-alive decision. Safe because
+      dispatch does not re-enter. }
+    FLinkSlot: Integer;
+    FLinkKeepAlive: Boolean;
+    { True once the terminal has serialised the response. A middleware that
+      SHORT-CIRCUITS never calls next, so nothing has built the response - the
+      reactor must do it. Without this flag a short-circuit produced no bytes at
+      all, which is what the socket test caught. }
+    FTerminalRan: Boolean;
     FOffload: TOffloadHook;
     FFileHook: TFileHook;
     FWorkPool: TWorkPool;
@@ -309,6 +324,15 @@ type
       one linear pass a few times a second. }
     procedure SweepTimeouts;
     procedure SetHandshakeTimeout(AValue: Integer);
+    { The TNextLink adapter. A TNextLink cannot carry the slot and keep-alive
+      flag, so they are parked in fields for the duration of one dispatch - safe
+      because dispatch is synchronous on the reactor thread and does not
+      re-enter. }
+    function DispatchAsLink(const AReq: TRequest; var AResp: TResponse;
+      const ACtx: TRequestContext): Boolean;
+    { The dispatch cascade as a callable, so middleware can wrap it. }
+    function DispatchTerminal(ASlot: Integer; const AReq: TRequest;
+      AKeepAlive: Boolean; const ACtx: TRequestContext): Boolean;
     function GetBridged: Int64;
     function GetWorkCompleted: Int64;
     function GetWorkRefused: Int64;
@@ -420,6 +444,9 @@ type
       purely additive: an app that does not route is unaffected. When assigned,
       a route hit publishes rsMatched before rsHandling. }
     property Router: TRouter read FRouter write FRouter;
+    { Middleware around the handler. Set BEFORE Listen: the chain is assembled
+      once, and nil leaves the direct dispatch path untouched. }
+    property Middleware: TMiddlewareChain read FMiddleware write FMiddleware;
     { Optional service container. When assigned, each request gets its own scope,
       disposed at completion, and handlers receive it via TRequestContext.
       Nil keeps the no-DI path: no scope is created and nothing allocates. }
@@ -680,6 +707,15 @@ begin
     the loop makes progress instead of spinning on a listener that can never be
     drained. }
   FReserveFd := fpOpen('/dev/null', O_RDONLY);
+
+  { BUILD THE MIDDLEWARE CHAIN ONCE. With no chain registered FDispatch stays
+    nil and dispatch is a direct call, so the default path pays one Assigned
+    test and nothing else. Building here rather than per request is what makes
+    that possible: the chain is a call graph, not a list walked per request. }
+  if Assigned(FMiddleware) and (FMiddleware.Count > 0) then
+    { No `@`: in Delphi mode a method name IS the method reference. `@` expects
+      a variable and is rejected. }
+    FDispatch := FMiddleware.Build(DispatchAsLink);
   Result := True;
 end;
 
@@ -715,6 +751,179 @@ begin
     FSweepIntervalMs := 1000
   else
     FSweepIntervalMs := AValue;
+end;
+
+function TReactor.DispatchTerminal(ASlot: Integer; const AReq: TRequest;
+  AKeepAlive: Boolean; const ACtx: TRequestContext): Boolean;
+var
+  Status: Word;
+  Body: string;
+  Ctx: TRequestContext;
+  RMatch: TRouteMatch;
+begin
+  { The cascade, unchanged. Params and scope are per-request state the terminal
+    owns; middleware receives the caller's context so a link can resolve a
+    service before deciding whether the handler runs. }
+  FTerminalRan := True;
+  Ctx := ACtx;
+  Result := True;
+    if Assigned(FRouter) then
+    begin
+      { ROUTED DISPATCH. The router decides WHICH action runs; this branch only
+        supplies the response object and the Connection framing, which are the
+        reactor's business. rsMatched is published the moment a pattern is
+        selected, so an observer can measure match cost separately from handler
+        cost - that separation is the reason the stage exists.
+
+        Params are bound by Match and currently discarded: TRouteAction takes
+        only (request, response), which is what keeps it structurally identical
+        to TResponseHandler. A route that needs params will get them when the
+        action signature grows - recorded as the known limitation rather than
+        hidden behind a per-connection stash, which is the mutable-state shape
+        that caused four bugs on this reactor already. }
+      RMatch := FRouter.Match(AReq);
+      if RMatch.PathMatched then
+        AdvanceStage(ASlot, rsMatched);
+
+      { PRECEDENCE, in one place and stated once:
+
+          1. A matched ROUTE ACTION wins. The route table is the app's declared
+             intent; a catch-all context handler must not shadow it.
+          2. A path that matched but not for this method is 405. This must stay
+             reachable WITH a context handler assigned, which is what a
+             `PathMatched and (Action or ContextHandler)` test broke: with Action
+             nil it fell into dispatch and the context handler answered 200 to a
+             method the path does not accept.
+          3. Only an UNMATCHED path reaches the context handler - that is where a
+             container-aware 404 or a catch-all page belongs.
+
+        Before this, assigning both meant routing and 405 detection were both
+        dead, which is why the app never set both and container-aware code could
+        only run on an unrouted path. }
+      if RMatch.PathMatched and Assigned(RMatch.Action) then
+      begin
+        { The response was initialised once before dispatch; re-initialising here
+          would wipe any header middleware had already set. }
+        { The context carries the scope and the MATCHED PARAMS. TRouteAction now
+          takes the context too, so a ROUTED handler can use DI and params - it
+          could not before, which meant container-aware code could only run on an
+          unrouted path. }
+        Ctx.Scope := FRequestScopes[ASlot];
+        Ctx.Params := RMatch.Params;
+        { The route action, unconditionally: it is the matched handler. }
+        if not RMatch.Action(AReq, FResp, Ctx) then
+        begin
+          Result := False;
+          Exit;
+        end;
+        if not BuildResponseFrom(ASlot, FResp, AKeepAlive) then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end
+      else if RMatch.PathMatched then
+      begin
+        { 405, not 404: the path exists and the method does not. The Allow set
+          comes from the terminal node, so the client is told what WOULD work. }
+        Body := 'Method Not Allowed' + #10;
+        if not BuildResponse(ASlot, 405, Body, AKeepAlive) then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end
+      else if Assigned(FContextHandler) then
+      begin
+        { Nothing matched. The context handler gets it with NO params, which is
+          where a container-aware 404 or a catch-all page belongs. }
+        Ctx.Scope := FRequestScopes[ASlot];
+        Ctx.Params.Count := 0;
+        if not FContextHandler(AReq, FResp, Ctx) then
+        begin
+          Result := False;
+          Exit;
+        end;
+        if not BuildResponseFrom(ASlot, FResp, AKeepAlive) then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end
+      else
+      begin
+        Body := 'Not Found' + #10;
+        if not BuildResponse(ASlot, 404, Body, AKeepAlive) then
+        begin
+          Result := False;
+          Exit;
+        end;
+      end;
+    end
+    else if Assigned(FContextHandler) then
+    begin
+      { ContextHandler WITHOUT a router. It must work here too: otherwise
+        assigning it is a silent no-op that falls through to ResponseHandler,
+        which is the same "setting silently absent" bug the cluster had with the
+        router. Params stay empty because nothing matched. }
+      FRequestArena.Reset;
+      FResp.ReleaseBody;
+      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+      if AKeepAlive then
+        FResp.SetHeader('Connection', 'keep-alive')
+      else
+        FResp.SetHeader('Connection', 'close');
+      Ctx.Scope := FRequestScopes[ASlot];
+      Ctx.Params.Count := 0;
+      if not FContextHandler(AReq, FResp, Ctx) then
+      begin
+        Result := False;
+        Exit;
+      end;
+      if not BuildResponseFrom(ASlot, FResp, AKeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end
+    else if Assigned(FResponseHandler) then
+    begin
+      { Initialised before dispatch; see the note in ServeRequests. }
+      if not FResponseHandler(AReq, FResp) then
+      begin
+        Result := False;
+        Exit;
+      end;
+      if not BuildResponseFrom(ASlot, FResp, AKeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end
+    else
+    begin
+      Status := 200;
+      Body := '';
+      if not FHandler(AReq, Status, Body) then
+      begin
+        Result := False;
+        Exit;
+      end;
+      if not BuildResponse(ASlot, Status, Body, AKeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+  Result := True;
+end;
+
+function TReactor.DispatchAsLink(const AReq: TRequest; var AResp: TResponse;
+  const ACtx: TRequestContext): Boolean;
+begin
+  { AResponse is the reactor's own FResp: the terminal writes into it directly.
+    The parameter exists only to satisfy the chain's signature. }
+  Result := DispatchTerminal(FLinkSlot, AReq, FLinkKeepAlive, ACtx);
 end;
 
 procedure TReactor.SweepTimeouts;
@@ -1683,6 +1892,7 @@ var
   FileStatus: Word;
   RMatch: TRouteMatch;
   Ctx: TRequestContext;
+  Ok: Boolean;
 begin
   Result := True;
   P := @FConns[ASlot];
@@ -1812,186 +2022,76 @@ begin
     already does for any other ServeRequests failure. Not a 500: the response
     object may be half-built, and a partial response that lies about its
     Content-Length is worse than a closed socket. }
+  { DISPATCH. One callable, so middleware can wrap it. With no middleware the
+    reactor calls the terminal directly: no chain, no closure, no allocation.
+
+    THE SCOPE IS BOUND HERE, before dispatch, not only inside the terminal. A
+    middleware that wants to resolve an auth guard from the container must see
+    it - binding it in the terminal would mean middleware always runs with an
+    empty scope, which would work until someone wrote the first useful
+    middleware and then fail in a confusing way. The terminal re-binds the same
+    value; it is per-request state, not a live handle. }
+  Ctx.Scope := FRequestScopes[ASlot];
+
+  { THE RESPONSE MUST EXIST BEFORE MIDDLEWARE RUNS. Each cascade branch used to
+    call FResp.Init itself, which was fine while the cascade WAS the dispatch -
+    but middleware now runs in front of it, and a link that sets a header before
+    calling next would hit an uninitialised header array. The symptom was
+    'TResponse: too many headers (0)' and an access violation, found by the
+    socket tests.
+
+    Initialising here, once, is also the correct ownership: the reactor owns the
+    response and its framing, and the Connection header is the reactor's to
+    decide - a middleware that wants to override it can, because it runs after. }
+  FRequestArena.Reset;
+  FResp.ReleaseBody;
+  FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+  if KeepAlive then
+    FResp.SetHeader('Connection', 'keep-alive')
+  else
+    FResp.SetHeader('Connection', 'close');
+
+  { THE ERROR BOUNDARY. It was inside the dispatch cascade before the extraction
+    moved the cascade to its own method - and taking the cascade without taking
+    the try meant an exception escaped ServeRequests, unwound out of Run and
+    killed the reactor thread. The three middleware tests found it immediately:
+    every request timed out with an empty response.
+
+    A handler's (or middleware's) failure is its OWN connection's problem. The
+    response is abandoned and the connection closed, which is what the caller
+    already does for any other ServeRequests failure. Not a 500: the response may
+    be half-built, and a partial response that lies about its Content-Length is
+    worse than a closed socket. }
   try
-    if Assigned(FRouter) then
+    if Assigned(FDispatch) then
     begin
-      { ROUTED DISPATCH. The router decides WHICH action runs; this branch only
-        supplies the response object and the Connection framing, which are the
-        reactor's business. rsMatched is published the moment a pattern is
-        selected, so an observer can measure match cost separately from handler
-        cost - that separation is the reason the stage exists.
-
-        Params are bound by Match and currently discarded: TRouteAction takes
-        only (request, response), which is what keeps it structurally identical
-        to TResponseHandler. A route that needs params will get them when the
-        action signature grows - recorded as the known limitation rather than
-        hidden behind a per-connection stash, which is the mutable-state shape
-        that caused four bugs on this reactor already. }
-      RMatch := FRouter.Match(Req);
-      if RMatch.PathMatched then
-        AdvanceStage(ASlot, rsMatched);
-
-      { PRECEDENCE, in one place and stated once:
-
-          1. A matched ROUTE ACTION wins. The route table is the app's declared
-             intent; a catch-all context handler must not shadow it.
-          2. A path that matched but not for this method is 405. This must stay
-             reachable WITH a context handler assigned, which is what a
-             `PathMatched and (Action or ContextHandler)` test broke: with Action
-             nil it fell into dispatch and the context handler answered 200 to a
-             method the path does not accept.
-          3. Only an UNMATCHED path reaches the context handler - that is where a
-             container-aware 404 or a catch-all page belongs.
-
-        Before this, assigning both meant routing and 405 detection were both
-        dead, which is why the app never set both and container-aware code could
-        only run on an unrouted path. }
-      if RMatch.PathMatched and Assigned(RMatch.Action) then
-      begin
-        FRequestArena.Reset;
-        FResp.ReleaseBody;
-        FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
-        if KeepAlive then
-          FResp.SetHeader('Connection', 'keep-alive')
-        else
-          FResp.SetHeader('Connection', 'close');
-        { The context carries the scope and the MATCHED PARAMS. TRouteAction now
-          takes the context too, so a ROUTED handler can use DI and params - it
-          could not before, which meant container-aware code could only run on an
-          unrouted path. }
-        Ctx.Scope := FRequestScopes[ASlot];
-        Ctx.Params := RMatch.Params;
-        { The route action, unconditionally: it is the matched handler. }
-        if not RMatch.Action(Req, FResp, Ctx) then
-        begin
-          Result := False;
-          Exit;
-        end;
-        if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
-        begin
-          Result := False;
-          Exit;
-        end;
-      end
-      else if RMatch.PathMatched then
-      begin
-        { 405, not 404: the path exists and the method does not. The Allow set
-          comes from the terminal node, so the client is told what WOULD work. }
-        Body := 'Method Not Allowed' + #10;
-        if not BuildResponse(ASlot, 405, Body, KeepAlive) then
-        begin
-          Result := False;
-          Exit;
-        end;
-      end
-      else if Assigned(FContextHandler) then
-      begin
-        { Nothing matched. The context handler gets it with NO params, which is
-          where a container-aware 404 or a catch-all page belongs. }
-        FRequestArena.Reset;
-        FResp.ReleaseBody;
-        FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
-        if KeepAlive then
-          FResp.SetHeader('Connection', 'keep-alive')
-        else
-          FResp.SetHeader('Connection', 'close');
-        Ctx.Scope := FRequestScopes[ASlot];
-        Ctx.Params.Count := 0;
-        if not FContextHandler(Req, FResp, Ctx) then
-        begin
-          Result := False;
-          Exit;
-        end;
-        if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
-        begin
-          Result := False;
-          Exit;
-        end;
-      end
-      else
-      begin
-        Body := 'Not Found' + #10;
-        if not BuildResponse(ASlot, 404, Body, KeepAlive) then
-        begin
-          Result := False;
-          Exit;
-        end;
-      end;
-    end
-    else if Assigned(FContextHandler) then
-    begin
-      { ContextHandler WITHOUT a router. It must work here too: otherwise
-        assigning it is a silent no-op that falls through to ResponseHandler,
-        which is the same "setting silently absent" bug the cluster had with the
-        router. Params stay empty because nothing matched. }
-      FRequestArena.Reset;
-      FResp.ReleaseBody;
-      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
-      if KeepAlive then
-        FResp.SetHeader('Connection', 'keep-alive')
-      else
-        FResp.SetHeader('Connection', 'close');
-      Ctx.Scope := FRequestScopes[ASlot];
-      Ctx.Params.Count := 0;
-      if not FContextHandler(Req, FResp, Ctx) then
-      begin
-        Result := False;
-        Exit;
-      end;
-      if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
-      begin
-        Result := False;
-        Exit;
-      end;
-    end
-    else if Assigned(FResponseHandler) then
-    begin
-      FRequestArena.Reset;
-      { Before Init reuses the record: a body that did not fit the arena lives on
-        the heap and would leak. Free on the common arena-backed body. }
-      FResp.ReleaseBody;
-      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
-      { Connection is the REACTOR's header, and it must be set BEFORE the handler
-        runs: choosing a body mode closes the headers, so a late SetHeader
-        raises - correctly. The reactor knows keep-alive from the parsed
-        request. }
-      if KeepAlive then
-        FResp.SetHeader('Connection', 'keep-alive')
-      else
-        FResp.SetHeader('Connection', 'close');
-      if not FResponseHandler(Req, FResp) then
-      begin
-        Result := False;
-        Exit;
-      end;
-      if not BuildResponseFrom(ASlot, FResp, KeepAlive) then
-      begin
-        Result := False;
-        Exit;
-      end;
+      { The chain needs the slot and the keep-alive decision, which a TNextLink
+        signature cannot carry. Parked for this synchronous call. }
+      FLinkSlot := ASlot;
+      FLinkKeepAlive := KeepAlive;
+      FTerminalRan := False;
+      Ok := FDispatch(Req, FResp, Ctx);
+      { A SHORT-CIRCUIT. Middleware answered without calling next, so no
+        cascade branch ran and nothing serialised the response. The reactor owns
+        framing, so it builds it here - the same call every branch makes. }
+      if Ok and (not FTerminalRan) then
+        Ok := BuildResponseFrom(ASlot, FResp, KeepAlive);
     end
     else
-    begin
-      Status := 200;
-      Body := '';
-      if not FHandler(Req, Status, Body) then
-      begin
-        Result := False;
-        Exit;
-      end;
-      if not BuildResponse(ASlot, Status, Body, KeepAlive) then
-      begin
-        Result := False;
-        Exit;
-      end;
-    end;
+      Ok := DispatchTerminal(ASlot, Req, KeepAlive, Ctx);
   except
     on E: Exception do
     begin
+      WriteLn(StdErr, 'DISPATCH FAILED: ', E.Message);
       Inc(FHandlerFailures);
       Result := False;
       Exit;
     end;
+  end;
+  if not Ok then
+  begin
+    Result := False;
+    Exit;
   end;
 
   Start := Integer(Res.Consumed);

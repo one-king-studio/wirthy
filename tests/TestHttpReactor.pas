@@ -26,7 +26,7 @@ interface
 uses
   Classes, SysUtils, SyncObjs, fpcunit, testregistry, BaseUnix, Sockets,
   SupportSlice, HttpTypes, HttpParser, HttpResponse, HttpLifecycle,
-  HttpRouter, HttpContext, ContainerRegistry, ServerHttpReactor;
+  HttpRouter, HttpContext, ContainerRegistry, HttpMiddleware, ServerHttpReactor;
 
 type
   { Runs the reactor loop on its own thread so the test can talk to it. }
@@ -139,6 +139,7 @@ type
     FStages: TStageRecorder;
     FContainer: TServiceContainer;
     FRouter: TRouter;
+    FChain: TMiddlewareChain;
     FPort: Integer;
     { Start with a container wired, so request scopes are created. }
     procedure StartServerWithContainer;
@@ -146,6 +147,15 @@ type
       it is the one where dispatch precedence decides whether a request is routed,
       rejected as 405, or silently answered by the context handler. }
     procedure StartServerWithRouterAndContext;
+    { A router with a middleware chain around it. }
+    procedure StartServerWithMiddleware;
+    function CountMiddleware(const ARequest: TRequest; var AResponse: TResponse;
+      const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
+    function DenyMiddleware(const ARequest: TRequest; var AResponse: TResponse;
+      const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
+    function ThrowingMiddleware(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext;
+      const ANext: TNextLink): Boolean;
     procedure StartServer(AWithOffload: Boolean = False;
       AWithObserver: Boolean = True);
     procedure StopServer;
@@ -165,6 +175,9 @@ type
       AExpectBytes arrive or the deadline passes. }
     function Exchange(const ARaw: AnsiString; AExpectBytes: Integer): AnsiString;
     function ConnectToServer: Integer;
+    { Send ARaw and do not wait for a response. For the paths that close the
+      connection deliberately. }
+    procedure RequestExpectingNoResponse(const ARaw: AnsiString);
     { Read exactly one HTTP response from an EXISTING connection. Returns the raw
       bytes received. Needed because Exchange always opens a fresh connection,
       which is precisely the path that hides buffer-reuse bugs. }
@@ -216,6 +229,15 @@ type
     { The ContextHandler still handles what the router did NOT match, so it can
       produce a container-aware 404. }
     procedure TheContextHandlerHandlesUnmatchedPaths;
+    { Socket-level proof that the chain is actually in the request path, not
+      merely constructible: a link runs around a real routed request. }
+    procedure MiddlewareRunsAroundARoutedRequest;
+    { A short-circuit answers without the handler, end to end. }
+    procedure MiddlewareCanShortCircuitARequest;
+    { A throwing link closes that connection but must NOT take the server down -
+      every other connection, including the next one, still works. This is the
+      error boundary that was missing before ServeRequests had a try block. }
+    procedure AThrowingMiddlewareDoesNotKillTheServer;
   end;
 
 implementation
@@ -653,6 +675,63 @@ begin
   Sleep(120);
 end;
 
+procedure THttpReactorTest.StartServerWithMiddleware;
+begin
+  FHandler := TTestHandler.Create;
+  FStages := TStageRecorder.Create;
+  FRouter := TRouter.Create;
+  FRouter.Get('/routed', FHandler.RouteGet);
+  FRouter.Compile;
+
+  FChain := TMiddlewareChain.Create;
+  FChain.Add(CountMiddleware);
+
+  FReactor := TReactor.Create(0, FHandler.Handle);
+  FReactor.Router := FRouter;
+  FReactor.Middleware := FChain;
+  AssertTrue('Listen must succeed', FReactor.Listen);
+  FPort := FReactor.BoundPort;
+
+  FRunner := TReactorRunner.Create(FReactor);
+  FRunner.Start;
+  Sleep(120);
+end;
+
+function THttpReactorTest.CountMiddleware(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext;
+  const ANext: TNextLink): Boolean;
+begin
+  { Sets a header BEFORE next: the only order HTTP permits, since the body
+    closes the headers. This is what proves the link ran around a real request. }
+  AResponse.SetHeader('X-Middleware', 'ran');
+  Result := ANext(ARequest, AResponse, ACtx);
+end;
+
+function THttpReactorTest.DenyMiddleware(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext;
+  const ANext: TNextLink): Boolean;
+begin
+  AResponse.Status := 403;
+  AResponse.SetBodyText('denied by middleware');
+  Result := True;
+  { ANext deliberately NOT called. }
+end;
+
+function THttpReactorTest.ThrowingMiddleware(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext;
+  const ANext: TNextLink): Boolean;
+begin
+  { Throws only for /boom. The test needs the SAME server to serve a normal
+    request afterwards, otherwise the second request would also throw and the
+    assertion would prove nothing. }
+  if SliceText(ARequest.Path) = '/boom' then
+  begin
+    Result := False;
+    raise Exception.Create('deliberate middleware failure');
+  end;
+  Result := ANext(ARequest, AResponse, ACtx);
+end;
+
 procedure THttpReactorTest.StopServer;
 begin
   if FReactor <> nil then
@@ -673,6 +752,23 @@ begin
   FContainer := nil;
   FRouter.Free;
   FRouter := nil;
+  FChain.Free;
+  FChain := nil;
+end;
+
+procedure THttpReactorTest.RequestExpectingNoResponse(const ARaw: AnsiString);
+var
+  Fd: Integer;
+begin
+  Fd := ConnectToServer;
+  AssertTrue('connect must succeed', Fd >= 0);
+  try
+    fpSend(Fd, @ARaw[1], Length(ARaw), MSG_NOSIGNAL);
+    { Give the reactor a turn to take whatever action the failure implies. }
+    Sleep(150);
+  finally
+    fpClose(Fd);
+  end;
 end;
 
 function THttpReactorTest.ConnectToServer: Integer;
@@ -1807,6 +1903,108 @@ begin
     AssertTrue('served by the context handler: ' + R, Pos('HTTP/1.1 200', R) = 1);
     AssertTrue('and it is the CONTEXT handler that answered: ' + R,
       Pos('tag=', R) > 0);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.MiddlewareRunsAroundARoutedRequest;
+var
+  R: AnsiString;
+begin
+  try
+    StartServerWithMiddleware;
+    R := Exchange('GET /routed HTTP/1.1'#13#10'Host: t'#13#10#13#10, 128);
+    AssertTrue('the request was served: ' + R, Pos('HTTP/1.1 200', R) = 1);
+    { BOTH halves: the route answered AND the middleware ran around it. Without
+      the second assertion this would pass with the chain never wired. }
+    AssertTrue('the route action answered: ' + R, Pos('route=/routed', R) > 0);
+    AssertTrue('the middleware header is present: ' + R,
+      Pos('X-Middleware: ran', R) > 0);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.MiddlewareCanShortCircuitARequest;
+var
+  R: AnsiString;
+begin
+  try
+    StartServerWithMiddleware;
+    { Swap the chain for a denying one. A short-circuit must produce a response
+      even though the route action never ran.
+
+      ORDER MATTERS: stop the reactor BEFORE freeing the chain. The running
+      reactor holds FDispatch pointing into the chain's own link objects, so
+      freeing the chain first is a use-after-free - which is what an empty
+      response and a hang looked like. }
+    FReactor.Stop;
+    FRunner.WaitFor;
+    FRunner.Free;
+    FRunner := nil;
+    FReactor.Free;
+    FReactor := nil;
+    FChain.Free;
+    FChain := TMiddlewareChain.Create;
+    FChain.Add(DenyMiddleware);
+    FReactor := TReactor.Create(0, FHandler.Handle);
+    FReactor.Router := FRouter;
+    FReactor.Middleware := FChain;
+    AssertTrue('Listen must succeed', FReactor.Listen);
+    FPort := FReactor.BoundPort;
+    FRunner := TReactorRunner.Create(FReactor);
+    FRunner.Start;
+    Sleep(120);
+
+    R := Exchange('GET /routed HTTP/1.1'#13#10'Host: t'#13#10#13#10, 128);
+    AssertTrue('the middleware answered: ' + R, Pos('HTTP/1.1 403', R) = 1);
+    AssertTrue('with its own body: ' + R, Pos('denied by middleware', R) > 0);
+    { And the route action did NOT run - its body marker is absent. }
+    AssertTrue('the handler never ran: ' + R, Pos('route=', R) = 0);
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.AThrowingMiddlewareDoesNotKillTheServer;
+var
+  R: AnsiString;
+begin
+  try
+    StartServerWithMiddleware;
+    { Same ordering rule as above: reactor down before the chain is freed. }
+    FReactor.Stop;
+    FRunner.WaitFor;
+    FRunner.Free;
+    FRunner := nil;
+    FReactor.Free;
+    FReactor := nil;
+    FChain.Free;
+    FChain := TMiddlewareChain.Create;
+    FChain.Add(ThrowingMiddleware);
+    FReactor := TReactor.Create(0, FHandler.Handle);
+    FReactor.Router := FRouter;
+    FReactor.Middleware := FChain;
+    AssertTrue('Listen must succeed', FReactor.Listen);
+    FPort := FReactor.BoundPort;
+    FRunner := TReactorRunner.Create(FReactor);
+    FRunner.Start;
+    Sleep(120);
+
+    { The throwing request gets NO response - the connection is closed, which is
+      the existing contract for a failed handler. So do not use Exchange, which
+      waits for bytes that will never come; connect, send, and let it go. }
+    RequestExpectingNoResponse('GET /boom HTTP/1.1'#13#10'Host: t'#13#10#13#10);
+
+    { THE POINT: the reactor thread survived. A second connection is still
+      served. Before ServeRequests had an error boundary, this killed the whole
+      process - every connection with it. }
+    R := Exchange('GET /routed HTTP/1.1'#13#10'Host: t'#13#10#13#10, 128);
+    AssertTrue('the server still serves after a throwing middleware: [' +
+      Copy(R, 1, 60) + ']', Pos('HTTP/1.1 200', R) = 1);
+    AssertTrue('and the failure was counted, not swallowed: ' + R,
+      FReactor.HandlerFailures >= 1);
   finally
     StopServer;
   end;
