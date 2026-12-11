@@ -41,6 +41,9 @@ type
     SeenHost: string;
     { When set, the handler answers a redirect instead of a body. }
     RedirectTo: string;
+    { What the SERVER parsed, so a test can assert the verb and body arrived. }
+    SeenVerb: string;
+    SeenBody: string;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     { The response-shaped handler. Needed for REDIRECTS: a Location header
@@ -115,6 +118,18 @@ type
     { With following disabled, a redirect is returned as data - the caller may
       want to see it. }
     procedure RedirectsCanBeLeftUnfollowed;
+    { EVERY verb the parser knows must reach the server as itself. A client that
+      silently sent GET for all of them would pass a status-only assertion. }
+    procedure EveryVerbReachesTheServer;
+    { QUERY (RFC 10008) carries its enclosed body, and the server sees the verb. }
+    procedure QueryCarriesItsBody;
+    { A POST body arrives intact and Content-Length framed. }
+    procedure PostCarriesItsBody;
+    { HEAD returns headers and NO body. The trap: a HEAD response has a
+      Content-Length but no bytes, so a parser that waits for them hangs. }
+    procedure HeadReturnsHeadersWithoutABody;
+    { A verb with no spelling is refused before any socket is opened. }
+    procedure AnUnknownMethodIsRefused;
   end;
 
 implementation
@@ -146,6 +161,8 @@ function TClientProbeHandler.Respond(const ARequest: TRequest;
   var AResponse: TResponse): Boolean;
 begin
   SeenHost := SliceText(RequestHeader(ARequest, 'host'));
+  SeenVerb := VerbName(ARequest.Verb);
+  SeenBody := SliceText(ARequest.Body);
   { The DESTINATION answers normally; only the source redirects. Setting the 3xx
     status globally made /health return 301 too - just without a Location - so
     the client dutifully reported 301 and the test blamed the follower. The
@@ -518,6 +535,144 @@ begin
     Ok := C.Get(FBaseUrl + '/old', R, Err);
     AssertTrue('the exchange still succeeded', Ok);
     AssertEquals('and the redirect is reported as data', 301, R.Status);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.EveryVerbReachesTheServer;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+begin
+  StartServer;
+  C := THttpClient.Create(3000);
+  try
+    Err := '';
+    { Each verb through its convenience method. Asserting on what the SERVER
+      parsed, not on the status: a client that sent GET for all of them would
+      still get a 200 from our probe. }
+    Ok := C.Get(FBaseUrl + '/v', R, Err);
+    AssertTrue('GET: ' + Err, Ok);
+    AssertEquals('GET verb', 'GET', FProbe.SeenVerb);
+
+    Ok := C.Head(FBaseUrl + '/v', R, Err);
+    AssertTrue('HEAD: ' + Err, Ok);
+    AssertEquals('HEAD verb', 'HEAD', FProbe.SeenVerb);
+
+    Ok := C.Post(FBaseUrl + '/v', 'x', R, Err);
+    AssertTrue('POST: ' + Err, Ok);
+    AssertEquals('POST verb', 'POST', FProbe.SeenVerb);
+
+    Ok := C.Put(FBaseUrl + '/v', 'x', R, Err);
+    AssertTrue('PUT: ' + Err, Ok);
+    AssertEquals('PUT verb', 'PUT', FProbe.SeenVerb);
+
+    Ok := C.Patch(FBaseUrl + '/v', 'x', R, Err);
+    AssertTrue('PATCH: ' + Err, Ok);
+    AssertEquals('PATCH verb', 'PATCH', FProbe.SeenVerb);
+
+    Ok := C.Delete(FBaseUrl + '/v', R, Err);
+    AssertTrue('DELETE: ' + Err, Ok);
+    AssertEquals('DELETE verb', 'DELETE', FProbe.SeenVerb);
+
+    Ok := C.Query(FBaseUrl + '/v', '{"q":1}', R, Err);
+    AssertTrue('QUERY: ' + Err, Ok);
+    AssertEquals('QUERY verb', 'QUERY', FProbe.SeenVerb);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.QueryCarriesItsBody;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+begin
+  StartServer;
+  C := THttpClient.Create(3000);
+  try
+    Err := '';
+    { RFC 10008's whole point: safe and idempotent like GET, but the query
+      travels as an ENCLOSED body rather than in the URI. }
+    Ok := C.Query(FBaseUrl + '/search', '{"q":"foo","limit":10}', R, Err);
+    AssertTrue('QUERY: ' + Err, Ok);
+    AssertEquals('the verb reached the server', 'QUERY', FProbe.SeenVerb);
+    AssertEquals('and the enclosed body arrived intact',
+      '{"q":"foo","limit":10}', FProbe.SeenBody);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.PostCarriesItsBody;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+begin
+  StartServer;
+  C := THttpClient.Create(3000);
+  try
+    Err := '';
+    Ok := C.Post(FBaseUrl + '/things', 'hello=world', R, Err);
+    AssertTrue('POST: ' + Err, Ok);
+    AssertEquals('the verb', 'POST', FProbe.SeenVerb);
+    AssertEquals('and the body', 'hello=world', FProbe.SeenBody);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.HeadReturnsHeadersWithoutABody;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+begin
+  StartServer;
+  { The probe answers 200 with a body, so the server sends Content-Length. A
+    HEAD response must still have NO body, and the client must not wait for
+    bytes that will never come. }
+  FProbe.Body := 'this body must not be sent for HEAD'#10;
+  C := THttpClient.Create(2000);
+  try
+    Err := '';
+    Ok := C.Head(FBaseUrl + '/v', R, Err);
+    AssertTrue('HEAD succeeds without timing out: ' + Err, Ok);
+    AssertEquals('status', 200, R.Status);
+    AssertEquals('the verb reached the server', 'HEAD', FProbe.SeenVerb);
+    { No body: the whole point. A parser that used Content-Length alone would
+      block here until the timeout. }
+    AssertEquals('and no body was read', 0, Length(R.Body));
+    AssertTrue('the headers are still present, including Content-Length',
+      Pos('Content-Length', R.Headers) > 0);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.AnUnknownMethodIsRefused;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+begin
+  C := THttpClient.Create(500);
+  try
+    Err := '';
+    { No server is running here; if the check were missing this would fail with
+      a connect error instead, which is a different bug. }
+    AssertFalse('an unknown method is refused',
+      C.Request('http://127.0.0.1:1/', mUnknown, '', R, Err));
+    AssertTrue('with a reason naming the method: ' + Err,
+      Pos('method', LowerCase(Err)) > 0);
   finally
     C.Free;
   end;

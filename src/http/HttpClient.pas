@@ -68,23 +68,49 @@ type
     FResponse: TResponse;
     FRequestHeaders: array[0..15] of THeader;
     procedure BuildRequest(const AUrl: TUrl; const AHostHeader: string;
-      var AReq: TRequest);
+      AMethod: THttpMethod; const ABody: string; var AReq: TRequest);
     { Read until the response parses. Returns False with AError set. }
-    function ReadResponse(AFd: Integer; out AResp: THttpClientResponse;
-      out AError: string): Boolean;
-    { ONE request/response, no redirect handling. The loop lives in Get so this
-      stays a straight line and is easy to compare with the async exchange. }
-    function GetOnce(const AUrl: string; out AResp: THttpClientResponse;
+    function ReadResponse(AFd: Integer; AMethod: THttpMethod;
+      out AResp: THttpClientResponse; out AError: string): Boolean;
+    { ONE request/response, no redirect handling. The loop lives in Request so
+      this stays a straight line and is easy to compare with the async exchange. }
+    function RequestOnce(const AUrl: string; AMethod: THttpMethod;
+      const ABody: string; out AResp: THttpClientResponse;
       out AError: string): Boolean;
   public
     constructor Create(AConnectTimeoutMs: Integer = 10000;
       AReadTimeoutMs: Integer = 30000);
     destructor Destroy; override;
-    { Perform a GET. True means the EXCHANGE succeeded; the HTTP status is data
-      in AResp. False means the transport or the URL failed, with AError saying
-      which - conflating the two leaves a caller unable to tell "not found" from
-      "network broken". }
+    { Perform a request. True means the EXCHANGE succeeded; the HTTP status is
+      data in AResp. False means the transport or the URL failed, with AError
+      saying which - conflating the two leaves a caller unable to tell "not
+      found" from "network broken".
+
+      AMethod may be any verb the parser recognises, including mQuery (RFC
+      10008). mUnknown is refused: there is no spelling to write. }
+    function Request(const AUrl: string; AMethod: THttpMethod;
+      const ABody: string; out AResp: THttpClientResponse;
+      out AError: string): Boolean;
+
+    { The per-verb conveniences. Each is Request with the verb filled in, so
+      there is one code path and no opportunity for them to drift apart. }
     function Get(const AUrl: string; out AResp: THttpClientResponse;
+      out AError: string): Boolean;
+    { HEAD returns the headers with NO body; the client parses it as bodyless
+      regardless of Content-Length, which is the only way not to hang. }
+    function Head(const AUrl: string; out AResp: THttpClientResponse;
+      out AError: string): Boolean;
+    { QUERY (RFC 10008): safe and idempotent like GET, but with an enclosed body
+      describing how the target should process the request. }
+    function Query(const AUrl, ABody: string; out AResp: THttpClientResponse;
+      out AError: string): Boolean;
+    function Post(const AUrl, ABody: string; out AResp: THttpClientResponse;
+      out AError: string): Boolean;
+    function Put(const AUrl, ABody: string; out AResp: THttpClientResponse;
+      out AError: string): Boolean;
+    function Patch(const AUrl, ABody: string; out AResp: THttpClientResponse;
+      out AError: string): Boolean;
+    function Delete(const AUrl: string; out AResp: THttpClientResponse;
       out AError: string): Boolean;
     { Release any connection state. Idempotent: a caller's finally may run twice. }
     procedure Close;
@@ -139,10 +165,11 @@ begin
 end;
 
 procedure THttpClient.BuildRequest(const AUrl: TUrl;
-  const AHostHeader: string; var AReq: TRequest);
+  const AHostHeader: string; AMethod: THttpMethod; const ABody: string;
+  var AReq: TRequest);
 begin
   FillChar(AReq, SizeOf(AReq), 0);
-  AReq.Verb := mGet;
+  AReq.Verb := AMethod;
   AReq.VersionMajor := 1;
   AReq.VersionMinor := 1;
   { Path, or "/" when the URL had none: an empty request-target is not valid
@@ -161,6 +188,14 @@ begin
   FRequestHeaders[2].Value := SliceOf(PAnsiChar('wirthy-http-client'), 17);
   AReq.Headers := @FRequestHeaders[0];
   AReq.HeaderCount := 3;
+
+  { The BODY is a slice into the caller's string, which outlives this call
+    because SerializeRequest copies it immediately afterwards. The framing
+    (Content-Length or none) is chosen by the serialiser from the length, so an
+    empty body adds no header - a GET with "Content-Length: 0" is noise, while a
+    POST with an empty body is still correctly frameless. }
+  if ABody <> '' then
+    AReq.Body := SliceOf(PAnsiChar(ABody), PtrUInt(Length(ABody)));
 end;
 
 { Wait until AFd is readable, bounded by ATimeoutMs. A blocking recv cannot
@@ -191,7 +226,7 @@ begin
   end;
 end;
 
-function THttpClient.ReadResponse(AFd: Integer;
+function THttpClient.ReadResponse(AFd: Integer; AMethod: THttpMethod;
   out AResp: THttpClientResponse; out AError: string): Boolean;
 var
   Buf: array[0..ReadChunk - 1] of Byte;
@@ -218,7 +253,8 @@ begin
     end;
 
     Res := ParseResponse(SliceOf(PAnsiChar(Acc), PtrUInt(Length(Acc))),
-      DefaultClientParseLimits, @FHeaders[0], Length(FHeaders), FResponse);
+      DefaultClientParseLimits, @FHeaders[0], Length(FHeaders),
+      AMethod, FResponse);
 
     if Res.Outcome = poAccepted then
     begin
@@ -327,7 +363,8 @@ begin
   Result := '';
 end;
 
-function THttpClient.Get(const AUrl: string; out AResp: THttpClientResponse;
+function THttpClient.Request(const AUrl: string; AMethod: THttpMethod;
+  const ABody: string; out AResp: THttpClientResponse;
   out AError: string): Boolean;
 var
   Current, Next_: string;
@@ -336,11 +373,29 @@ var
   I: Integer;
   Line: string;
 begin
+  Result := False;
+  AError := '';
+  FillChar(AResp, SizeOf(AResp), 0);
+
+  { A verb with no spelling cannot be written, and refusing here is clearer
+    than a serialiser that returns zero bytes. }
+  if VerbName(AMethod) = '' then
+  begin
+    AError := 'unknown HTTP method';
+    Exit;
+  end;
+
+  { The BODY is replayed on each hop. That is RIGHT for 307/308, which preserve
+    the method and body by definition. For 301/302/303 the traditional behaviour
+    is to rewrite the method to GET - this client keeps the method instead, which
+    is what RFC 9110 now permits and what curl does by default; a caller that
+    needs the rewrite can follow manually with FollowRedirects off. Stated rather
+    than silently assumed. }
   Current := AUrl;
   Hops := 0;
   while True do
   begin
-    if not GetOnce(Current, AResp, AError) then
+    if not RequestOnce(Current, AMethod, ABody, AResp, AError) then
       Exit(False);
 
     { Not a redirect, or following is off: this is the answer. }
@@ -394,7 +449,52 @@ begin
   end;
 end;
 
-function THttpClient.GetOnce(const AUrl: string; out AResp: THttpClientResponse;
+function THttpClient.Get(const AUrl: string; out AResp: THttpClientResponse;
+  out AError: string): Boolean;
+begin
+  Result := Request(AUrl, mGet, '', AResp, AError);
+end;
+
+function THttpClient.Head(const AUrl: string; out AResp: THttpClientResponse;
+  out AError: string): Boolean;
+begin
+  Result := Request(AUrl, mHead, '', AResp, AError);
+end;
+
+function THttpClient.Query(const AUrl, ABody: string;
+  out AResp: THttpClientResponse; out AError: string): Boolean;
+begin
+  { RFC 10008: safe and idempotent, with an enclosed body. It redirects like
+    GET, so the same loop applies. }
+  Result := Request(AUrl, mQuery, ABody, AResp, AError);
+end;
+
+function THttpClient.Post(const AUrl, ABody: string;
+  out AResp: THttpClientResponse; out AError: string): Boolean;
+begin
+  Result := Request(AUrl, mPost, ABody, AResp, AError);
+end;
+
+function THttpClient.Put(const AUrl, ABody: string;
+  out AResp: THttpClientResponse; out AError: string): Boolean;
+begin
+  Result := Request(AUrl, mPut, ABody, AResp, AError);
+end;
+
+function THttpClient.Patch(const AUrl, ABody: string;
+  out AResp: THttpClientResponse; out AError: string): Boolean;
+begin
+  Result := Request(AUrl, mPatch, ABody, AResp, AError);
+end;
+
+function THttpClient.Delete(const AUrl: string;
+  out AResp: THttpClientResponse; out AError: string): Boolean;
+begin
+  Result := Request(AUrl, mDelete, '', AResp, AError);
+end;
+
+function THttpClient.RequestOnce(const AUrl: string; AMethod: THttpMethod;
+  const ABody: string; out AResp: THttpClientResponse;
   out AError: string): Boolean;
 var
   U: TUrl;
@@ -445,7 +545,7 @@ begin
     Exit;
   end;
 
-  BuildRequest(U, SliceText(HostHdr), Req);
+  BuildRequest(U, SliceText(HostHdr), AMethod, ABody, Req);
 
   OutLen := SerializeRequest(Req, Req.Path, @OutBuf[0], SizeOf(OutBuf));
   if OutLen = 0 then
@@ -549,7 +649,7 @@ begin
       end;
     end;
 
-    Result := ReadResponse(AFd, AResp, AError);
+    Result := ReadResponse(AFd, AMethod, AResp, AError);
   finally
     fpClose(AFd);
   end;

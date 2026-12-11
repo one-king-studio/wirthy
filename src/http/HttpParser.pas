@@ -63,7 +63,19 @@ function SerializeRequest(const ARequest: TRequest; const ATarget: TSlice;
   poRejected when the response violates the framing rules. }
 function ParseResponse(const ABuf: TSlice; const ALimits: TParseLimits;
   AHeaderStore: PHeader; AHeaderCapacity: Integer;
-  var AResponse: TResponse): TParseResult;
+  var AResponse: TResponse): TParseResult; overload;
+
+{ Parse a response to a request whose METHOD is known.
+
+  The bodyless rule is not only about status: a response to HEAD carries the
+  headers a GET would, including Content-Length, but NEVER a body (RFC 9112
+  section 6.3). A parser that cannot see the method blocks until it times out
+  waiting for bytes a correct server will not send - so the caller must say what
+  it asked. }
+function ParseResponse(const ABuf: TSlice; const ALimits: TParseLimits;
+  AHeaderStore: PHeader; AHeaderCapacity: Integer;
+  AForMethod: THttpMethod;
+  var AResponse: TResponse): TParseResult; overload;
 
 { Decode a chunked body.
 
@@ -760,6 +772,18 @@ end;
 function ParseResponse(const ABuf: TSlice; const ALimits: TParseLimits;
   AHeaderStore: PHeader; AHeaderCapacity: Integer;
   var AResponse: TResponse): TParseResult;
+begin
+  { Unknown method: keep the status-only rule, so every existing caller keeps
+    exactly its current behaviour. Callers that know they asked HEAD use the
+    overload below. }
+  Result := ParseResponse(ABuf, ALimits, AHeaderStore, AHeaderCapacity,
+    mUnknown, AResponse);
+end;
+
+function ParseResponse(const ABuf: TSlice; const ALimits: TParseLimits;
+  AHeaderStore: PHeader; AHeaderCapacity: Integer;
+  AForMethod: THttpMethod;
+  var AResponse: TResponse): TParseResult;
 var
   Pos, LineEnd, Len: PtrUInt;
   LineStart: PtrUInt;
@@ -935,8 +959,12 @@ begin
     and neither does a 1xx. A client that waits for a Content-Length on a 204
     reads the NEXT response's status line as this one's body - which is how a
     keep-alive connection desynchronises and never recovers. }
+  { A HEAD response NEVER has a body, whatever its Content-Length says (RFC 9112
+    s6.3). Without this the client waits for bytes the server will not send and
+    reports a read timeout - a bug that looks like a network fault. }
   Bodyless := (Status = 204) or (Status = 304) or
-              ((Status >= 100) and (Status < 200));
+              ((Status >= 100) and (Status < 200)) or
+              (AForMethod = mHead);
 
   BodyStart := Pos;
   if Bodyless then
