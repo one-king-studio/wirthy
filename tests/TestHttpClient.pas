@@ -39,8 +39,17 @@ type
     Status: Word;
     Body: string;
     SeenHost: string;
+    { When set, the handler answers a redirect instead of a body. }
+    RedirectTo: string;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
+    { The response-shaped handler. Needed for REDIRECTS: a Location header
+      cannot be expressed through `out AStatus; out ABody`. Using the simple
+      form left every redirect with no Location, so the client correctly
+      reported the 3xx as data - the test was measuring the fixture, not the
+      client. }
+    function Respond(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
   end;
 
   { Answers with a body of a chosen size, to push past the client's read buffer. }
@@ -94,6 +103,18 @@ type
     { A wired resolver is actually used. Nil (the default) must keep resolving
       inline, so both paths are asserted. }
     procedure AWiredResolverIsUsed;
+    { A 301 with an absolute Location is followed to its destination - the client
+      does not hand the caller a redirect and stop. }
+    procedure ARedirectIsFollowed;
+    { A RELATIVE Location ("/elsewhere") is resolved against the current URL.
+      Servers emit these constantly, and a client that only understands absolute
+      URLs cannot follow half the web. }
+    procedure ARelativeRedirectIsResolved;
+    { A redirect loop is bounded, not followed forever. }
+    procedure ARedirectLoopIsBounded;
+    { With following disabled, a redirect is returned as data - the caller may
+      want to see it. }
+    procedure RedirectsCanBeLeftUnfollowed;
   end;
 
 implementation
@@ -121,6 +142,32 @@ begin
   end;
 end;
 
+function TClientProbeHandler.Respond(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  SeenHost := SliceText(RequestHeader(ARequest, 'host'));
+  { The DESTINATION answers normally; only the source redirects. Setting the 3xx
+    status globally made /health return 301 too - just without a Location - so
+    the client dutifully reported 301 and the test blamed the follower. The
+    fixture has to model a real redirect, which is a 3xx on ONE path and a 200 on
+    the other. }
+  if RedirectTo = '' then
+    { Not a redirect fixture: answer with whatever the test asked for, so the
+      404 test still gets its 404. }
+    AResponse.Status := Status
+  else if SliceText(ARequest.Path) <> '/health' then
+  begin
+    AResponse.Status := Status;
+    AResponse.SetHeader('Location', RedirectTo);
+  end
+  else
+    { The DESTINATION of a redirect always answers 200. }
+    AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText(Body);
+  Result := True;
+end;
+
 function TClientProbeHandler.Handle(const ARequest: TRequest;
   out AStatus: Word; out ABody: string): Boolean;
 begin
@@ -128,6 +175,13 @@ begin
     sent a Host header at all - the response looks identical either way on a
     lenient peer, and ours requires it. }
   SeenHost := SliceText(RequestHeader(ARequest, 'host'));
+  if RedirectTo <> '' then
+  begin
+    AStatus := Status;
+    ABody := '';
+    Result := True;
+    Exit;
+  end;
   AStatus := Status;
   ABody := Body;
   Result := True;
@@ -147,6 +201,8 @@ begin
   FProbe.Status := 200;
   FProbe.Body := 'ok'#10;
   FReactor := TReactor.Create(0, FProbe.Handle);
+  { The RESPONSE-shaped handler, so a redirect can carry Location. }
+  FReactor.ResponseHandler := FProbe.Respond;
   AssertTrue('Listen must succeed', FReactor.Listen);
   FPort := FReactor.BoundPort;
   AssertTrue('a port was assigned', FPort > 0);
@@ -367,6 +423,103 @@ begin
   finally
     C.Free;
     Rec.Free;
+  end;
+end;
+
+procedure THttpClientTest.ARedirectIsFollowed;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+begin
+  StartServer;
+  { The server redirects once to /health, which answers normally. }
+  FProbe.Status := 301;
+  FProbe.RedirectTo := '/health';
+  C := THttpClient.Create(3000);
+  try
+    Err := '';
+    Ok := C.Get(FBaseUrl + '/old', R, Err);
+    { A client that stopped at the 301 would report status 301 and an empty
+      body; following means the caller sees the destination's answer. }
+    AssertTrue('the redirect was followed: ' + Err, Ok);
+    AssertEquals('and the final status is the destination''s', 200, R.Status);
+    AssertTrue('with its body', Length(R.Body) > 0);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.ARelativeRedirectIsResolved;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+begin
+  StartServer;
+  { A PATH-relative Location is what servers emit most often; a client that only
+    understands absolute URLs cannot follow it. }
+  FProbe.Status := 302;
+  FProbe.RedirectTo := '/health';
+  C := THttpClient.Create(3000);
+  try
+    Err := '';
+    Ok := C.Get(FBaseUrl + '/old', R, Err);
+    AssertTrue('the relative redirect was followed: ' + Err, Ok);
+    AssertEquals('final status', 200, R.Status);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.ARedirectLoopIsBounded;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+begin
+  StartServer;
+  { Always redirects to itself: a loop. It must terminate with an error rather
+    than spin forever, and the error must say what happened. }
+  FProbe.Status := 302;
+  FProbe.RedirectTo := '/loop';
+  C := THttpClient.Create(3000);
+  C.MaxRedirects := 3;
+  try
+    Err := '';
+    Ok := C.Get(FBaseUrl + '/loop', R, Err);
+    AssertFalse('a loop fails rather than hangs', Ok);
+    AssertTrue('and the reason names redirects: ' + Err,
+      Pos('redirect', LowerCase(Err)) > 0);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.RedirectsCanBeLeftUnfollowed;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+begin
+  StartServer;
+  FProbe.Status := 301;
+  FProbe.RedirectTo := '/health';
+  C := THttpClient.Create(3000);
+  try
+    { Off, because a caller may need to SEE the redirect - a proxy, a cache, or
+      a test asserting the server's own behaviour. }
+    C.FollowRedirects := False;
+    Err := '';
+    Ok := C.Get(FBaseUrl + '/old', R, Err);
+    AssertTrue('the exchange still succeeded', Ok);
+    AssertEquals('and the redirect is reported as data', 301, R.Status);
+  finally
+    C.Free;
   end;
 end;
 

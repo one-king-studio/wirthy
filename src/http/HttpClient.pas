@@ -61,6 +61,8 @@ type
     FReadTimeoutMs: Integer;
     FResolver: THttpResolver;
     FMaxResponseBytes: Integer;
+    FFollowRedirects: Boolean;
+    FMaxRedirects: Integer;
     FArena: TArena;
     FHeaders: array[0..127] of THeader;
     FResponse: TResponse;
@@ -69,6 +71,10 @@ type
       var AReq: TRequest);
     { Read until the response parses. Returns False with AError set. }
     function ReadResponse(AFd: Integer; out AResp: THttpClientResponse;
+      out AError: string): Boolean;
+    { ONE request/response, no redirect handling. The loop lives in Get so this
+      stays a straight line and is easy to compare with the async exchange. }
+    function GetOnce(const AUrl: string; out AResp: THttpClientResponse;
       out AError: string): Boolean;
   public
     constructor Create(AConnectTimeoutMs: Integer = 10000;
@@ -85,6 +91,12 @@ type
     property ConnectTimeoutMs: Integer read FConnectTimeoutMs
       write FConnectTimeoutMs;
     property ReadTimeoutMs: Integer read FReadTimeoutMs write FReadTimeoutMs;
+    { Follow 3xx redirects. On by default because that is what a caller wants
+      almost always; off when the caller needs to SEE the redirect. }
+    property FollowRedirects: Boolean read FFollowRedirects write FFollowRedirects;
+    { How many hops before giving up. A loop must terminate, and an unbounded
+      follow is a hang. }
+    property MaxRedirects: Integer read FMaxRedirects write FMaxRedirects;
     { Optional off-thread resolver. Nil resolves inline, which blocks the caller
       for the resolver's duration - acceptable in a CLI, unacceptable on a
       reactor. The caller above supplies the pool; the client never learns what
@@ -106,6 +118,8 @@ begin
   FConnectTimeoutMs := AConnectTimeoutMs;
   FReadTimeoutMs := AReadTimeoutMs;
   FMaxResponseBytes := MaxResponseBytesDefault;
+  FFollowRedirects := True;
+  FMaxRedirects := 5;
   FArena.Init(64 * 1024);
 end;
 
@@ -271,7 +285,116 @@ begin
   end;
 end;
 
+{ Resolve a Location value against the URL it came from.
+
+  A server may answer with an absolute URL, a path ("/elsewhere"), or a
+  protocol-relative one ("//host/p"). All three are common - a client that only
+  understands the absolute form cannot follow most of the web - so all three are
+  handled here rather than passed to the caller as an error.
+
+  Does NOT resolve dot-segments ("..") or normalise; a Location containing them
+  is rare, and rewriting paths is a separate piece of work with its own edges. }
+function ResolveLocation(const ABase, ALocation: string): string;
+var
+  B: TUrl;
+  Detail: string;
+begin
+  if ALocation = '' then
+    Exit('');
+  { Absolute: already usable. }
+  if Pos('://', ALocation) > 0 then
+    Exit(ALocation);
+  if not ParseUrl(ABase, B, Detail) then
+    Exit('');
+
+  { Protocol-relative: borrow the scheme. }
+  if (Length(ALocation) >= 2) and (ALocation[1] = '/') and (ALocation[2] = '/') then
+    Exit(SliceText(B.Scheme) + ':' + ALocation);
+
+  { Path-absolute: borrow scheme, host and port. }
+  if ALocation[1] = '/' then
+  begin
+    Result := SliceText(B.Scheme) + '://' + SliceText(B.Host);
+    { Port only when it is not the scheme default, matching UrlHostHeader's rule
+      - otherwise http://host:80/x would be produced for the default port. }
+    if (B.Port <> 0) and (B.Port <> DefaultPortFor(B.Scheme)) then
+      Result := Result + ':' + IntToStr(B.Port);
+    Exit(Result + ALocation);
+  end;
+
+  { Anything else is a relative reference we do not rewrite. Returning empty
+    makes the caller report it rather than guess. }
+  Result := '';
+end;
+
 function THttpClient.Get(const AUrl: string; out AResp: THttpClientResponse;
+  out AError: string): Boolean;
+var
+  Current, Next_: string;
+  Hops: Integer;
+  Location: string;
+  I: Integer;
+  Line: string;
+begin
+  Current := AUrl;
+  Hops := 0;
+  while True do
+  begin
+    if not GetOnce(Current, AResp, AError) then
+      Exit(False);
+
+    { Not a redirect, or following is off: this is the answer. }
+    if (not FFollowRedirects) or
+       ((AResp.Status <> 301) and (AResp.Status <> 302) and
+        (AResp.Status <> 303) and (AResp.Status <> 307) and
+        (AResp.Status <> 308)) then
+      Exit(True);
+
+    { Find the Location header. Scanned from the "Name: value" text rather than
+      re-parsed so the exchange's own parsing stays the single source of truth
+      for what the response contains. }
+    Location := '';
+    I := 1;
+    while I <= Length(AResp.Headers) do
+    begin
+      Line := '';
+      while (I <= Length(AResp.Headers)) and (AResp.Headers[I] <> #10) do
+      begin
+        Line := Line + AResp.Headers[I];
+        Inc(I);
+      end;
+      Inc(I);
+      if (Length(Line) > 9) and
+         (LowerCase(Copy(Line, 1, 9)) = 'location:') then
+        Location := Trim(Copy(Line, 10, Length(Line)));
+    end;
+
+    if Location = '' then
+    begin
+      { A redirect with no Location is a broken response, but the status is
+        still the answer the server gave - return it rather than inventing a
+        failure. }
+      Exit(True);
+    end;
+
+    Inc(Hops);
+    if Hops > FMaxRedirects then
+    begin
+      AError := 'too many redirects (' + IntToStr(FMaxRedirects) + ')';
+      Exit(False);
+    end;
+
+    Next_ := ResolveLocation(Current, Location);
+    if Next_ = '' then
+    begin
+      AError := 'cannot resolve redirect Location: ' + Location;
+      Exit(False);
+    end;
+    Current := Next_;
+  end;
+end;
+
+function THttpClient.GetOnce(const AUrl: string; out AResp: THttpClientResponse;
   out AError: string): Boolean;
 var
   U: TUrl;
