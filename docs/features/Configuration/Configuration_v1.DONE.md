@@ -71,22 +71,27 @@ no concurrency phase. Instead:
 
 ### Phase 5: Entrypoint wiring
 
-- [ ] `apps/server/WirthyServer.lpr` declares its keys once and reads them from
+- [x] `apps/server/WirthyServer.lpr` declares its keys once and reads them from
       the store instead of positional flag parsing.
-- [ ] A `--config PATH` flag selects the file layer; absent means no file.
-- [ ] A boot-time `EConfigError` prints one line and exits 2, matching the
-      existing TLS refusal. **Test the exit code, not just the message** — a
-      refusal that prints and continues is the bug this whole session has been
-      fixing.
+- [x] A `--config PATH` flag selects the file layer; absent means no file.
+- [x] A boot-time `EConfigError` prints one line and exits 2, matching the
+      existing TLS refusal. Exit CODE verified (2), not just the message.
+- [x] **BUG FOUND BY RUNNING IT:** the environment layer was dead in the binary.
+      The store's env layer existed and was unit-tested, but the app never called
+      `SetEnvironmentSource`, so `FEnv` stayed nil and every `WIRTHY_*` variable
+      was silently ignored — the exact "setting silently absent" class this
+      feature exists to end, reproduced inside the feature. All 420 tests were
+      green while it was broken, because the suite injects a fake source. Only
+      exercising the precedence chain end to end found it.
 
 ### Phase 6: Validation
 
-- [ ] `make test SUITE=TConfigStoreTest`
-- [ ] `make test`
-- [ ] `make test-leak`
-- [ ] `make check`
-- [ ] Update `docs/features/FEATURES.md`: `Configuration` → `done`
-- [ ] Rename this file to `Configuration_v1.DONE.md`
+- [x] `make test SUITE=TConfigStoreTest` — 18 tests
+- [x] `make test` — 420 tests, 0 failures
+- [x] `make test-leak` — clean
+- [x] `make check` — all gates passed
+- [x] Update `docs/features/FEATURES.md`: `Configuration` → `done`
+- [x] Rename this file to `Configuration_v1.DONE.md`
 
 ## Dependencies & Ordering
 
@@ -142,9 +147,51 @@ src/server/ServerSettings.pas     (TReactorSettings stays the WIRING record;
 - [ ] The half-TLS refusal is reachable from a config file, not only from flags
 - [ ] Adding a setting touches exactly one declaration site
 
+## Results
+
+### Precedence, verified on the real release binary
+
+| Invocation | Port |
+| --- | --- |
+| nothing | 8080 (default) |
+| `--config` with `server.port = 18201` | 18201 (file) |
+| + `WIRTHY_SERVER_PORT=18203` | 18203 (environment beats file) |
+| + `--port 18204` | 18204 (flag beats environment) |
+
+Refusals all exit **2** with one line: a non-numeric value, a malformed file
+line, half a TLS configuration.
+
+### Benchmarks after this work
+
+Release build, `ab` (wrk not installed), c=50, 3–5 s per row, three runs:
+
+| Route | rps | Note |
+| --- | --- | --- |
+| `/health` | ~84,200 | ±0.6% across runs |
+| `/probe` | ~86,600 | parsing vs constant |
+
+**No regression from the configuration work.** An interleaved A/B against
+`d6ea920` (this session's start) measured the baseline at ~83,800/85,500 — the
+current tree is level or marginally ahead, within run-to-run noise.
+
+**The archived figure in `FEATURES.md` (113,821 rps for `/health`) does not
+reproduce on this machine today, in either arm.** It is not a regression from
+this session: the baseline commit measures the same ~84k. The likely causes are
+a different machine state or a different `ab` sizing path; the exact cause is
+unrecorded and cannot be recovered from here. Recorded so the number is not
+quoted as current.
+
+### Deviations
+
+- **TDD inversion in the store.** `ConfigStore.pas` was written before its
+  tests, inverting the loop for that one unit. Compensated with two mutation
+  checks (file/env precedence swapped; only the first missing key reported),
+  both of which fail the suite. Recorded rather than glossed.
+- **The environment-layer bug**, above, was found only by running the binary.
+
 ## Notes & Considerations
 
-- **Deviations:** record them here with reasons as they happen.
+- **Deviations:** recorded above.
 - **What this plan deliberately does not do:** no INI sections, no hot reload, no
   schema language. If a task starts to need one, the scope is wrong — stop and
   re-read *Out of Scope*.
