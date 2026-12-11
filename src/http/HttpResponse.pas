@@ -80,6 +80,15 @@ type
     procedure Init(AStorage: PHeader; ACapacity: Integer; AArena: PArena;
       AStatus: Word = Status200OK);
 
+    { Adopt headers and a body that ALREADY live in a caller-owned buffer.
+
+      For the client's response-parse path only. The parser hands over slices into
+      the received bytes, so copying them through SetHeader would defeat the
+      zero-copy design and need an arena the client does not have. The caller
+      guarantees the buffer outlives the response. }
+    procedure AdoptParsed(AStorage: PHeader; AHeaderCount: Integer;
+      AStatus: Word; const ABody: TSlice);
+
     { Set replaces every existing header of that name; Append adds a repeat, which
       Set-Cookie and Accept legitimately need. Both reject CR/LF and raise. }
     procedure SetHeader(const AName, AValue: string);
@@ -172,6 +181,25 @@ begin
   Move(AText[1], P^, Length(AText));
   Result.P := P;
   Result.Len := PtrUInt(Length(AText));
+end;
+
+procedure TResponse.AdoptParsed(AStorage: PHeader; AHeaderCount: Integer;
+  AStatus: Word; const ABody: TSlice);
+begin
+  { No arena, no copy: the slices in AStorage already point into the caller's
+    buffer. FBodyOwned stays False so ReleaseBody does not free memory this
+    record never allocated. }
+  FHeaders := AStorage;
+  FHeaderCap := AHeaderCount;
+  FHeaderCount := AHeaderCount;
+  FArena := nil;
+  FStatus := AStatus;
+  FMode := bmFixed;
+  FFixedLen := ABody.Len;
+  FBody := ABody;
+  FBodyOwned := False;
+  FBodyStarted := True;
+  FChunked := False;
 end;
 
 procedure TResponse.Init(AStorage: PHeader; ACapacity: Integer; AArena: PArena;

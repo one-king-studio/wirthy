@@ -95,6 +95,13 @@ type
   end;
 
 function DefaultParseLimits: TParseLimits;
+{ A client must protect itself from a HOSTILE SERVER exactly as a server protects
+  itself from a hostile client. A separate function, not a shared record, because
+  a server-side cap silently weakening the client is the bug this prevents - the
+  SPEC calls it out by name. Values differ where the threat does: a server sets
+  MaxRequestTargetBytes for its own request line, a client sets a status line and
+  may legitimately receive far more headers from a CDN. }
+function DefaultClientParseLimits: TParseLimits;
 function VerbName(AVerb: THttpMethod): string;
 
 const
@@ -131,6 +138,18 @@ begin
   Result.MaxLineBytes := 8 * 1024;
   Result.MaxRequestTargetBytes := 8 * 1024;
   Result.MaxBodyBytes := 1024 * 1024;
+end;
+
+function DefaultClientParseLimits: TParseLimits;
+begin
+  { Header count is higher than the server's: a CDN or a cloud API legitimately
+    sends more than 64. The BYTE caps stay tight, because bytes are what a
+    memory-exhaustion attack costs. }
+  Result.MaxHeaderCount := 128;
+  Result.MaxHeaderBytes := 64 * 1024;
+  Result.MaxLineBytes := 8 * 1024;
+  Result.MaxRequestTargetBytes := 8 * 1024;
+  Result.MaxBodyBytes := 16 * 1024 * 1024;
 end;
 
 function VerbName(AVerb: THttpMethod): string;

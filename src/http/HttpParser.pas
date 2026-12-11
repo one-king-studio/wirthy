@@ -17,7 +17,7 @@ unit HttpParser;
 interface
 
 uses
-  SysUtils, SupportSlice, HttpTypes;
+  SysUtils, SupportSlice, HttpTypes, HttpResponse;
 
 { Parse one request from ABuf.
 
@@ -30,6 +30,40 @@ uses
 function ParseRequest(const ABuf: TSlice; const ALimits: TParseLimits;
   AHeaderStore: PHeader; AHeaderCapacity: Integer;
   var ARequest: TRequest): TParseResult;
+
+{ ---- client direction (SPEC Amendment 1) ---- }
+
+{ Write a request in origin-form.
+
+  ASchemeHostPath is the request target the caller already decided on (from
+  HttpUrl): the serialiser does not parse URLs, because a codec that parses is a
+  codec with two ways to be wrong.
+
+  Framing is chosen from the body, never guessed: an empty body sends no
+  Content-Length at all (GET with "Content-Length: 0" is legal but noise), a
+  non-empty body sends one.
+
+  Returns bytes written, or 0 when ADest is too small - never a truncated
+  request, because a half-written request on the wire is a smuggling risk. }
+function SerializeRequest(const ARequest: TRequest; const ATarget: TSlice;
+  ADest: PByte; ACapacity: PtrUInt): PtrUInt;
+
+{ Parse one response from ABuf.
+
+  Symmetric with ParseRequest and deliberately sharing none of its policy: the
+  caller supplies CLIENT limits (DefaultClientParseLimits), because a client must
+  defend itself against a hostile server and a shared cap would let one side
+  weaken the other.
+
+  A bodyless response (204, 304, or a 1xx) parses to an empty body WITHOUT
+  waiting for Content-Length: a client that waits reads the next response's
+  status line as this one's body.
+
+  Returns poIncomplete when the headers or a declared body have not all arrived,
+  poRejected when the response violates the framing rules. }
+function ParseResponse(const ABuf: TSlice; const ALimits: TParseLimits;
+  AHeaderStore: PHeader; AHeaderCapacity: Integer;
+  var AResponse: TResponse): TParseResult;
 
 implementation
 
@@ -505,6 +539,259 @@ begin
       ARequest.KeepAlive := ARequest.VersionMinor >= 1;
   end;
 
+  Result := Accepted(BodyEnd);
+end;
+
+{ ---- client direction ---- }
+
+function SerializeRequest(const ARequest: TRequest; const ATarget: TSlice;
+  ADest: PByte; ACapacity: PtrUInt): PtrUInt;
+var
+  Head: AnsiString;
+  Total: PtrUInt;
+  I: Integer;
+  Verb: string;
+begin
+  Result := 0;
+  if (ADest = nil) or (ACapacity = 0) then
+    Exit;
+
+  Verb := VerbName(ARequest.Verb);
+  if Verb = '' then
+  begin
+    { An unknown verb cannot be written: there is no spelling for it. Refusing
+      beats writing an empty token, which would be a malformed request line. }
+    Verb := SliceText(ARequest.RawMethod);
+    if Verb = '' then
+      Exit;
+  end;
+
+  { The target: "/" when the caller gave an empty one, because an empty
+    request-target is not a valid origin-form. }
+  if ATarget.Len > 0 then
+    Head := Verb + ' ' + SliceText(ATarget) + ' HTTP/1.1'#13#10
+  else
+    Head := Verb + ' / HTTP/1.1'#13#10;
+
+  for I := 0 to ARequest.HeaderCount - 1 do
+  begin
+    { CR/LF in a name or value is request splitting. The parser rejects it on
+      the way in; rejecting it on the way out matters just as much, because a
+      client that emits it attacks whoever it is talking to. }
+    if SliceHasCRLF(ARequest.Headers[I].Name) or
+       SliceHasCRLF(ARequest.Headers[I].Value) then
+      Exit;
+    Head := Head + SliceText(ARequest.Headers[I].Name) + ': ' +
+      SliceText(ARequest.Headers[I].Value) + #13#10;
+  end;
+
+  { Framing from the body. No Content-Length for an empty body: a GET with
+    "Content-Length: 0" is legal but noise, and some servers treat it as a
+    signal that a body follows. }
+  if ARequest.Body.Len > 0 then
+    Head := Head + 'Content-Length: ' + IntToStr(ARequest.Body.Len) + #13#10;
+
+  Head := Head + #13#10;
+  Total := PtrUInt(Length(Head)) + ARequest.Body.Len;
+  if Total > ACapacity then
+    Exit;
+
+  Move(Head[1], ADest^, Length(Head));
+  if ARequest.Body.Len > 0 then
+    Move(ARequest.Body.P^, (ADest + PtrUInt(Length(Head)))^, ARequest.Body.Len);
+  Result := Total;
+end;
+
+function ParseResponse(const ABuf: TSlice; const ALimits: TParseLimits;
+  AHeaderStore: PHeader; AHeaderCapacity: Integer;
+  var AResponse: TResponse): TParseResult;
+var
+  Pos, LineEnd, Len: PtrUInt;
+  LineStart: PtrUInt;
+  Status: Word;
+  HeaderCount: Integer;
+  Colon: PtrUInt;
+  ContentLen: Int64;
+  HasContentLen: Boolean;
+  BodyStart, BodyEnd: PtrUInt;
+  I: Integer;
+  DigitCount: Integer;
+  Bodyless: Boolean;
+  P: PByte;
+  VS, VE: PtrUInt;
+begin
+  Len := ABuf.Len;
+  if Len = 0 then
+    Exit(Incomplete);
+
+  { ---- status line: "HTTP/1.1 200 OK" ---- }
+  Pos := 0;
+  if Len < 5 then
+    Exit(Incomplete);
+  if not ((ABuf.P[0] = Ord('H')) and (ABuf.P[1] = Ord('T')) and
+          (ABuf.P[2] = Ord('T')) and (ABuf.P[3] = Ord('P')) and
+          (ABuf.P[4] = Ord('/'))) then
+    Exit(Rejected(Status400BadRequest, 'response does not start with HTTP/'));
+
+  LineEnd := Pos;
+  while LineEnd + 1 < Len do
+  begin
+    if (ABuf.P[LineEnd] = 13) and (ABuf.P[LineEnd + 1] = 10) then
+      Break;
+    Inc(LineEnd);
+  end;
+  if LineEnd + 1 >= Len then
+    Exit(Incomplete);
+
+  { Only HTTP/1.x is accepted from a server. A 2.x response on a 1.1 connection
+    is a protocol violation, not something to guess at. }
+  if (LineEnd < 8) or (ABuf.P[5] <> Ord('1')) or (ABuf.P[6] <> Ord('.')) then
+    Exit(Rejected(Status400BadRequest, 'unsupported response version'));
+
+  { Three digits, per RFC 9112 - a status code is exactly three digits, and
+    accepting two would make "20" mean 20.
+
+    INDICES: "HTTP/1.1 200" puts the digits at 9, 10 and 11 - the space after
+    "1.1" is index 7's sibling at 8. An earlier version read 8..10 and rejected
+    every valid response, because index 8 is the space. The test caught it
+    immediately, which is what a test-first discipline is for. }
+  if LineEnd < 12 then
+    Exit(Rejected(Status400BadRequest, 'short status line'));
+  Status := 0;
+  DigitCount := 0;
+  for I := 9 to 11 do
+  begin
+    if (ABuf.P[I] < Ord('0')) or (ABuf.P[I] > Ord('9')) then
+      Exit(Rejected(Status400BadRequest, 'status code is not three digits'));
+    Status := Status * 10 + (ABuf.P[I] - Ord('0'));
+    Inc(DigitCount);
+  end;
+  if DigitCount <> 3 then
+    Exit(Rejected(Status400BadRequest, 'status code is not three digits'));
+
+  Pos := LineEnd + 2;
+
+  { ---- headers ---- }
+  HeaderCount := 0;
+  HasContentLen := False;
+  ContentLen := 0;
+  while True do
+  begin
+    if Pos >= Len then
+      Exit(Incomplete);
+    { A blank line ends the headers. }
+    if (Pos + 1 < Len) and (ABuf.P[Pos] = 13) and (ABuf.P[Pos + 1] = 10) then
+    begin
+      Inc(Pos, 2);
+      Break;
+    end;
+    LineStart := Pos;
+    LineEnd := Pos;
+    while LineEnd + 1 < Len do
+    begin
+      if (ABuf.P[LineEnd] = 13) and (ABuf.P[LineEnd + 1] = 10) then
+        Break;
+      Inc(LineEnd);
+    end;
+    if LineEnd + 1 >= Len then
+      Exit(Incomplete);
+
+    { Per-line cap before anything else: a hostile server can send one endless
+      header, and MaxLineBytes is what stops it. }
+    if (LineEnd - LineStart) > PtrUInt(ALimits.MaxLineBytes) then
+      Exit(Rejected(Status431RequestHeaderFieldsTooLarge, 'header line too long'));
+
+    if HeaderCount >= AHeaderCapacity then
+      Exit(Rejected(Status431RequestHeaderFieldsTooLarge, 'too many headers'));
+
+    Colon := LineStart;
+    while (Colon < LineEnd) and (ABuf.P[Colon] <> Ord(':')) do
+      Inc(Colon);
+    if Colon = LineStart then
+      Exit(Rejected(Status400BadRequest, 'empty header name'));
+    if Colon >= LineEnd then
+      Exit(Rejected(Status400BadRequest, 'header without a colon'));
+
+    { A header name with whitespace before the colon is the classic smuggling
+      differential: some parsers trim it, some do not. Refused. }
+    if (Colon > LineStart) and
+       ((ABuf.P[Colon - 1] = Ord(' ')) or (ABuf.P[Colon - 1] = Ord(#9))) then
+      Exit(Rejected(Status400BadRequest, 'whitespace before colon'));
+
+    AHeaderStore[HeaderCount].Name := SliceOf(ABuf.P + LineStart, Colon - LineStart);
+    { Value trimmed of leading and trailing whitespace. Hoisted rather than
+      declared inline: -Sh/-Sew in this build rejects the inline form. }
+    VS := Colon + 1;
+    VE := LineEnd;
+    while (VS < VE) and ((ABuf.P[VS] = Ord(' ')) or (ABuf.P[VS] = Ord(#9))) do
+      Inc(VS);
+    while (VE > VS) and ((ABuf.P[VE - 1] = Ord(' ')) or (ABuf.P[VE - 1] = Ord(#9))) do
+      Dec(VE);
+    AHeaderStore[HeaderCount].Value := SliceOf(ABuf.P + VS, VE - VS);
+
+    if EqNoCaseBuf(ABuf.P + LineStart, Colon - LineStart, 'content-length') then
+    begin
+      if HasContentLen then
+        { A duplicate Content-Length is a smuggling vector: two parsers can
+          disagree about which wins. Refuse rather than choose. }
+        Exit(Rejected(Status400BadRequest, 'duplicate content-length'));
+      HasContentLen := True;
+      ContentLen := 0;
+      P := ABuf.P + Colon + 1;
+      while (P < ABuf.P + LineEnd) and ((P^ = Ord(' ')) or (P^ = Ord(#9))) do
+        Inc(P);
+      if P >= ABuf.P + LineEnd then
+        Exit(Rejected(Status400BadRequest, 'empty content-length'));
+      while P < ABuf.P + LineEnd do
+      begin
+        if (P^ < Ord('0')) or (P^ > Ord('9')) then
+          Exit(Rejected(Status400BadRequest, 'content-length is not a number'));
+        { Overflow check: a value that cannot fit Int64 is a 400, not a wrap. }
+        if ContentLen > (High(Int64) - 9) div 10 then
+          Exit(Rejected(Status400BadRequest, 'content-length overflows'));
+        ContentLen := ContentLen * 10 + (P^ - Ord('0'));
+        Inc(P);
+      end;
+      if ContentLen > ALimits.MaxBodyBytes then
+        Exit(Rejected(Status413PayloadTooLarge, 'body over client cap'));
+    end;
+
+    Inc(HeaderCount);
+    Pos := LineEnd + 2;
+  end;
+
+  { ---- body ----
+    204 No Content and 304 Not Modified carry NO body whatever the headers say,
+    and neither does a 1xx. A client that waits for a Content-Length on a 204
+    reads the NEXT response's status line as this one's body - which is how a
+    keep-alive connection desynchronises and never recovers. }
+  Bodyless := (Status = 204) or (Status = 304) or
+              ((Status >= 100) and (Status < 200));
+
+  BodyStart := Pos;
+  if Bodyless then
+  begin
+    BodyEnd := BodyStart;
+    AResponse.AdoptParsed(AHeaderStore, HeaderCount, Status, SliceEmpty);
+    Exit(Accepted(BodyEnd));
+  end;
+
+  if HasContentLen then
+  begin
+    if BodyStart + PtrUInt(ContentLen) > Len then
+      Exit(Incomplete);
+    BodyEnd := BodyStart + PtrUInt(ContentLen);
+  end
+  else
+  begin
+    { No Content-Length. Without chunked support here, treat as close-delimited:
+      everything received is the body. The caller must know the connection
+      closes - that is the framing resolver's job, not the codec's. }
+    BodyEnd := Len;
+  end;
+
+  AResponse.AdoptParsed(AHeaderStore, HeaderCount, Status,
+    SliceOf(ABuf.P + BodyStart, BodyEnd - BodyStart));
   Result := Accepted(BodyEnd);
 end;
 

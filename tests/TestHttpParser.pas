@@ -15,7 +15,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportSlice, HttpTypes, HttpParser;
+  SupportSlice, HttpTypes, HttpResponse, HttpParser;
 
 type
   THttpParserTest = class(TTestCase)
@@ -61,6 +61,33 @@ type
     { A QUERY with no body is legal - an empty query is still a query - and must
       not be rejected as malformed. }
     procedure QueryWithoutABodyIsAccepted;
+    { ---- client direction (SPEC Amendment 1) ---- }
+    { A request serialises to a request line, headers and a framed body, and
+      round-trips through the server parser - which is the only way to prove the
+      two directions agree. }
+    procedure SerializesARequestThatTheServerCanParse;
+    { A body gets a Content-Length; an empty body gets NONE. A GET with
+      "Content-Length: 0" is legal but noise, and some servers read it as a
+      signal that a body follows. }
+    procedure SerializeOmitsContentLengthForAnEmptyBody;
+    { CR/LF in a header is request splitting: the client attacks whoever it is
+      talking to. Refused on the way OUT, not just the way in. }
+    procedure SerializeRefusesAHeaderWithCRLF;
+    { A response parses into a status, headers and a body. }
+    procedure ParsesASimpleResponse;
+    { 204 and 304 carry NO body whatever the headers say. A client that waits for
+      a Content-Length here reads the next response's status line as this body
+      and desynchronises the connection permanently. }
+    procedure ANoContentResponseHasNoBody;
+    procedure ANotModifiedResponseHasNoBody;
+    { An incomplete response is poIncomplete, not a rejection: the client reads
+      more. }
+    procedure AnIncompleteResponseAsksForMore;
+    { A duplicate Content-Length from a hostile server is refused rather than
+      resolved - two parsers can disagree about which wins. }
+    procedure DuplicateContentLengthIsRefused;
+    { A status code that is not three digits is refused: "20" does not mean 20. }
+    procedure ANonThreeDigitStatusIsRefused;
   end;
 
 implementation
@@ -425,6 +452,184 @@ begin
   AssertEquals('accepted', Ord(poAccepted), Ord(Res.Outcome));
   AssertEquals('the verb is QUERY', Ord(mQuery), Ord(FReq.Verb));
   AssertEquals('and there is no body', 0, Integer(FReq.Body.Len));
+end;
+
+procedure THttpParserTest.SerializesARequestThatTheServerCanParse;
+var
+  FStore: array[0..15] of THeader;
+  Req: TRequest;
+  Buf: array[0..1023] of Byte;
+  N: PtrUInt;
+  Res: TParseResult;
+  Body: AnsiString;
+begin
+  FillChar(Req, SizeOf(Req), 0);
+  Body := '{"q":1}';
+  FStore[0].Name := SliceOf(PAnsiChar('Host'), 4);
+  FStore[0].Value := SliceOf(PAnsiChar('example.com'), 11);
+  Req.Verb := mPost;
+  Req.Headers := @FStore[0];
+  Req.HeaderCount := 1;
+  Req.Body := SliceOf(PAnsiChar(Body), PtrUInt(Length(Body)));
+
+  N := SerializeRequest(Req, SliceOf(PAnsiChar('/search'), 7), @Buf[0], SizeOf(Buf));
+  AssertTrue('the request was written', N > 0);
+  { 7, not 8: the body is seven characters. The assertion first said 8 and
+    failed, which was the TEST being wrong rather than the code - worth
+    checking the arithmetic before changing the implementation to match.
+    (The literal is not quoted here: a brace inside a brace comment opens a
+    nested comment level, per fpc-gotchas.) }
+  AssertTrue('it declares the body length',
+    Pos('Content-Length: 7', string(AnsiString(PAnsiChar(@Buf[0])))) > 0);
+
+  { ROUND TRIP through the SERVER parser. Serialising to something the server
+    cannot parse would pass a string assertion and fail in production. }
+  FillChar(FStore, SizeOf(FStore), 0);
+  FillChar(Req, SizeOf(Req), 0);
+  Res := ParseRequest(SliceOf(@Buf[0], N), DefaultParseLimits, @FStore[0],
+    Length(FStore), Req);
+  AssertEquals('the server accepts what the client wrote',
+    Ord(poAccepted), Ord(Res.Outcome));
+  AssertEquals('the verb survived', Ord(mPost), Ord(Req.Verb));
+  { 7, matching the Content-Length above: the same arithmetic applies to what
+    comes back out. Asserting 8 here would have meant the round trip lost a
+    byte, which is what the first run of this test was actually reporting. }
+  AssertEquals('the body survived', 7, Integer(Req.Body.Len));
+end;
+
+procedure THttpParserTest.SerializeOmitsContentLengthForAnEmptyBody;
+var
+  Req: TRequest;
+  Buf: array[0..1023] of Byte;
+  N: PtrUInt;
+  Written: AnsiString;
+begin
+  FillChar(Req, SizeOf(Req), 0);
+  Req.Verb := mGet;
+  N := SerializeRequest(Req, SliceOf(PAnsiChar('/x'), 2), @Buf[0], SizeOf(Buf));
+  AssertTrue('written', N > 0);
+  Written := AnsiString(PAnsiChar(@Buf[0]));
+  AssertTrue('no Content-Length on an empty body',
+    Pos('Content-Length', string(Written)) = 0);
+end;
+
+procedure THttpParserTest.SerializeRefusesAHeaderWithCRLF;
+var
+  FStore: array[0..3] of THeader;
+  Req: TRequest;
+  Buf: array[0..1023] of Byte;
+begin
+  FillChar(Req, SizeOf(Req), 0);
+  FStore[0].Name := SliceOf(PAnsiChar('X-Evil'), 6);
+  FStore[0].Value := SliceOf(PAnsiChar('a'#13#10'Injected: yes'), 19);
+  Req.Verb := mGet;
+  Req.Headers := @FStore[0];
+  Req.HeaderCount := 1;
+  { Zero bytes written, not a truncated request: emitting this would attack the
+    server the client is talking to. }
+  AssertEquals('refused', 0,
+    Integer(SerializeRequest(Req, SliceOf(PAnsiChar('/'), 1), @Buf[0], SizeOf(Buf))));
+end;
+
+procedure THttpParserTest.ParsesASimpleResponse;
+var
+  FStore: array[0..15] of THeader;
+  Resp: TResponse;
+  Raw: AnsiString;
+  Res: TParseResult;
+  Body: AnsiString;
+begin
+  Raw := 'HTTP/1.1 200 OK'#13#10'Content-Length: 5'#13#10#13#10'hello';
+  FillChar(FStore, SizeOf(FStore), 0);
+  FillChar(Resp, SizeOf(Resp), 0);
+  Res := ParseResponse(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))),
+    DefaultClientParseLimits, @FStore[0], Length(FStore), Resp);
+  AssertEquals('parsed', Ord(poAccepted), Ord(Res.Outcome));
+  AssertEquals('status', 200, Integer(Resp.Status));
+  SetString(Body, PAnsiChar(Resp.Body.P), Resp.Body.Len);
+  AssertEquals('body', 'hello', Body);
+end;
+
+procedure THttpParserTest.ANoContentResponseHasNoBody;
+var
+  FStore: array[0..15] of THeader;
+  Resp: TResponse;
+  Raw: AnsiString;
+  Res: TParseResult;
+begin
+  { A 204 with a Content-Length header is malformed, but the STATUS wins: a
+    client that waited for 5 bytes would eat the next response. }
+  Raw := 'HTTP/1.1 204 No Content'#13#10'Content-Length: 5'#13#10#13#10;
+  FillChar(FStore, SizeOf(FStore), 0);
+  FillChar(Resp, SizeOf(Resp), 0);
+  Res := ParseResponse(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))),
+    DefaultClientParseLimits, @FStore[0], Length(FStore), Resp);
+  AssertEquals('parsed', Ord(poAccepted), Ord(Res.Outcome));
+  AssertEquals('status', 204, Integer(Resp.Status));
+  AssertEquals('and no body was claimed', 0, Integer(Resp.Body.Len));
+end;
+
+procedure THttpParserTest.ANotModifiedResponseHasNoBody;
+var
+  FStore: array[0..15] of THeader;
+  Resp: TResponse;
+  Raw: AnsiString;
+  Res: TParseResult;
+begin
+  Raw := 'HTTP/1.1 304 Not Modified'#13#10#13#10;
+  FillChar(FStore, SizeOf(FStore), 0);
+  FillChar(Resp, SizeOf(Resp), 0);
+  Res := ParseResponse(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))),
+    DefaultClientParseLimits, @FStore[0], Length(FStore), Resp);
+  AssertEquals('parsed', Ord(poAccepted), Ord(Res.Outcome));
+  AssertEquals('no body', 0, Integer(Resp.Body.Len));
+end;
+
+procedure THttpParserTest.AnIncompleteResponseAsksForMore;
+var
+  FStore: array[0..15] of THeader;
+  Resp: TResponse;
+  Raw: AnsiString;
+  Res: TParseResult;
+begin
+  Raw := 'HTTP/1.1 200 OK'#13#10'Content-Length: 10'#13#10#13#10'hel';
+  FillChar(FStore, SizeOf(FStore), 0);
+  FillChar(Resp, SizeOf(Resp), 0);
+  Res := ParseResponse(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))),
+    DefaultClientParseLimits, @FStore[0], Length(FStore), Resp);
+  { NOT poRejected: a truncated read is normal on a socket. }
+  AssertEquals('incomplete', Ord(poIncomplete), Ord(Res.Outcome));
+end;
+
+procedure THttpParserTest.DuplicateContentLengthIsRefused;
+var
+  FStore: array[0..15] of THeader;
+  Resp: TResponse;
+  Raw: AnsiString;
+  Res: TParseResult;
+begin
+  Raw := 'HTTP/1.1 200 OK'#13#10'Content-Length: 5'#13#10'Content-Length: 6'#13#10#13#10'hello!';
+  FillChar(FStore, SizeOf(FStore), 0);
+  FillChar(Resp, SizeOf(Resp), 0);
+  Res := ParseResponse(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))),
+    DefaultClientParseLimits, @FStore[0], Length(FStore), Resp);
+  { Two lengths, two parsers, two answers - the smuggling shape. Refused. }
+  AssertEquals('rejected', Ord(poRejected), Ord(Res.Outcome));
+end;
+
+procedure THttpParserTest.ANonThreeDigitStatusIsRefused;
+var
+  FStore: array[0..15] of THeader;
+  Resp: TResponse;
+  Raw: AnsiString;
+  Res: TParseResult;
+begin
+  Raw := 'HTTP/1.1 20 OK'#13#10#13#10;
+  FillChar(FStore, SizeOf(FStore), 0);
+  FillChar(Resp, SizeOf(Resp), 0);
+  Res := ParseResponse(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))),
+    DefaultClientParseLimits, @FStore[0], Length(FStore), Resp);
+  AssertEquals('rejected', Ord(poRejected), Ord(Res.Outcome));
 end;
 
 initialization
