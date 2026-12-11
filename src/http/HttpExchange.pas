@@ -48,6 +48,8 @@ type
   private
     FState: THttpState;
     FUrlText: string;
+    FMethod: THttpMethod;
+    FBody: string;
     FUrl: TUrl;
     FPort: Word;
     FHostHeader: string;
@@ -72,7 +74,12 @@ type
     function StepReading: THttpState;
     procedure Fail(const AMsg: string);
   public
-    constructor Create(const AUrl: string; ATimeoutMs: Integer = 10000);
+    { AMethod defaults to GET and ABody to empty, so existing call sites are
+      unchanged. Explicit so the exchange can carry QUERY (RFC 10008) or POST
+      with the same machinery - and so it cannot drift from the synchronous
+      client, which already supports every verb. }
+    constructor Create(const AUrl: string; ATimeoutMs: Integer = 10000;
+      AMethod: THttpMethod = mGet; const ABody: string = '');
     destructor Destroy; override;
     { Advance until it would have to wait. NEVER blocks. Returns the state after
       the step; the caller checks for hsDone/hsFailed and otherwise arms the
@@ -95,10 +102,13 @@ const
   ReadChunk = 16 * 1024;
   MaxResponseBytes = 16 * 1024 * 1024;
 
-constructor THttpExchange.Create(const AUrl: string; ATimeoutMs: Integer);
+constructor THttpExchange.Create(const AUrl: string; ATimeoutMs: Integer;
+  AMethod: THttpMethod; const ABody: string);
 begin
   inherited Create;
   FUrlText := AUrl;
+  FMethod := AMethod;
+  FBody := ABody;
   FTimeoutMs := ATimeoutMs;
   FState := hsConnecting;
   FFd := -1;
@@ -183,7 +193,7 @@ begin
     FTarget := '/';
 
   FillChar(Req, SizeOf(Req), 0);
-  Req.Verb := mGet;
+  Req.Verb := FMethod;
   Req.VersionMajor := 1;
   Req.VersionMinor := 1;
   Req.Path := SliceOf(PAnsiChar(FTarget), PtrUInt(Length(FTarget)));
@@ -210,6 +220,11 @@ begin
     PtrUInt(Length('wirthy-http-exchange')));
   Req.Headers := @FRequestHeaders[0];
   Req.HeaderCount := 3;
+
+  { The body slices into FBody, a FIELD - so it outlives the serialise call,
+    unlike a local. SerializeRequest copies it immediately. }
+  if FBody <> '' then
+    Req.Body := SliceOf(PAnsiChar(FBody), PtrUInt(Length(FBody)));
   OutLen := SerializeRequest(Req, Req.Path, @OutBuf[0], SizeOf(OutBuf));
   if OutLen = 0 then
   begin
@@ -346,7 +361,7 @@ begin
   begin
     Res := ParseResponse(SliceOf(PAnsiChar(FResponseBuf),
       PtrUInt(Length(FResponseBuf))), DefaultClientParseLimits,
-      @FHeaders[0], Length(FHeaders), FParsed);
+      @FHeaders[0], Length(FHeaders), FMethod, FParsed);
     if Res.Outcome = poAccepted then
     begin
       FResponse.Status := FParsed.Status;

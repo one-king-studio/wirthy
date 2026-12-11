@@ -35,6 +35,10 @@ type
   public
     Status: Word;
     Body: string;
+    { What the SERVER parsed, so a test can assert the verb and body arrived
+      rather than trusting the client's own account of what it sent. }
+    SeenVerb: string;
+    SeenBody: string;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
   end;
@@ -71,6 +75,9 @@ type
     { A terminal state stays terminal: stepping a finished exchange must not
       restart it or corrupt the response. }
     procedure ATerminalStateStaysTerminal;
+    { The ASYNC exchange carries any method and body too - not just GET. Without
+      this it would drift from the synchronous client, which supports every verb. }
+    procedure AQueryExchangeCarriesItsBody;
   end;
 
 implementation
@@ -94,6 +101,8 @@ end;
 function TExchangeProbe.Handle(const ARequest: TRequest;
   out AStatus: Word; out ABody: string): Boolean;
 begin
+  SeenVerb := VerbName(ARequest.Verb);
+  SeenBody := SliceText(ARequest.Body);
   AStatus := Status;
   ABody := Body;
   Result := True;
@@ -270,6 +279,27 @@ begin
       clobber the response the caller already has. }
     AssertTrue('still done', E.Step = hsDone);
     AssertEquals('and the body is untouched', Body, E.Response.Body);
+  finally
+    E.Free;
+  end;
+end;
+
+procedure THttpExchangeTest.AQueryExchangeCarriesItsBody;
+var
+  E: THttpExchange;
+begin
+  StartServer;
+  { QUERY (RFC 10008): safe and idempotent like GET, but the query travels as an
+    enclosed body. Driven asynchronously here, which is the combination a reactor
+    would actually use. }
+  E := THttpExchange.Create(FBaseUrl + '/search', 5000, mQuery,
+    '{"q":"async"}');
+  try
+    AssertTrue('the exchange completes: ' + E.Error,
+      DriveToEnd(E, 5000) = hsDone);
+    AssertEquals('the verb reached the server', 'QUERY', FProbe.SeenVerb);
+    AssertEquals('and the enclosed body arrived intact', '{"q":"async"}',
+      FProbe.SeenBody);
   finally
     E.Free;
   end;
