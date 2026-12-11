@@ -770,7 +770,15 @@ begin
     off so it accepts IPv4 and IPv6 alike, and falls back to IPv4-only rather
     than refusing to start when IPv6 is unavailable. See NetListen for why the
     explicit V6ONLY matters: macOS defaults it the other way. }
-  FListenFd := ListenOnPort(Word(FPort), Bound, 1024, Fam, Err);
+  { BACKLOG 4096, not 1024. The accept queue is what absorbs a BURST: connections
+    the kernel has completed but the reactor has not accepted yet. At 1024, a
+    10,000-connection burst overflows it in the first tens of milliseconds and the
+    kernel drops SYNs - which the client sees as a reset or a stall, and which
+    looks exactly like a server that cannot cope even when it is only 70% busy.
+
+    The kernel CLAMPS this to net.core.somaxconn (4096 here), so asking for more is
+    pointless and asking for less is a self-inflicted limit. }
+  FListenFd := ListenOnPort(Word(FPort), Bound, 4096, Fam, Err);
   if FListenFd < 0 then
   begin
     WriteLn(StdErr, 'bind failed on port ', FPort, ': ', Err);

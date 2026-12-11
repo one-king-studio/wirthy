@@ -42,16 +42,16 @@ def read_proc(pid, field):
     return 0
 
 
-def server_pid():
+def server_pid(name="wirthy-server"):
     """The release server's pid, matched EXACTLY.
 
     `pgrep -f wirthy-server` matches this script's own command line when the path
     appears in it, which is the trap already recorded on the board. -x matches the
     process NAME only.
     """
-    out = os.popen("pgrep -x wirthy-server").read().split()
+    out = os.popen(f"pgrep -x {name}").read().split()
     if not out:
-        raise SystemExit("no wirthy-server process found; start one first")
+        raise SystemExit(f"no {name} process found; start one first")
     return int(out[-1])
 
 
@@ -134,9 +134,11 @@ async def main():
                     help="seconds to spread connection attempts over")
     ap.add_argument("--hold", type=float, default=3.0,
                     help="seconds to hold the connections open")
+    ap.add_argument("--proc", default="wirthy-server",
+                    help="process NAME to sample RSS from (pgrep -x)")
     args = ap.parse_args()
 
-    pid = server_pid()
+    pid = server_pid(args.proc)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     # The generated certificate is ephemeral and self-signed, so it cannot be
     # pinned in advance. Verification is deliberately OFF here: this measures
