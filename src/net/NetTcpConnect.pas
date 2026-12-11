@@ -108,12 +108,20 @@ begin
     could not connect to an IP address without a DNS lookup would be absurd, and
     would also fail with no resolver configured. StrToHostAddr handles the
     literal arithmetically, no network involved. }
+  { StrToHostAddr returns HOST byte order; sin_addr wants NETWORK order. An
+    earlier version assigned it raw, so '127.0.0.1' became 0x7F000001 on the
+    wire - which the kernel reads as 1.0.0.127 - and every literal connect timed
+    out rather than failing loudly. htonl is the missing step.
+
+    Note the asymmetry this hides: the ResolveName path below already yields
+    network order, so ONLY literals were broken. That is why the tests passed
+    for 'localhost' and hung for '127.0.0.1'. }
   HA := StrToHostAddr(string(AHost));
   if HA.s_addr <> 0 then
   begin
     AAddr.sin_family := AF_INET;
     AAddr.sin_port := htons(APort);
-    AAddr.sin_addr.s_addr := HA.s_addr;
+    AAddr.sin_addr.s_addr := htonl(HA.s_addr);
     Exit(rrOk);
   end;
 

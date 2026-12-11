@@ -1,0 +1,325 @@
+unit TestHttpClient;
+{ The request/response exchange, end to end against OUR OWN reactor.
+
+  Why not against a public site: the suite must be hermetic (testing.md), and a
+  test that needs the internet fails for reasons unrelated to the code. The
+  server is right here and speaks the same HTTP the client parses, so pointing
+  the client at it exercises both halves of the codec against each other.
+
+  The exchange is SYNCHRONOUS by design for now: it blocks the calling thread.
+  That is honest for a client used from a worker, and the non-blocking connect
+  primitive exists for when the reactor drives it. What must never happen is a
+  synchronous client quietly used on the reactor thread - that is a calling
+  convention, documented in the unit header, not something this suite can
+  enforce. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  Classes, SysUtils, fpcunit, testregistry, SyncObjs, BaseUnix, Sockets,
+  SupportSlice, HttpTypes, HttpResponse, HttpUrl, HttpClient,
+  ServerHttpReactor;
+
+type
+  { Runs our reactor so the client has a real server to talk to. }
+  TServerThread = class(TThread)
+  private
+    FReactor: TReactor;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(AReactor: TReactor);
+  end;
+
+  { Answers a fixed body, and can return a chosen status. }
+  TClientProbeHandler = class
+  public
+    Status: Word;
+    Body: string;
+    SeenHost: string;
+    function Handle(const ARequest: TRequest;
+      out AStatus: Word; out ABody: string): Boolean;
+  end;
+
+  { Answers with a body of a chosen size, to push past the client's read buffer. }
+  TBigBodyHandler = class
+  public
+    Size: Integer;
+    function Handle(const ARequest: TRequest;
+      out AStatus: Word; out ABody: string): Boolean;
+  end;
+
+  THttpClientTest = class(TTestCase)
+  private
+    FReactor: TReactor;
+    FRunner: TServerThread;
+    FProbe: TClientProbeHandler;
+    FBig: TBigBodyHandler;
+    FPort: Integer;
+    FBaseUrl: string;
+    procedure StartServer;
+    procedure StopServer;
+  protected
+    procedure TearDown; override;
+  published
+    { The whole point: a real GET to a real server, parsed into a response. }
+    procedure GetsHealthFromOurOwnServer;
+    { RFC 9112 requires Host on every HTTP/1.1 request; a client that omits it is
+      refused by a conformant server, so this asserts the server SAW it. }
+    procedure AGetCarriesTheHostHeader;
+    { A 404 is an ANSWER, not a transport error. Conflating them makes a caller
+      unable to tell "not found" from "network broken". }
+    procedure AFourOhFourIsAnAnswerNotAnError;
+    { A malformed URL is refused BEFORE any socket is opened. }
+    procedure AnInvalidUrlIsRefusedBeforeConnecting;
+    { Nothing listening: a transport failure, reported as such. }
+    procedure AnUnreachablePortReportsAFailure;
+    { A body larger than the client's read buffer must arrive whole: a single
+      recv is not a response. }
+    procedure ABodyLargerThanTheReadBufferIsFullyReceived;
+    { Close is idempotent, because a caller's finally block may run twice. }
+    procedure CloseIsIdempotent;
+  end;
+
+implementation
+
+constructor TServerThread.Create(AReactor: TReactor);
+begin
+  inherited Create(True);
+  FReactor := AReactor;
+  FreeOnTerminate := False;
+end;
+
+procedure TServerThread.Execute;
+begin
+  try
+    FReactor.Run;
+  except
+    { A dead thread would leave the client waiting; the assertions catch it. }
+  end;
+end;
+
+function TClientProbeHandler.Handle(const ARequest: TRequest;
+  out AStatus: Word; out ABody: string): Boolean;
+begin
+  { Record what the SERVER parsed, which is the only way to see that the client
+    sent a Host header at all - the response looks identical either way on a
+    lenient peer, and ours requires it. }
+  SeenHost := SliceText(RequestHeader(ARequest, 'host'));
+  AStatus := Status;
+  ABody := Body;
+  Result := True;
+end;
+
+function TBigBodyHandler.Handle(const ARequest: TRequest;
+  out AStatus: Word; out ABody: string): Boolean;
+begin
+  AStatus := 200;
+  ABody := StringOfChar('x', Size);
+  Result := True;
+end;
+
+procedure THttpClientTest.StartServer;
+begin
+  FProbe := TClientProbeHandler.Create;
+  FProbe.Status := 200;
+  FProbe.Body := 'ok'#10;
+  FReactor := TReactor.Create(0, FProbe.Handle);
+  AssertTrue('Listen must succeed', FReactor.Listen);
+  FPort := FReactor.BoundPort;
+  AssertTrue('a port was assigned', FPort > 0);
+  FBaseUrl := 'http://127.0.0.1:' + IntToStr(FPort);
+  FRunner := TServerThread.Create(FReactor);
+  FRunner.Start;
+  Sleep(120);
+end;
+
+procedure THttpClientTest.StopServer;
+begin
+  if FReactor <> nil then
+    FReactor.Stop;
+  if FRunner <> nil then
+  begin
+    FRunner.WaitFor;
+    FRunner.Free;
+    FRunner := nil;
+  end;
+  FreeAndNil(FReactor);
+  FreeAndNil(FProbe);
+  FreeAndNil(FBig);
+end;
+
+procedure THttpClientTest.TearDown;
+begin
+  StopServer;
+  inherited TearDown;
+end;
+
+procedure THttpClientTest.GetsHealthFromOurOwnServer;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Ok: Boolean;
+begin
+  Err := '';
+  StartServer;
+  C := THttpClient.Create(3000);
+  try
+    { Get is called BEFORE the message is built. Pascal evaluates arguments left
+      to right, so 'the GET succeeded: ' + Err inside the AssertTrue would read
+      Err before Get had filled it - a failure message that is always empty is
+      worse than none, because it looks like a different bug. }
+    Ok := C.Get(FBaseUrl + '/health', R, Err);
+    AssertTrue('the GET succeeded: ' + Err, Ok);
+    AssertEquals('status', 200, R.Status);
+    AssertTrue('and a body arrived', Length(R.Body) > 0);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.AGetCarriesTheHostHeader;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+begin
+  StartServer;
+  C := THttpClient.Create(3000);
+  try
+    AssertTrue('the GET succeeded', C.Get(FBaseUrl + '/health', R, Err));
+    { The server records the Host it parsed. Asserting on it is the only way to
+      see that the client sent one - the response would look identical either
+      way on a lenient server, and our server requires it. }
+    AssertTrue('the server saw a Host header', FProbe.SeenHost <> '');
+    AssertTrue('and it names the port', Pos(IntToStr(FPort), FProbe.SeenHost) > 0);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.AFourOhFourIsAnAnswerNotAnError;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+begin
+  StartServer;
+  FProbe.Status := 404;
+  FProbe.Body := 'nope'#10;
+  C := THttpClient.Create(3000);
+  try
+    { TRUE, because the exchange worked. The status is DATA. }
+    AssertTrue('the exchange succeeded', C.Get(FBaseUrl + '/missing', R, Err));
+    AssertEquals('and the status is reported', 404, R.Status);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.AnInvalidUrlIsRefusedBeforeConnecting;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+begin
+  Err := '';
+  C := THttpClient.Create(500);
+  try
+    AssertFalse('an invalid URL fails', C.Get('not-a-url', R, Err));
+    AssertTrue('with a reason', Err <> '');
+    { No server is running here, so a transport attempt would report something
+      else. The URL error must come first. }
+    AssertTrue('the reason names the URL: ' + Err, Pos('URL', Err) > 0);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.AnUnreachablePortReportsAFailure;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  ListenFd: Integer;
+  Addr: TInetSockAddr;
+  Len: TSockLen;
+  Port: Word;
+begin
+  { Find a port with nothing listening. }
+  ListenFd := fpSocket(AF_INET, SOCK_STREAM, 0);
+  AssertTrue('socket', ListenFd >= 0);
+  FillChar(Addr, SizeOf(Addr), 0);
+  Addr.sin_family := AF_INET;
+  Addr.sin_port := 0;
+  Addr.sin_addr.s_addr := htonl($7F000001);
+  AssertEquals('bind', 0, fpBind(ListenFd, @Addr, SizeOf(Addr)));
+  FillChar(Addr, SizeOf(Addr), 0);
+  Len := SizeOf(Addr);
+  AssertEquals('getsockname', 0, fpGetSockName(ListenFd, @Addr, @Len));
+  Port := ntohs(Addr.sin_port);
+  fpClose(ListenFd);
+
+  Err := '';
+  C := THttpClient.Create(1000);
+  try
+    AssertFalse('an unreachable port fails',
+      C.Get('http://127.0.0.1:' + IntToStr(Port) + '/x', R, Err));
+    AssertTrue('with a reason', Err <> '');
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.ABodyLargerThanTheReadBufferIsFullyReceived;
+var
+  C: THttpClient;
+  R: THttpClientResponse;
+  Err: string;
+  Want: Integer;
+  Ok: Boolean;
+begin
+  Err := '';
+  { Big enough to need several reads: a single recv is not a response. }
+  Want := 300 * 1024;
+  FBig := TBigBodyHandler.Create;
+  FBig.Size := Want;
+  FReactor := TReactor.Create(0, FBig.Handle);
+  AssertTrue('Listen must succeed', FReactor.Listen);
+  FPort := FReactor.BoundPort;
+  FBaseUrl := 'http://127.0.0.1:' + IntToStr(FPort);
+  FRunner := TServerThread.Create(FReactor);
+  FRunner.Start;
+  Sleep(120);
+
+  C := THttpClient.Create(5000);
+  try
+    Ok := C.Get(FBaseUrl + '/big', R, Err);
+    AssertTrue('the GET succeeded: ' + Err, Ok);
+    AssertEquals('the whole body arrived', Want, Length(R.Body));
+  finally
+    C.Free;
+  end;
+end;
+
+procedure THttpClientTest.CloseIsIdempotent;
+var
+  C: THttpClient;
+begin
+  C := THttpClient.Create(1000);
+  try
+    C.Close;
+    C.Close;
+    AssertTrue('no exception from a double close', True);
+  finally
+    C.Free;
+  end;
+end;
+
+initialization
+  RegisterTest(THttpClientTest);
+
+end.
