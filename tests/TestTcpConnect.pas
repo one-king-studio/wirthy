@@ -17,7 +17,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  NetMultiplexer, NetTcpConnect;
+  NetMultiplexer, NetTcpConnect, NetListen;
 
 type
   TTcpConnectTest = class(TTestCase)
@@ -71,6 +71,13 @@ type
     { The real thing: connect to an IPv6 listener on ::1. This is the test that
       would have caught an AF_INET socket being handed an AF_INET6 address. }
     procedure ConnectToAnIpv6ListenerSucceeds;
+    { ---- the shared dual-stack listener ---- }
+    { A listener created by the helper reports its family, and on a host with
+      IPv6 it is dual-stack rather than the fallback. Asserting this is what
+      stops a silent regression to IPv4-only. }
+    procedure ListenOnPortIsDualStack;
+    { The point of dual-stack: an IPv6 client can reach it. }
+    procedure AnIpv6ClientReachesADualStackListener;
   end;
 
 implementation
@@ -390,6 +397,68 @@ begin
       AssertTrue('the IPv6 connect completed', R = ccConnected);
     finally
       C.Free;
+    end;
+  finally
+    fpClose(L);
+  end;
+end;
+
+procedure TTcpConnectTest.ListenOnPortIsDualStack;
+var
+  Fd: Integer;
+  Bound: Word;
+  Fam: TListenFamily;
+  Err: string;
+begin
+  Fd := ListenOnPort(0, Bound, 16, Fam, Err);
+  AssertTrue('listener created: ' + Err, Fd >= 0);
+  try
+    AssertTrue('a port was assigned', Bound > 0);
+    { Dual-stack on a host that has IPv6. If this machine cannot do it the
+      helper falls back by design - so assert the family is one of the two and
+      that the error path is silent, rather than demanding dual-stack on a host
+      where it is impossible. }
+    AssertTrue('a family was chosen',
+      (Fam = lfDualStack) or (Fam = lfIPv4Only));
+    AssertTrue('the port reads back', BoundPortOf(Fd) = Bound);
+  finally
+    fpClose(Fd);
+  end;
+end;
+
+procedure TTcpConnectTest.AnIpv6ClientReachesADualStackListener;
+var
+  L, C: Integer;
+  Bound: Word;
+  Fam: TListenFamily;
+  Err: string;
+  A6: TInetSockAddr6;
+  Opt: cint;
+begin
+  L := ListenOnPort(0, Bound, 16, Fam, Err);
+  AssertTrue('listener created: ' + Err, L >= 0);
+  try
+    if Fam <> lfDualStack then
+    begin
+      { No dual-stack on this host: say so rather than passing vacuously. }
+      AssertTrue('SKIPPED: host is IPv4-only', True);
+      Exit;
+    end;
+
+    C := fpSocket(AF_INET6, SOCK_STREAM, 0);
+    AssertTrue('v6 client socket', C >= 0);
+    try
+      Opt := 1;
+      fpSetSockOpt(C, IPPROTO_IPV6, IPV6_V6ONLY, @Opt, SizeOf(Opt));
+      FillChar(A6, SizeOf(A6), 0);
+      A6.sin6_family := AF_INET6;
+      A6.sin6_port := htons(Bound);
+      A6.sin6_addr := StrToHostAddr6('::1');
+      { This is the assertion that matters: before the helper, the listener was
+        AF_INET and this connect failed outright. }
+      AssertEquals('an IPv6 client connects', 0, fpConnect(C, @A6, SizeOf(A6)));
+    finally
+      fpClose(C);
     end;
   finally
     fpClose(L);

@@ -40,7 +40,7 @@ interface
 uses
   SysUtils, Classes, BaseUnix, Sockets, NetMultiplexer,
   HttpTypes, HttpRouter, HttpContext, HttpLifecycle, ContainerRegistry,
-  ServerHttpReactor, ServerSettings;
+  ServerHttpReactor, ServerSettings, NetListen;
 
 type
   { Called on a worker's reactor after the built-in propagation and before Run,
@@ -211,37 +211,24 @@ end;
 
 function TCluster.MakeSharedListener: Integer;
 var
-  Fd: Integer;
-  Opt: cint;
-  Addr: TInetSockAddr;
+  Err: string;
+  Fam: TListenFamily;
+  Bound: Word;
 begin
-  Fd := fpSocket(AF_INET, SOCK_STREAM, 0);
-  if Fd < 0 then
-    Exit(-1);
+  { THE SAME HELPER the single-process reactor uses. These were two copies of
+    the same AF_INET-only code, so dual-stack would have applied to `--workers 1`
+    and silently not to `--workers N` - a difference invisible until someone
+    deployed with workers. See NetListen.
 
-  Opt := 1;
-  fpSetSockOpt(Fd, SOL_SOCKET, SO_REUSEADDR, @Opt, SizeOf(Opt));
-
-  FillChar(Addr, SizeOf(Addr), 0);
-  Addr.sin_family := AF_INET;
-  Addr.sin_port := htons(Word(FPort));
-  Addr.sin_addr.s_addr := 0;   { INADDR_ANY }
-
-  if fpBind(Fd, @Addr, SizeOf(Addr)) <> 0 then
+    A deeper backlog than the reactor's: with ONE shared accept queue, a burst
+    of connects must not overflow before the workers drain it. }
+  Result := ListenOnPort(Word(FPort), Bound, 4096, Fam, Err);
+  if Result < 0 then
   begin
-    WriteLn(StdErr, 'cluster: bind failed on port ', FPort, ': errno ', fpgeterrno);
-    fpClose(Fd);
+    WriteLn(StdErr, 'cluster: bind failed on port ', FPort, ': ', Err);
     Exit(-1);
   end;
-  { A deep backlog matters here: with ONE shared accept queue, a burst of
-    connects must not overflow before the workers drain it. }
-  if fpListen(Fd, 4096) <> 0 then
-  begin
-    fpClose(Fd);
-    Exit(-1);
-  end;
-  SetNonBlocking(Fd);
-  Result := Fd;
+  SetNonBlocking(Result);
 end;
 
 procedure TCluster.RunWorker;

@@ -28,7 +28,7 @@ uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
-  ContainerRegistry, NetTls, HttpMiddleware, NetProtocol;
+  ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetListen;
 
 const
   ConnectionCount = 10000;
@@ -265,6 +265,10 @@ type
 
       Nil when TLS is off, so a plaintext server allocates nothing here. }
     FTlsSessions: array of ITlsSession;
+    { Which family the listener actually got. Read-only, for a caller that wants
+      to report it - and useful in a test that asserts dual-stack was achieved
+      rather than silently fallen back from. }
+    FListenFamily: TListenFamily;
     { Per-connection protocol, when a factory is set. A PARALLEL ARRAY for the
       same reason the TLS session is one: an interface field inside TConnection
       would make the record managed, breaking every bulk copy and memset in this
@@ -472,6 +476,9 @@ type
     { The port actually bound. Differs from the requested port when 0 was given,
       in which case the kernel chose one - which is how tests avoid a fixed port. }
     property BoundPort: Integer read FBoundPort;
+    { Dual-stack or the IPv4 fallback. Exposed so a test can assert the intended
+      path rather than accept whatever happened. }
+    property ListenFamily: TListenFamily read FListenFamily;
     property HighWater: Integer read FHighWater;
     property TotalRequests: Int64 read FTotalRequests;
     property Rejected: Int64 read FRejected;
@@ -749,41 +756,25 @@ end;
 
 function TReactor.Listen: Boolean;
 var
-  Opt: cint;
-  Addr: TInetSockAddr;
-  AddrLen: TSockLen;
+  Err: string;
+  Fam: TListenFamily;
+  Bound: Word;
 begin
   Result := False;
-  FListenFd := fpSocket(AF_INET, SOCK_STREAM, 0);
+
+  { DUAL-STACK, through the shared helper. The listener binds :: with V6ONLY
+    off so it accepts IPv4 and IPv6 alike, and falls back to IPv4-only rather
+    than refusing to start when IPv6 is unavailable. See NetListen for why the
+    explicit V6ONLY matters: macOS defaults it the other way. }
+  FListenFd := ListenOnPort(Word(FPort), Bound, 1024, Fam, Err);
   if FListenFd < 0 then
-    Exit;
-  Opt := 1;
-  fpSetSockOpt(FListenFd, SOL_SOCKET, SO_REUSEADDR, @Opt, SizeOf(Opt));
-  {$ifdef linux}
-  fpSetSockOpt(FListenFd, SOL_SOCKET, 15, @Opt, SizeOf(Opt));
-  {$endif}
-
-  FillChar(Addr, SizeOf(Addr), 0);
-  Addr.sin_family := AF_INET;
-  Addr.sin_port := htons(Word(FPort));
-  Addr.sin_addr.s_addr := 0;
-
-  if fpBind(FListenFd, @Addr, SizeOf(Addr)) <> 0 then
   begin
-    WriteLn(StdErr, 'bind failed on port ', FPort, ': errno ', fpgeterrno);
+    WriteLn(StdErr, 'bind failed on port ', FPort, ': ', Err);
     Exit;
   end;
-  if fpListen(FListenFd, 1024) <> 0 then
-    Exit;
-
-  { Read back the port actually bound. With FPort = 0 the kernel picks an
-    ephemeral one, which is what makes the reactor testable without a fixed port
-    or the flakiness of a hardcoded one. fpGetSockName takes a pointer to a
-    length, which it updates on return. }
-  FillChar(Addr, SizeOf(Addr), 0);
-  AddrLen := SizeOf(Addr);
-  if fpGetSockName(FListenFd, @Addr, @AddrLen) = 0 then
-    FBoundPort := ntohs(Addr.sin_port)
+  FListenFamily := Fam;
+  if Bound <> 0 then
+    FBoundPort := Bound
   else
     FBoundPort := FPort;
 
