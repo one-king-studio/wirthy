@@ -238,6 +238,22 @@ type
       every other connection, including the next one, still works. This is the
       error boundary that was missing before ServeRequests had a try block. }
     procedure AThrowingMiddlewareDoesNotKillTheServer;
+    { A second Stop must not corrupt anything: a reload or a double SIGTERM is
+      normal, and the old implementation's flag was already idempotent - this
+      pins that the drain rewrite did not break it. }
+    procedure StopIsIdempotent;
+    { Shutdown with nothing in flight returns promptly. The old code was fast
+      too; the point is that the DRAIN path did not make the common case slow by
+      waiting for a deadline that has nothing to wait for. }
+    procedure ShutdownIsFastWhenNothingIsInFlight;
+    { An idle keep-alive connection is closed at once, not held for the deadline.
+      A browser sitting between clicks must not delay a deploy by the full
+      shutdown budget. }
+    procedure AnIdleConnectionIsClosedOnStop;
+    { A connection mid-request cannot be finished, so the deadline must bound
+      the wait and the count must say a forced close happened - otherwise an
+      operator cannot tell a clean deploy from one that cut traffic off. }
+    procedure TheDeadlineForcesAStalledConnectionClosed;
   end;
 
 implementation
@@ -2008,6 +2024,92 @@ begin
   finally
     StopServer;
   end;
+end;
+
+procedure THttpReactorTest.StopIsIdempotent;
+begin
+  StartServer;
+  FReactor.Stop;
+  FReactor.Stop;
+  FReactor.Stop;
+  { StopServer calls Stop a fourth time in its finally. If any of them raised or
+    corrupted state the WaitFor below would hang the suite. }
+  StopServer;
+end;
+
+procedure THttpReactorTest.ShutdownIsFastWhenNothingIsInFlight;
+var
+  T0: QWord;
+begin
+  StartServer;
+  T0 := GetTickCount64;
+  FReactor.Stop;
+  FRunner.WaitFor;
+  { Generous: this asserts "did not wait for the deadline", not a precise time.
+    The default deadline is 5 s, so anything under 2 s proves it returned early. }
+  AssertTrue('shutdown with nothing in flight is prompt, took ' +
+    IntToStr(GetTickCount64 - T0) + ' ms', GetTickCount64 - T0 < 2000);
+  StopServer;
+end;
+
+procedure THttpReactorTest.AnIdleConnectionIsClosedOnStop;
+var
+  Fd: Integer;
+  T0: QWord;
+begin
+  StartServer;
+  Fd := ConnectToServer;
+  AssertTrue('the client connected', Fd >= 0);
+  try
+    { Accepted but silent: a keep-alive connection between requests. }
+    Sleep(200);
+    T0 := GetTickCount64;
+    FReactor.Stop;
+    FRunner.WaitFor;
+    AssertTrue('an idle connection does not hold shutdown open, took ' +
+      IntToStr(GetTickCount64 - T0) + ' ms', GetTickCount64 - T0 < 2000);
+  finally
+    fpClose(Fd);
+  end;
+  StopServer;
+end;
+
+procedure THttpReactorTest.TheDeadlineForcesAStalledConnectionClosed;
+var
+  Fd: Integer;
+  Partial: AnsiString;
+  T0: QWord;
+  Elapsed: QWord;
+begin
+  StartServer;
+  { A short deadline so the test does not spend the default 5 s. Set AFTER
+    StartServer: it is read when the drain begins, not at Listen. }
+  FReactor.ShutdownDeadlineMs := 200;
+  Fd := ConnectToServer;
+  AssertTrue('the client connected', Fd >= 0);
+  try
+    { A HALF-REQUEST: the reactor has read bytes, so this is not idle - it is a
+      request in progress that will never complete. That is what the deadline is
+      for. }
+    Partial := 'GET /hea';
+    fpSend(Fd, @Partial[1], Length(Partial), 0);
+    Sleep(200);
+
+    T0 := GetTickCount64;
+    FReactor.Stop;
+    FRunner.WaitFor;
+    Elapsed := GetTickCount64 - T0;
+
+    AssertTrue('the deadline bounded the drain, took ' + IntToStr(Elapsed) +
+      ' ms', Elapsed < 3000);
+    { The count is what lets an operator distinguish a clean deploy from one
+      that cut a request off. Without it, "shut down" is ambiguous. }
+    AssertTrue('the forced close was counted: ' +
+      IntToStr(FReactor.DrainedWhileActive), FReactor.DrainedWhileActive >= 1);
+  finally
+    fpClose(Fd);
+  end;
+  StopServer;
 end;
 
 initialization

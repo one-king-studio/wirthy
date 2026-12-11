@@ -87,6 +87,14 @@ type
     comparison, so an unconfigured server allocates no session at all. }
   TTlsConnState = (tlsPlain, tlsHandshake, tlsReady, tlsFailed);
 
+  { Shutdown is a PHASE, not a boolean. The old Stop set FRunning := False and
+    Destroy then closed every descriptor - including ones with a response
+    half-written, which the client sees as a truncated body with no
+    Connection: close. Indistinguishable from a network fault, which is worse
+    than a refused connection because it corrupts a response that looked
+    successful. }
+  TShutdownPhase = (spRunning, spDraining, spDone);
+
   { Called with a parsed request. Returns the body to send. Returning False
     closes the connection without responding. }
   TRequestHandler = function(const ARequest: TRequest;
@@ -304,6 +312,13 @@ type
     { Absolute millisecond deadline (GetTickCount64 base). 0 = run until Stop.
       Checked each loop turn, which the 100 ms Wait timeout already bounds. }
     FDeadlineMs: Int64;
+    { Shutdown state. DrainedWhileActive counts connections closed with work in
+      flight when the deadline expired, so an operator can tell a clean deploy
+      from one that cut traffic off. }
+    FShutdownPhase: TShutdownPhase;
+    FShutdownDeadlineMs: Integer;
+    FShutdownStartedMs: Int64;
+    FDrainedWhileActive: Integer;
     { Set before Run. Settable rather than fixed so a test can use hundreds of
       milliseconds instead of ten seconds. }
     FHandshakeTimeoutMs: Integer;
@@ -324,6 +339,10 @@ type
       one linear pass a few times a second. }
     procedure SweepTimeouts;
     procedure SetHandshakeTimeout(AValue: Integer);
+    { One drain step while shutting down. Returns True when the reactor may exit.
+      Splitting this out keeps Run readable and makes the policy testable in one
+      place. }
+    function DrainStep: Boolean;
     { The TNextLink adapter. A TNextLink cannot carry the slot and keep-alive
       flag, so they are parked in fields for the duration of one dispatch - safe
       because dispatch is synchronous on the reactor thread and does not
@@ -483,6 +502,13 @@ type
     property WorkRefused: Int64 read GetWorkRefused;
     { Absolute GetTickCount64 deadline. 0 means run until Stop. }
     property DeadlineMs: Int64 read FDeadlineMs write FDeadlineMs;
+    { How long in-flight requests may take to finish during shutdown. Set before
+      Run; a policy, not a protocol constant. }
+    property ShutdownDeadlineMs: Integer read FShutdownDeadlineMs
+      write FShutdownDeadlineMs;
+    property ShutdownPhase: TShutdownPhase read FShutdownPhase;
+    { Connections closed with work in flight because the deadline expired. }
+    property DrainedWhileActive: Integer read FDrainedWhileActive;
     { How long a TLS handshake may take before the connection is dropped. Set
       before Run; defaults to HandshakeTimeoutMs.
 
@@ -540,6 +566,10 @@ begin
     the 99% CPU busy-spin this replaces. }
   FAcceptRetryMs := 250;
   FHandshakeTimeoutMs := HandshakeTimeoutMs;
+  FShutdownPhase := spRunning;
+  FShutdownDeadlineMs := 5000;
+  FShutdownStartedMs := 0;
+  FDrainedWhileActive := 0;
   FSweepIntervalMs := 1000;
   FLastSweepMs := 0;
   FMultiplexer := CreateMultiplexer;
@@ -736,7 +766,23 @@ end;
 
 procedure TReactor.Stop;
 begin
-  FRunning := False;
+  { Idempotent by construction: the phase only moves forward, so a second
+    SIGTERM (or a test calling Stop three times) changes nothing. }
+  if FShutdownPhase <> spRunning then
+    Exit;
+  FShutdownPhase := spDraining;
+  FShutdownStartedMs := Int64(GetTickCount64);
+  { STOP ACCEPTING FIRST. Unwatching the listener means the kernel queues or
+    refuses new connections rather than this process accepting them and then
+    dropping them mid-response. }
+  if FListenFd >= 0 then
+  begin
+    FMultiplexer.Unwatch(FListenFd);
+    fpClose(FListenFd);
+    FListenFd := -1;
+  end;
+  { FRunning stays True: the loop must keep turning to finish what is in
+    flight. Run exits on the phase, not on this flag. }
 end;
 
 procedure TReactor.SetHandshakeTimeout(AValue: Integer);
@@ -2434,6 +2480,67 @@ begin
   end;
 end;
 
+function TReactor.DrainStep: Boolean;
+var
+  I: Integer;
+  Now64: Int64;
+  Active: Integer;
+  P: PConnection;
+begin
+  Result := False;
+  Now64 := Int64(GetTickCount64);
+  Active := 0;
+
+  for I := 0 to ConnectionCount - 1 do
+  begin
+    P := @FConns[I];
+    if P^.State = csFree then
+      Continue;
+
+    { IDLE: nothing queued to write and no request in progress. Closing it now
+      is free - a keep-alive connection between requests has nothing to lose.
+      Without this, every idle browser socket would hold the deploy open for the
+      whole deadline. }
+    if (P^.WriteLen = 0) and (P^.State = csReading) and (P^.ReadLen = 0) then
+    begin
+      CloseConnection(I);
+      Continue;
+    end;
+
+    { NOT IDLE: a response is being written, a request is half-read, work is
+      offloaded, or TLS is handshaking. Those are allowed to finish. }
+    Inc(Active);
+  end;
+
+  if Active = 0 then
+  begin
+    FShutdownPhase := spDone;
+    Exit(True);
+  end;
+
+  if (Now64 - FShutdownStartedMs) > FShutdownDeadlineMs then
+  begin
+    { THE DEADLINE. Whatever is left is closed here, counted so an operator can
+      tell a clean deploy from one that cut a request off. A stalled peer must
+      not be able to hold the process open indefinitely - that is the same
+      problem as a stalled TLS handshake, and it gets the same answer. }
+    for I := 0 to ConnectionCount - 1 do
+    begin
+      P := @FConns[I];
+      if P^.State = csFree then
+        Continue;
+      Inc(FDrainedWhileActive);
+      CloseConnection(I);
+    end;
+    FShutdownPhase := spDone;
+    Exit(True);
+  end;
+
+  { Still draining. Return False so the loop turns again and the stragglers get
+    another chance to finish. }
+  Result := False;
+end;
+
 procedure TReactor.Run;
 var
   N, I: Integer;
@@ -2458,6 +2565,15 @@ begin
   begin
     { One clock read per turn, used by the deadline and the sweep alike. }
     Now64 := Int64(GetTickCount64);
+
+    { SHUTDOWN. Checked before anything else so that, once Stop has been called,
+      no new work is taken on. DrainStep returns True when it is safe to leave -
+      and only then does the loop exit. Note what is NOT done here: the loop does
+      not Break on the stop request. Breaking immediately is what truncated
+      in-flight responses. }
+    if FShutdownPhase = spDraining then
+      if DrainStep then
+        Break;
     { A deadline makes --once-ms real. Checked per turn; the 100 ms Wait timeout
       bounds how late it can fire. }
     if (FDeadlineMs <> 0) and (Now64 >= FDeadlineMs) then
