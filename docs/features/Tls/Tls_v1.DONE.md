@@ -18,8 +18,39 @@ wire, protocol upgrade).
 
 **What is still genuinely open** — the items at the bottom of this file that were
 never ticked: self-signed generation (a server with no cert still refuses to
-start), server-side TLS at 10,000 connections (measured at 1,000, projected
-only), and wiring the vendored mbedTLS shim into the client's `TTcpConnect`.
+start), and server-side TLS at 10,000 connections (measured at 1,000, projected
+only).
+
+**CLIENT TLS IS NOW WIRED** (this item is closed). `src/net/NetTlsClient.pas` is
+the client half the shim deliberately did not have: trust-store discovery, client
+credentials with verification on, and a deadline-bounded blocking handshake drive
+for a worker thread with no reactor. `THttpClient` and `THttpExchange` both use
+it; the exchange grew `hsTlsHandshake` between connect and send.
+
+Two process-global bugs in `NetTls.pas` were found by the new suite and fixed at
+the root — both were latent and unreachable by the previous tests:
+
+1. `EnsureRng` / `EnsureServerCreds` mutated **global** mbedTLS contexts behind a
+   plain boolean, with no lock. Two threads reaching TLS at once re-initialised
+   the same memory concurrently; the symptom was `malloc(): unaligned tcache chunk
+   detected` and an abort. Now a double-checked `GInitLock`.
+2. The server credential cache was keyed on a boolean, so the **first** parsed
+   certificate won for the whole process and a second TLS server silently served
+   the wrong certificate. Now keyed on the PEM content, freeing the old chain
+   first.
+
+**Verified by hand against the real web** (too slow and non-hermetic for the
+suite, but the only way to exercise the REAL trust store rather than a fixture):
+
+| URL | Result |
+| --- | --- |
+| `https://example.com/` | **200**, 577 bytes — default settings, system CA bundle searched |
+| `https://self-signed.badssl.com/` | refused (`-9984`) |
+| `https://expired.badssl.com/` | refused (`-9984`) |
+| `https://wrong.host.badssl.com/` | refused (`-9984`) |
+
+The last three are the point: a client that accepted everything would also return
+200 on the first row. Verification is on by default and it demonstrably bites.
 
 ## Delivered
 

@@ -134,11 +134,28 @@ function NewTlsSession: ITlsSession;
 implementation
 
 uses
-  BaseUnix, Sockets;
+  { SysUtils is already in the interface uses clause. }
+  BaseUnix, Sockets, SyncObjs;
 
 { The RNG is process-global: seeding entropy once is correct and seeding per
   connection would be wasteful and no more secure. }
 var
+  { Guards EVERY process-global one-time initialisation below.
+
+    WHY THIS EXISTS. `EnsureRng` and `EnsureServerCreds` both test a boolean and
+    then mutate GLOBAL mbedTLS contexts. With two threads that can reach TLS in
+    one process - a reactor accepting a connection while a client dials out, or
+    simply two reactors - both can pass the flag test and re-initialise the same
+    memory at once. mbedtls_entropy_init writes hundreds of bytes of pointers
+    into a struct the other thread is simultaneously seeding from, and the result
+    is heap corruption a long way from the cause: the observed symptom was
+    `malloc(): unaligned tcache chunk detected` and an immediate abort.
+
+    This was latent the whole time and only surfaced once a test put a TLS server
+    and a TLS client in the same process. The check is a double-checked lock: the
+    flag is tested without the lock (the common case after startup), and re-tested
+    inside it so the second thread does not initialise again. }
+  GInitLock: TCriticalSection;
   GEntropy: TTlsEntropy;
   GCtrDrbg: TTlsCtrDrbg;
   GRngReady: Boolean = False;
@@ -151,6 +168,18 @@ var
     and a certificate does not change between connections. }
   GServerCrt: TTlsX509Crt;
   GServerPk: TTlsPkContext;
+  { KEYED ON THE PEM, not just a boolean.
+
+    A bare "already parsed" flag is wrong the moment a second TLS server wants a
+    DIFFERENT certificate: the first one parsed wins and the second silently
+    serves the first's certificate. That is the "setting silently absent" bug -
+    the operator configured a certificate and got a different one - and it is
+    invisible until a client refuses the chain. Exposed by a test suite that
+    starts two TLS servers with two certificates in one process.
+
+    Same content still parses once, which is the whole point of the cache. }
+  GServerCertPem: string = '';
+  GServerKeyPem: string = '';
   GServerCredReady: Boolean = False;
   GSeedLabel: array[0..15] of AnsiChar = 'wirthy-tls-rng'#0#0;
 
@@ -273,13 +302,22 @@ var
 begin
   if GRngReady then
     Exit;
-  mbedtls_entropy_init(@GEntropy.Data[0]);
-  mbedtls_ctr_drbg_init(@GCtrDrbg.Data[0]);
-  Rc := mbedtls_ctr_drbg_seed(@GCtrDrbg.Data[0], @mbedtls_entropy_func,
-    @GEntropy.Data[0], @GSeedLabel[0], 16);
-  if Rc <> 0 then
-    raise Exception.CreateFmt('mbedTLS: RNG seed failed (%d)', [Rc]);
-  GRngReady := True;
+  GInitLock.Acquire;
+  try
+    { RE-CHECK under the lock: the thread that just released it has done the
+      work, and re-seeding a live RNG would be both wasteful and unsafe. }
+    if GRngReady then
+      Exit;
+    mbedtls_entropy_init(@GEntropy.Data[0]);
+    mbedtls_ctr_drbg_init(@GCtrDrbg.Data[0]);
+    Rc := mbedtls_ctr_drbg_seed(@GCtrDrbg.Data[0], @mbedtls_entropy_func,
+      @GEntropy.Data[0], @GSeedLabel[0], 16);
+    if Rc <> 0 then
+      raise Exception.CreateFmt('mbedTLS: RNG seed failed (%d)', [Rc]);
+    GRngReady := True;
+  finally
+    GInitLock.Release;
+  end;
 end;
 
 type
@@ -321,8 +359,22 @@ type
   per connection on top of the record buffers. }
 procedure EnsureServerCreds(const ACredentials: TTlsCredentials);
 begin
-  if GServerCredReady then
+  if GServerCredReady and (GServerCertPem = ACredentials.CertPem) and
+     (GServerKeyPem = ACredentials.KeyPem) then
     Exit;
+  GInitLock.Acquire;
+  try
+    if GServerCredReady and (GServerCertPem = ACredentials.CertPem) and
+       (GServerKeyPem = ACredentials.KeyPem) then
+      Exit;
+    { Different material means the old parse is stale AND must be released: it
+      may hold a full chain of decoded fields. }
+    if GServerCredReady then
+    begin
+      mbedtls_x509_crt_free(@GServerCrt.Data[0]);
+      mbedtls_pk_free(@GServerPk.Data[0]);
+      GServerCredReady := False;
+    end;
   mbedtls_x509_crt_init(@GServerCrt.Data[0]);
   mbedtls_pk_init(@GServerPk.Data[0]);
   if mbedtls_x509_crt_parse(@GServerCrt.Data[0],
@@ -334,7 +386,12 @@ begin
     PAnsiChar(AnsiString(ACredentials.KeyPem)),
     PtrUInt(Length(ACredentials.KeyPem)) + 1, nil, 0, nil, nil) <> 0 then
     raise Exception.Create('NetTls: private key PEM did not parse');
-  GServerCredReady := True;
+    GServerCertPem := ACredentials.CertPem;
+    GServerKeyPem := ACredentials.KeyPem;
+    GServerCredReady := True;
+  finally
+    GInitLock.Release;
+  end;
 end;
 
 function TTlsSession.StepOf(ARc: cint): TTlsStep;
@@ -344,6 +401,17 @@ begin
   case ARc of
     MBEDTLS_ERR_SSL_WANT_READ: Result := tsWantRead;
     MBEDTLS_ERR_SSL_WANT_WRITE: Result := tsWantWrite;
+    { -1 is the BIO's OWN failure code, not an mbedTLS one: TlsBioSend/TlsBioRecv
+      return it when the socket itself errored or the peer went away. Reporting it
+      as "mbedTLS error -1" sent readers looking for a TLS bug that was not there -
+      the common cause is a client that disconnected mid-handshake, which is
+      ordinary and not a fault of ours. }
+    -1:
+      begin
+        FErr := 'the peer closed the connection during the TLS exchange ' +
+          '(or the socket failed)';
+        Result := tsFailed;
+      end;
   else
     FErr := Format('mbedTLS error %d', [ARc]);
     Result := tsFailed;
@@ -548,4 +616,9 @@ begin
   Result := TTlsSession.Create;
 end;
 
+initialization
+  GInitLock := TCriticalSection.Create;
+
+finalization
+  GInitLock.Free;
 end.

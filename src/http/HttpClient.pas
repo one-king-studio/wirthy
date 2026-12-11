@@ -25,7 +25,8 @@ interface
 
 uses
   SysUtils, BaseUnix, Sockets, SupportSlice, SupportArena, HttpTypes,
-  HttpParser, HttpResponse, HttpUrl, NetMultiplexer, NetTcpConnect;
+  HttpParser, HttpResponse, HttpUrl, NetMultiplexer, NetTcpConnect, NetTls,
+  NetTlsClient;
 
 type
   { What a completed exchange produced.
@@ -63,6 +64,8 @@ type
     FMaxResponseBytes: Integer;
     FFollowRedirects: Boolean;
     FMaxRedirects: Integer;
+    FCaBundlePath: string;
+    FInsecureTls: Boolean;
     FArena: TArena;
     FHeaders: array[0..127] of THeader;
     FResponse: TResponse;
@@ -72,6 +75,12 @@ type
     { Read until the response parses. Returns False with AError set. }
     function ReadResponse(AFd: Integer; AMethod: THttpMethod;
       out AResp: THttpClientResponse; out AError: string): Boolean;
+    { The same, under TLS. Separate because the wait it arms is different: a TLS
+      read that wants to WRITE must be polled for writability, and that interest
+      is fixed for the whole connection. }
+    function ReadResponseTls(AFd: Integer; ASession: ITlsSession;
+      AMethod: THttpMethod; out AResp: THttpClientResponse;
+      out AError: string): Boolean;
     { ONE request/response, no redirect handling. The loop lives in Request so
       this stays a straight line and is easy to compare with the async exchange. }
     function RequestOnce(const AUrl: string; AMethod: THttpMethod;
@@ -128,6 +137,19 @@ type
       reactor. The caller above supplies the pool; the client never learns what
       kind of threading, if any, is behind it. }
     property Resolver: THttpResolver read FResolver write FResolver;
+    { An explicit CA bundle for https://. Empty means "search the system
+      locations" - see NetTlsClient.CaSearchPaths. A path that does not parse is
+      an ERROR, never a silent fall back to the search list: a caller that named
+      a bundle meant it. }
+    property CaBundlePath: string read FCaBundlePath write FCaBundlePath;
+    { Skip certificate verification. OFF, and it exists only for a test that
+      trusts a self-signed certificate it generated itself.
+
+      A client that does not verify has obfuscation, not TLS, and it is the same
+      failure as a server that advertises encryption and serves plaintext: the
+      operator believes something is protected that is not. Set this only when you
+      can say out loud what you are giving up. }
+    property InsecureTLS: Boolean read FInsecureTls write FInsecureTls;
   end;
 
 implementation
@@ -146,6 +168,9 @@ begin
   FMaxResponseBytes := MaxResponseBytesDefault;
   FFollowRedirects := True;
   FMaxRedirects := 5;
+  { Verification ON by default. InsecureTLS is the explicit way out. }
+  FInsecureTls := False;
+  FCaBundlePath := '';
   FArena.Init(64 * 1024);
 end;
 
@@ -315,6 +340,89 @@ begin
     begin
       { Fail closed rather than grow without limit: a hostile or broken server
         must not be able to exhaust this process's memory. }
+      AError := 'response exceeded ' + IntToStr(FMaxResponseBytes) + ' bytes';
+      Exit;
+    end;
+  end;
+end;
+
+{ The response read loop under TLS.
+
+  A SECOND LOOP, not a flag in the first. The plaintext loop is dominated by
+  `WaitReadable` plus a bare `fpRecv`; under TLS those two calls become one
+  `mbedtls_ssl_read` that may itself want to WRITE (a renegotiation or a
+  post-handshake message), so the wait has to be re-armed with a different
+  interest. Threading that through the plaintext loop would mean a branch per
+  iteration for a case that is fixed for the whole connection, and the parse and
+  assembly steps are short enough that duplicating them is the cheaper mistake.
+
+  The framing, the parse, the byte limit and the errors are identical; only the
+  source of bytes differs. }
+function THttpClient.ReadResponseTls(AFd: Integer; ASession: ITlsSession;
+  AMethod: THttpMethod; out AResp: THttpClientResponse;
+  out AError: string): Boolean;
+var
+  Buf: array[0..ReadChunk - 1] of Byte;
+  Acc: AnsiString;
+  N, Total: Integer;
+  Res: TParseResult;
+  I: Integer;
+  Hdrs: string;
+begin
+  Result := False;
+  AError := '';
+  FillChar(AResp, SizeOf(AResp), 0);
+  Acc := '';
+  Total := 0;
+
+  while True do
+  begin
+    { Parse BEFORE reading: mbedTLS may already hold decrypted application bytes
+      that arrived in a record whose socket-level event was consumed by the
+      handshake, so waiting for another readiness event would hang. }
+    if Acc <> '' then
+    begin
+      Res := ParseResponse(SliceOf(PAnsiChar(Acc), PtrUInt(Length(Acc))),
+        DefaultClientParseLimits, @FHeaders[0], Length(FHeaders),
+        AMethod, FResponse);
+      if Res.Outcome = poAccepted then
+      begin
+        AResp.Status := FResponse.Status;
+        if FResponse.Body.Len > 0 then
+          SetString(AResp.Body, PAnsiChar(FResponse.Body.P), FResponse.Body.Len)
+        else
+          AResp.Body := '';
+        Hdrs := '';
+        for I := 0 to Length(FHeaders) - 1 do
+          if FHeaders[I].Name.Len > 0 then
+            Hdrs := Hdrs + SliceText(FHeaders[I].Name) + ': ' +
+              SliceText(FHeaders[I].Value) + #10;
+        AResp.Headers := Hdrs;
+        Exit(True);
+      end;
+      if Res.Outcome = poRejected then
+      begin
+        AError := 'server sent a malformed response (status ' +
+          IntToStr(Res.Status) + ')';
+        Exit;
+      end;
+    end;
+
+    N := 0;
+    if not TlsRecv(ASession, AFd, FReadTimeoutMs, @Buf[0], SizeOf(Buf), N,
+      AError) then
+      Exit;
+    if N = 0 then
+    begin
+      AError := 'connection closed before a complete response was received';
+      Exit;
+    end;
+
+    SetLength(Acc, Length(Acc) + N);
+    Move(Buf[0], Acc[Length(Acc) - N + 1], N);
+    Inc(Total, N);
+    if Total > FMaxResponseBytes then
+    begin
       AError := 'response exceeded ' + IntToStr(FMaxResponseBytes) + ' bytes';
       Exit;
     end;
@@ -515,10 +623,15 @@ var
   AFd: Integer;
   RR: TResolveResult;
   HostText: string;
+  SendTls: ITlsSession;
+  St: TTlsStep;
+  Cred: TTlsCredentials;
+  CaPem, CaSource, TlsErr: string;
 begin
   Result := False;
   AError := '';
   FillChar(AResp, SizeOf(AResp), 0);
+  SendTls := nil;
 
   { URL FIRST, before any socket: a malformed URL is a caller error, not a
     network event, and the reason must say so. }
@@ -628,29 +741,93 @@ begin
   { From here the descriptor is ours. It is closed on EVERY path - a leak here is
     a file descriptor per failed request, which exhausts the process quickly. }
   try
-    { A write timeout on a blocking socket: SO_SNDTIMEO keeps a stalled peer from
-      hanging the caller forever. }
-    N := 0;
-    Deadline := Int64(GetTickCount64) + Int64(FReadTimeoutMs);
-    Sent := 0;
-    while Sent < Integer(OutLen) do
+    { ---- TLS, before a single byte of HTTP ---- }
+    { An https:// URL that connects on 443 and then speaks plaintext is the worst
+      outcome available: the port says "encrypted", the wire says otherwise, and
+      nothing reports a problem. It is the same failure the server was fixed for.
+      So the handshake happens FIRST, and any failure to complete it means no
+      request is sent at all. }
+    if SliceEqNoCase(U.Scheme, 'https') then
     begin
-      N := fpSend(AFd, @OutBuf[Sent], OutLen - PtrUInt(Sent), 0);
-      if N <= 0 then
+      if FInsecureTls then
       begin
-        AError := 'write failed: errno ' + IntToStr(fpgeterrno);
+        Cred := Default(TTlsCredentials);
+        Cred.Role := trClient;
+        Cred.VerifyPeer := False;
+        Cred.Host := HostText;
+      end
+      else
+      begin
+        { Located LAZILY, only for an https request: a plaintext client must not
+          pay a 200 KiB file read, and a machine with no trust store must still
+          be able to speak http. }
+        if not FindTrustStore(FCaBundlePath, CaPem, CaSource, TlsErr) then
+        begin
+          AError := TlsErr;
+          Exit;
+        end;
+        Cred := ClientCredentials(HostText, CaPem);
+      end;
+
+      if not StartClientTls(Cred, AFd, SendTls, St, TlsErr) then
+      begin
+        AError := 'TLS: ' + TlsErr;
         Exit;
       end;
-      Inc(Sent, N);
-      if Int64(GetTickCount64) >= Deadline then
+      if not DriveHandshakeBlocking(SendTls, AFd, FReadTimeoutMs, St, TlsErr) then
       begin
-        AError := 'write timed out';
+        AError := TlsErr;
         Exit;
       end;
     end;
 
-    Result := ReadResponse(AFd, AMethod, AResp, AError);
+    { A write timeout on a blocking socket: SO_SNDTIMEO keeps a stalled peer from
+      hanging the caller forever. }
+    N := 0;
+    if SendTls <> nil then
+    begin
+      { UNDER TLS the bytes go through the session, never to the descriptor: the
+        whole point is that they are encrypted before they reach it. }
+      if not TlsSendAll(SendTls, AFd, FReadTimeoutMs, @OutBuf[0],
+        Integer(OutLen), TlsErr) then
+      begin
+        AError := TlsErr;
+        Exit;
+      end;
+    end
+    else
+    begin
+      Deadline := Int64(GetTickCount64) + Int64(FReadTimeoutMs);
+      Sent := 0;
+      while Sent < Integer(OutLen) do
+      begin
+        N := fpSend(AFd, @OutBuf[Sent], OutLen - PtrUInt(Sent), 0);
+        if N <= 0 then
+        begin
+          AError := 'write failed: errno ' + IntToStr(fpgeterrno);
+          Exit;
+        end;
+        Inc(Sent, N);
+        if Int64(GetTickCount64) >= Deadline then
+        begin
+          AError := 'write timed out';
+          Exit;
+        end;
+      end;
+    end;
+
+    if SendTls <> nil then
+      Result := ReadResponseTls(AFd, SendTls, AMethod, AResp, AError)
+    else
+      Result := ReadResponse(AFd, AMethod, AResp, AError);
   finally
+    if SendTls <> nil then
+      { Best effort: a close-notify to a peer that already left must not mask the
+        exchange's own result. }
+      try
+        SendTls.Close;
+      except
+      end;
     fpClose(AFd);
   end;
 end;

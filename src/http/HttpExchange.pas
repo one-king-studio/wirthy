@@ -28,13 +28,17 @@ interface
 
 uses
   SysUtils, BaseUnix, Sockets, SupportSlice, SupportArena, HttpTypes,
-  HttpParser, HttpResponse, HttpUrl, HttpClient, NetTcpConnect;
+  HttpParser, HttpResponse, HttpUrl, HttpClient, NetTcpConnect, NetTls, NetTlsClient;
 
 type
   { Where an exchange is. Only hsDone and hsFailed are terminal. }
   THttpState = (
     { Resolving the host, and connecting. Watch for WRITE. }
     hsConnecting,
+    { The TLS handshake, after the socket connects and BEFORE a byte of HTTP.
+      Watch for whatever the step asks for, which is why NeedsWrite is now data
+      the state machine sets rather than something the caller infers. }
+    hsTlsHandshake,
     { Writing the request. Watch for WRITE. }
     hsSending,
     { Reading the response. Watch for READ. }
@@ -55,6 +59,12 @@ type
     FHostHeader: string;
     FTarget: string;
     FConnect: TTcpConnect;
+    FTls: ITlsSession;
+    FIsTls: Boolean;
+    FTlsCred: TTlsCredentials;
+    FReadTimeoutMs: Integer;
+    FCaBundlePath: string;
+    FInsecureTls: Boolean;
     FFd: Integer;
     FNeedsWrite: Boolean;
     FRequestHeaders: array[0..7] of THeader;
@@ -70,6 +80,11 @@ type
     FTimeoutMs: Integer;
     function Restart: THttpState;
     function StepConnecting: THttpState;
+    function StepTlsHandshake: THttpState;
+    function BeginTlsOrSend: THttpState;
+    function StepSendingTls: THttpState;
+    function StepReadingTls: THttpState;
+    function ParseBuffered: THttpState;
     function StepSending: THttpState;
     function StepReading: THttpState;
     procedure Fail(const AMsg: string);
@@ -92,6 +107,15 @@ type
     property State: THttpState read FState;
     property Response: THttpClientResponse read FResponse;
     property Error: string read FError;
+    { Forget TLS for this exchange. Only for a test that trusts a certificate it
+      generated itself; see THttpClient.InsecureTLS for why this is not a
+      convenience. }
+    property InsecureTLS: Boolean read FInsecureTls write FInsecureTls;
+    { An explicit CA bundle; empty searches the system locations. }
+    property CaBundlePath: string read FCaBundlePath write FCaBundlePath;
+    { The read deadline. ATimeoutMs bounds the WHOLE exchange, which is right for
+      a request; this bounds one read, so a slow trickle cannot consume the lot. }
+    property ReadTimeoutMs: Integer read FReadTimeoutMs write FReadTimeoutMs;
     { Release the socket. Idempotent, and safe before Step is ever called. }
     procedure Close;
   end;
@@ -111,6 +135,13 @@ begin
   FBody := ABody;
   FTimeoutMs := ATimeoutMs;
   FState := hsConnecting;
+  FIsTls := False;
+  FTls := nil;
+  FInsecureTls := False;
+  FCaBundlePath := '';
+  { One read's budget: the whole-exchange deadline normally, since that is what
+    the synchronous client uses. }
+  FReadTimeoutMs := ATimeoutMs;
   FFd := -1;
   FNeedsWrite := False;
   FRequest := '';
@@ -131,6 +162,16 @@ end;
 
 procedure THttpExchange.Close;
 begin
+  if FTls <> nil then
+  begin
+    { Best effort: a close-notify to a peer that already left must not mask the
+      exchange's own result. }
+    try
+      FTls.Close;
+    except
+    end;
+    FTls := nil;
+  end;
   if FConnect <> nil then
   begin
     FreeAndNil(FConnect);
@@ -180,6 +221,11 @@ begin
     Fail('unsupported scheme: ' + SliceText(FUrl.Scheme));
     Exit(hsFailed);
   end;
+
+  { https means a TLS handshake after the socket connects and before any HTTP.
+    An https URL that connects on 443 and then speaks plaintext is the worst
+    outcome available, so this flag is what makes the handshake mandatory. }
+  FIsTls := SliceEqNoCase(FUrl.Scheme, 'https');
 
   if not UrlHostHeader(FUrl, @HostBuf[0], SizeOf(HostBuf), HostHdr) then
   begin
@@ -254,9 +300,7 @@ begin
     ccConnected:
       begin
         FFd := FConnect.TakeSocket;
-        FState := hsSending;
-        FNeedsWrite := True;
-        Result := hsSending;
+        Result := BeginTlsOrSend;
       end;
     ccInProgress:
       begin
@@ -269,6 +313,117 @@ begin
     Fail('connect failed');
     Result := hsFailed;
   end;
+end;
+
+{ The socket is connected. Handshake under TLS, otherwise send at once. }
+function THttpExchange.BeginTlsOrSend: THttpState;
+var
+  CaPem, CaSource, Detail: string;
+  St: TTlsStep;
+begin
+  FState := hsSending;
+  FNeedsWrite := True;
+  if not FIsTls then
+    Exit(hsSending);
+
+  if FInsecureTls then
+  begin
+    FTlsCred := Default(TTlsCredentials);
+    FTlsCred.Role := trClient;
+    FTlsCred.VerifyPeer := False;
+    FTlsCred.Host := SliceText(FUrl.Host);
+  end
+  else
+  begin
+    { Located only for https, so a plaintext exchange never reads a CA file. }
+    if not FindTrustStore(FCaBundlePath, CaPem, CaSource, Detail) then
+    begin
+      Fail(Detail);
+      Exit(hsFailed);
+    end;
+    FTlsCred := ClientCredentials(SliceText(FUrl.Host), CaPem);
+  end;
+
+  if not StartClientTls(FTlsCred, FFd, FTls, St, Detail) then
+  begin
+    Fail('TLS: ' + Detail);
+    Exit(hsFailed);
+  end;
+
+  FState := hsTlsHandshake;
+  case St of
+    tsDone:
+      begin
+        FState := hsSending;
+        FNeedsWrite := True;
+        Exit(hsSending);
+      end;
+    tsWantRead:
+      begin
+        FNeedsWrite := False;
+        Exit(hsTlsHandshake);
+      end;
+    tsWantWrite:
+      begin
+        FNeedsWrite := True;
+        Exit(hsTlsHandshake);
+      end;
+    tsFailed:
+      begin
+        Fail('TLS handshake failed (' + FTls.LastError + ')');
+        Exit(hsFailed);
+      end;
+  end;
+  Result := FState;
+end;
+
+{ ONE handshake step. Never a loop - that is the contract, and it is why this is
+  a state rather than a call. }
+function THttpExchange.StepTlsHandshake: THttpState;
+var
+  St: TTlsStep;
+begin
+  if FTls = nil then
+  begin
+    Fail('TLS handshake step with no session');
+    Exit(hsFailed);
+  end;
+
+  St := FTls.Step;
+  case St of
+    tsDone:
+      begin
+        FState := hsSending;
+        FNeedsWrite := True;
+        Exit(hsSending);
+      end;
+    tsWantRead:
+      begin
+        FNeedsWrite := False;
+        Exit(hsTlsHandshake);
+      end;
+    tsWantWrite:
+      begin
+        FNeedsWrite := True;
+        Exit(hsTlsHandshake);
+      end;
+    tsFailed:
+      begin
+        Fail('TLS handshake failed (' + FTls.LastError +
+          '); the certificate may not match the host or the chain may be untrusted');
+        Exit(hsFailed);
+      end;
+  end;
+
+  { A handshake that drip-feeds must still hit the wall. The whole-exchange
+    deadline is the one thing that cannot be refreshed by progress. }
+  if Int64(GetTickCount64) >= FDeadline then
+  begin
+    Fail('TLS handshake timed out');
+    Exit(hsFailed);
+  end;
+
+  Result := FState;
 end;
 
 function THttpExchange.StepConnecting: THttpState;
@@ -310,15 +465,16 @@ begin
     Exit(hsFailed);
   end;
   FFd := Fd;
-  FState := hsSending;
-  FNeedsWrite := True;
-  Result := hsSending;
+  Result := BeginTlsOrSend;
 end;
 
 function THttpExchange.StepSending: THttpState;
 var
   N: Integer;
 begin
+  if FTls <> nil then
+    Exit(StepSendingTls);
+
   { Send as much as the socket takes without blocking. A partial send is normal
     and is resumed on the next call - that is why FRequestSent is a field. }
   while FRequestSent < PtrUInt(Length(FRequest)) do
@@ -346,46 +502,65 @@ begin
   Result := hsReading;
 end;
 
-function THttpExchange.StepReading: THttpState;
+{ Parse what is already buffered.
+
+  hsDone when the response is complete, hsFailed when the server's bytes are
+  malformed, hsReading when more are needed. Shared by both read paths so the
+  framing rules and the byte limit cannot drift between them - and so a
+  plaintext response and a TLS one are assembled by the same code. }
+function THttpExchange.ParseBuffered: THttpState;
 var
-  Buf: array[0..ReadChunk - 1] of Byte;
-  N: Integer;
   Res: TParseResult;
   I: Integer;
   Hdrs: string;
 begin
+  if FResponseBuf = '' then
+    Exit(hsReading);
+
+  Res := ParseResponse(SliceOf(PAnsiChar(FResponseBuf),
+    PtrUInt(Length(FResponseBuf))), DefaultClientParseLimits,
+    @FHeaders[0], Length(FHeaders), FMethod, FParsed);
+  if Res.Outcome = poAccepted then
+  begin
+    FResponse.Status := FParsed.Status;
+    if FParsed.Body.Len > 0 then
+      SetString(FResponse.Body, PAnsiChar(FParsed.Body.P), FParsed.Body.Len)
+    else
+      FResponse.Body := '';
+    Hdrs := '';
+    for I := 0 to Length(FHeaders) - 1 do
+      if FHeaders[I].Name.Len > 0 then
+        Hdrs := Hdrs + SliceText(FHeaders[I].Name) + ': ' +
+          SliceText(FHeaders[I].Value) + #10;
+    FResponse.Headers := Hdrs;
+    FState := hsDone;
+    Close;
+    Exit(hsDone);
+  end;
+  if Res.Outcome = poRejected then
+  begin
+    Fail('server sent a malformed response (status ' + IntToStr(Res.Status) + ')');
+    Exit(hsFailed);
+  end;
+  { poIncomplete: read more. }
+  Result := hsReading;
+end;
+
+function THttpExchange.StepReading: THttpState;
+var
+  Buf: array[0..ReadChunk - 1] of Byte;
+  N: Integer;
+  S: THttpState;
+begin
+  if FTls <> nil then
+    Exit(StepReadingTls);
+
   { Try to parse what we already have BEFORE reading: a response may have been
     complete on the last call, and reading again first would block for no
     reason. }
-  if FResponseBuf <> '' then
-  begin
-    Res := ParseResponse(SliceOf(PAnsiChar(FResponseBuf),
-      PtrUInt(Length(FResponseBuf))), DefaultClientParseLimits,
-      @FHeaders[0], Length(FHeaders), FMethod, FParsed);
-    if Res.Outcome = poAccepted then
-    begin
-      FResponse.Status := FParsed.Status;
-      if FParsed.Body.Len > 0 then
-        SetString(FResponse.Body, PAnsiChar(FParsed.Body.P), FParsed.Body.Len)
-      else
-        FResponse.Body := '';
-      Hdrs := '';
-      for I := 0 to Length(FHeaders) - 1 do
-        if FHeaders[I].Name.Len > 0 then
-          Hdrs := Hdrs + SliceText(FHeaders[I].Name) + ': ' +
-            SliceText(FHeaders[I].Value) + #10;
-      FResponse.Headers := Hdrs;
-      FState := hsDone;
-      Close;
-      Exit(hsDone);
-    end;
-    if Res.Outcome = poRejected then
-    begin
-      Fail('server sent a malformed response (status ' + IntToStr(Res.Status) + ')');
-      Exit(hsFailed);
-    end;
-    { poIncomplete: read more. }
-  end;
+  S := ParseBuffered;
+  if S <> hsReading then
+    Exit(S);
 
   if Int64(GetTickCount64) >= FDeadline then
   begin
@@ -424,6 +599,117 @@ begin
   Result := StepReading;
 end;
 
+{ Writing under TLS. Same shape as the plaintext loop, with one difference that
+  matters: a write can want to READ (a renegotiation in progress), so the
+  interest handed back to the caller is not always "write". }
+function THttpExchange.StepSendingTls: THttpState;
+var
+  N: Integer;
+  St: TTlsStep;
+begin
+  while FRequestSent < PtrUInt(Length(FRequest)) do
+  begin
+    N := 0;
+    St := FTls.Write(@FRequest[FRequestSent + 1],
+      Integer(PtrUInt(Length(FRequest)) - FRequestSent), N);
+    case St of
+      tsDone:
+        begin
+          if N <= 0 then
+          begin
+            Fail('TLS write made no progress');
+            Exit(hsFailed);
+          end;
+          Inc(FRequestSent, PtrUInt(N));
+        end;
+      tsWantRead:
+        begin
+          { The session must read before it can write more. }
+          FNeedsWrite := False;
+          Exit(hsSending);
+        end;
+      tsWantWrite:
+        begin
+          FNeedsWrite := True;
+          Exit(hsSending);
+        end;
+      tsFailed:
+        begin
+          Fail('TLS write failed (' + FTls.LastError + ')');
+          Exit(hsFailed);
+        end;
+    end;
+  end;
+
+  FState := hsReading;
+  FNeedsWrite := False;
+  Result := hsReading;
+end;
+
+{ Reading under TLS.
+
+  PARSE BEFORE READ. mbedTLS hands back every decrypted byte it already holds, so
+  a complete response may be sitting in the buffer while the SOCKET has nothing
+  more to signal - the handshake already consumed that readiness. Waiting first
+  would hang with the answer in hand. }
+function THttpExchange.StepReadingTls: THttpState;
+var
+  Buf: array[0..ReadChunk - 1] of Byte;
+  N: Integer;
+  St: TTlsStep;
+  S: THttpState;
+begin
+  S := ParseBuffered;
+  if S <> hsReading then
+    Exit(S);
+
+  if Int64(GetTickCount64) >= FDeadline then
+  begin
+    Fail('read timed out');
+    Exit(hsFailed);
+  end;
+
+  N := 0;
+  St := FTls.Read(@Buf[0], SizeOf(Buf), N);
+  case St of
+    tsDone:
+      begin
+        if N = 0 then
+        begin
+          { A clean close-notify with no bytes: the peer finished, and the parse
+            above proved it did not finish a response. }
+          Fail('connection closed before a complete response was received');
+          Exit(hsFailed);
+        end;
+        SetLength(FResponseBuf, Length(FResponseBuf) + N);
+        Move(Buf[0], FResponseBuf[Length(FResponseBuf) - N + 1], N);
+        if Length(FResponseBuf) > MaxResponseBytes then
+        begin
+          Fail('response exceeded ' + IntToStr(MaxResponseBytes) + ' bytes');
+          Exit(hsFailed);
+        end;
+        { Recurse once to re-parse rather than wait for an event that will not
+          come. }
+        Result := StepReadingTls;
+      end;
+    tsWantRead:
+      begin
+        FNeedsWrite := False;
+        Result := hsReading;
+      end;
+    tsWantWrite:
+      begin
+        FNeedsWrite := True;
+        Result := hsReading;
+      end;
+    tsFailed:
+      begin
+        Fail('TLS read failed (' + FTls.LastError + ')');
+        Result := hsFailed;
+      end;
+  end;
+end;
+
 function THttpExchange.Step: THttpState;
 begin
   { A terminal state stays terminal: stepping a finished exchange must not
@@ -442,9 +728,10 @@ begin
   { Every enum value is covered, so there is no else branch - -Sew treats an
     unreachable one as an error, correctly: it would hide a future enum member. }
   case FState of
-    hsConnecting: Result := StepConnecting;
-    hsSending:    Result := StepSending;
-    hsReading:    Result := StepReading;
+    hsConnecting:   Result := StepConnecting;
+    hsTlsHandshake: Result := StepTlsHandshake;
+    hsSending:      Result := StepSending;
+    hsReading:      Result := StepReading;
   else
     Result := FState;
   end;
