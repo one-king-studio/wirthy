@@ -88,6 +88,16 @@ type
       guarantees the buffer outlives the response. }
     procedure AdoptParsed(AStorage: PHeader; AHeaderCount: Integer;
       AStatus: Word; const ABody: TSlice);
+    { Adopt a body this record now OWNS, freed by ReleaseBody.
+
+      For the chunked decode path: the payload is a TRANSFORMATION of the
+      received bytes, not a window into them, so it cannot be a slice of the
+      caller's buffer. An earlier version pointed the response at a local
+      dynamic array inside the parser - a dangling read the moment the parse
+      returned, which the leak gate surfaced as a failure rather than a crash
+      only because the test read the body immediately. }
+    procedure AdoptOwnedBody(AStorage: PHeader; AHeaderCount: Integer;
+      AStatus: Word; ABody: PByte; ABodyLen: PtrUInt);
 
     { Set replaces every existing header of that name; Append adds a repeat, which
       Set-Cookie and Accept legitimately need. Both reject CR/LF and raise. }
@@ -198,6 +208,28 @@ begin
   FFixedLen := ABody.Len;
   FBody := ABody;
   FBodyOwned := False;
+  FBodyStarted := True;
+  FChunked := False;
+end;
+
+procedure TResponse.AdoptOwnedBody(AStorage: PHeader; AHeaderCount: Integer;
+  AStatus: Word; ABody: PByte; ABodyLen: PtrUInt);
+begin
+  { Release anything already held: this method transfers ownership, and the
+    previous body - if any - was allocated by GetMem for the same reason. }
+  ReleaseBody;
+  FHeaders := AStorage;
+  FHeaderCap := AHeaderCount;
+  FHeaderCount := AHeaderCount;
+  FArena := nil;
+  FStatus := AStatus;
+  FMode := bmFixed;
+  FFixedLen := ABodyLen;
+  FBody := SliceOf(ABody, ABodyLen);
+  { TRUE is the whole point: this record owns the buffer and ReleaseBody frees
+    it. Without it the buffer leaks; with a borrowed slice instead of this the
+    body dangles. }
+  FBodyOwned := True;
   FBodyStarted := True;
   FChunked := False;
 end;

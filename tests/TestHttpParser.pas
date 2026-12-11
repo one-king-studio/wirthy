@@ -88,6 +88,22 @@ type
     procedure DuplicateContentLengthIsRefused;
     { A status code that is not three digits is refused: "20" does not mean 20. }
     procedure ANonThreeDigitStatusIsRefused;
+    { ---- chunked decode ---- }
+    { Two chunks and the terminator decode to their concatenation. }
+    procedure ChunkedDecodesToTheConcatenation;
+    { A chunk header split across reads is INCOMPLETE, not malformed: this is
+      the case that happens constantly on a real socket. }
+    procedure AChunkSplitAcrossReadsIsIncomplete;
+    { A non-hex chunk size is refused rather than guessed at. }
+    procedure ANonHexChunkSizeIsMalformed;
+    { A missing CRLF after the chunk data is refused. }
+    procedure AMissingCRLFAfterChunkDataIsMalformed;
+    { A chunk extension is skipped, not refused: real servers send them. }
+    procedure AChunkExtensionIsSkipped;
+    { A chunked RESPONSE decodes through ParseResponse, not just through the
+      decoder directly - the wiring is what this asserts. Without it a chunked
+      body would be treated as close-delimited and the caller would hang. }
+    procedure AChunkedResponseIsDecoded;
   end;
 
 implementation
@@ -630,6 +646,110 @@ begin
   Res := ParseResponse(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))),
     DefaultClientParseLimits, @FStore[0], Length(FStore), Resp);
   AssertEquals('rejected', Ord(poRejected), Ord(Res.Outcome));
+end;
+
+procedure THttpParserTest.ChunkedDecodesToTheConcatenation;
+var
+  Raw: AnsiString;
+  Dest: array[0..255] of Byte;
+  Written, Consumed: PtrUInt;
+  Got: AnsiString;
+begin
+  Raw := '5'#13#10'hello'#13#10'6'#13#10' world'#13#10'0'#13#10#13#10;
+  AssertTrue('decoded',
+    DecodeChunked(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))), @Dest[0],
+      SizeOf(Dest), Written, Consumed) = crOk);
+  SetString(Got, PAnsiChar(@Dest[0]), Written);
+  AssertEquals('the chunks concatenate', 'hello world', Got);
+  AssertEquals('and the whole input was consumed', Length(Raw), Integer(Consumed));
+end;
+
+procedure THttpParserTest.AChunkSplitAcrossReadsIsIncomplete;
+var
+  Raw: AnsiString;
+  Dest: array[0..255] of Byte;
+  Written, Consumed: PtrUInt;
+begin
+  { Size line cut off mid-digits: the commonest real case, and the one a
+    decoder that assumed a whole header would misread as malformed. }
+  Raw := '5'#13#10'hel';
+  AssertTrue('incomplete',
+    DecodeChunked(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))), @Dest[0],
+      SizeOf(Dest), Written, Consumed) = crIncomplete);
+  { AConsumed must be 0 on incomplete: the caller resends from the same point.
+    Reporting a partial consumption would silently skip bytes. }
+  AssertEquals('nothing consumed on incomplete', 0, Integer(Consumed));
+end;
+
+procedure THttpParserTest.ANonHexChunkSizeIsMalformed;
+var
+  Raw: AnsiString;
+  Dest: array[0..255] of Byte;
+  Written, Consumed: PtrUInt;
+begin
+  Raw := 'zz'#13#10'hello'#13#10'0'#13#10#13#10;
+  AssertTrue('malformed',
+    DecodeChunked(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))), @Dest[0],
+      SizeOf(Dest), Written, Consumed) = crMalformed);
+end;
+
+procedure THttpParserTest.AMissingCRLFAfterChunkDataIsMalformed;
+var
+  Raw: AnsiString;
+  Dest: array[0..255] of Byte;
+  Written, Consumed: PtrUInt;
+begin
+  { Five bytes of data then no CRLF: the framing is broken. }
+  Raw := '5'#13#10'helloXX0'#13#10#13#10;
+  AssertTrue('malformed',
+    DecodeChunked(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))), @Dest[0],
+      SizeOf(Dest), Written, Consumed) = crMalformed);
+end;
+
+procedure THttpParserTest.AChunkExtensionIsSkipped;
+var
+  Raw: AnsiString;
+  Dest: array[0..255] of Byte;
+  Written, Consumed: PtrUInt;
+  Got: AnsiString;
+begin
+  { "5;name=value" - the extension is advisory and must not be interpreted. }
+  Raw := '5;ext=1'#13#10'hello'#13#10'0'#13#10#13#10;
+  AssertTrue('decoded',
+    DecodeChunked(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))), @Dest[0],
+      SizeOf(Dest), Written, Consumed) = crOk);
+  SetString(Got, PAnsiChar(@Dest[0]), Written);
+  AssertEquals('the data is unaffected by the extension', 'hello', Got);
+end;
+
+procedure THttpParserTest.AChunkedResponseIsDecoded;
+var
+  FStore: array[0..15] of THeader;
+  Resp: TResponse;
+  Raw: AnsiString;
+  Res: TParseResult;
+  Body: AnsiString;
+begin
+  Raw := 'HTTP/1.1 200 OK'#13#10'Transfer-Encoding: chunked'#13#10#13#10
+    + '5'#13#10'hello'#13#10'6'#13#10' world'#13#10'0'#13#10#13#10;
+  FillChar(FStore, SizeOf(FStore), 0);
+  FillChar(Resp, SizeOf(Resp), 0);
+  Res := ParseResponse(SliceOf(PAnsiChar(Raw), PtrUInt(Length(Raw))),
+    DefaultClientParseLimits, @FStore[0], Length(FStore), Resp);
+  try
+    AssertEquals('parsed', Ord(poAccepted), Ord(Res.Outcome));
+    SetString(Body, PAnsiChar(Resp.Body.P), Resp.Body.Len);
+    { The DECODED payload, not the chunk framing. Getting raw framing bytes here
+      is the bug this test exists to catch. }
+    AssertEquals('the body is decoded, not framed', 'hello world', Body);
+  finally
+    { A chunked body is OWNED by the response (it is a transformation of the
+      received bytes, not a window into them), so the caller must release it -
+      exactly as the reactor does. Without this the decode buffer leaks, which
+      is what the leak gate reported: one 26-byte block, the size of this
+      test's chunked input. }
+    Resp.ReleaseBody;
+  end;
 end;
 
 initialization

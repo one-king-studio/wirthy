@@ -65,6 +65,32 @@ function ParseResponse(const ABuf: TSlice; const ALimits: TParseLimits;
   AHeaderStore: PHeader; AHeaderCapacity: Integer;
   var AResponse: TResponse): TParseResult;
 
+{ Decode a chunked body.
+
+  WHY A SEPARATE FUNCTION. Chunked framing is a STATE MACHINE over a byte
+  stream: a chunk-size line may be split across reads, and the terminator only
+  exists once the last chunk arrives. Folding that into ParseResponse would make
+  the parser's success/failure contract ambiguous, so decoding is its own
+  function with its own three-way result.
+
+  ADest/ACapacity are CALLER storage, so decoding does not allocate and the
+  caller owns the lifetime - consistent with every other path in this unit.
+
+  AConsumed is how many INPUT bytes the decoder used, so a caller can keep
+  anything pipelined behind the terminator. On crIncomplete it is 0: read more
+  and retry from the same point.
+
+  Refuses rather than guesses on every malformed case - non-hex size, missing
+  CRLF after the data, a chunk that overruns the input, an absurd size line. A
+  decoder that guesses produces silent corruption, which is worse than an error
+  because it looks like success. }
+type
+  TChunkedResult = (crOk, crIncomplete, crMalformed);
+
+function DecodeChunked(const ABody: TSlice; ADest: PByte; ACapacity: PtrUInt;
+  out AWritten: PtrUInt; out AConsumed: PtrUInt): TChunkedResult;
+
+
 implementation
 
 const
@@ -542,6 +568,135 @@ begin
   Result := Accepted(BodyEnd);
 end;
 
+{ ---- chunked decode ---- }
+
+function HexVal(C: Byte; out V: Integer): Boolean;
+begin
+  Result := True;
+  if (C >= Ord('0')) and (C <= Ord('9')) then
+    V := C - Ord('0')
+  else if (C >= Ord('a')) and (C <= Ord('f')) then
+    V := C - Ord('a') + 10
+  else if (C >= Ord('A')) and (C <= Ord('F')) then
+    V := C - Ord('A') + 10
+  else
+    Result := False;
+end;
+
+function DecodeChunked(const ABody: TSlice; ADest: PByte; ACapacity: PtrUInt;
+  out AWritten: PtrUInt; out AConsumed: PtrUInt): TChunkedResult;
+const
+  { A chunk-size line longer than this is not a real chunk header. Bounding it
+    stops a hostile server from making us scan megabytes looking for a CRLF. }
+  MaxSizeLineBytes = 1024;
+var
+  Pos, DataStart, SizeLineStart: PtrUInt;
+  ChunkSize: Int64;
+  V: Integer;
+  SawDigit: Boolean;
+  LineEnd: PtrUInt;
+begin
+  AWritten := 0;
+  AConsumed := 0;
+  Pos := 0;
+
+  while True do
+  begin
+    { ---- chunk-size line: hex digits, optional extensions after ';' ---- }
+    SizeLineStart := Pos;
+    ChunkSize := 0;
+    SawDigit := False;
+    while True do
+    begin
+      if Pos >= ABody.Len then
+      begin
+        { The size line is not complete yet. Nothing has been written for THIS
+          chunk, but earlier chunks already were - AWritten stays so the caller
+          can see progress, while AConsumed is 0 because it must resend. }
+        Exit(crIncomplete);
+      end;
+      if ABody.P[Pos] = 13 then
+      begin
+        if Pos + 1 >= ABody.Len then
+          Exit(crIncomplete);
+        if ABody.P[Pos + 1] <> 10 then
+          Exit(crMalformed);
+        Inc(Pos, 2);
+        Break;
+      end;
+      if ABody.P[Pos] = Ord(';') then
+      begin
+        { Chunk extension: skip to CRLF, do not interpret. Extensions are
+          advisory and a decoder that refused them would break real servers. }
+        while (Pos < ABody.Len) and (ABody.P[Pos] <> 13) do
+          Inc(Pos);
+        Continue;
+      end;
+      if not HexVal(ABody.P[Pos], V) then
+        Exit(crMalformed);
+      if ChunkSize > (High(Int64) - 15) div 16 then
+        Exit(crMalformed);
+      ChunkSize := ChunkSize * 16 + V;
+      SawDigit := True;
+      Inc(Pos);
+      if (Pos - SizeLineStart) > MaxSizeLineBytes then
+        Exit(crMalformed);
+    end;
+
+    if not SawDigit then
+      Exit(crMalformed);
+
+    { ---- last chunk ---- }
+    if ChunkSize = 0 then
+    begin
+      { The terminator is followed by optional trailers and a blank line. We
+        consume the blank line when present so AConsumed covers the whole body;
+        trailers themselves are skipped, because nothing in this client reads
+        them. }
+      if (Pos + 1 < ABody.Len) and (ABody.P[Pos] = 13) and (ABody.P[Pos + 1] = 10) then
+        Inc(Pos, 2)
+      else
+      begin
+        { Trailers: scan to a blank line, bounded by the input. }
+        while True do
+        begin
+          if Pos >= ABody.Len then
+            Exit(crIncomplete);
+          if (Pos + 1 < ABody.Len) and (ABody.P[Pos] = 13) and (ABody.P[Pos + 1] = 10) then
+          begin
+            Inc(Pos, 2);
+            Break;
+          end;
+          Inc(Pos);
+        end;
+      end;
+      AConsumed := Pos;
+      Exit(crOk);
+    end;
+
+    { ---- chunk data plus its trailing CRLF ---- }
+    if ChunkSize > Int64(ABody.Len) then
+      Exit(crIncomplete);
+    if Pos + PtrUInt(ChunkSize) > ABody.Len then
+      Exit(crIncomplete);
+    DataStart := Pos;
+    if AWritten + PtrUInt(ChunkSize) > ACapacity then
+      { The caller's buffer is too small. Refused rather than truncated: a
+        short body that claims to be complete is the corruption this whole
+        function exists to avoid. }
+      Exit(crMalformed);
+    Move(ABody.P[DataStart], (ADest + AWritten)^, PtrUInt(ChunkSize));
+    Inc(AWritten, PtrUInt(ChunkSize));
+    Inc(Pos, PtrUInt(ChunkSize));
+
+    if Pos + 1 >= ABody.Len then
+      Exit(crIncomplete);
+    if (ABody.P[Pos] <> 13) or (ABody.P[Pos + 1] <> 10) then
+      Exit(crMalformed);
+    Inc(Pos, 2);
+  end;
+end;
+
 { ---- client direction ---- }
 
 function SerializeRequest(const ARequest: TRequest; const ATarget: TSlice;
@@ -613,11 +768,15 @@ var
   Colon: PtrUInt;
   ContentLen: Int64;
   HasContentLen: Boolean;
+  Chunked: Boolean;
   BodyStart, BodyEnd: PtrUInt;
   I: Integer;
   DigitCount: Integer;
   Bodyless: Boolean;
   P: PByte;
+  Decoded: PByte;
+  WrittenLen, ConsumedLen: PtrUInt;
+  ChunkResult: TChunkedResult;
   VS, VE: PtrUInt;
 begin
   Len := ABuf.Len;
@@ -674,6 +833,7 @@ begin
   { ---- headers ---- }
   HeaderCount := 0;
   HasContentLen := False;
+  Chunked := False;
   ContentLen := 0;
   while True do
   begin
@@ -729,6 +889,16 @@ begin
       Dec(VE);
     AHeaderStore[HeaderCount].Value := SliceOf(ABuf.P + VS, VE - VS);
 
+    { Transfer-Encoding is tracked but NOT rejected here: the server-side parser
+      refuses chunked REQUEST bodies as unimplemented, whereas a CLIENT must be
+      able to receive them - real servers chunk. The framing decision is made
+      below, with the body in hand. }
+    if EqNoCaseBuf(ABuf.P + LineStart, Colon - LineStart, 'transfer-encoding') then
+    begin
+      if EqNoCaseBuf(ABuf.P + VS, VE - VS, 'chunked') then
+        Chunked := True;
+    end;
+
     if EqNoCaseBuf(ABuf.P + LineStart, Colon - LineStart, 'content-length') then
     begin
       if HasContentLen then
@@ -776,6 +946,46 @@ begin
     Exit(Accepted(BodyEnd));
   end;
 
+  { CHUNKED FIRST. A chunked response has no Content-Length, so without this it
+    would be treated as close-delimited - the caller would wait for a close that
+    keep-alive never sends, and the body would be raw framing bytes rather than
+    the payload. }
+  if Chunked then
+  begin
+    { Decode into a GETMEM buffer sized to the remaining input: the decoded body
+      can never exceed it.
+
+      NOT a local dynamic array. An earlier version used SetLength on a local
+      `array of Byte` and pointed the response at it - a DANGLING READ the moment
+      this function returned, because the array is freed at scope exit. The leak
+      gate surfaced it as a failure rather than the parser crashing, purely
+      because the test read the body immediately afterwards.
+
+      Ownership passes to the response via AdoptOwnedBody, which sets
+      FBodyOwned so ReleaseBody frees it. On every failure path below, the buffer
+      is freed here - a decode that refuses must not leak. }
+    Decoded := GetMem(Len - BodyStart);
+    if Decoded = nil then
+      Exit(Rejected(Status500InternalServerError, 'out of memory'));
+    ChunkResult := DecodeChunked(
+      SliceOf(ABuf.P + BodyStart, Len - BodyStart),
+      Decoded, Len - BodyStart, WrittenLen, ConsumedLen);
+    if ChunkResult <> crOk then
+    begin
+      FreeMem(Decoded);
+      if ChunkResult = crIncomplete then
+        Exit(Incomplete);
+      Exit(Rejected(Status400BadRequest, 'malformed chunked body'));
+    end;
+    if WrittenLen > PtrUInt(ALimits.MaxBodyBytes) then
+    begin
+      FreeMem(Decoded);
+      Exit(Rejected(Status413PayloadTooLarge, 'chunked body over cap'));
+    end;
+    AResponse.AdoptOwnedBody(AHeaderStore, HeaderCount, Status, Decoded, WrittenLen);
+    Exit(Accepted(BodyStart + ConsumedLen));
+  end;
+
   if HasContentLen then
   begin
     if BodyStart + PtrUInt(ContentLen) > Len then
@@ -784,9 +994,9 @@ begin
   end
   else
   begin
-    { No Content-Length. Without chunked support here, treat as close-delimited:
-      everything received is the body. The caller must know the connection
-      closes - that is the framing resolver's job, not the codec's. }
+    { No Content-Length and not chunked: close-delimited. Everything received is
+      the body, and the caller must know the connection closes - that is the
+      framing resolver's job, not the codec's. }
     BodyEnd := Len;
   end;
 
