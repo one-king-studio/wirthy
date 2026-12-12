@@ -36,10 +36,25 @@ type
   THttpProtocolHandler = function(const ARequest: TRequest;
     var AResponse: TResponse): Boolean of object;
 
+  { Called with a freshly created WebSocket protocol so the application can
+    attach its message and close handlers.
+
+    WHY A HOOK AND NOT A PARAMETER. The protocol is built inside TakeUpgrade,
+    which the reactor calls - not the application - so there is nowhere to pass
+    handlers in. Without this, TakeUpgrade produced a protocol that answered
+    pings and nothing else: correct, useless, and it is why the acceptance tests
+    used ping/pong instead of a message.
+
+    The connection has ALREADY been upgraded when this runs, so a handler here
+    cannot refuse - the decision was made by the 101 the application returned.
+    That separation is deliberate: policy at the handler, wiring here. }
+  TWebSocketReady = procedure(AProto: TWebSocketProtocol) of object;
+
   THttpProtocol = class(TInterfacedObject, IConnectionProtocol)
   private
     FLimits: TParseLimits;
     FHandler: THttpProtocolHandler;
+    FOnWebSocket: TWebSocketReady;
     { Bytes received but not yet consumed. A request may arrive split across
       any number of reads, and pipelined requests mean the buffer can hold more
       than one. }
@@ -79,6 +94,9 @@ type
     { Requests answered. Exposed so a test - and a metric - can see progress
       without reaching into private state. }
     property RequestsServed: Integer read FRequestsServed;
+    { Attach application handlers to a WebSocket created by an upgrade. Nil is
+      legal: the connection still works for ping/pong and close. }
+    property OnWebSocket: TWebSocketReady read FOnWebSocket write FOnWebSocket;
     function OnData(const AIncoming: TSlice): TProtocolAction;
     function TakeOutput: TSlice;
     procedure OnClosed;
@@ -94,6 +112,7 @@ begin
   inherited Create;
   FLimits := ALimits;
   FHandler := AHandler;
+  FOnWebSocket := nil;
   FInput := '';
   FOutput := '';
   FOutputPending := False;
@@ -296,6 +315,8 @@ begin
 end;
 
 function THttpProtocol.TakeUpgrade: IConnectionProtocol;
+var
+  Ws: TWebSocketProtocol;
 begin
   { A protocol ONLY when this connection's last response was a valid 101 upgrade.
     Nil otherwise - the honest answer for an ordinary request, which is what
@@ -307,7 +328,14 @@ begin
   { THE MOMENT THE SEAM EARNS ITS KEEP: a live connection, with its descriptor,
     buffers and arena, changes protocol without the reactor doing anything
     special. ServerHttpReactor is untouched by this feature. }
-  Result := TWebSocketProtocol.Create(wrServer);
+  { Create the OBJECT first, then assign it to the interface result. A cast from
+    IConnectionProtocol back to the class is rejected - "types are not related" -
+    because an interface has no static relationship to its implementor. Keeping a
+    typed local is both legal and clearer than casting. }
+  Ws := TWebSocketProtocol.Create(wrServer);
+  if Assigned(FOnWebSocket) then
+    FOnWebSocket(Ws);
+  Result := Ws;
 end;
 
 function THttpProtocol.IsLongLived: Boolean;

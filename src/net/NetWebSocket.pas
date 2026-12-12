@@ -56,7 +56,9 @@ type
     FLastActivityMs: Int64;
     FPongsReceived: Integer;
     FLastPong: AnsiString;
-    FOutputPending: Boolean;
+    { The bytes already handed out by TakeOutput. Kept so the returned slice stays
+      valid, and SEPARATE FROM FOut so the next QueueFrame starts from empty. }
+    FTaken: AnsiString;
     function ProcessFrames: TProtocolAction;
     procedure QueueFrame(AOpcode: TWsOpcode; APayload: PByte; APayloadLen: PtrUInt);
     procedure HandleClose(AHeader: TWsFrameHeader; APayload: PByte);
@@ -178,10 +180,6 @@ var
   At: PtrUInt;
   Err: string;
 begin
-  { New output supersedes anything already consumed: the caller has had its
-    chance at the previous slice, and the buffer is about to be reallocated. }
-  FOutputPending := False;
-
   { Masking follows the ROLE: a client masks what it sends, a server does not. }
   Masked := FRole = wrClient;
   Need := WsRequiredFrameSize(APayloadLen, Masked);
@@ -453,7 +451,7 @@ begin
     queued close frame needs. }
   if FClosed then
     Result := paClose
-  else if (Result = paContinue) and (Length(FOut) > 0) and (not FOutputPending) then
+  else if (Result = paContinue) and (Length(FOut) > 0) then
     { UNCONSUMED output only. Once TakeOutput has handed the caller a slice,
       asking again would report paRespond forever for bytes nobody will re-read -
       and the caller would spin. Length(FOut) > 0 alone is not the question;
@@ -473,10 +471,19 @@ begin
     THttpProtocol already does it this way, with a pending flag, and the seam's
     own contract says the slice stays valid until the next call. The bug was
     copying the shape and missing the reason. }
-  if (not FOutputPending) and (Length(FOut) > 0) then
+  if Length(FOut) > 0 then
   begin
-    Result := SliceOf(PAnsiChar(FOut), PtrUInt(Length(FOut)));
-    FOutputPending := True;
+    { MOVE the bytes out of FOut into FTaken. Leaving them in FOut and merely
+      setting a flag looked fine and was wrong: QueueFrame APPENDS to FOut, so the
+      next frame to be queued - the close frame, in Autobahn's case 1.1.1 -
+      carried the previous echo along with it and the peer received the message
+      TWICE. Autobahn reported 115 failures from this one defect.
+
+      FTaken keeps the returned slice valid until the next TakeOutput, which is
+      exactly the contract IConnectionProtocol states. }
+    FTaken := FOut;
+    FOut := '';
+    Result := SliceOf(PAnsiChar(FTaken), PtrUInt(Length(FTaken)));
   end
   else
     Result := SliceEmpty;

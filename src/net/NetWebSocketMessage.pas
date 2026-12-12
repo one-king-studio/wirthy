@@ -27,9 +27,20 @@ uses
   SysUtils, NetWebSocketFrame;
 
 const
-  { Bounds the cost of 1-byte continuations. A peer sending 100k single-byte
-    fragments should not cost us 100k bookkeeping steps without limit. }
-  WsDefaultMaxParts = 1024;
+  { Bounds the cost of pathological fragmentation.
+
+  WAS 1024, WHICH WAS WRONG. Autobahn cases 9.3 and 9.4 send a 4 MiB message in
+  64-byte fragments - 65,536 fragments - and a 1024 cap closed a perfectly legal
+  connection with 1009. My own denial-of-service defence was rejecting legitimate
+  traffic.
+
+  THE BYTE CEILING IS THE REAL DEFENCE, and it already exists: a message cannot
+  exceed WsDefaultMaxMessage (16 MiB) however it is fragmented, so memory is
+  bounded regardless of part count. The part cap only limits BOOKKEEPING steps,
+  so it should be generous enough never to bind on real traffic. 100,000 covers
+  a 6 MiB message in 64-byte pieces and still stops a peer that sends an
+  unbounded stream of empty continuations. }
+  WsDefaultMaxParts = 100000;
 
 { Is ABuf valid UTF-8 as RFC 3629 defines it?
 

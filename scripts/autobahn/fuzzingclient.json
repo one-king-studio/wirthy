@@ -1,0 +1,9 @@
+{
+   "outdir": "/reports/servers",
+   "servers": [
+      { "agent": "wirthy-ws-echo", "url": "ws://127.0.0.1:9108/ws", "options": { "version": 18 } }
+   ],
+   "cases": ["9.*", "10.*"],
+   "exclude-cases": [],
+   "exclude-agent-cases": {}
+}
