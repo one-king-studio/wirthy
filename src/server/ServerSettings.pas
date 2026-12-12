@@ -29,7 +29,8 @@ interface
 
 uses
   SysUtils, HttpTypes, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
-  ContainerRegistry, NetTls, NetTlsCert, ServerHttpReactor, ConfigStore;
+  ContainerRegistry, NetTls, NetTlsCert, NetProtocol, ServerHttpReactor,
+  ConfigStore;
 
 type
   { Everything an app sets on a reactor. Defaults are the do-nothing defaults, so

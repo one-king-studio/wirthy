@@ -52,6 +52,7 @@ type
     Threading: every method is called on the reactor thread, for this connection
     only. Implementations may assume they are never entered concurrently, and
     must not block - blocking work belongs on the offload pool. }
+
   IConnectionProtocol = interface
     ['{7D3F1A62-5C84-4E1B-9A77-2B4C8D6E0F31}']
     { Consume the bytes that just arrived. Returns what the reactor should do.
@@ -90,6 +91,11 @@ type
       without knowing what the protocol is. }
     function IsLongLived: Boolean;
   end;
+
+  { Makes a protocol for one connection. Declared HERE rather than in the server
+    layer: the reactor core creates protocols, and the core is protocol-agnostic,
+    so the factory type must be too. }
+  TProtocolFactory = function: IConnectionProtocol of object;
 
 { A protocol implementation that does nothing, for tests and for a connection
   that must exist before its protocol is chosen.

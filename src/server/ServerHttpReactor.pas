@@ -169,7 +169,8 @@ type
     A factory rather than a prototype because a protocol instance is per
     connection: handing the same object to two connections would make one
     connection's framing depend on another's bytes. }
-  TProtocolFactory = function: IConnectionProtocol of object;
+  { TProtocolFactory is declared in NetProtocol: the reactor CORE creates
+    protocols, and it lives at src/net, so the factory type does too. }
 
   TConnection = record
     Fd: Integer;
