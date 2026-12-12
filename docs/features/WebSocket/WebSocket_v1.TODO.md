@@ -77,10 +77,10 @@ the handshake second; the seam integration last, and it is the acceptance test.
 
 ## Phase 6: Client
 
-- [ ] `TWebSocketClient` — opening handshake over `THttpClient`, then the same
+- [x] `TWebSocketClient` — opening handshake over `THttpClient`, then the same
       framing with `MaskOutgoing = True`
-- [ ] Test: client connects to our own server, echoes a message, closes
-- [ ] Test: the client rejects a 101 whose `Sec-WebSocket-Accept` is wrong
+- [x] Test: client connects to our own server, echoes a message, closes
+- [x] Test: the client rejects a 101 whose `Sec-WebSocket-Accept` is wrong
 
 ## Phase 7: Verification
 

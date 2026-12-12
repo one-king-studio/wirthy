@@ -54,6 +54,8 @@ type
     FPingDeadlineMs: Int64;
     FPingOutstanding: Boolean;
     FLastActivityMs: Int64;
+    FPongsReceived: Integer;
+    FLastPong: AnsiString;
     function ProcessFrames: TProtocolAction;
     procedure QueueFrame(AOpcode: TWsOpcode; APayload: PByte; APayloadLen: PtrUInt);
     procedure HandleClose(AHeader: TWsFrameHeader; APayload: PByte);
@@ -74,6 +76,7 @@ type
       client, because masking is a property of the ROLE, not of the caller. }
     procedure SendText(const AText: string);
     procedure SendBinary(AData: PByte; ALen: PtrUInt);
+    procedure SendPing(const APayload: string = '');
     { Begin the closing handshake. Idempotent. }
     procedure Close(Acode: Word = 1000);
     { Call from the reactor's timer tick. Sends a ping when idle and closes when a
@@ -83,6 +86,15 @@ type
     property OnMessage: TWsOnMessage read FOnMessage write FOnMessage;
     property OnClose: TWsOnClose read FOnClose write FOnClose;
     property CloseCode: Word read FCloseCode;
+    { Control frames are answered inline and never reach OnMessage, which is
+      correct for a server - a ping is not application data. A CLIENT, though,
+      wants to observe a pong, so the count is exposed: a caller can wait for it
+      to change instead of hoping a ping shows up as a message. }
+    property PongsReceived: Integer read FPongsReceived;
+    { The payload of the most recent pong. A pong echoes the ping's payload, so
+      this is how a caller matches a pong to the ping it answers rather than
+      merely knowing that SOME pong arrived. }
+    property LastPong: AnsiString read FLastPong;
     property Role: TWsRole read FRole;
   end;
 
@@ -232,7 +244,14 @@ begin
 
     FLastActivityMs := Int64(GetTickCount64);
     if Hdr.Opcode = woPong then
+    begin
       FPingOutstanding := False;
+      Inc(FPongsReceived);
+      if Hdr.PayloadLen > 0 then
+        SetString(FLastPong, PAnsiChar(Payload), Hdr.PayloadLen)
+      else
+        FLastPong := '';
+    end;
 
     { CONTROL FRAMES ARE HANDLED INLINE and never reach the assembler. This is
       the split that lets a ping interrupt a fragmented message without
@@ -409,6 +428,17 @@ begin
   if FClosed then
     Exit;
   QueueFrame(woText, PByte(PAnsiChar(AText)), PtrUInt(Length(AText)));
+end;
+
+procedure TWebSocketProtocol.SendPing(const APayload: string);
+begin
+  if FClosed then
+    Exit;
+  if Length(APayload) > WsMaxControlPayload then
+    { Refuse rather than send a frame the peer must reject. The ceiling is the
+      RFC's, not ours. }
+    Exit;
+  QueueFrame(woPing, PByte(PAnsiChar(APayload)), PtrUInt(Length(APayload)));
 end;
 
 procedure TWebSocketProtocol.SendBinary(AData: PByte; ALen: PtrUInt);

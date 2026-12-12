@@ -18,14 +18,11 @@ unit HttpWebSocketUpgrade;
 interface
 
 uses
-  SysUtils, SupportSlice, HttpTypes, HttpResponse;
+  { NetWebSocketAccept carries base64 and the accept key: computing those is RFC
+    6455 work, and the client in src/net needs them too, so they live at index 2. }
+  SysUtils, SupportSlice, NetWebSocketAccept, HttpTypes, HttpResponse;
 
 const
-  { RFC 6455 1.3: the GUID concatenated with the client key before hashing. It is
-    a fixed string - not a secret, not a nonce - and getting one character wrong
-    makes every handshake fail. }
-  WsHandshakeGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-
   { The version we speak. A client asking for another version is told so with 426,
     not silently accepted: a mismatch here means the peer expects different
     framing. }
@@ -43,22 +40,6 @@ type
     { The client's Sec-WebSocket-Key, echoed into the accept hash. }
     ClientKey: string;
   end;
-
-{ Decode a base64 string. False on malformed input.
-
-  HERE RATHER THAN PULLING IN fcl-base's base64: the handshake needs exactly one
-  decode (a 24-character key) and one encode (a 28-character digest), and taking a
-  package dependency for that would put a library in the build path of every
-  program using the server. The RTL unit exists; this is four functions and no
-  dependency, which is the smaller thing. }
-function WsBase64Decode(const AText: string; out ABytes: TBytes): Boolean;
-function WsBase64Encode(ABytes: PByte; ALen: PtrUInt): string;
-
-{ The Sec-WebSocket-Accept value for a client key: base64(SHA1(key + GUID)).
-
-  Assumes AClientKey is the base64 text the client sent - the hash is over that
-  TEXT, not over its decoded bytes. That is the detail everyone gets wrong once. }
-function WsAcceptKey(const AClientKey: string): string;
 
 { Validate an upgrade request. Does not write anything. }
 function WsCheckUpgrade(const AReq: TRequest): TWsUpgradeCheck;
@@ -78,117 +59,6 @@ implementation
 
 uses
   sha1;
-
-const
-  B64Alphabet: array[0..63] of AnsiChar =
-    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-
-function B64Value(C: AnsiChar): Integer;
-begin
-  case C of
-    'A'..'Z': Result := Ord(C) - Ord('A');
-    'a'..'z': Result := Ord(C) - Ord('a') + 26;
-    '0'..'9': Result := Ord(C) - Ord('0') + 52;
-    '+': Result := 62;
-    '/': Result := 63;
-  else
-    Result := -1;
-  end;
-end;
-
-function WsBase64Decode(const AText: string; out ABytes: TBytes): Boolean;
-var
-  I, Acc, Bits, OutLen: Integer;
-  V: Integer;
-begin
-  Result := False;
-  SetLength(ABytes, (Length(AText) * 3) div 4 + 3);
-  OutLen := 0;
-  Acc := 0;
-  Bits := 0;
-  for I := 1 to Length(AText) do
-  begin
-    if AText[I] = '=' then
-      Break;
-    V := B64Value(AText[I]);
-    { Whitespace is not legal base64, but some clients wrap long values. Treating
-      it as an error would reject a handshake a browser would accept. }
-    if V < 0 then
-    begin
-      if (AText[I] = ' ') or (AText[I] = #9) or (AText[I] = #10) or (AText[I] = #13) then
-        Continue;
-      Exit;
-    end;
-    Acc := (Acc shl 6) or V;
-    Inc(Bits, 6);
-    if Bits >= 8 then
-    begin
-      Dec(Bits, 8);
-      ABytes[OutLen] := Byte((Acc shr Bits) and $FF);
-      Inc(OutLen);
-    end;
-  end;
-  SetLength(ABytes, OutLen);
-  Result := True;
-end;
-
-function WsBase64Encode(ABytes: PByte; ALen: PtrUInt): string;
-var
-  I: PtrUInt;
-  Triple: Cardinal;
-  Have: Integer;
-  Out: AnsiString;
-begin
-  Result := '';
-  if (ABytes = nil) or (ALen = 0) then
-    Exit;
-  SetLength(Out, ((ALen + 2) div 3) * 4);
-  I := 0;
-  while I < ALen do
-  begin
-    Have := Integer(ALen - I);
-    if Have > 3 then
-      Have := 3;
-    Triple := Cardinal(ABytes[I]) shl 16;
-    if Have > 1 then
-      Triple := Triple or (Cardinal(ABytes[I + 1]) shl 8);
-    if Have > 2 then
-      Triple := Triple or Cardinal(ABytes[I + 2]);
-
-    Out[((I div 3) * 4) + 1] := B64Alphabet[(Triple shr 18) and $3F];
-    Out[((I div 3) * 4) + 2] := B64Alphabet[(Triple shr 12) and $3F];
-    if Have > 1 then
-      Out[((I div 3) * 4) + 3] := B64Alphabet[(Triple shr 6) and $3F]
-    else
-      Out[((I div 3) * 4) + 3] := '=';
-    if Have > 2 then
-      Out[((I div 3) * 4) + 4] := B64Alphabet[Triple and $3F]
-    else
-      Out[((I div 3) * 4) + 4] := '=';
-    Inc(I, 3);
-  end;
-  Result := string(Out);
-end;
-
-function WsAcceptKey(const AClientKey: string): string;
-var
-  Src: AnsiString;
-  Digest: TSHA1Digest;
-  Ctx: TSHA1Context;
-begin
-  { The hash is over the client's base64 TEXT plus the GUID, not over the decoded
-    nonce. Hashing the decoded bytes produces a plausible-looking accept value
-    that every client rejects, which is the classic one-line mistake here. }
-  Src := AnsiString(AClientKey + WsHandshakeGuid);
-  SHA1Init(Ctx);
-  SHA1Update(Ctx, PByte(PAnsiChar(Src))^, PtrUInt(Length(Src)));
-  SHA1Final(Ctx, Digest);
-  Result := WsBase64Encode(PByte(@Digest[0]), SizeOf(Digest));
-end;
-
-{ Case-insensitive "does this header contain the token", because
-  `Connection: keep-alive, Upgrade` is legal and common. Testing for equality with
-  'upgrade' rejects a browser that did everything right. }
 function HasToken(const AValue: string; const AToken: string): Boolean;
 var
   Parts: TStringArray;

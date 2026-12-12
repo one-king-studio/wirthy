@@ -13,7 +13,8 @@ interface
 
 uses
   SysUtils, fpcunit, testregistry,
-  SupportSlice, SupportArena, HttpTypes, HttpParser, HttpResponse, HttpWebSocketUpgrade;
+  SupportSlice, SupportArena, NetWebSocketAccept, HttpTypes, HttpParser,
+  HttpResponse, HttpWebSocketUpgrade;
 
 type
   THttpWebSocketUpgradeTest = class(TTestCase)
