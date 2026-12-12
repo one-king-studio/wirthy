@@ -39,7 +39,28 @@ type
     Status: Word;
     { The client's Sec-WebSocket-Key, echoed into the accept hash. }
     ClientKey: string;
+    { The subprotocol the client offered FIRST, if any. RFC 6455 4.1: a server
+      that picks one must send exactly one of the offered values back, and the
+      application - not this unit - decides which. Exposed rather than
+      negotiated here because "which protocol" is policy. }
+    OfferedProtocol: string;
+    { The value to echo back, chosen by the application. Empty means none was
+      negotiated, which is legal: RFC 6455 only forbids echoing something the
+      client did not offer. }
+    ChosenProtocol: string;
   end;
+
+{ Choose a subprotocol from the client's offer.
+
+  Returns the value to echo, or '' for none. The caller supplies its preference
+  order; this picks the first of ITS list that the client also offered, which is
+  the server-preferred rule browsers expect (the client's order is only a hint).
+
+  Getting this wrong is a silent failure: a client that asked for 'chat' and
+  receives 'superchat' will drop the connection with no useful message, so the
+  echo must be one of the values the client actually sent. }
+function WsChooseSubprotocol(const AOffered: string;
+  const APreferred: array of string): string;
 
 { Validate an upgrade request. Does not write anything. }
 function WsCheckUpgrade(const AReq: TRequest): TWsUpgradeCheck;
@@ -59,6 +80,22 @@ implementation
 
 uses
   sha1;
+function WsChooseSubprotocol(const AOffered: string;
+  const APreferred: array of string): string;
+var
+  Offered: TStringArray;
+  I, J: Integer;
+begin
+  Result := '';
+  if (AOffered = '') or (Length(APreferred) = 0) then
+    Exit;
+  Offered := AOffered.Split([',']);
+  for I := 0 to Length(APreferred) - 1 do
+    for J := 0 to Length(Offered) - 1 do
+      if SameText(Trim(Offered[J]), APreferred[I]) then
+        Exit(APreferred[I]);
+end;
+
 function HasToken(const AValue: string; const AToken: string): Boolean;
 var
   Parts: TStringArray;
@@ -163,6 +200,13 @@ begin
     Exit;
   end;
 
+  { The offered subprotocols, first one first. Optional: a client that wants
+    none sends no header, and that is legal. }
+  if HeaderValue(AReq, 'Sec-WebSocket-Protocol', V) then
+    Result.OfferedProtocol := V
+  else
+    Result.OfferedProtocol := '';
+
   Result.Ok := True;
 end;
 
@@ -175,6 +219,14 @@ begin
   AResp.SetHeader('Upgrade', 'websocket');
   AResp.SetHeader('Connection', 'Upgrade');
   AResp.SetHeader('Sec-WebSocket-Accept', WsAcceptKey(ACheck.ClientKey));
+  { Echo the subprotocol ONLY if the application chose one. RFC 6455 4.1 requires
+    the echoed value to be one the CLIENT offered, so an application that names
+    something else gets a client that drops the connection with no message -
+    WsChooseSubprotocol exists to make that mistake hard. Sending the header when
+    nothing was negotiated is equally wrong: a client that asked for none would
+    then be told it had one. }
+  if ACheck.ChosenProtocol <> '' then
+    AResp.SetHeader('Sec-WebSocket-Protocol', ACheck.ChosenProtocol);
   { BodyMode stays bmEmpty: a 101 has no body by definition, and sending one would
     be the first bytes of a protocol that is no longer HTTP. }
 end;

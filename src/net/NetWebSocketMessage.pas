@@ -31,6 +31,25 @@ const
     fragments should not cost us 100k bookkeeping steps without limit. }
   WsDefaultMaxParts = 1024;
 
+{ Is ABuf valid UTF-8 as RFC 3629 defines it?
+
+  REQUIRED BY RFC 6455 8.1: a text message MUST be UTF-8, and a receiver MUST
+  fail the connection (1007) on invalid data. This is not a nicety - a text frame
+  is defined as UTF-8, so accepting invalid bytes hands the application a string
+  its language may reject or, worse, silently mangle.
+
+  It rejects:
+    - overlong encodings (RFC 3629 forbids them; they are the classic way to
+      smuggle a NUL past a length check),
+    - surrogates U+D800..U+DFFF (not characters, and CESU-8 uses them),
+    - code points above U+10FFFF,
+    - a truncated sequence at the end of the buffer.
+
+  IT DOES NOT ACCEPT "ALMOST". Each branch returns False rather than skipping,
+  because a lenient validator is indistinguishable from no validator for the
+  inputs that matter. }
+function WsIsValidUtf8(ABuf: PByte; ALen: PtrUInt): Boolean;
+
 type
   { What the assembler is holding. Only msComplete is deliverable. }
   TWsMessageState = (msIdle, msCollecting, msComplete);
@@ -79,6 +98,80 @@ type
   end;
 
 implementation
+
+function WsIsValidUtf8(ABuf: PByte; ALen: PtrUInt): Boolean;
+var
+  I, Need, J: PtrUInt;
+  B, Lo, Hi: Byte;
+  Cp: Cardinal;
+begin
+  Result := False;
+  if ABuf = nil then
+    Exit(ALen = 0);
+  I := 0;
+  while I < ALen do
+  begin
+    B := ABuf[I];
+    if B < $80 then
+    begin
+      Inc(I);
+      Continue;
+    end;
+
+    if (B and $E0) = $C0 then
+    begin
+      Need := 1;
+      Cp := B and $1F;
+      { Overlong: a 2-byte sequence must encode U+0080 or above. }
+      Lo := $C2;
+      Hi := $DF;
+    end
+    else if (B and $F0) = $E0 then
+    begin
+      Need := 2;
+      Cp := B and $0F;
+      Lo := $E0;
+      Hi := $EF;
+    end
+    else if (B and $F8) = $F0 then
+    begin
+      Need := 3;
+      Cp := B and $07;
+      Lo := $F0;
+      Hi := $F4;
+    end
+    else
+      Exit;   { continuation byte as a lead, or a 5/6-byte form }
+
+    if (B < Lo) or (B > Hi) then
+      Exit;
+
+    if I + Need >= ALen then
+      Exit;     { truncated at the end }
+
+    for J := 1 to Need do
+    begin
+      B := ABuf[I + J];
+      if (B and $C0) <> $80 then
+        Exit;
+      Cp := (Cp shl 6) or (B and $3F);
+    end;
+
+    { Surrogates are not characters, and CESU-8 encodes them this way. }
+    if (Cp >= $D800) and (Cp <= $DFFF) then
+      Exit;
+    if Cp > $10FFFF then
+      Exit;
+    { The three overlong cases that the lead-byte range alone does not catch. }
+    if (Need = 2) and (Cp < $800) then
+      Exit;
+    if (Need = 3) and (Cp < $10000) then
+      Exit;
+
+    Inc(I, Need + 1);
+  end;
+  Result := True;
+end;
 
 constructor TWsMessageAssembler.Create(AMaxMessage: QWord; AMaxParts: Integer);
 begin

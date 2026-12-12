@@ -107,6 +107,28 @@ const
   WsCloseProtocolErr = 1002;
   WsCloseNoStatus    = 1005;
   WsCloseTooBig      = 1009;
+  WsCloseBadUtf8     = 1007;
+
+{ Is ACode a status a peer may send in a close frame?
+
+  RFC 6455 7.4: 1005 and 1006 are RESERVED FOR INTERNAL USE and must never appear
+  on the wire - they are how a receiver labels "no code" and "abnormal", not codes
+  a sender may choose. The 3000-4999 range is private. Everything else in the
+  defined set is legal; 1004 is undefined and 1015 (TLS failure) must not travel
+  either.
+
+  A close code is not validated for aesthetics: receiving 1005 means a peer has
+  confused its own bookkeeping with the protocol, and passing it to the
+  application would report a code that was never sent. }
+function WsCloseCodeIsValid(Acode: Word): Boolean;
+begin
+  if (Acode >= 3000) and (Acode <= 4999) then
+    Exit(True);
+  if (Acode >= 1000) and (Acode <= 1011) then
+    { 1004 is undefined, 1005/1006 are internal-only. }
+    Exit((Acode <> 1004) and (Acode <> 1005) and (Acode <> 1006));
+  Result := False;
+end;
 
 constructor TWebSocketProtocol.Create(ARole: TWsRole; AMaxMessage: QWord;
   APingAfterMs: Integer);
@@ -307,6 +329,22 @@ begin
       begin
         if FAssembler.TakeMessage(Data, Len, Op) then
         begin
+          { RFC 6455 8.1: a TEXT message must be valid UTF-8 and a receiver must
+            fail the connection with 1007 on invalid data. Checked here, after
+            reassembly, because a multi-byte character may straddle a fragment
+            boundary - validating per frame would reject legal messages. }
+          if (Op = woText) and (not WsIsValidUtf8(Data, Len)) then
+          begin
+            FCloseCode := WsCloseBadUtf8;
+            if not FCloseSent then
+            begin
+              FCloseSent := True;
+              QueueFrame(woClose, PByte(PAnsiChar(#$03#$EF)), 2);   { 1007 }
+            end;
+            FClosed := True;
+            Exit(paClose);
+          end;
+
           if Assigned(FOnMessage) then
           begin
             if not FOnMessage(Self, Op, Data, Len) then
@@ -333,11 +371,39 @@ var
   Code: Word;
 begin
   FPeerClosed := True;
+
+  { A close payload is EITHER empty, or a 2-byte code plus an optional UTF-8
+    reason. ONE byte is therefore impossible and RFC 6455 5.5.1 requires failing
+    the connection: a peer that sends it has a framing bug, and treating it as
+    "no code" would hide that. }
+  if AHeader.PayloadLen = 1 then
+  begin
+    Fail('close frame with a 1-byte payload', WsCloseProtocolErr);
+    Exit;
+  end;
+
   { A close frame may carry no status code at all, which is legal and means
     "no status" (1005) rather than zero. Guessing 0 would report a code the peer
     never sent. }
   if AHeader.PayloadLen >= 2 then
-    Code := (Word(APayload[0]) shl 8) or Word(APayload[1])
+  begin
+    Code := (Word(APayload[0]) shl 8) or Word(APayload[1]);
+    { 1005 and 1006 must never appear on the wire, and neither may 1004. A peer
+      sending one has confused its bookkeeping with the protocol, so fail it
+      rather than pass the code up as though it were meaningful. }
+    if not WsCloseCodeIsValid(Code) then
+    begin
+      Fail(Format('peer sent reserved close code %d', [Code]), WsCloseProtocolErr);
+      Exit;
+    end;
+    { RFC 6455 5.5.1: the reason, if present, must be valid UTF-8. }
+    if (AHeader.PayloadLen > 2) and
+       (not WsIsValidUtf8(APayload + 2, AHeader.PayloadLen - 2)) then
+    begin
+      Fail('close reason was not valid UTF-8', WsCloseBadUtf8);
+      Exit;
+    end;
+  end
   else
     Code := WsCloseNoStatus;
   FCloseCode := Code;
