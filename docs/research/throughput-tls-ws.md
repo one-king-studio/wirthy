@@ -34,6 +34,29 @@ Note this is the **steady-state** cost with a warm keep-alive connection. The
 handshake cost is separate and much larger per connection — see
 `benchmark-2026-12.md`, where RSA-2048 is 3.02 ms of CPU per connection.
 
+## wss:// works — TLS and WebSocket together
+
+`--ws --tls-self-signed` combines two layers that touch the same connection, so it
+was worth testing rather than assuming. Verified with a real TLS socket:
+
+```
+GET /ws HTTP/1.1 + Upgrade headers  →  HTTP/1.1 101 Unknown
+   Upgrade: websocket
+   Sec-WebSocket-Accept: LsOehbB/mL4Y4TN85CHoN36KcX4=
+send masked "over-tls"               →  echoed back as "over-tls" over TLS
+```
+
+THE ORDERING IS THE PART THAT MATTERS, and it is right by construction: TLS is
+established at accept, the HTTP upgrade happens inside that session, and the
+frames afterwards travel through the same TLS session. The `WebSocket` FEATURE
+recorded this constraint before any code existed — *"TLS must be established
+before the HTTP upgrade, because the upgrade response travels inside the TLS
+session"* — and it holds without special handling, because the reactor's TLS layer
+sits underneath the protocol seam rather than beside it.
+
+No code changed to make this work. That is the seam doing its job: TLS wraps the
+fd, protocols see plaintext bytes, and an upgrade is just a protocol swap above it.
+
 ## What is NOT measured, and why
 
 **WebSocket message throughput (frames/s echo).** The table above measures HTTP
