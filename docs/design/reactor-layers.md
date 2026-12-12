@@ -96,11 +96,39 @@ The first estimate — "~1,800 core / ~1,500 adapter, a delegation change" — w
 wrong. `TReactorCore` (805 lines) is a **working second loop**; `ServerHttpReactor`
 (3,288 lines) is the original, and they currently share no code.
 
-**The blocker is the connection record.** `TConnection` is 590 lines holding TLS
-state, file-streaming state, a lifecycle, a service scope, an arena, request
-timers and header scratch. `TCoreConnection` is a flat 10-field record. They
-cannot be the same type without the core importing `HttpTypes`, which defeats the
-whole point.
+**The blocker is two fields, not the whole record.** `TConnection` has **23
+fields**; only **two** are HTTP types:
+
+| Field | Type | Defined in |
+| --- | --- | --- |
+| `StreamMode` | `TBodyMode` | `src/http/HttpResponse.pas` |
+| `StreamProduce` | `TBodyProduce` (method reference) | `src/http/HttpResponse.pas` |
+
+Everything else is protocol-neutral: `Fd`, `State`, buffers, `FileFd`/`FileOffset`,
+`RequestsServed`, `CloseAfterWrite`, `RequestStartMs`, `LastActiveMs`,
+`HandshakeDeadlineMs`, `TlsState`, `WaitingOutbound`.
+
+(An earlier version of this document said the record "cannot be `TCoreConnection`
+without the core importing `HttpTypes`", implying it was HTTP-saturated. It is not;
+the count is 2 of 23. The remaining 590 lines are comments and declarations.)
+
+**`StreamProduce` is the actual obstacle, and the reason is not the type name.** A
+method reference makes the record **managed**, and the reactor's memory model
+depends on `TConnection` being POD:
+
+```pascal
+FillChar(P^, SizeOf(TConnection), 0);   // would corrupt a method reference
+```
+
+The codebase already solved this five times over — `FTlsSessions`, `FProtocols`,
+`FRequestLifecycles`, `FRequestScopes` and `FConnScopes` are all **parallel arrays**
+keyed by slot, precisely because a managed field inside `TConnection` breaks every
+bulk copy.
+
+So the fix is small and follows existing precedent: **move `StreamProduce` to a
+sixth parallel array**, and `StreamMode` alongside it. `TConnection` then converges
+on `TCoreConnection` with a small HTTP extension block, and no `HttpTypes` import is
+needed anywhere near the core.
 
 ### The shape the migration must take
 
