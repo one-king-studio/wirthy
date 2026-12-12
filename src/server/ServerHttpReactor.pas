@@ -28,13 +28,25 @@ uses
   SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
-  ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetListen, NetTlsCert;
+  ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetOutbound, NetListen,
+  NetTlsCert;
 
 const
   ConnectionCount = 10000;
   { Tag values 1..ConnectionCount are connection slots and 0 is the listener, so
     the offload wake fd needs a tag outside that range. }
   WorkWakeTag = PtrUInt($FFFFFFFF);
+
+  { Outbound call tags sit ABOVE every connection tag, so Slot+1 dispatch cannot
+    collide with them. Connection tags are 1..ConnectionCount, so any base above
+    that is safe; the offset keeps room for the two sentinels. }
+  OutboundTagBase = PtrUInt($10000);
+
+  { How many upstream calls may be in flight at once. Bounded so a proxy under
+    load refuses rather than growing: the inbound side already has
+    ConnectionCount slots, and an outbound call is only ever created by an
+    inbound request, so this needs to be no larger. }
+  MaxOutbound = 512;
 
   { A keep-alive connection may sit idle this long before it is reaped. Generous
     because a browser holding a socket for the next click is normal. }
@@ -124,6 +136,21 @@ type
   TOffloadHook = function(const ARequest: TRequest; out APath: string;
     out ABusyMs: Integer): Boolean of object;
 
+  { Consulted BEFORE the offload hook. Returning True hands the reactor an
+    OUTBOUND call to drive, and the connection waits in csWaiting until it
+    completes.
+
+    WHY THIS IS NOT TOffloadHook. That one copies work to a POOL THREAD, so N
+    workers cap you at N concurrent slow operations - correct for a database
+    query, wrong for a proxy where thousands of upstream calls should be in flight
+    on one thread. This seam costs no thread at all: the reactor watches the
+    outbound socket and calls Step, exactly as it does for an inbound connection.
+
+    Additive: an app that makes no outbound calls assigns nothing and pays one
+    Assigned test per request. }
+  TOutboundHook = function(const ARequest: TRequest;
+    out ACall: IOutboundCall): Boolean of object;
+
   { Consulted before the inline handler. Returning True means "serve this from
     disk": the reactor opens APath, writes the headers with the file's size as
     Content-Length, and streams the body with sendfile - so the file never enters
@@ -151,6 +178,11 @@ type
       connection record managed, which breaks every bulk copy and memset in this
       unit. The session itself lives in FTlsSessions, a parallel array. }
     TlsState: TTlsConnState;
+    { True while this connection is parked waiting on an OUTBOUND call, as
+      distinct from waiting on the work pool. The sweep must not reap it as an
+      idle or slowloris connection: it is making progress, just not on its own
+      socket. }
+    WaitingOutbound: Boolean;
     { Pooled buffers, nil until needed. Cap records the granted class size. }
     ReadBuf: PByte;
     ReadLen: Integer;
@@ -314,6 +346,13 @@ type
       all, which is what the socket test caught. }
     FTerminalRan: Boolean;
     FOffload: TOffloadHook;
+    { Outbound calls in flight, in PARALLEL ARRAYS rather than a record holding an
+      interface: an interface field would make the container managed, which is the
+      same reason FTlsSessions and FProtocols are parallel. FOutboundSlot is the
+      connection waiting on each call. }
+    FOutbound: TOutboundHook;
+    FOutboundCalls: array of IOutboundCall;
+    FOutboundSlot: array of Integer;
     FFileHook: TFileHook;
     FWorkPool: TWorkPool;
     { The scheduler the reactor drives. Work posted from any thread lands on the
@@ -449,6 +488,14 @@ type
     { Start the TLS handshake for a freshly accepted connection. Nil/no-op when
       TLS is off, so the plaintext path allocates nothing. }
     procedure StartTls(ASlot: Integer);
+    { Consult the outbound hook and, when it claims the request, register the
+      call and arm its socket. Returns True when the connection has been parked
+      in csWaiting - the caller must then stop touching it. }
+    function TryOutbound(ASlot: Integer; const AReq: TRequest;
+      const ARes: TParseResult): Boolean;
+    { One Step on outbound call AIndex, then either re-arm, complete, or fail. }
+    procedure DriveOutbound(AIndex: Integer);
+    function FreeOutboundSlot: Integer;
     { Advance the handshake by exactly ONE step and re-arm interest accordingly.
       Returns True when the connection is ready (or plaintext) and the caller may
       continue; False when it has been parked, failed or closed. }
@@ -524,6 +571,9 @@ type
     { Set to route blocking work off the reactor thread. NIL means everything
       runs inline, which is the pre-offload behaviour. }
     property Offload: TOffloadHook read FOffload write FOffload;
+    { Drive outbound calls without blocking. Consulted before Offload, so a route
+      that wants the non-blocking path wins. }
+    property Outbound: TOutboundHook read FOutbound write FOutbound;
     { When assigned, takes precedence over the string handler. }
     property ResponseHandler: TResponseHandler read FResponseHandler
       write FResponseHandler;
@@ -660,6 +710,13 @@ begin
   SetLength(FRequestLifecycles, ConnectionCount);
   SetLength(FRequestScopes, ConnectionCount);
   SetLength(FConnScopes, ConnectionCount);
+  SetLength(FOutboundCalls, MaxOutbound);
+  SetLength(FOutboundSlot, MaxOutbound);
+  for I := 0 to MaxOutbound - 1 do
+  begin
+    FOutboundCalls[I] := nil;
+    FOutboundSlot[I] := -1;
+  end;
   SetLength(FTlsSessions, ConnectionCount);
   SetLength(FProtocols, ConnectionCount);
   for I := 0 to ConnectionCount - 1 do
@@ -1464,6 +1521,168 @@ end;
   Does NOT handshake here: it creates the session and arms read interest. The
   handshake advances one step per readiness event in DriveTls, because a blocking
   handshake on a non-blocking fd is a CPU spin (see NetTls). }
+{ Claim a free outbound slot, or -1 when full. Scanning is fine: MaxOutbound is
+  small and a call is claimed once per request that needs one. }
+function TReactor.FreeOutboundSlot: Integer;
+var
+  I: Integer;
+begin
+  for I := 0 to MaxOutbound - 1 do
+    if FOutboundSlot[I] < 0 then
+      Exit(I);
+  Result := -1;
+end;
+
+function TReactor.TryOutbound(ASlot: Integer; const AReq: TRequest;
+  const ARes: TParseResult): Boolean;
+var
+  Call: IOutboundCall;
+  Idx: Integer;
+  P: PConnection;
+  Start, Left: Integer;
+begin
+  Result := False;
+  if not Assigned(FOutbound) then
+    Exit;
+
+  Call := nil;
+  if not FOutbound(AReq, Call) then
+    Exit;
+  if Call = nil then
+    Exit;
+
+  Idx := FreeOutboundSlot;
+  if Idx < 0 then
+  begin
+    { Full: fail closed with 503 rather than growing. The inbound side already
+      behaves this way when its pool refuses, and a proxy that queues without
+      limit is an OOM with a nicer name. }
+    if not BuildResponse(ASlot, Status503ServiceUnavailable,
+      'Service Unavailable' + #10, False) then
+      Exit(True);
+    AdvanceStage(ASlot, rsResponded);
+    P := @FConns[ASlot];
+    P^.State := csWriting;
+    Exit(True);
+  end;
+
+  FOutboundCalls[Idx] := Call;
+  FOutboundSlot[Idx] := ASlot;
+
+  { Consume the request NOW, exactly as the offload path does: the answer comes
+    back later and must not be re-parsed when the next bytes arrive. }
+  P := @FConns[ASlot];
+  Start := Integer(ARes.Consumed);
+  Left := P^.ReadLen - Start;
+  if Left > 0 then
+    Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
+  P^.ReadLen := Left;
+  P^.RequestStartMs := 0;
+  P^.State := csWaiting;
+  P^.WaitingOutbound := True;
+
+  { The call may have no descriptor yet - a name being resolved, say. Then there
+    is nothing to arm and the sweep re-drives it; Step is expected to make
+    progress or fail. }
+  if Call.Socket >= 0 then
+  begin
+    if Call.NeedsWrite then
+      FMultiplexer.Watch(Call.Socket, [BW_IOWrite], OutboundTagBase + PtrUInt(Idx))
+    else
+      FMultiplexer.Watch(Call.Socket, [BW_IORead], OutboundTagBase + PtrUInt(Idx));
+  end;
+  Result := True;
+end;
+
+procedure TReactor.DriveOutbound(AIndex: Integer);
+var
+  Call: IOutboundCall;
+  Slot: Integer;
+  P: PConnection;
+  St: TOutboundState;
+  Status: Word;
+  Body: string;
+  Ok: Boolean;
+begin
+  if (AIndex < 0) or (AIndex >= MaxOutbound) then
+    Exit;
+  Call := FOutboundCalls[AIndex];
+  if Call = nil then
+    Exit;
+  Slot := FOutboundSlot[AIndex];
+
+  St := Call.Step;
+  case St of
+    osPending:
+      begin
+        { Re-arm: a call can want the other interest between turns, and one with
+          no descriptor is polled next sweep. }
+        if Call.Socket >= 0 then
+        begin
+          if Call.NeedsWrite then
+            FMultiplexer.Watch(Call.Socket, [BW_IOWrite], OutboundTagBase + PtrUInt(AIndex))
+          else
+            FMultiplexer.Watch(Call.Socket, [BW_IORead], OutboundTagBase + PtrUInt(AIndex));
+        end;
+        Exit;
+      end;
+    osDone:
+      begin
+        Status := 200;
+        Body := '';
+        Ok := Call.TakeResult(Status, Body);
+        Call.Close;
+        FOutboundCalls[AIndex] := nil;
+        FOutboundSlot[AIndex] := -1;
+        if (Slot >= 0) and (Slot < ConnectionCount) then
+        begin
+          P := @FConns[Slot];
+          P^.WaitingOutbound := False;
+          if not Ok then
+          begin
+            if BuildResponse(Slot, Status502BadGateway,
+              'Bad Gateway' + #10, False) then
+            begin
+              AdvanceStage(Slot, rsResponded);
+              P^.State := csWriting;
+              FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Slot + 1));
+            end
+            else
+              CloseConnection(Slot);
+          end
+          else if BuildResponse(Slot, Status, Body, True) then
+          begin
+            AdvanceStage(Slot, rsResponded);
+            P^.State := csWriting;
+            FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Slot + 1));
+          end
+          else
+            CloseConnection(Slot);
+        end;
+      end;
+    osFailed:
+      begin
+        Call.Close;
+        FOutboundCalls[AIndex] := nil;
+        FOutboundSlot[AIndex] := -1;
+        if (Slot >= 0) and (Slot < ConnectionCount) then
+        begin
+          P := @FConns[Slot];
+          P^.WaitingOutbound := False;
+          if BuildResponse(Slot, Status502BadGateway,
+            'Bad Gateway: ' + Call.Error + #10, False) then
+          begin
+            AdvanceStage(Slot, rsResponded);
+            P^.State := csWriting;
+            FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Slot + 1));
+          end
+          else
+            CloseConnection(Slot);
+        end;
+      end;
+  end;
+end;
+
 procedure TReactor.StartTls(ASlot: Integer);
 var
   P: PConnection;
@@ -2331,7 +2550,16 @@ begin
   EnsureScope(ASlot);
   AdvanceStage(ASlot, rsReceived);
 
-  { FILE FIRST. Serving a static file needs no worker at all: the body goes from
+  { OUTBOUND FIRST. A call the app wants to drive without blocking is claimed
+    here, before the file and offload hooks: it costs no thread at all, so it is
+    the cheapest way to answer, and a route that wants it should get it. }
+  if TryOutbound(ASlot, Req, Res) then
+  begin
+    Result := True;
+    Exit;
+  end;
+
+  { FILE NEXT. Serving a static file needs no worker at all: the body goes from
     the page cache straight to the socket. Cheaper than offloading, so it is
     checked before the offload hook. }
   if Assigned(FFileHook) then
@@ -3016,6 +3244,13 @@ begin
       if Tag = WorkWakeTag then
       begin
         DrainWork;
+        Continue;
+      end;
+
+      { OUTBOUND COMPLETIONS, in their own tag range above every connection tag. }
+      if (Tag >= OutboundTagBase) and (Tag < OutboundTagBase + PtrUInt(MaxOutbound)) then
+      begin
+        DriveOutbound(Integer(Tag - OutboundTagBase));
         Continue;
       end;
 

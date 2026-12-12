@@ -119,6 +119,10 @@ const
   Status431RequestHeaderFieldsTooLarge = 431;
   Status500InternalServerError = 500;
   Status501NotImplemented = 501;
+  { 502 Bad Gateway: a proxy or gateway received an invalid response from an
+    upstream. Distinct from 503, which says THIS server is unavailable - a
+    client retries 503 and does not retry 502. }
+  Status502BadGateway = 502;
   Status503ServiceUnavailable = 503;
   Status505HTTPVersionNotSupported = 505;
 
@@ -197,6 +201,7 @@ begin
     431: Result := 'Request Header Fields Too Large';
     500: Result := 'Internal Server Error';
     501: Result := 'Not Implemented';
+    502: Result := 'Bad Gateway';
     503: Result := 'Service Unavailable';
     505: Result := 'HTTP Version Not Supported';
   else
