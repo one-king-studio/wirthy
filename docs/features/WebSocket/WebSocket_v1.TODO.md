@@ -54,15 +54,15 @@ the handshake second; the seam integration last, and it is the acceptance test.
 
 ## Phase 4: Handshake (`src/http/HttpWebSocketUpgrade.pas`)
 
-- [ ] `ValidateUpgrade(const AReq): (ok, reject reason)` — checks
+- [x] `ValidateUpgrade(const AReq): (ok, reject reason)` — checks
       `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13`,
       and a base64 16-byte `Sec-WebSocket-Key`
-- [ ] `AcceptKey(const AClientKey): string` — SHA-1 of key + GUID, base64
-- [ ] **Test: the RFC 6455 §1.3 vector** —
+- [x] `AcceptKey(const AClientKey): string` — SHA-1 of key + GUID, base64
+- [x] **Test: the RFC 6455 §1.3 vector** —
       `dGhlIHNhbXBsZSBub25jZQ==` → `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`
-- [ ] `BuildSwitchingProtocols` — the 101 with `Upgrade`, `Connection`, and
+- [x] `BuildSwitchingProtocols` — the 101 with `Upgrade`, `Connection`, and
       `Sec-WebSocket-Accept`
-- [ ] Test: a missing key, wrong version, or missing `Upgrade` header is refused
+- [x] Test: a missing key, wrong version, or missing `Upgrade` header is refused
       with a 4xx and is NOT upgraded
 
 ## Phase 5: Seam integration — the acceptance test

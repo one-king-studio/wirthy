@@ -20,7 +20,7 @@ uses
   TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
   TestNetBufferPool, TestHttpReactor, TestNetAsyncBridge, TestHttpResponse,
   TestHttpLifecycle, TestHttpRouter, TestContainerRegistry, TestNetTls,
-  TestConformance, TestServerSettings, TestTlsReactor, TestConfigStore, TestMiddleware, TestNetProtocol, TestHttpProtocol, TestNetWebSocketFrame, TestNetWebSocketMessage, TestNetWebSocket, TestHttpUrl, TestTcpConnect, TestHttpClient, TestHttpExchange, TestHttpClientTls, TestNetTlsCert,
+  TestConformance, TestServerSettings, TestTlsReactor, TestConfigStore, TestMiddleware, TestNetProtocol, TestHttpProtocol, TestNetWebSocketFrame, TestNetWebSocketMessage, TestNetWebSocket, TestHttpWebSocketUpgrade, TestHttpUrl, TestTcpConnect, TestHttpClient, TestHttpExchange, TestHttpClientTls, TestNetTlsCert,
   { The Async Core's OWN suites, vendored with the library. These cover the
     11,000 lines we depend on most, which were previously verified only
     indirectly through code that wraps them. }
