@@ -44,6 +44,37 @@ Two of these were found only by the leak gate, and one of those was a
 use-after-free that a normal build survived — the strongest argument yet for that
 gate not being optional.
 
+## RFC 6455 compliance
+
+Four gaps closed by auditing the RFC against the code, none caught by the 68 tests
+that existed before them — those check the protocol **works**, and compliance is
+about what it **refuses**.
+
+| RFC | Requirement | Now |
+| --- | --- | --- |
+| 8.1 | A TEXT message must be valid UTF-8; else close **1007** | `WsIsValidUtf8`, strict: overlong encodings, surrogate halves, > U+10FFFF and truncation all rejected |
+| 5.5.1 | A close payload is empty, or code + reason — so 1 byte is a protocol error | Refused with 1002 |
+| 7.4 | 1004/1005/1006 must never appear on the wire | `WsCloseCodeIsValid`; 3000–4999 accepted as private |
+| 4.1 | Echo a subprotocol only if the client offered it | `WsChooseSubprotocol`, server preference |
+
+UTF-8 is validated **after reassembly, not per frame** — a multi-byte character can
+straddle a fragment boundary, so a per-frame check would reject a legal message.
+That is `AMultiByteCharAcrossFragmentsIsAccepted`.
+
+`TestNetWebSocketCompliance` — **17 tests** for the above.
+
+### The outstanding validation, stated plainly
+
+**Autobahn's `wstest` is the reference suite for RFC 6455 and it has NOT been run.**
+This environment has no Docker, no `pip`, and `wstest` is Python 2. The 17 cases
+above are reimplemented from the RFC text, which is weaker than measuring against
+the authority: Autobahn has ~500 cases including a byte-exact framing fuzz I have
+not replicated.
+
+So the honest claim is **"the RFC requirements I identified are implemented and
+tested"**, not "Autobahn-clean". Running the real suite remains the outstanding
+item, and it needs a machine with Docker or Python 2.
+
 ## Deliberately not done
 
 - **`permessage-deflate` (RFC 7692).** It breaks the plain-concatenation
