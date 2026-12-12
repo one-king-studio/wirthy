@@ -21,7 +21,7 @@ Every row is a requirement on **our** code. `Test` is a fpcunit method in
 | C1 | A PEM certificate and key parse | `TNetTlsTest.CertificatePemParses` |
 | C2 | A non-PEM certificate is refused, not silently accepted | `TNetTlsTest.GarbagePemIsRejected` |
 | C3 | A server given HALF a TLS configuration refuses to start rather than serving something it cannot encrypt | `TSettingsTest.HalfATlsConfigurationIsRefused` (config) + `ClusterWorkerRefusesHalfATlsConfiguration` (worker); the app exits 2 with one line, verified by hand |
-| C4 | Credentials are parsed ONCE per process, shared by every connection | `untested` (measured at -3.2 KB/conn, not asserted) |
+| C4 | Credentials are parsed ONCE per process, shared by every connection | `TNetTlsTest.CredentialsAreParsedOnceNotPerConnection` — asserts a process-global parse counter is unchanged across 5 handshakes with identical material |
 | C5 | **A forked worker receives EVERY setting the single-process reactor does** — the wiring is one record applied by one procedure, so a setting cannot be dropped for the cluster path | `TSettingsTest.ClusterWorkerReceivesEverySetting` |
 
 ## The handshake
@@ -42,7 +42,7 @@ Every row is a requirement on **our** code. `Test` is a fpcunit method in
 | V1 | A verifying client with no CA chain refuses, rather than failing every connection with a misleading error | `TNetTlsTest.VerifyingClientWithoutCaRaises` |
 | V2 | A verifying client checks the certificate belongs to the host it asked for (`set_hostname`). **Was missing: any validly-signed certificate passed.** | `TNetTlsTest.HandshakeCompletesOverSocketpair` |
 | V3 | Modern verification matches subjectAltName, not the legacy CN | `TNetTlsTest.HandshakeCompletesOverSocketpair` |
-| V4 | Verification is ON by default; disabling it is explicit | `untested` |
+| V4 | Verification is ON by default; disabling it is explicit | `TNetTlsTest.VerificationIsOnByDefault` — asserts the default policy verifies AND that it reaches `VerifyPeer`, because a policy field nobody reads would pass a field-only check |
 
 ## The data path
 

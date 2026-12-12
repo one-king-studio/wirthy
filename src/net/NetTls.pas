@@ -173,6 +173,10 @@ type
 function MbedTlsVersionText: string;
 function MbedTlsVersionNumber: Cardinal;
 
+{ How many times this process has parsed certificate material, so the "parse
+  once, share it" claim can be ASSERTED rather than trusted. }
+function TlsCertParseCount: Integer;
+
 { Create a session. Raises if mbedTLS setup fails, since a TLS server with no
   working context cannot serve anything. }
 { Diagnostic helpers: parse a PEM and report mbedTLS's return code. Used by a
@@ -250,6 +254,12 @@ var
     starts two TLS servers with two certificates in one process.
 
     Same content still parses once, which is the whole point of the cache. }
+  { How many times the process has PARSED certificate material.
+
+    Exported so a test can prove the "parse once, share" claim instead of taking
+    it on trust. It was measured at -3.2 KB/conn and never asserted; a counter is
+    the difference between a matrix row and a claim. }
+  GCertParseCount: Integer = 0;
   GServerCertPem: string = '';
   GServerKeyPem: string = '';
   GServerCredReady: Boolean = False;
@@ -327,6 +337,11 @@ end;
 function MbedTlsVersionNumber: Cardinal;
 begin
   Result := mbedtls_version_get_number;
+end;
+
+function TlsCertParseCount: Integer;
+begin
+  Result := GCertParseCount;
 end;
 
 { ---- bio callbacks ---------------------------------------------------------
@@ -470,6 +485,7 @@ begin
     raise Exception.Create('NetTls: private key PEM did not parse');
     GServerCertPem := ACredentials.CertPem;
     GServerKeyPem := ACredentials.KeyPem;
+    Inc(GCertParseCount);
     GServerCredReady := True;
   finally
     GInitLock.Release;

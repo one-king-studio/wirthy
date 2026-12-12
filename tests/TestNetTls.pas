@@ -18,7 +18,8 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets, ctypes,
-  NetTls;
+  { NetTlsClient for the client trust POLICY: V4 asserts the default is verifying. }
+  NetTls, NetTlsClient;
 
 { system(3). FPC's BaseUnix does not export the C entry point, so declare it:
   openssl is a TEST-time tool only and the framework needs none at build or run
@@ -63,6 +64,12 @@ type
       problem, which cannot be fixed in our code. }
 
     procedure AHandshakeFromAWorkerThreadSucceeds;
+    { C4: credentials are parsed ONCE and shared. Measured at -3.2 KB/conn and
+      never asserted, which is the difference between a matrix row and a claim. }
+    procedure CredentialsAreParsedOnceNotPerConnection;
+    { V4: verification is ON by default, so a caller who says nothing gets a
+      verifying client. }
+    procedure VerificationIsOnByDefault;
   end;
 
 implementation
@@ -445,6 +452,56 @@ begin
 
   AssertEquals('every thread-driven handshake completed; first failure: ' + First,
     0, Failed);
+end;
+
+{ C4. The counter is process-global, so this asserts a DELTA around several
+  handshakes with the SAME material: if credentials were parsed per connection the
+  delta would equal the connection count. }
+procedure TNetTlsTest.CredentialsAreParsedOnceNotPerConnection;
+var
+  Before, After: Integer;
+  Steps, Dummy: Integer;
+  I: Integer;
+begin
+  EnsureCert;
+  { One handshake first, so the parse (if it has not happened yet) is paid
+    OUTSIDE the measured window. }
+  AssertTrue('warm-up handshake', RunHandshake(False, Steps, Dummy));
+
+  Before := TlsCertParseCount;
+  for I := 1 to 5 do
+    AssertTrue('handshake ' + IntToStr(I), RunHandshake(False, Steps, Dummy));
+  After := TlsCertParseCount;
+
+  { Five more handshakes with identical material must re-parse NOTHING. }
+  AssertEquals('credentials were not re-parsed for any of 5 connections',
+    Before, After);
+end;
+
+{ V4. A default-constructed client must VERIFY - a caller who says nothing about
+  TLS policy gets the safe behaviour, not the permissive one. }
+procedure TNetTlsTest.VerificationIsOnByDefault;
+var
+  P: TTlsClientPolicy;
+  Cred: TTlsCredentials;
+  Err: string;
+begin
+  EnsureCert;
+  Err := '';
+  P := DefaultTlsClientPolicy;
+  AssertTrue('chain verification is on', P.VerifyChain);
+  AssertTrue('host verification is on', P.VerifyHost);
+
+  { And the credentials it produces carry VerifyPeer, which is what mbedTLS
+    actually acts on. A policy field nobody reads would pass the assertions above
+    and change nothing. }
+  AssertTrue('resolves credentials: ' + Err,
+    ResolveClientCredentials(P, 'localhost', Cred, Err));
+  AssertTrue('the policy reaches VerifyPeer', Cred.VerifyPeer);
+
+  { The explicit escape hatch must be a DIFFERENT constructor, not a default. }
+  P := InsecureTlsClientPolicy;
+  AssertFalse('insecure is opt-in', P.VerifyChain);
 end;
 
 initialization
