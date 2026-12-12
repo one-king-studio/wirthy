@@ -25,6 +25,7 @@ GET per connection on top.
 import argparse
 import asyncio
 import os
+import resource
 import ssl
 import sys
 import time
@@ -86,11 +87,20 @@ class Sampler:
             await self._task
 
 
-async def open_one(host, port, ctx, made, holding, errors, barrier):
-    """One connection: handshake, report success, hold until released."""
+async def open_one(host, port, ctx, made, holding, errors, barrier, lats):
+    """One connection: handshake, report PER-CONNECTION latency, hold, release.
+
+    The latency recorded is THIS connection's own handshake duration - from calling
+    open_connection to the handshake completing - not the run's wall clock. Those
+    are different questions and the run-level number cannot answer this one: a
+    10,000-connection burst finishing at t=10.4s says nothing about whether each
+    handshake took 10s or 1ms.
+    """
+    t_begin = time.monotonic()
     try:
         reader, writer = await asyncio.open_connection(
             host, port, ssl=ctx, server_hostname=None)
+        lats.append(time.monotonic() - t_begin)
         made.append(1)
         await barrier.wait()
         # Sit idle. This is the state the concurrency claim is about.
@@ -147,7 +157,7 @@ async def main():
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
 
-    made, errors = [], []
+    made, errors, lats = [], [], []
     barrier = asyncio.Event()
     holding = asyncio.Event()
     sampler = Sampler(pid)
@@ -157,7 +167,7 @@ async def main():
     tasks = []
     for i in range(args.conns):
         tasks.append(asyncio.create_task(
-            open_one("127.0.0.1", args.port, ctx, made, holding, errors, barrier)))
+            open_one("127.0.0.1", args.port, ctx, made, holding, errors, barrier, lats)))
         if args.ramp and i % max(1, args.conns // 50) == 0:
             await asyncio.sleep(args.ramp / 50)
 
@@ -203,6 +213,20 @@ async def main():
         print(f"requests_ok      {req_ok}/{args.requests}")
         if req_s > 0:
             print(f"req_per_sec      {req_ok / req_s:.0f}")
+    if lats:
+        q = sorted(lats)
+        def pct(f):
+            return q[min(len(q) - 1, int(f * len(q)))]
+        print(f"hs_latency_p50_ms {pct(0.50) * 1000:.1f}")
+        print(f"hs_latency_p95_ms {pct(0.95) * 1000:.1f}")
+        print(f"hs_latency_p99_ms {pct(0.99) * 1000:.1f}")
+        print(f"hs_latency_max_ms {max(q) * 1000:.1f}")
+        print(f"hs_latency_mean_ms {sum(q) / len(q) * 1000:.1f}")
+        print(f"hs_latency_min_ms {min(q) * 1000:.1f}")
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    client_cpu = ru.ru_utime + ru.ru_stime
+    print(f"client_cpu_s     {client_cpu:.2f}")
+    print(f"client_cpu_pct   {100 * client_cpu / max(handshake_s, 0.001):.0f}")
     for e in errors[:5]:
         print(f"  first_error: {e}")
     return 0 if not errors else 1
