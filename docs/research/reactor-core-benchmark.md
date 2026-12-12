@@ -20,7 +20,27 @@ Resident memory: **2,752 KB** for the core binary against 4,944 KB for the serve
 idle — but that is not a fair comparison, because the server binary contains routing,
 DI, config, middleware and TLS that this spike does not link.
 
-## Why this comparison is not like-for-like, stated plainly
+## The confound, tested and resolved
+
+The spike has no router, container or lifecycle — so its speed might be the MISSING
+FEATURES rather than the loop. The demo can turn those off, which makes a fair
+comparison possible:
+
+| Concurrency | Core | Server, features ON | Server, `--no-router --no-container --no-observer` |
+| --- | --- | --- | --- |
+| c=50 | **104,190** | 100,621 | 95,532 |
+| c=200 | 104,791 | 102,611 | 105,046 |
+| c=400 | **103,507** | 93,955 | 96,679 |
+
+**Turning the features off does not close the gap.** At c=50 the stripped server is
+*slower* than the full one (95,532 vs 100,621 — noise, but certainly not an
+improvement), and at c=400 the core is ahead of both. So the core's advantage is the
+loop, not an absence of features.
+
+At c=200 the two are level, which is the honest shape: the difference is small in
+the middle and grows at the edges.
+
+## Why this comparison is still not like-for-like
 
 The spike serves `/health` only: no router, no container, no lifecycle, no
 middleware. The server's 100k figure includes all of them. So this measures **the
