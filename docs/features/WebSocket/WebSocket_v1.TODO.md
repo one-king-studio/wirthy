@@ -67,12 +67,12 @@ the handshake second; the seam integration last, and it is the acceptance test.
 
 ## Phase 5: Seam integration — the acceptance test
 
-- [ ] `THttpProtocol.TakeUpgrade` returns a `TWebSocketProtocol` when, and only
+- [x] `THttpProtocol.TakeUpgrade` returns a `TWebSocketProtocol` when, and only
       when, the response was a 101 upgrade
-- [ ] Test: `HttpNeverUpgrades` still passes for an ordinary request
-- [ ] **Test: a real HTTP server with a WebSocket route upgrades a live
+- [x] Test: `HttpNeverUpgrades` still passes for an ordinary request
+- [x] **Test: a real HTTP server with a WebSocket route upgrades a live
       connection and exchanges a message**
-- [ ] **`ServerHttpReactor` is UNCHANGED.** If it is not, record why and revisit
+- [x] **`ServerHttpReactor` is UNCHANGED.** If it is not, record why and revisit
       the seam before calling this done — that is SPEC acceptance criterion 5.
 
 ## Phase 6: Client

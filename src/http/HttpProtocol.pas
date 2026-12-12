@@ -24,8 +24,10 @@ unit HttpProtocol;
 interface
 
 uses
-  SysUtils, SupportSlice, SupportArena, NetProtocol, HttpTypes, HttpParser,
-  HttpResponse;
+  { NetWebSocketFrame for TWsRole: a unit does NOT re-export the identifiers of
+    the units it uses, so wrServer has to come in explicitly. }
+  SysUtils, SupportSlice, SupportArena, NetProtocol, NetWebSocketFrame,
+  NetWebSocket, HttpTypes, HttpParser, HttpResponse, HttpWebSocketUpgrade;
 
 type
   { Produces a response for a parsed request. Same shape as the reactor's
@@ -46,10 +48,26 @@ type
     FOutputPending: Boolean;
     FArena: TArena;
     FHeaders: array[0..63] of THeader;
+    { A SEPARATE array for the response's headers, and the separation is a bug
+      fix rather than tidiness.
+
+      These used to be one array: the request was parsed into FHeaders and then
+      FResponse.Init(@FHeaders[0], ...) REUSED it, so the first SetHeader on the
+      response wrote over the request's first header. A handler that read the
+      request's headers after touching the response saw corrupted data - which is
+      exactly how the WebSocket upgrade failed with "Connection header does not
+      include Upgrade" against a request that plainly carried it.
+
+      The tell was that the same check passed in a unit test and failed through
+      the adapter, because the unit test never set a response header first. }
+    FRespHeaders: array[0..63] of THeader;
     FResponse: TResponse;
     FClosed: Boolean;
     FLongLived: Boolean;
     FRequestsServed: Integer;
+    { Set when the response was a 101 produced from a valid WebSocket upgrade.
+      TakeUpgrade reads it; nothing else does. }
+    FUpgradeReady: Boolean;
     procedure BuildErrorResponse(AStatus: Word; const ABody: string;
       AKeepAlive: Boolean);
     { Serialise whatever the response describes into FOutput. Returns False
@@ -189,15 +207,38 @@ begin
   KeepAlive := Req.KeepAlive;
   FArena.Reset;
   FResponse.ReleaseBody;
-  FResponse.Init(@FHeaders[0], Length(FHeaders), @FArena, Status200OK);
+  FResponse.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, Status200OK);
   if KeepAlive then
     FResponse.SetHeader('Connection', 'keep-alive')
   else
     FResponse.SetHeader('Connection', 'close');
 
+  { THE UPGRADE DECISION, made only when the application actually answered 101.
+
+    The handler owns the POLICY - a route decides a WebSocket is wanted - and this
+    adapter owns the MECHANICS. A 101 is honoured only if the request was a genuine
+    RFC 6455 upgrade, so an app returning 101 by accident cannot silently switch a
+    connection into a framing mode nobody asked for. }
+  FUpgradeReady := False;
   Ok := False;
   if Assigned(FHandler) then
     Ok := FHandler(Req, FResponse);
+
+  if Ok and (FResponse.Status = 101) then
+  begin
+    if WsCheckUpgrade(Req).Ok then
+      FUpgradeReady := True
+    else
+    begin
+      { A 101 that is not a valid upgrade is an application bug. Answer it plainly
+        rather than leaving a client waiting for frames that never come. }
+      BuildErrorResponse(Status400BadRequest,
+        'Upgrade requested but the handshake was not valid' + #10, False);
+      Delete(FInput, 1, Res.Consumed);
+      Inc(FRequestsServed);
+      Exit(paClose);
+    end;
+  end;
 
   if not Ok then
   begin
@@ -224,7 +265,15 @@ begin
     request and must survive. }
   Delete(FInput, 1, Res.Consumed);
   Inc(FRequestsServed);
-  if KeepAlive then
+
+  { paUpgrade, NOT paRespond. The reactor acts on the action, not on the status:
+    paRespond would flush the 101 and keep reading HTTP, so the very next bytes
+    from the peer - the first WebSocket frames - would be fed to the HTTP parser
+    and rejected as a malformed request. Only paUpgrade makes the reactor ask
+    TakeUpgrade for the replacement protocol. }
+  if FUpgradeReady then
+    Result := paUpgrade
+  else if KeepAlive then
     Result := paRespond
   else
     Result := paClose;
@@ -248,9 +297,17 @@ end;
 
 function THttpProtocol.TakeUpgrade: IConnectionProtocol;
 begin
-  { HTTP upgrades to WebSocket in the future; this adapter never does, and says
-    so with nil rather than pretending. }
-  Result := nil;
+  { A protocol ONLY when this connection's last response was a valid 101 upgrade.
+    Nil otherwise - the honest answer for an ordinary request, which is what
+    HttpNeverUpgrades asserts. }
+  if not FUpgradeReady then
+    Exit(nil);
+  FUpgradeReady := False;
+
+  { THE MOMENT THE SEAM EARNS ITS KEEP: a live connection, with its descriptor,
+    buffers and arena, changes protocol without the reactor doing anything
+    special. ServerHttpReactor is untouched by this feature. }
+  Result := TWebSocketProtocol.Create(wrServer);
 end;
 
 function THttpProtocol.IsLongLived: Boolean;
