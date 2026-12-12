@@ -205,8 +205,12 @@ type
       a time. StreamDone flips when it reports bsDone so the terminator is sent
       exactly once. }
     StreamBody: Boolean;
-    StreamMode: TBodyMode;
-    StreamProduce: TBodyProduce;
+    { Streaming mode and producer USED TO LIVE HERE, and moving them out is what
+      makes this record POD: TBodyProduce is a METHOD REFERENCE, so a record
+      containing it is MANAGED, and every connection is memset on accept. A
+      managed field would be silently corrupted by FillChar. They are PARALLEL
+      ARRAYS for the same reason FTlsSessions and FProtocols already are, and
+      this was the last thing tying TConnection to HttpTypes. }
     StreamDone: Boolean;
     RequestsServed: Integer;
     { True when the pending response said Connection: close. }
@@ -307,6 +311,9 @@ type
       would make the record managed, breaking every bulk copy and memset in this
       unit. }
     FProtocols: array of IConnectionProtocol;
+    { Streaming response state, keyed by slot: see the note in TConnection. }
+    FStreamModes: array of TBodyMode;
+    FStreamProducers: array of TBodyProduce;
     FProtocolFactory: TProtocolFactory;
     { Bounce buffer for files served over TLS: sendfile is unusable there (it
       never enters user space, so it cannot be encrypted), so the body is read
@@ -474,7 +481,7 @@ type
       unless Mode = bmStreaming were all this. Resetting in one named place
       makes the reuse contract explicit instead of relying on every branch of the
       response builder to remember. }
-    procedure ResetResponseState(P: PConnection);
+    procedure ResetResponseState(ASlot: Integer; P: PConnection);
     { Broadcast a stage if the slot still has a lifecycle. Null-safe so the
       default path costs one branch and a lifecycle is never a precondition for
       serving a request. }
@@ -720,6 +727,13 @@ begin
   end;
   SetLength(FTlsSessions, ConnectionCount);
   SetLength(FProtocols, ConnectionCount);
+  SetLength(FStreamModes, ConnectionCount);
+  SetLength(FStreamProducers, ConnectionCount);
+  for I := 0 to ConnectionCount - 1 do
+  begin
+    FStreamModes[I] := bmEmpty;
+    FStreamProducers[I] := nil;
+  end;
   for I := 0 to ConnectionCount - 1 do
   begin
     FRequestScopes[I] := nil;
@@ -1446,7 +1460,7 @@ begin
   Result := FPool.BlocksLive;
 end;
 
-procedure TReactor.ResetResponseState(P: PConnection);
+procedure TReactor.ResetResponseState(ASlot: Integer; P: PConnection);
 begin
   { Every field describing a PENDING RESPONSE. Buffers are deliberately untouched:
     they are this connection's working storage with their own class-size
@@ -1455,9 +1469,9 @@ begin
   P^.WriteLen := 0;
   P^.CloseAfterWrite := False;
   P^.StreamBody := False;
-  P^.StreamProduce := nil;
+  FStreamProducers[ASlot] := nil;
   P^.StreamDone := False;
-  P^.StreamMode := bmEmpty;
+  FStreamModes[ASlot] := bmEmpty;
   { FileFd is left alone on purpose: it is set to -1 in ReleaseSlot and on accept,
     and a descriptor still open here belongs to a stream that has not finished -
     closing it out from under OnWritable would truncate a body already promised
@@ -1963,7 +1977,7 @@ begin
   P^.FileOffset := 0;
   P^.FileRemaining := 0;
   P^.StreamBody := False;
-  P^.StreamProduce := nil;
+  FStreamProducers[ASlot] := nil;
   P^.StreamDone := False;
   { THE COMPLETION FUNNEL. Every path that ends a connection passes through
     here - a dead peer, an idle reap, a header timeout, a write error, a failed
@@ -2100,7 +2114,7 @@ begin
     FConns[Slot].FileOffset := 0;
     FConns[Slot].FileRemaining := 0;
     FConns[Slot].StreamBody := False;
-    FConns[Slot].StreamProduce := nil;
+    FStreamProducers[Slot] := nil;
     FConns[Slot].StreamDone := False;
     FConns[Slot].RequestStartMs := 0;
     FConns[Slot].LastActiveMs := Int64(GetTickCount64);
@@ -2372,8 +2386,8 @@ begin
       the signed WriteCap - state that is initialised on accept but not on
       reuse. }
     P^.StreamDone := False;
-    P^.StreamMode := AResponse.Mode;
-    P^.StreamProduce := AResponse.Produces;
+    FStreamModes[ASlot] := AResponse.Mode;
+    FStreamProducers[ASlot] := AResponse.Produces;
     Result := True;
     Exit;
   end;
@@ -2547,7 +2561,7 @@ begin
     reused connection the fields below otherwise carry over, which is the shape
     of four separate bugs: a stream that never drains because StreamDone was
     still set, and a producer ignored because the leftover mode was wrong. }
-  ResetResponseState(P);
+  ResetResponseState(ASlot, P);
   { Headers are parsed, so the request is real. Create the lifecycle here and
     nowhere earlier: an incomplete request (poIncomplete) is not a request yet,
     and giving it a lifecycle would leave one dangling on every slow trickle. }
@@ -2926,7 +2940,7 @@ begin
   begin
     while True do
     begin
-      Streamed := P^.StreamProduce(@StreamChunk[0], SizeOf(StreamChunk), Produced);
+      Streamed := FStreamProducers[ASlot](@StreamChunk[0], SizeOf(StreamChunk), Produced);
       if Streamed = bsNotReady then
       begin
         { Park: unwatch until something wakes us. The bridge is the wake path. }
@@ -2945,7 +2959,7 @@ begin
       end;
       if Produced > 0 then
       begin
-        if P^.StreamMode = bmStreaming then
+        if FStreamModes[ASlot] = bmStreaming then
         begin
           WireLen := EncodeChunkWire(@WireBuf[0], SizeOf(WireBuf),
             @StreamChunk[0], Produced);
@@ -2965,7 +2979,7 @@ begin
         Break;
       end;
     end;
-    if P^.StreamMode = bmStreaming then
+    if FStreamModes[ASlot] = bmStreaming then
     begin
       WireLen := EncodeLastChunkWire(@WireBuf[0], SizeOf(WireBuf));
       if WireLen > 0 then
