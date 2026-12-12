@@ -66,7 +66,16 @@ type
     FTlsPolicy: TTlsClientPolicy;
     FFd: Integer;
     FNeedsWrite: Boolean;
-    FRequestHeaders: array[0..7] of THeader;
+    { 40 slots: Host, Connection, User-Agent plus up to 37 caller-supplied
+      headers. A proxy forwards a client's headers, so a small array would cap it
+      arbitrarily - and the cap would show up as silently dropped headers rather
+      than an error. }
+    FRequestHeaders: array[0..39] of THeader;
+    { Storage for caller-supplied header text. The slices in FRequestHeaders point
+      INTO this, so it must outlive serialisation - which is why it is a field and
+      not a local. }
+    FExtraHeaderText: array[0..39] of AnsiString;
+    FExtraCount: Integer;
     FRequest: AnsiString;
     FRequestSent: PtrUInt;
     FResponseBuf: AnsiString;
@@ -113,6 +122,16 @@ type
     { The read deadline. ATimeoutMs bounds the WHOLE exchange, which is right for
       a request; this bounds one read, so a slow trickle cannot consume the lot. }
     property ReadTimeoutMs: Integer read FReadTimeoutMs write FReadTimeoutMs;
+
+    { Add a request header. Returns False when the name or value is not
+      representable (CR, LF or NUL) or there is no room - refusing rather than
+      writing a header that could split the request.
+
+      CALL BEFORE THE FIRST Step: the request is serialised on the first step, so
+      a header added afterwards is silently not sent. That is stated rather than
+      guarded because the check would run on the hot path for a mistake a caller
+      makes once. }
+    function AddHeader(const AName, AValue: string): Boolean;
     { Release the socket. Idempotent, and safe before Step is ever called. }
     procedure Close;
   end;
@@ -188,11 +207,30 @@ end;
 
 { One-time setup: parse the URL, build the request, resolve and start the
   connect. Split out so Step stays a dispatcher rather than a wall of setup. }
+function THttpExchange.AddHeader(const AName, AValue: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if FExtraCount >= Length(FExtraHeaderText) then
+    Exit;
+  { The SAME guard the response path uses. A proxy forwards header text it did not
+    author, so an unchecked CR or LF here is a request-splitting primitive - the
+    one place in this unit where hostile input reaches the wire. }
+  if not HeaderTextIsSafe(AName) or not HeaderTextIsSafe(AValue) then
+    Exit;
+  I := FExtraCount;
+  FExtraHeaderText[I] := AnsiString(AName + ': ' + AValue);
+  Inc(FExtraCount);
+  Result := True;
+end;
+
 function THttpExchange.Restart: THttpState;
 var
   Detail: string;
   HostBuf: array[0..511] of Byte;
   HostHdr: TSlice;
+  HdrCount, I, J: Integer;
   Req: TRequest;
   OutBuf: array[0..4095] of Byte;
   OutLen: PtrUInt;
@@ -267,8 +305,23 @@ begin
     PtrUInt(Length('User-Agent')));
   FRequestHeaders[2].Value := SliceOf(PAnsiChar('wirthy-http-exchange'),
     PtrUInt(Length('wirthy-http-exchange')));
+  { Caller-supplied headers, parsed back out of the owned text so the slices
+    point into a field that outlives serialisation. }
+  HdrCount := 3;
+  for I := 0 to FExtraCount - 1 do
+  begin
+    J := Pos(':', string(FExtraHeaderText[I]));
+    if J < 2 then
+      Continue;
+    FRequestHeaders[HdrCount].Name := SliceOf(
+      PAnsiChar(FExtraHeaderText[I]), PtrUInt(J - 1));
+    FRequestHeaders[HdrCount].Value := SliceOf(
+      PAnsiChar(FExtraHeaderText[I]) + J + 1,
+      PtrUInt(Length(FExtraHeaderText[I]) - J - 1));
+    Inc(HdrCount);
+  end;
   Req.Headers := @FRequestHeaders[0];
-  Req.HeaderCount := 3;
+  Req.HeaderCount := HdrCount;
 
   { The body slices into FBody, a FIELD - so it outlives the serialise call,
     unlike a local. SerializeRequest copies it immediately. }
