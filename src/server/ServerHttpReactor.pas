@@ -1978,6 +1978,13 @@ begin
   P^.FileRemaining := 0;
   P^.StreamBody := False;
   FStreamProducers[ASlot] := nil;
+  { CLEAR THE MODE TOO. ResetResponseState clears it per request, so a missing
+    clear here is currently masked - but only by that ordering. A connection that
+    dies mid-stream leaves bmStreaming in a slot about to be recycled, and the
+    next occupant would inherit it if ResetResponseState ever moved or a code path
+    reached OnWritable first. Parallel arrays must be released as a set, or the
+    invariant is invisible and fragile. }
+  FStreamModes[ASlot] := bmEmpty;
   P^.StreamDone := False;
   { THE COMPLETION FUNNEL. Every path that ends a connection passes through
     here - a dead peer, an idle reap, a header timeout, a write error, a failed
