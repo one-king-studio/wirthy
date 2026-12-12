@@ -55,6 +55,11 @@ type
       costs the whole server the protocol path, and that trade belongs to the
       operator, not to a default. }
     ProtocolFactory: TProtocolFactory;
+    { Drive outbound calls without blocking. Nil means the app makes none and
+      pays one Assigned test per request. Carried here for the same reason
+      ProtocolFactory is: both paths must apply it, and a setting the cluster
+      path drops is a setting that silently differs between --workers 1 and N. }
+    Outbound: TOutboundHook;
     Offload: TOffloadHook;
     OffloadEnabled: Boolean;
     OffloadThreads: Integer;
@@ -163,6 +168,7 @@ begin
   AReactor.OnStage := OnStage;
   { Only when assigned: nil keeps the built-in byte path, which is the fast one. }
   AReactor.ProtocolFactory := ProtocolFactory;
+  AReactor.Outbound := Outbound;
   if OffloadEnabled then
   begin
     AReactor.Offload := Offload;

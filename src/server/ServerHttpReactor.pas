@@ -1581,9 +1581,15 @@ begin
   P^.State := csWaiting;
   P^.WaitingOutbound := True;
 
-  { The call may have no descriptor yet - a name being resolved, say. Then there
-    is nothing to arm and the sweep re-drives it; Step is expected to make
-    progress or fail. }
+  { KICK IT OFF BEFORE ARMING. A freshly created call has no socket yet - the
+    exchange creates its connection on the FIRST Step - so arming here read
+    Socket = -1, watched nothing, and the call was never driven: the client hung
+    until it timed out. One Step starts the connect and gives us a descriptor.
+
+    The first version of this had no Step and no sweep, which is a call that is
+    registered but unreachable - the same shape as a promise nobody resolves. }
+  Call.Step;
+
   if Call.Socket >= 0 then
   begin
     if Call.NeedsWrite then

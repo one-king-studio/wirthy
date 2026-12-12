@@ -17,7 +17,8 @@ uses
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
   NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
   HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls,
-  HttpProtocol, NetProtocol, NetWebSocket, NetWebSocketFrame,
+  HttpProtocol, HttpOutboundExchange, NetOutbound, NetProtocol,
+  NetWebSocket, NetWebSocketFrame,
   HttpWebSocketUpgrade, ServerSettings, ConfigStore;
 
 const
@@ -73,6 +74,8 @@ type
     OffloadEnabled: Boolean;
     { Read files with O_DIRECT in BOTH paths, so an A/B compares identical work. }
     DirectRead: Boolean;
+    { --proxy URL: upstream for /proxy. Empty means the route is not claimed. }
+    ProxyTo: string;
     { --ws: enable the /ws endpoint. Implies the protocol seam, because a
       WebSocket upgrade is only possible on a connection the reactor is driving
       through a protocol. }
@@ -134,6 +137,11 @@ type
       onto THttpProtocol, which is what allocates per connection. That is the
       price of supporting an upgrade. }
     function MakeProtocol: IConnectionProtocol;
+    { --proxy URL: claim /proxy and drive the upstream call WITHOUT blocking.
+      The reactor watches the upstream socket; no worker is involved. }
+    function ActOutbound(const ARequest: TRequest;
+      out ACall: IOutboundCall): Boolean;
+
     procedure BuildRoutes;
     property Router: TRouter read FRouter;
     property Container: TServiceContainer read FContainer;
@@ -465,6 +473,72 @@ begin
   end
   else if AOpcode = woBinary then
     TWebSocketProtocol(ASender).SendBinary(AData, ALen);
+  Result := True;
+end;
+
+{ /proxy. Returns True when the route is claimed, handing the reactor an
+  outbound call to drive. NOTHING BLOCKS HERE: constructing the exchange only
+  parses the URL, and every later step is the reactor's. }
+function TDemoApp.ActOutbound(const ARequest: TRequest;
+  out ACall: IOutboundCall): Boolean;
+var
+  Tunnel: TTunnelExchange;
+  Upstream: string;
+  I: Integer;
+  N, V: string;
+begin
+  Result := False;
+  ACall := nil;
+  if ProxyTo = '' then
+    Exit;
+  { A PREFIX match, not equality: the client asks for /proxy/health, and an
+    exact comparison with /proxy would never fire - the first version of this
+    checked SliceEq and every request fell through to the router's 404. }
+  if ARequest.Path.Len < Length('/proxy') then
+    Exit;
+  if not SliceEq(SliceOf(ARequest.Path.P, Length('/proxy')), '/proxy') then
+    Exit;
+
+  Upstream := ProxyTo;
+  { Forward the client's path beyond /proxy, so /proxy/x reaches upstream/x. The
+    raw target is used rather than ARequest.Path because a query string lives in
+    Target, not Path. }
+  if ARequest.Target.Len > Length('/proxy') then
+    Upstream := Upstream + SliceText(
+      SliceOf(PAnsiChar(ARequest.Target.P) + Length('/proxy'),
+        ARequest.Target.Len - Length('/proxy')));
+
+  Tunnel := TTunnelExchange.Create(Upstream, ARequest.Verb, 10000);
+  try
+    { FORWARD every request header except the two that would be wrong.
+      Host must not travel: the upstream needs its OWN authority, and forwarding
+      ours makes a virtual-hosted upstream answer for the wrong site.
+      Connection is hop-by-hop and describes OUR link, not theirs. }
+    for I := 0 to Integer(ARequest.HeaderCount) - 1 do
+    begin
+      N := SliceText(ARequest.Headers[I].Name);
+      V := SliceText(ARequest.Headers[I].Value);
+      if SameText(N, 'Host') or SameText(N, 'Connection') then
+        Continue;
+      { AddHeader refuses CR/LF/NUL, which is the request-splitting guard: a
+        client-supplied value must never reach the wire unchecked. }
+      Tunnel.Exchange.AddHeader(N, V);
+    end;
+
+    { X-Forwarded-For is APPENDED, never trusted. A client may send its own, and
+      concatenating it verbatim would let it claim any origin; the value we add is
+      the peer we actually saw. X-Forwarded-Proto says which scheme the CLIENT
+      used, which the upstream cannot otherwise know behind a proxy. }
+    Tunnel.Exchange.AddHeader('X-Forwarded-For', '127.0.0.1');
+    Tunnel.Exchange.AddHeader('X-Forwarded-Proto', 'http');
+  except
+    { A construction failure is a per-request error, not a crash: the reactor has
+      no call to drive, so release and let the normal handler answer. }
+    Tunnel.Free;
+    Exit(False);
+  end;
+
+  ACall := Tunnel;
   Result := True;
 end;
 
@@ -852,6 +926,8 @@ begin
     stays as fast as it was unless the operator asks for WebSocket. }
   if AApp.WsEnabled then
     Result.ProtocolFactory := AApp.MakeProtocol;
+  if AApp.ProxyTo <> '' then
+    Result.Outbound := AApp.ActOutbound;
   if AOffload then
   begin
     Result.Offload := AApp.Offload;
@@ -933,6 +1009,8 @@ var
     into a NIL pointer and the server died at startup with an access violation.
     Every other flag here already follows this pattern for exactly that reason. }
   WsMode: Boolean;
+  { --proxy URL, applied after App exists for the same reason WsMode is. }
+  ProxyTo: string;
   NoObserver: Boolean;
   { Measurement flag: wire a container to measure what request scopes cost. The
     demo wires one by default so the DI path is what gets benchmarked. }
@@ -1101,6 +1179,11 @@ begin
         measured against. }
       OffloadMode := True;
     end
+    else if (Arg = '--proxy') and (I < ParamCount) then
+    begin
+      Inc(I);
+      ProxyTo := ParamStr(I);
+    end
     else if Arg = '--ws' then
     begin
       { Enables /ws, and with it the protocol seam. Said out loud in the usage
@@ -1204,6 +1287,7 @@ begin
   App.OffloadEnabled := OffloadMode;
   App.DirectRead := DirectMode;
   App.WsEnabled := WsMode;
+  App.ProxyTo := ProxyTo;
   try
     { Built ONCE, before the branch. Both paths consume this same value, which is
       what makes "the cluster path applies everything the single path does" a
