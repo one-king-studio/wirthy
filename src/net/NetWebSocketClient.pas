@@ -117,7 +117,12 @@ begin
       FProto.Close(1000);
     except
     end;
-    FProto := nil;
+    { FreeAndNil, NOT := nil. TWebSocketProtocol is a CLASS, so it is not
+      reference-counted: assigning nil orphans the object and its message
+      assembler, which the leak check caught as 4 unfreed blocks. Only INTERFACE
+      fields are refcounted - this is the same trap the handshake test hit with
+      an interface held twice. }
+    FreeAndNil(FProto);
   end;
   if FFd >= 0 then
   begin

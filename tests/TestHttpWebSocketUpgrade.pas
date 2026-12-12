@@ -20,6 +20,7 @@ type
   THttpWebSocketUpgradeTest = class(TTestCase)
   private
     FArena: TArena;
+    FArenaReady: Boolean;
     FRespHeaders: array[0..15] of THeader;
     FHeaders: array[0..31] of THeader;
     FReq: TRequest;
@@ -27,6 +28,11 @@ type
       than a hand-built record that might not match what the parser produces. }
     function Parse(const ARaw: string): Boolean;
     function MakeRequest(const AExtraHeaders: string): string;
+  protected
+    { TArena.Init allocates a slab that Done must release. Without this the leak
+      gate reported 65,536 unfreed bytes - one slab - and nothing else pointed at
+      it. }
+    procedure TearDown; override;
   published
     { ---- the one with a single right answer ---- }
     procedure TheRfcHandshakeVectorIsReproduced;
@@ -52,6 +58,16 @@ type
   end;
 
 implementation
+
+procedure THttpWebSocketUpgradeTest.TearDown;
+begin
+  if FArenaReady then
+  begin
+    FArena.Done;
+    FArenaReady := False;
+  end;
+  inherited TearDown;
+end;
 
 function THttpWebSocketUpgradeTest.Parse(const ARaw: string): Boolean;
 var
@@ -138,6 +154,7 @@ begin
   { TResponse is a record that needs storage and an arena: a Default() one has no
     header capacity, and SetHeader fails with "too many headers (0)". }
   FArena.Init(64 * 1024);
+  FArenaReady := True;
   Resp.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, 200);
   WsBuildUpgradeResponse(C, Resp);
   { Assert on the status VALUE: comparing a constant with its own definition has

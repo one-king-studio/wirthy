@@ -56,6 +56,7 @@ type
     FLastActivityMs: Int64;
     FPongsReceived: Integer;
     FLastPong: AnsiString;
+    FOutputPending: Boolean;
     function ProcessFrames: TProtocolAction;
     procedure QueueFrame(AOpcode: TWsOpcode; APayload: PByte; APayloadLen: PtrUInt);
     procedure HandleClose(AHeader: TWsFrameHeader; APayload: PByte);
@@ -155,6 +156,10 @@ var
   At: PtrUInt;
   Err: string;
 begin
+  { New output supersedes anything already consumed: the caller has had its
+    chance at the previous slice, and the buffer is about to be reallocated. }
+  FOutputPending := False;
+
   { Masking follows the ROLE: a client masks what it sends, a server does not. }
   Masked := FRole = wrClient;
   Need := WsRequiredFrameSize(APayloadLen, Masked);
@@ -382,16 +387,30 @@ begin
     queued close frame needs. }
   if FClosed then
     Result := paClose
-  else if (Result = paContinue) and (Length(FOut) > 0) then
+  else if (Result = paContinue) and (Length(FOut) > 0) and (not FOutputPending) then
+    { UNCONSUMED output only. Once TakeOutput has handed the caller a slice,
+      asking again would report paRespond forever for bytes nobody will re-read -
+      and the caller would spin. Length(FOut) > 0 alone is not the question;
+      "has the caller still not taken it" is. }
     Result := paRespond;
 end;
 
 function TWebSocketProtocol.TakeOutput: TSlice;
 begin
-  if Length(FOut) > 0 then
+  { MARK TAKEN, DO NOT EMPTY. Assigning FOut := '' drops the only reference and
+    FREES the buffer that the returned slice points into - so the caller walks
+    freed memory. A release build happens to survive because nothing has reused
+    the block yet; the leak build, whose heaptrc poisons freed memory, failed
+    seven tests with values that made no sense (a valid frame decoding as a
+    protocol error).
+
+    THttpProtocol already does it this way, with a pending flag, and the seam's
+    own contract says the slice stays valid until the next call. The bug was
+    copying the shape and missing the reason. }
+  if (not FOutputPending) and (Length(FOut) > 0) then
   begin
     Result := SliceOf(PAnsiChar(FOut), PtrUInt(Length(FOut)));
-    FOut := '';
+    FOutputPending := True;
   end
   else
     Result := SliceEmpty;
