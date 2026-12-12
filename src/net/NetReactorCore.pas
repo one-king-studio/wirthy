@@ -157,6 +157,17 @@ type
     function ConnectionAt(ASlot: Integer): PCoreConnection;
     { Park a connection with an absolute deadline. 0 clears it. }
     procedure SetDeadline(ASlot: Integer; ADeadlineMs: Int64; ATag: Integer);
+
+    { Park a connection on an OUTBOUND call the core will drive.
+
+      Returns False when no slot is free, so the caller can answer 503 rather
+      than queueing without limit - the same fail-closed rule the inbound side
+      uses. The core steps the call once immediately, so the connection has a
+      descriptor to watch before this returns.
+
+      THE CALL IS STEPPED, NOT EXECUTED: nothing here blocks, and the connection
+      sits in ccWaiting until the call completes or fails. }
+    function SubmitOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
     { Hand the core bytes to write. The core owns flushing. }
     function Send(ASlot: Integer; const AData: TSlice): Boolean;
   end;
@@ -694,6 +705,49 @@ begin
         end;
       end;
   end;
+end;
+
+function TReactorCore.SubmitOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
+var
+  Idx: Integer;
+  P: PCoreConnection;
+begin
+  Result := False;
+  if ACall = nil then
+    Exit;
+  if (ASlot < 0) or (ASlot >= CoreMaxConnections) then
+    Exit;
+
+  Idx := FreeOutboundSlot;
+  if Idx < 0 then
+    { Full: the caller answers 503. Do not queue - an unbounded queue of pending
+      upstream calls is an OOM wearing a different name. }
+    Exit;
+
+  FOutboundCalls[Idx] := ACall;
+  FOutboundSlot[Idx] := ASlot;
+
+  P := @FConns[ASlot];
+  P^.State := ccWaiting;
+  P^.WaitingOutbound := True;
+  { Stop watching the INBOUND socket: this connection has nothing to say until
+    the upstream answers. }
+  if P^.Fd >= 0 then
+    FMultiplexer.Unwatch(P^.Fd);
+
+  { Step once so the call creates its socket, then arm it. Without this the call
+    is registered but unwatched - a promise nobody resolves. }
+  ACall.Step;
+  if ACall.Socket >= 0 then
+  begin
+    if ACall.NeedsWrite then
+      FMultiplexer.Watch(ACall.Socket, [BW_IOWrite],
+        CoreOutboundTagBase + PtrUInt(Idx))
+    else
+      FMultiplexer.Watch(ACall.Socket, [BW_IORead],
+        CoreOutboundTagBase + PtrUInt(Idx));
+  end;
+  Result := True;
 end;
 
 procedure TReactorCore.Sweep;
