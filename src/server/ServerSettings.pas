@@ -44,6 +44,17 @@ type
     Router: TRouter;
     Container: TServiceContainer;
     OnStage: TStageObserver;
+    { Drive connections through an IConnectionProtocol instead of the reactor's
+      built-in byte path.
+
+      THIS IS OPT-IN AND THE REASON MATTERS. The built-in path is the fast one:
+      it reuses reactor state and allocates nothing per connection. Setting a
+      factory gives every connection its own THttpProtocol with its own arena,
+      which is what makes a protocol UPGRADE (WebSocket) possible at all - the
+      reactor can only swap protocols that it is driving. So a WebSocket endpoint
+      costs the whole server the protocol path, and that trade belongs to the
+      operator, not to a default. }
+    ProtocolFactory: TProtocolFactory;
     Offload: TOffloadHook;
     OffloadEnabled: Boolean;
     OffloadThreads: Integer;
@@ -150,6 +161,8 @@ begin
   AReactor.Router := Router;
   AReactor.Container := Container;
   AReactor.OnStage := OnStage;
+  { Only when assigned: nil keeps the built-in byte path, which is the fast one. }
+  AReactor.ProtocolFactory := ProtocolFactory;
   if OffloadEnabled then
   begin
     AReactor.Offload := Offload;

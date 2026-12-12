@@ -17,7 +17,8 @@ uses
   SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
   NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
   HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls,
-  ServerSettings, ConfigStore;
+  HttpProtocol, NetProtocol, NetWebSocket, NetWebSocketFrame,
+  HttpWebSocketUpgrade, ServerSettings, ConfigStore;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -72,6 +73,12 @@ type
     OffloadEnabled: Boolean;
     { Read files with O_DIRECT in BOTH paths, so an A/B compares identical work. }
     DirectRead: Boolean;
+    { --ws: enable the /ws endpoint. Implies the protocol seam, because a
+      WebSocket upgrade is only possible on a connection the reactor is driving
+      through a protocol. }
+    WsEnabled: Boolean;
+    WsUpgrades: Integer;
+    WsMessages: Integer;
     { /stream's remaining byte count. Per-app and therefore per-process state. }
     FStreamLeft: Integer;
     { /streamfile streams a real file, opened per request. The descriptor is
@@ -112,6 +119,21 @@ type
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActNotFound(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { /ws: answer the RFC 6455 opening handshake. The upgrade itself is decided
+      by the 101 this returns - the reactor then swaps in a WebSocket protocol. }
+    function ActWs(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { Fill in an upgraded protocol's handlers. Called through
+      THttpProtocol.OnWebSocket, because TakeUpgrade builds the protocol and the
+      reactor, not the application, is what calls it. }
+    procedure WsReady(AProto: TWebSocketProtocol);
+    function WsMessage(ASender: TObject; AOpcode: TWsOpcode;
+      AData: PByte; ALen: PtrUInt): Boolean;
+    { The per-connection protocol factory. ASSIGNED ONLY WHEN --ws IS GIVEN:
+      setting it moves every connection off the reactor's built-in byte path and
+      onto THttpProtocol, which is what allocates per connection. That is the
+      price of supporting an upgrade. }
+    function MakeProtocol: IConnectionProtocol;
     procedure BuildRoutes;
     property Router: TRouter read FRouter;
     property Container: TServiceContainer read FContainer;
@@ -273,6 +295,11 @@ begin
     could only run on an unrouted path, which made the router and the container
     mutually exclusive in practice. }
   FRouter.Get('/ctx', ActCtx);
+  { Registered unconditionally but only reachable when --ws turned the seam on:
+    without ProtocolFactory the reactor never asks THttpProtocol anything, so a
+    101 here would be answered as an ordinary response and the connection would
+    never upgrade. Saying so is cheaper than a footgun. }
+  FRouter.Get('/ws', ActWs);
 end;
 
 function TDemoApp.ActHealth(const ARequest: TRequest;
@@ -389,6 +416,69 @@ end;
 { The DI route: resolves a singleton and a request-scoped service through the
   context, so the container is exercised on a benchmarked path rather than only
   in tests. }
+{ /ws. The handler owns the POLICY - this route is a WebSocket - and returns a
+  101. Everything after that is the reactor swapping protocols. }
+function TDemoApp.ActWs(const ARequest: TRequest; var AResponse: TResponse;
+  const ACtx: TRequestContext): Boolean;
+var
+  Check: TWsUpgradeCheck;
+begin
+  Result := True;
+  Inc(WsUpgrades);
+  if not WsEnabled then
+  begin
+    { Registered but not enabled: say so plainly rather than half-upgrading. }
+    AResponse.Status := 501;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    AResponse.SetBodyText('WebSocket support is off; run with --ws'#10);
+    Exit;
+  end;
+  Check := WsCheckUpgrade(ARequest);
+  if not Check.Ok then
+  begin
+    WsBuildRefusal(Check, AResponse);
+    Exit;
+  end;
+  WsBuildUpgradeResponse(Check, AResponse);
+end;
+
+procedure TDemoApp.WsReady(AProto: TWebSocketProtocol);
+begin
+  AProto.OnMessage := WsMessage;
+end;
+
+{ Echo, because that is what makes a demo verifiable by hand: connect with any
+  WebSocket client, send a message, see it come back. }
+function TDemoApp.WsMessage(ASender: TObject; AOpcode: TWsOpcode;
+  AData: PByte; ALen: PtrUInt): Boolean;
+var
+  Payload: AnsiString;
+begin
+  Inc(WsMessages);
+  if AOpcode = woText then
+  begin
+    { SetString, never AnsiString(PAnsiChar(...)): that C-string cast stops at
+      the first NUL and silently truncates binary-ish text. Autobahn caught this
+      in ws_echo and it would catch it here too. }
+    SetString(Payload, PAnsiChar(AData), ALen);
+    TWebSocketProtocol(ASender).SendText(Payload);
+  end
+  else if AOpcode = woBinary then
+    TWebSocketProtocol(ASender).SendBinary(AData, ALen);
+  Result := True;
+end;
+
+function TDemoApp.MakeProtocol: IConnectionProtocol;
+var
+  P: THttpProtocol;
+begin
+  P := THttpProtocol.Create(DefaultParseLimits, Respond);
+  { Respond, not Handle: the routed actions are response-shaped, and routing is
+    what decides which one runs. }
+  P.OnWebSocket := WsReady;
+  Result := P;
+end;
+
 function TDemoApp.ActCtx(const ARequest: TRequest; var AResponse: TResponse;
   const ACtx: TRequestContext): Boolean;
 var
@@ -506,6 +596,7 @@ function TDemoApp.Respond(const ARequest: TRequest;
 var
   St, Bd: Word;
   Bdy: string;
+  Check: TWsUpgradeCheck;
 begin
   Result := True;
   if SliceEq(ARequest.Path, '/stream') then
@@ -534,6 +625,37 @@ begin
       Exit(True);
     end;
     Exit(HandleStreamFile(ARequest, AResponse));
+  end;
+
+  { THE UPGRADE IS HANDLED HERE, NOT THROUGH THE ROUTER.
+
+    The router calls a TRouteAction which receives its own TResponse; Respond then
+    adopts only the STATUS and BODY of the string handler's result and overwrites
+    the headers. A 101 needs three headers and an empty body, so routing it
+    produced a 200 with the refusal text instead - the status survived but the
+    upgrade headers did not.
+
+    Respond owns AResponse, so doing it here keeps everything the handshake sets.
+    Same shape as /stream above: routes that need the response OBJECT are answered
+    in Respond, routes that are a status plus a body go through the table. }
+  if SliceEq(ARequest.Path, '/ws') then
+  begin
+    if not WsEnabled then
+    begin
+      AResponse.Status := 501;
+      AResponse.SetHeader('Content-Type', 'text/plain');
+      AResponse.SetBodyText('WebSocket support is off; run with --ws'#10);
+      Exit(True);
+    end;
+    Check := WsCheckUpgrade(ARequest);
+    if not Check.Ok then
+    begin
+      WsBuildRefusal(Check, AResponse);
+      Exit(True);
+    end;
+    Inc(WsUpgrades);
+    WsBuildUpgradeResponse(Check, AResponse);
+    Exit(True);
   end;
 
   { Not a streaming route: delegate to the string handler and adopt its body. }
@@ -725,6 +847,11 @@ begin
     Result.OnStage := AApp.OnStage;
   if not ANoRouter then
     Result.Router := AApp.Router;
+  { --ws is what puts the server on the protocol path. Nil here means the
+    reactor keeps its built-in byte path, which is the fast one - so the demo
+    stays as fast as it was unless the operator asks for WebSocket. }
+  if AApp.WsEnabled then
+    Result.ProtocolFactory := AApp.MakeProtocol;
   if AOffload then
   begin
     Result.Offload := AApp.Offload;
@@ -801,6 +928,11 @@ var
     observer costs throughput: they were changed together in one commit and then
     blamed on each other. }
   NoRouter: Boolean;
+  { --ws. A LOCAL, applied after App exists: the flag loop runs before
+    TDemoApp.Create, so the first version of this wrote App.WsEnabled := True
+    into a NIL pointer and the server died at startup with an access violation.
+    Every other flag here already follows this pattern for exactly that reason. }
+  WsMode: Boolean;
   NoObserver: Boolean;
   { Measurement flag: wire a container to measure what request scopes cost. The
     demo wires one by default so the DI path is what gets benchmarked. }
@@ -924,6 +1056,12 @@ begin
       WriteLn('                     reactor; the kernel balances connections');
       WriteLn('                     across them. "auto" = online CPU count.');
       WriteLn('                     Default 1 (no supervisor, no fork).');
+      WriteLn('');
+      WriteLn('  --ws               serve an echo endpoint at /ws (RFC 6455).');
+      WriteLn('                     Implies the protocol seam, which allocates one');
+      WriteLn('                     THttpProtocol per connection, so every route');
+      WriteLn('                     goes through it - an upgrade is only possible');
+      WriteLn('                     on a connection the reactor is driving.');
       Exit;
     end;
     if (Arg = '--port') and (I < ParamCount) then
@@ -962,6 +1100,12 @@ begin
         runs inline on the reactor thread, which is the behaviour being
         measured against. }
       OffloadMode := True;
+    end
+    else if Arg = '--ws' then
+    begin
+      { Enables /ws, and with it the protocol seam. Said out loud in the usage
+        text because it changes every connection's path, not just this route's. }
+      WsMode := True;
     end
     else if Arg = '--no-router' then
     begin
@@ -1059,6 +1203,7 @@ begin
   App.SlowMs := SlowMs;
   App.OffloadEnabled := OffloadMode;
   App.DirectRead := DirectMode;
+  App.WsEnabled := WsMode;
   try
     { Built ONCE, before the branch. Both paths consume this same value, which is
       what makes "the cluster path applies everything the single path does" a
