@@ -346,7 +346,10 @@ begin
     nobody is going to allocate it, and a framer that tries is one packet from
     OOM. }
   Raw := #$82#$FF + #$00#$00#$01#$00#$00#$00#$00#$00 + #0#0#0#0;
-  AssertEquals('rejected', Ord(wdProtocolError), Ord(Decode(Raw, wrServer, H, Err)));
+  { wdTooBig, not wdProtocolError: the frame is well-formed and the peer asked
+    for more than we accept, which is a different thing from a parse failure and
+    earns a different close code (1009, not 1002). }
+  AssertEquals('refused as too big', Ord(wdTooBig), Ord(Decode(Raw, wrServer, H, Err)));
   AssertTrue('says why: ' + Err, Pos('limit', Err) > 0);
 end;
 

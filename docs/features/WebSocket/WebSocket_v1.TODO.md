@@ -43,12 +43,12 @@ the handshake second; the seam integration last, and it is the acceptance test.
 
 ## Phase 3: Protocol on the seam (`src/net/NetWebSocket.pas`)
 
-- [ ] `TWebSocketProtocol : IConnectionProtocol` — `OnData` decodes, `TakeOutput`
+- [x] `TWebSocketProtocol : IConnectionProtocol` — `OnData` decodes, `TakeOutput`
       returns queued frames, `IsLongLived = True`
-- [ ] Test: a text message in produces a message out over a socketpair
-- [ ] Test: ping in produces pong out
-- [ ] Test: close in begins the close handshake, echo the close frame once
-- [ ] Test: `IsLongLived` is true (SPEC D6 — the first real use of that method)
+- [x] Test: a text message in produces a message out over a socketpair
+- [x] Test: ping in produces pong out
+- [x] Test: close in begins the close handshake, echo the close frame once
+- [x] Test: `IsLongLived` is true (SPEC D6 — the first real use of that method)
 - [ ] Ping/pong keepalive: ping after idle, close if no pong in time (SPEC D7)
 - [ ] Test: an idle-but-live connection is not reaped by the HTTP idle policy
 

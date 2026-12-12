@@ -49,6 +49,12 @@ type
     { Not enough bytes for a whole header yet. Not an error - read more. }
     wdNeedMore,
     wdOk,
+    { The payload exceeds the configured ceiling. A DISTINCT outcome from
+      wdProtocolError because the peer told us the right thing - it just asked for
+      more than we accept - and the closing code should say so: 1009 "message too
+      big" rather than 1002 "protocol error". A peer cannot fix a parse failure by
+      sending less, and it can fix a size refusal. }
+    wdTooBig,
     { The peer broke the protocol. The connection must be failed. }
     wdProtocolError);
 
@@ -247,7 +253,7 @@ begin
   begin
     AErr := Format('frame claims %d bytes, over the %d limit',
       [AHdr.PayloadLen, AMaxMessage]);
-    Exit(wdProtocolError);
+    Exit(wdTooBig);
   end;
 
   Result := wdOk;
