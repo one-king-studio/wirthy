@@ -34,11 +34,11 @@ the handshake second; the seam integration last, and it is the acceptance test.
 
 ## Phase 2: Message assembly (`TWsMessage`) — reassembly over frames
 
-- [ ] Accumulate fragments; deliver a message only on FIN
-- [ ] Test: a control frame **between** fragments is handled and does not
+- [x] Accumulate fragments; deliver a message only on FIN
+- [x] Test: a control frame **between** fragments is handled and does not
       corrupt the message (SPEC D5, the interleave case)
-- [ ] Test: fragment cap (1024 parts) closes rather than growing unbounded
-- [ ] Test: text/binary distinction preserved across fragments; a continuation
+- [x] Test: fragment cap (1024 parts) closes rather than growing unbounded
+- [x] Test: text/binary distinction preserved across fragments; a continuation
       cannot change the opcode
 
 ## Phase 3: Protocol on the seam (`src/net/NetWebSocket.pas`)
