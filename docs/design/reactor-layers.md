@@ -81,8 +81,47 @@ move **down** with the loop, not stay in the HTTP adapter.
 | `ConnRecv` / `ConnSend` (TLS mechanism) | Offload hook (`TOffloadHook`) |
 | EMFILE reserve, buffer-pool wiring | Per-request arena |
 
-Estimated split: **~1,800 lines core / ~1,500 lines HTTP adapter**. That is an
-estimate from where the HTTP references cluster, not a counted split.
+## CORRECTION: the migration is bigger than this document first claimed
+
+Measured after building `TReactorCore`:
+
+| Fact | Number |
+| --- | --- |
+| `FConns[...]` references in `ServerHttpReactor` | **65** |
+| `TConnection` record size | **590 lines** |
+| Concerns inside `TConnection` (TLS, file, stream, lifecycle, scope, arena, request, headers) | **80 mentions** |
+| Methods the core now duplicates | **9** |
+
+The first estimate — "~1,800 core / ~1,500 adapter, a delegation change" — was
+wrong. `TReactorCore` (805 lines) is a **working second loop**; `ServerHttpReactor`
+(3,288 lines) is the original, and they currently share no code.
+
+**The blocker is the connection record.** `TConnection` is 590 lines holding TLS
+state, file-streaming state, a lifecycle, a service scope, an arena, request
+timers and header scratch. `TCoreConnection` is a flat 10-field record. They
+cannot be the same type without the core importing `HttpTypes`, which defeats the
+whole point.
+
+### The shape the migration must take
+
+The slot table MUST live in the core — it is core state. So the HTTP reactor has to
+reach its per-slot HTTP state *through* the core rather than owning a parallel
+copy. The codebase already has the idiom: the reactor keeps FIVE parallel arrays
+keyed by slot (`FTlsSessions`, `FProtocols`, `FRequestLifecycles`,
+`FRequestScopes`, `FConnScopes`), because an interface field inside `TConnection`
+would make the record managed.
+
+So the migration is: **the HTTP reactor keeps its own slot-keyed arrays for its own
+state, and asks the core for the fd, the buffers and the deadline** — not "one
+record shared by both". That is a real refactor of 65 call sites, not a delegation.
+
+Honest order of work: (1) `TReactorCore` gains a hook so an app can attach
+per-slot state; (2) `ServerHttpReactor` deletes its own accept/slot/dispatch and
+drives the core; (3) the sweep splits. Step 2 alone is a multi-session change.
+
+**`TReactorCore` is currently unused by the server.** It is tested and correct for
+what it does (5 tests, non-HTTP protocol), but nothing delegates to it yet. Anyone
+picking this up should know they are the *first* consumer.
 
 ## The risky part: the timeout sweep
 
