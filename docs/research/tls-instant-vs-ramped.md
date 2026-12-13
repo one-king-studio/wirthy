@@ -22,6 +22,62 @@ OpenSSL, sharing no code with the server). Deadline is `HandshakeTimeoutMs =
 **Same worker count, same connection count, same zero failures — p99 differs by
 22× (9,280 ms vs 417 ms).**
 
+## The instant burst FAILS below 4 workers — and the mechanism is admission, not throughput
+
+This is the important correction to the section above. An instant 10k TLS burst
+split by worker count:
+
+| Workers | Established | Failed | p99 | Outcome |
+| --- | --- | --- | --- | --- |
+| 1 | 2,847 | **7,153** | 10,538 | deadline-closed |
+| 2 | 5,929 | **4,071** | 11,019 | deadline-closed |
+| 3 | 8,992 | **1,008** | 11,042 | deadline-closed |
+| **4** | **10,000** | **0** | 9,328 | all complete |
+
+**4 workers is the threshold to admit an instant 10k TLS burst.** That matches
+the pre-migration finding exactly — the reactor migration did not change TLS
+admission capacity, which is a useful negative result: the seam is neutral here
+too.
+
+### Why it fails, and why it is not a capacity problem
+
+The admitted fraction is almost perfectly linear in worker count, at **~2,900
+connections per worker**:
+
+```
+1 w: 2,847     2 w: 5,929     3 w: 8,992     4 w: 10,000 (complete)
+     per worker: ~2,847 / ~2,964 / ~2,997
+```
+
+That number is not arbitrary. A worker admits roughly **240 handshakes/s** (the
+service rate measured in `benchmark-2026-12.md`), and the handshake deadline is
+**10,000 ms**:
+
+```
+240/s × 10 s ≈ 2,400 connections, against ~2,900 observed
+```
+
+So a worker admits about what it can handshake inside one deadline window, and
+the rest are closed when the deadline expires. Confirmed by the latencies: **every
+failing row has p99 above 10,000 ms** (10,538 / 11,019 / 11,042) while the passing
+row is below it (9,328). The failures are not resets from a full accept queue —
+they are the handshake deadline, enforced per connection, doing its job.
+
+**This is a bounded queue, not a throughput deficit.** The server did not fail
+under load; it refused work it could not complete in time rather than accepting
+it and hanging. That is the correct behaviour, and the failure count is the
+signal that the deadline is set to the right order of magnitude.
+
+### What follows from it
+
+- To admit an instant 10k TLS burst: **4 workers minimum** on this hardware, or a
+  larger `HandshakeTimeoutMs`, or a client-side ramp.
+- More workers do not make the burst *faster* — see the earlier section, where
+  4 → 8 workers moved p99 only 17% — they make it **admissible**, by buying
+  deadline windows.
+- Sizing rule: `workers ≥ (burst × per_handshake_cost) / HandshakeTimeoutMs`.
+  With ~2,900 conns/worker, a 20k burst needs ≥ 7 workers, or a ramp.
+
 ## Why this is the number that matters
 
 `HandshakeTimeoutMs` is enforced **per connection**, not per run. So:
