@@ -192,6 +192,11 @@ type
     FOnClose: TCoreListener;
     FSweepIntervalMs: Integer;
     FLastSweepMs: Int64;
+    { How many connections currently carry a deadline. The sweep walks 10,000
+      slots, so it must not run when nothing can expire: an app that schedules no
+      deadlines - the HTTP reactor has its own three-policy sweep - would
+      otherwise pay a full table walk twice a second for nothing. }
+    FDeadlineCount: Integer;
     FReadChunk: Integer;
     FEvents: array[0..255] of TIoEvent;
     FAcceptPaused: Boolean;
@@ -338,6 +343,7 @@ begin
   FRunning := False;
   FReadChunk := DefaultReadChunk;
   FSweepIntervalMs := SweepEveryMs;
+  FDeadlineCount := 0;
   { The conservative defaults: behave exactly as before this record existed, so
     every existing caller - including the five tests - is unaffected. }
   Config.AcceptBacklog := AcceptBacklog;
@@ -581,11 +587,20 @@ end;
 
 procedure TReactorCore.SetDeadline(ASlot: Integer; ADeadlineMs: Int64;
   ATag: Integer);
+var
+  Had: Boolean;
 begin
   if (ASlot < 0) or (ASlot >= CoreMaxConnections) then
     Exit;
+  Had := FConns[ASlot].DeadlineMs <> 0;
   FConns[ASlot].DeadlineMs := ADeadlineMs;
   FConns[ASlot].DeadlineTag := ATag;
+  { Keep the count honest in both directions: setting the first deadline on a
+    slot enables the sweep, clearing it may disable it entirely. }
+  if (ADeadlineMs <> 0) and not Had then
+    Inc(FDeadlineCount)
+  else if (ADeadlineMs = 0) and Had then
+    Dec(FDeadlineCount);
 end;
 
 procedure TReactorCore.ReleaseSlot(ASlot: Integer);
@@ -620,6 +635,10 @@ begin
   FConns[ASlot].WriteLen := 0;
   FConns[ASlot].WriteCap := 0;
   FConns[ASlot].WriteDirect := False;
+  { A slot going free must not leave a phantom deadline behind: the sweep would
+    walk forever for a connection that no longer exists. }
+  if FConns[ASlot].DeadlineMs <> 0 then
+    Dec(FDeadlineCount);
   FConns[ASlot].DeadlineMs := 0;
   FConns[ASlot].DeadlineTag := 0;
   FConns[ASlot].WaitingOutbound := False;
@@ -1107,6 +1126,11 @@ var
   Now64: Int64;
   P: PCoreConnection;
 begin
+  { NOTHING CAN EXPIRE, so do not walk 10,000 slots to prove it. An app that
+    schedules no deadlines - the HTTP reactor keeps its own three-policy sweep -
+    would otherwise pay two full table walks a second for nothing. }
+  if FDeadlineCount <= 0 then
+    Exit;
   Now64 := Int64(GetTickCount64);
   for I := 0 to CoreMaxConnections - 1 do
   begin
