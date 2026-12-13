@@ -1,6 +1,6 @@
 unit ServerCluster;
 { A process supervisor: N worker processes, one reactor each, and NO IPC on the
-  request path.
+  REQUEST path.
 
   WHY NOT A DELEGATING MASTER. The tempting design is "master accepts and hands
   requests to children." That costs the work twice: parse in the master,
@@ -12,6 +12,13 @@ unit ServerCluster;
 
   So the supervisor NEVER accepts and NEVER parses. It spawns, reaps, restarts
   and forwards signals. Load balancing is the KERNEL's job, not the master's.
+
+  "NO IPC" MEANS ON THE REQUEST PATH, and the qualification matters now that the
+  event bus lands. No request byte ever crosses a process boundary. Application
+  EVENTS do, when an application publishes them, over one socketpair per worker
+  (see docs/design/supervisor-as-reactor.md). Read an unqualified "no IPC" as
+  "no request ever leaves its worker", which is the property that keeps the
+  zero-copy design intact.
 
   STRATEGY IS TRANSPARENT to the operator. Two implementations exist because
   platforms differ, and the right one is chosen here rather than by a flag:
