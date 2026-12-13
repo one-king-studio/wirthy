@@ -1,0 +1,7 @@
+# Placeholder so git tracks this library root before it has units.
+#
+# TestArchitecture.LibOrderMatchesTheDirectories requires every entry in the
+# declared library order to have a directory, and git does not store empty ones -
+# so without this file a FRESH CLONE fails that test while a working tree that
+# happens to have the directory passes. That asymmetry is worse than the missing
+# directory: it fails for the next person, not the one who broke it.

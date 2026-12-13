@@ -952,8 +952,6 @@ begin
     every reactor mutation happens on one thread. }
   { FRunning stays True: the loop must keep turning to finish what is in
     flight. Run exits on the phase, not on this flag. }
-  { FRunning stays True: the loop must keep turning to finish what is in
-    flight. Run exits on the phase, not on this flag. }
 end;
 
 procedure TReactor.SetHandshakeTimeout(AValue: Integer);

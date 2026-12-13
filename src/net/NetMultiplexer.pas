@@ -211,9 +211,15 @@ type
       the reactor, so a field costs nothing and allocates never. }
     FEvents: array of TEPoll_Event;
     FEventCap: Integer;
-    { fd -> already registered? Avoids the MOD-then-ADD pattern, whose ERROR path
-      is the COMMON path: every new connection paid a failing epoll_ctl before
-      the successful one. Grows to the highest fd seen. }
+    { fd -> "probably already registered" - a HINT, not authority. Its only job
+      is to avoid making a failing epoll_ctl the COMMON path for every new
+      connection (ADD when unregistered, MOD when registered). It duplicates
+      state the kernel already owns, and the kernel drops closed fds from its
+      interest list without telling this array, so it WILL go stale. Watch()
+      therefore recovers in both directions (ENOENT -> ADD, EEXIST -> MOD), which
+      makes a stale entry cost one extra syscall instead of raising and killing
+      the reactor thread - which is exactly what it did once. Grows to the highest
+      fd seen. }
     FRegistered: array of Boolean;
     procedure EnsureRegisteredCapacity(AFd: Integer);
   public
@@ -291,15 +297,34 @@ begin
     Op := EPOLL_CTL_ADD;
 
   R := epoll_ctl(FEfd, Op, cint(AFd), @Ev);
-  if (R < 0) and (Op = EPOLL_CTL_MOD) and (fpgeterrno = ESysENOENT) then
+  { RECOVER IN BOTH DIRECTIONS. This map is a CACHE of kernel state, not a copy
+    of it: the kernel drops a closed fd from its interest list on its own, and
+    nothing tells this array. So either direction can be stale.
+
+      MOD said registered, but the fd was closed  -> ENOENT -> ADD
+      ADD said unregistered, but it is registered -> EEXIST -> MOD
+
+    Both are cheap and rare. Without them the map would be authoritative, and an
+    authoritative copy of kernel state is what killed the reactor once: a stale
+    `True` produced a failing MOD, raised, and took the thread down. }
+  if R < 0 then
   begin
-    { THE MAP WENT STALE. A closed fd is removed from the interest list by the
-      kernel automatically, but nothing tells this map - so a reused fd number
-      looks registered when it is not, and MOD fails with ENOENT. Recovering with
-      ADD is correct and cheap: it makes Watch self-healing rather than dependent
-      on every caller remembering to Unwatch before closing. }
-    Op := EPOLL_CTL_ADD;
-    R := epoll_ctl(FEfd, Op, cint(AFd), @Ev);
+    case fpgeterrno of
+      ESysENOENT:
+        if Op = EPOLL_CTL_MOD then
+        begin
+          Op := EPOLL_CTL_ADD;
+          R := epoll_ctl(FEfd, Op, cint(AFd), @Ev);
+        end;
+      ESysEEXIST:
+        if Op = EPOLL_CTL_ADD then
+        begin
+          Op := EPOLL_CTL_MOD;
+          R := epoll_ctl(FEfd, Op, cint(AFd), @Ev);
+        end;
+    else
+      { Any other errno is a real failure; fall through to the raise below. }
+    end;
   end;
   if R < 0 then
     raise Exception.CreateFmt('epoll_ctl(%d) fd %d failed: errno %d',
