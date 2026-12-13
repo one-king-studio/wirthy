@@ -49,7 +49,7 @@ const
     slice, and nothing else. It is below 'http' deliberately - HTTP is a tenant
     of the connection layer, not its landlord (docs/design/connection-layers.md). }
   LibOrder: array[0..16] of string = (
-    'async', 'support', 'net', 'container', 'config', 'events', 'log', 'cache',
+    'async', 'support', 'net', 'container', 'config', 'log', 'events', 'cache',
     'queue', 'storage', 'database', 'validation', 'session', 'auth', 'view',
     'http', 'server');
 

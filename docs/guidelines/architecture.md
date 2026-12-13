@@ -17,8 +17,8 @@ rule:
     src/support    leaf helpers               uses: async? (no — see below)
     src/container  DI / service container     uses: support
     src/config     configuration              uses: support
-    src/events     dispatch, listeners        uses: support, log
     src/log        structured logging         uses: support
+    src/events     event bus (local + IPC)    uses: support, log
     src/cache      cache contract             uses: support, log
     src/queue      jobs and workers           uses: support, log, events
     src/storage    filesystem abstraction     uses: support, log
@@ -30,6 +30,25 @@ rule:
     src/http       request/response/routing   uses: support, container, log
     src/server     the kernel                 uses: http, container, log, config
 ```
+
+**`src/events` is a BUS, not a Laravel dispatcher.** It is an event bus with a
+buffer, owned by the main process: the main process and every worker can publish
+to it and listen on it, and its job is to locate registered listeners and invoke
+them. Local (in-process) and IPC-backed implementations share one registration
+API; cross-server fan-out latches onto the same seam later but needs P2P and is
+out of scope for now. Delivery at this layer is **at-most-once** — non-blocking
+publish, drop and count on overflow. Guaranteed handling is `src/queue`'s job.
+
+It sits ABOVE `src/log` because it logs. The order below previously listed
+`events` before `log` while declaring `events uses: log`, which the
+`TestArchitecture` one-way check rejects (`Target > Own`). Nothing failed only
+because the directory was empty; the first `uses Log` in a dispatcher would have
+turned `make check` red.
+
+**Naming collision, stated because it has already caused confusion.** "Events"
+means three different things here, and the next reader will conflate them:
+reactor callbacks (`OnReadable`, `OnTurn` — `src/net`), application publish and
+subscribe (this library), and durable job dispatch (`src/queue`).
 
 The order is a topological sort: a library only ever points *up* the list. That
 is what makes each one liftable — `src/http` does not know a server exists, and

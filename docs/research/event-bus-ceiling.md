@@ -79,11 +79,28 @@ design-time attention rather than discovering it in production.
 
 Not just of failure. If it cannot keep up, every application built on the bus
 inherits the limit — and unlike the reactor, it cannot be scaled by adding a
-worker. This is why the **supervisor-side filter** decision matters: filtering in
-the supervisor is cheap when it *drops* an event early (one comparison, no
-listener invocation) and expensive when it *dispatches* one. Topic matching
-before invocation is therefore not an optimisation, it is the mechanism that
-keeps the ceiling meaningful.
+worker. That is what makes the **supervisor-side filter** the right place for
+routing, despite the argument below having gone both ways.
+
+The deciding frame is that **routing is not processing**. A topic match against
+a listener index is a lookup; it does not run user code. Done well it is a hash
+probe or a trie walk — the same shape as `HttpRouter`'s measured **104 ns/match,
+flat from 7 to 10,000 routes** — which is an order of magnitude under the 675 ns
+it already costs to read the event off the socket. Filtering on the worker
+instead would require the supervisor to write every event to every worker, so an
+N-worker deployment pays N writes per event to let N workers each read and
+discard most of them.
+
+Memory is the exchange rate, and it is favourable here: an index of
+event-name → listener-slots is small and rebuilt at boot. Paying a few hundred KB
+in the supervisor to keep the fan-out at one write per interested worker is worth
+it. This is a deliberate exception to the project's memory discipline, scoped to
+routing only.
+
+What must NOT happen in the supervisor is **processing**: a listener that does
+real work stalls delivery for every worker, because there is one delivery loop.
+Supervisor listeners dispatch; they do not compute.
+
 
 ### And the number is a floor, not the real ceiling
 

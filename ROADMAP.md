@@ -1,9 +1,22 @@
 # Roadmap
 
-Laravel-parity for Free Pascal, in dependency order. Each feature follows the
-artifact chain (`FEATURE.md` → `SPEC.md` → `TODO.md` → `DONE.md`) under
+A runtime and its batteries, in dependency order. **The reactor is the product;
+Laravel parity is how the batteries are scoped**, not the goal itself — see
+`AGENTS.md` for why that distinction matters. Each feature follows the artifact
+chain (`FEATURE.md` → `SPEC.md` → `TODO.md` → `DONE.md`) under
 `docs/features/<Feature_Name>/`. A feature is not started until its `FEATURE.md`
 exists; it is not done until `make check` passes and its `DONE.md` is written.
+
+Two consequences worth stating up front, because the tier numbering below has
+been read as a build order and it is not one:
+
+- **The tier numbers are priority, not sequence.** `Database` (#8) needs
+  `Storage` (#16) and `Logging` (#13). Following the numbers as written violates
+  the one-way rule at step two. The buildable order is
+  `log → validation/view → storage → events → cache → database → session →
+  queue → auth`.
+- **The battery list is not a wish to be Laravel.** It exists because Wirthy
+  ships no package manager, so the framework must supply what npm would.
 
 ## The two targets that shape everything
 
@@ -47,7 +60,12 @@ Nothing above this tier is useful until a request can be routed and answered.
 has to carry. Speccing a reactor against a hypothetical request shape is how you
 get a buffer policy that does not fit the framework.
 
-## Tier 2 — The Laravel-parity surface
+## Tier 2 — The batteries
+
+What the framework must supply because there is no package manager, not because a
+web framework conventionally has it.
+
+**The numbers are priority, not sequence** — see the note at the top.
 
 Ordered by what a real application needs first, not by what is interesting.
 

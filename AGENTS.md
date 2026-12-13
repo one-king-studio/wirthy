@@ -1,8 +1,29 @@
 # Wirthy
 
-A web framework for Free Pascal (FPC), built to replicate the out-of-the-box
-capabilities of Laravel, developed with a heavy emphasis on spec-first,
-test-driven work.
+A **runtime for Free Pascal** — a non-blocking reactor with a server application
+framework built on top of it. Not "Laravel for Pascal": the reactor is the
+product, HTTP is its first application, and the batteries exist because there is
+no package manager to supply them.
+
+That distinction is load-bearing and has already cost real time. Two framings
+have been coexisting in this repo, and the structural one is the true one:
+
+- **The runtime.** `TReactorCore` (`src/net`) is the foundation: accept, slot
+  table, multiplexer, protocol dispatch, the loop. Anything that speaks a
+  protocol sits on it — a web server, a cache (Redis clone), an event bus — with
+  no dependency on HTTP. This is what four sessions of reactor extraction were
+  for, and it is meaningless under the Laravel framing.
+- **The batteries.** Wirthy ships no package manager, no installer, one binary.
+  So validation, database, sessions, auth, views, queues, storage are the
+  framework's job rather than npm's. That is *why* the Laravel-shaped tier list
+  exists — not because Laravel is the target.
+
+When the two disagree, the runtime wins: order work by what the reactor makes
+possible, not by what a web framework conventionally provides. A Redis clone
+needs logging, IPC and observability; it does not need views or sessions.
+
+Development is spec-first and test-driven throughout. The artifact chain lives
+under `docs/features/<Feature>/` and no feature starts without its `FEATURE.md`.
 
 The goal is a small, portable, dependency-free framework: one compiled binary
 with no runtime, no package manager, no installer. A modular core of extractable
