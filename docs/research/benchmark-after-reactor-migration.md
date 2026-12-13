@@ -87,14 +87,45 @@ to ~59 MB while working and settles back to ~7 MB.
 The sendfile crossover is intact and is not a regression: at 1 KiB sendfile is
 half the buffered path, at 1 MiB it is ~7.6× and uses 5.4 MB against 59 MB.
 
+## TLS and the proxy — the two paths left unmeasured
+
+Both were verified for correctness after the migration but never under load. Now
+measured, `wrk -t2`, 3 runs each.
+
+**TLS** (`--tls-self-signed`, c=50):
+
+```
+73,234 / 72,787 / 71,065 rps
+```
+
+The earlier record for this route was **57,334** — measured with `ab`. So TLS did
+not get slower; `ab` was understating it by ~27%. Same lesson as the plaintext
+path, in a second place.
+
+**Proxy** (`--proxy` to a second instance, `/proxy/health`, c=20):
+
+```
+8,936 / 8,955 / 8,883 rps, server at 69.7% of one core
+```
+
+Every response 200, and — the point of running it — **no crash**. This is the
+path that died with `epoll_ctl(MOD) → ENOENT` before the fix, and it needs an
+outbound call plus fd reuse to reproduce, which is exactly what a sustained
+proxy load provides. 4 seconds at c=20 is ~35,000 outbound calls with no
+incident.
+
+The proxy is CPU-bound here (69.7% of one core), so this figure is close to a
+real ceiling rather than a client artefact — unlike the plaintext numbers.
+
 ## Conclusion
 
-The migration is **throughput-neutral**, now demonstrated by an interleaved A/B
+The migration is **throughput-neutral**, demonstrated by an interleaved A/B
 rather than by comparing against figures gathered with a different, weaker
 client. The cost is 136 bytes per slot (1.3 MB at the full table), measured
 rather than estimated.
 
-Still not benchmarked: **TLS handshake rate and proxy throughput**. Both were
-verified for correctness after the migration; neither under load. The proxy is
-the path that had the epoll crash, so it deserves its own run before anything
-depends on it at scale.
+Every path now measured: plaintext, chunked streaming, sendfile at three sizes,
+TLS, and the proxy. `ab`'s figures across this project's research docs should be
+read as floors — it saturated before the server did on every route tested here,
+by up to 69% on sendfile and 27% on TLS.
+
