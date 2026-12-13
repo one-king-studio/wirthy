@@ -291,6 +291,16 @@ begin
     Op := EPOLL_CTL_ADD;
 
   R := epoll_ctl(FEfd, Op, cint(AFd), @Ev);
+  if (R < 0) and (Op = EPOLL_CTL_MOD) and (fpgeterrno = ESysENOENT) then
+  begin
+    { THE MAP WENT STALE. A closed fd is removed from the interest list by the
+      kernel automatically, but nothing tells this map - so a reused fd number
+      looks registered when it is not, and MOD fails with ENOENT. Recovering with
+      ADD is correct and cheap: it makes Watch self-healing rather than dependent
+      on every caller remembering to Unwatch before closing. }
+    Op := EPOLL_CTL_ADD;
+    R := epoll_ctl(FEfd, Op, cint(AFd), @Ev);
+  end;
   if R < 0 then
     raise Exception.CreateFmt('epoll_ctl(%d) fd %d failed: errno %d',
       [Op, AFd, fpgeterrno]);
