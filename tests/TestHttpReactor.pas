@@ -259,6 +259,12 @@ type
     procedure RejectsAMalformedRequestWith400;
     procedure ClosesAfterConnectionClose;
     procedure ServesAConcurrentBurst;
+    { THE TEARDOWN PATH. The loop exits with connection slots still open, so
+      Destroy walks a non-free table - the exact path where a buffer released
+      twice corrupts the pool without losing a byte, which no leak gate can see.
+      Bounded by an absolute deadline so the loop leaves WITHOUT draining, which
+      is what makes slots non-free at Destroy. }
+    procedure FreesWithLiveSlotsWithoutCorruptingThePool;
     procedure OffloadsWhenTheHookClaims;
     procedure KeepsServingWhileOffloadWorkIsInFlight;
     procedure ServesAStaticFileWithSendfile;
@@ -1382,6 +1388,70 @@ begin
   finally
     StopServer;
   end;
+end;
+
+{ THE TEARDOWN PATH, and the one that would have caught the destructor
+  double-release: Destroy must walk a NON-FREE table.
+
+  Why it needs a deadline rather than Stop: Stop drains, and a drain closes every
+  idle connection, so the table is empty by the time Destroy runs and the buggy
+  branch is never executed. An absolute deadline makes the loop leave immediately
+  with the slots still open - which is the only way to reach that code. }
+procedure THttpReactorTest.FreesWithLiveSlotsWithoutCorruptingThePool;
+var
+  Fd, N: Integer;
+  Raw: AnsiString;
+  Buf: array[0..4095] of Byte;
+  Before: Int64;
+begin
+  FHandler := TTestHandler.Create;
+  FReactor := TReactor.Create(0, FHandler.Handle);
+  FReactor.ResponseHandler := FHandler.Respond;
+  AssertTrue('listen', FReactor.Listen);
+  FPort := FReactor.BoundPort;
+
+  FRunner := TReactorRunner.Create(FReactor);
+  FRunner.Start;
+  Sleep(120);
+
+  { Two live, IDLE connections: accepted and in the table, but with nothing in
+    flight. Idle is the interesting case because the buffers may or may not have
+    been acquired yet, and the release path must cope with both. }
+  Fd := ConnectToServer;
+  AssertTrue('first connection', Fd >= 0);
+  AssertTrue('second connection', ConnectToServer >= 0);
+
+  { Send one complete request on the first, so its slot definitely has an
+    acquired read buffer and a queued write buffer by teardown. }
+  try
+    Raw := 'GET /health HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+    AssertEquals('request sent', Length(Raw), fpSend(Fd, @Raw[1], Length(Raw), 0));
+    N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 3000);
+    AssertTrue('served before teardown', N > 0);
+
+    Before := FReactor.BufferBytes;
+    AssertTrue('the slot really did acquire a buffer', Before > 0);
+
+    { Kill the loop with slots open. The deadline is in the past, so the next
+      turn leaves without draining. }
+    FReactor.DeadlineMs := 1;
+    FRunner.WaitFor;
+    FRunner.Free;
+    FRunner := nil;
+  finally
+    fpClose(Fd);
+  end;
+
+  { THE ASSERTION THAT MATTERS is that this does not corrupt the heap. Destroy
+    runs here with a non-free table, and the buggy version put the same block on
+    the pool's free list twice - then the pool's own destructor freed it twice.
+    Nothing observable remains afterwards, so the check is simply that the
+    process survives with heaptrc clean: this test runs under `make test-leak`
+    too, and that gate is what turns a silent corruption into a failure. }
+  FReactor.Free;
+  FReactor := nil;
+  FHandler.Free;
+  FHandler := nil;
 end;
 
 procedure THttpReactorTest.OffloadsWhenTheHookClaims;

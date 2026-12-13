@@ -29,7 +29,7 @@ uses
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
   ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetOutbound, NetListen,
-  NetTlsCert;
+  NetTlsCert, NetReactorCore;
 
 const
   ConnectionCount = 10000;
@@ -92,8 +92,14 @@ const
     limit and tuning MaxHeaderCount does nothing. }
   MaxHeaders = 64;
 
+  { The connection state names are the CORE's now, aliased so the ~45 sites that
+    name them keep reading as before. TCoreConnState uses exactly these names. }
+  csFree = ccFree;
+  csReading = ccReading;
+  csWriting = ccWriting;
+  csWaiting = ccWaiting;
+
 type
-  TConnState = (csReading, csWriting, csWaiting, csFree);
 
   { Where a connection is in its TLS life. tsPlain is the default and costs one
     comparison, so an unconfigured server allocates no session at all. }
@@ -172,28 +178,22 @@ type
   { TProtocolFactory is declared in NetProtocol: the reactor CORE creates
     protocols, and it lives at src/net, so the factory type does too. }
 
-  TConnection = record
-    Fd: Integer;
-    State: TConnState;
-    { TLS state. Plain types ONLY: an interface field here would make the whole
-      connection record managed, which breaks every bulk copy and memset in this
-      unit. The session itself lives in FTlsSessions, a parallel array. }
+  { HTTP's per-connection state, keyed by slot. Everything here is HTTP's, not
+    the loop's: TLS position, zero-copy file streaming, the pending reply's
+    disposition, and the three clocks the sweep policies read.
+
+    A PARALLEL ARRAY, not part of the connection record, and that is what lets
+    the record itself be the core's protocol-agnostic TCoreConnection. It
+    follows the idiom this unit already uses six times - FTlsSessions,
+    FProtocols, FStreamModes, FStreamProducers, FRequestScopes, FConnScopes.
+
+    POD ONLY, for the same reason: no interface, no string, nothing managed. }
+  TConnHttpState = record
+    { TLS state. Plain enum; the session itself lives in FTlsSessions. }
     TlsState: TTlsConnState;
-    { True while this connection is parked waiting on an OUTBOUND call, as
-      distinct from waiting on the work pool. The sweep must not reap it as an
-      idle or slowloris connection: it is making progress, just not on its own
-      socket. }
-    WaitingOutbound: Boolean;
-    { Pooled buffers, nil until needed. Cap records the granted class size. }
-    ReadBuf: PByte;
-    ReadLen: Integer;
-    ReadCap: Integer;
-    WriteBuf: PByte;
-    WriteLen: Integer;
-    WriteCap: Integer;
     { Zero-copy file streaming. When FileFd >= 0 the headers have been built into
-      WriteBuf and the BODY comes straight from this descriptor via sendfile, so
-      a large static file never enters process memory.
+      the write buffer and the BODY comes straight from this descriptor via
+      sendfile, so a large static file never enters process memory.
 
       MUST be initialised to -1 on accept and on release: FillChar leaves 0, and
       fd 0 is STDIN. A default of 0 here would quietly stream from the process's
@@ -205,12 +205,6 @@ type
       a time. StreamDone flips when it reports bsDone so the terminator is sent
       exactly once. }
     StreamBody: Boolean;
-    { Streaming mode and producer USED TO LIVE HERE, and moving them out is what
-      makes this record POD: TBodyProduce is a METHOD REFERENCE, so a record
-      containing it is MANAGED, and every connection is memset on accept. A
-      managed field would be silently corrupted by FillChar. They are PARALLEL
-      ARRAYS for the same reason FTlsSessions and FProtocols already are, and
-      this was the last thing tying TConnection to HttpTypes. }
     StreamDone: Boolean;
     RequestsServed: Integer;
     { True when the pending response said Connection: close. }
@@ -230,39 +224,27 @@ type
       never refreshed - so it measures the handshake's total duration. }
     HandshakeDeadlineMs: Int64;
   end;
-  PConnection = ^TConnection;
+  PConnHttp = ^TConnHttpState;
+
+  { The connection record is the CORE's. This alias is what keeps the ~250
+    P^.Fd / P^.ReadBuf / P^.State / P^.WriteLen sites compiling unchanged: those
+    fields are named identically in both records, which is why the split is
+    cheap. HTTP's own per-slot state is TConnHttpState, reached via HttpFor(P). }
+  PConnection = PCoreConnection;
 
   TReactor = class
   private
-    FMultiplexer: TIoMultiplexer;
-    FPool: TBufferPool;
-    FListenFd: Integer;
+    { THE LOOP IS THE CORE'S. It owns the listener, the connection table, the
+      free list, the buffer pool, the multiplexer and the accept path; this unit
+      owns HTTP and registers hooks. There is deliberately NO parallel copy of
+      any of that state here - two tables or two pools would diverge silently. }
+    FCore: TReactorCore;
     FPort: Integer;
     { The port actually bound, which differs from FPort when 0 was requested
       (kernel-assigned). Tests depend on this. }
     FBoundPort: Integer;
-    FConns: array of TConnection;
-    FFreeHead: Integer;
-    FFreeNext: array of Integer;
     FConnCount: Integer;
     FHighWater: Integer;
-    { One fd held back so that an EMFILE can be survived: closing it frees
-      exactly enough to accept and reject the pending connection instead of
-      spinning on a listener that can never progress. }
-    FReserveFd: Integer;
-    FOutOfFds: Int64;
-    { True while accepting is PAUSED because descriptors ran out and the reserve
-      could not be reopened. The listener is unwatched while paused, so the
-      reactor keeps serving existing connections and cannot spin on a pending
-      connection it has no fd to accept. Resumed by the timeout sweep. }
-    FAcceptPaused: Boolean;
-    { When the pause began. A TIME-based backoff, because a state test does not
-      work: reopening the reserve succeeds as soon as we close the rejected fd,
-      even though real descriptors are still exhausted, so a state test resumes
-      immediately and spins at 99% CPU (measured). Time is the honest condition. }
-    FAcceptPausedAtMs: Int64;
-    { How long to stop accepting after descriptor exhaustion. }
-    FAcceptRetryMs: Int64;
     FHandler: TRequestHandler;
     FResponseHandler: TResponseHandler;
     FContextHandler: TContextHandler;
@@ -313,6 +295,10 @@ type
     FProtocols: array of IConnectionProtocol;
     { Streaming response state, keyed by slot: see the note in TConnection. }
     FStreamModes: array of TBodyMode;
+    { HTTP's own per-connection state, keyed by slot. See TConnHttpState: the
+      connection record itself is the core's now, so TLS state, file streaming
+      and the three clocks live here. }
+    FHttp: array of TConnHttpState;
     FStreamProducers: array of TBodyProduce;
     FProtocolFactory: TProtocolFactory;
     { Bounce buffer for files served over TLS: sendfile is unusable there (it
@@ -363,6 +349,8 @@ type
     FOutboundSlot: array of Integer;
     FFileHook: TFileHook;
     FWorkPool: TWorkPool;
+    { The core-assigned index for the work pool's wake fd. -1 when unused. }
+    FWorkExtIndex: Integer;
     { The scheduler the reactor drives. Work posted from any thread lands on the
       reactor thread at the start of each loop turn. Exposed to handlers via
       AsyncScheduler so futures can resolve onto the loop. }
@@ -400,7 +388,26 @@ type
     FSweepIntervalMs: Integer;
     FScratch: array[0..MaxHeaders - 1] of THeader;
     FEvents: array[0..255] of TIoEvent;
-    procedure AcceptAll;
+    { ---- the hooks the core calls. HTTP's half of the loop. ---- }
+    { A connection was accepted. Initialise HTTP's per-slot state, create the
+      protocol, start TLS. The core has already set the fd, the slot index and
+      TCP_NODELAY. }
+    procedure CoreOnAccept(const AConn: PCoreConnection);
+    { The connection is closing. Release HTTP's per-slot state; the core releases
+      the buffers and pushes the slot back on the free list itself. }
+    procedure CoreOnClose(const AConn: PCoreConnection);
+    procedure CoreOnReadable(AConn: PCoreConnection);
+    procedure CoreOnWritable(AConn: PCoreConnection);
+    { Once per turn. False ends the loop. All of this unit's per-turn work. }
+    function CoreOnTurn: Boolean;
+    { Descriptors ran out or the table is full; the core closes the fd after
+      this, so the reply is ours to write. }
+    procedure CoreOnRefuse(AOwner: TReactorCore; AFd: Integer);
+    { A registered external fd became ready - the offload pool's wake fd. }
+    procedure CoreOnExternal(AIndex: Integer);
+    { An outbound call finished; build its reply. }
+    procedure CoreOnOutboundDone(ASlot: Integer; AState: TOutboundState;
+      ATakeResultOk: Boolean; AStatus: Word; const ABody: string);
     procedure ReleaseSlot(ASlot: Integer);
     procedure CloseConnection(ASlot: Integer);
     { Reap connections that have gone quiet. Called only when Wait timed out with
@@ -501,8 +508,8 @@ type
       in csWaiting - the caller must then stop touching it. }
     function TryOutbound(ASlot: Integer; const AReq: TRequest;
       const ARes: TParseResult): Boolean;
-    { One Step on outbound call AIndex, then either re-arm, complete, or fail. }
-    procedure DriveOutbound(AIndex: Integer);
+    { The outbound call itself is driven by the core; its completion arrives
+      through CoreOnOutboundDone. }
     function FreeOutboundSlot: Integer;
     { Advance the handshake by exactly ONE step and re-arm interest accordingly.
       Returns True when the connection is ready (or plaintext) and the caller may
@@ -522,7 +529,13 @@ type
     procedure FinishConnScope(ASlot: Integer);
   public
     constructor Create(APort: Integer; AHandler: TRequestHandler);
-    destructor Destroy; override;
+    { HTTP's per-connection state for a slot. Never nil: the array is allocated
+    with the table. }
+  function HttpFor(P: PConnection): PConnHttp;
+  { The connection record for a slot, from THE CORE's table. There is no second
+    table: the core owns it, this unit only reads it. }
+  function Conn(ASlot: Integer): PConnection;
+  destructor Destroy; override;
     function Listen: Boolean;
     { Take over an ALREADY-BOUND, already-listening descriptor instead of
       creating one. Used by the cluster's shared-fd strategy, where the
@@ -661,14 +674,6 @@ begin
   FPort := APort;
   FBoundPort := APort;
   FHandler := AHandler;
-  FListenFd := -1;
-  FReserveFd := -1;
-  FOutOfFds := 0;
-  FAcceptPaused := False;
-  FAcceptPausedAtMs := 0;
-  { 250 ms: at worst 4 wakeups a second while descriptors are exhausted, versus
-    the 99% CPU busy-spin this replaces. }
-  FAcceptRetryMs := 250;
   FHandshakeTimeoutMs := HandshakeTimeoutMs;
   FShutdownPhase := spRunning;
   FShutdownDeadlineMs := 5000;
@@ -676,24 +681,31 @@ begin
   FDrainedWhileActive := 0;
   FSweepIntervalMs := 1000;
   FLastSweepMs := 0;
-  FMultiplexer := CreateMultiplexer;
-  FPool := TBufferPool.Create;
-  SetLength(FConns, ConnectionCount);
-  SetLength(FFreeNext, ConnectionCount);
-  for I := 0 to ConnectionCount - 1 do
-  begin
-    FConns[I].State := csFree;
-    FConns[I].Fd := -1;
-    FConns[I].ReadBuf := nil;
-    FConns[I].WriteBuf := nil;
-    FConns[I].ReadCap := 0;
-    FConns[I].WriteCap := 0;
-    if I < ConnectionCount - 1 then
-      FFreeNext[I] := I + 1
-    else
-      FFreeNext[I] := -1;
-  end;
-  FFreeHead := 0;
+  { THE CORE OWNS THE LOOP: listener, table, free list, pool, multiplexer and
+    the accept path. This unit registers hooks and owns HTTP. }
+  FCore := TReactorCore.Create(APort);
+  FCore.Config.AcceptBacklog := 4096;
+  FCore.Config.ReserveFd := True;
+  { Without Nagle disabled a small header segment waits for the peer's delayed
+    ACK: measured on this codebase at 1,220 rps and 41 ms per request. }
+  FCore.Config.TcpNoDelay := True;
+  { 250 ms: at worst 4 wakeups a second while descriptors are exhausted, versus
+    the 99% CPU busy-spin an immediate resume produced (measured twice). }
+  FCore.Config.AcceptRetryMs := 250;
+  FCore.OnAccept := CoreOnAccept;
+  FCore.OnClose := CoreOnClose;
+  FCore.OnReadable := CoreOnReadable;
+  FCore.OnWritable := CoreOnWritable;
+  FCore.OnTurn := CoreOnTurn;
+  FCore.OnRefuse := CoreOnRefuse;
+  FCore.OnExternal := CoreOnExternal;
+  FCore.OnOutboundDone := CoreOnOutboundDone;
+  { DELIBERATELY NOT FCore.ProtocolFactory. Protocols must stay behind this
+    unit's TLS step; the core would drive them on raw ciphertext. }
+  { -1: no external fd registered. An uninitialised 0 would compare equal to
+    external index 0 if anything ever registered one, and dispatch the wrong
+    event. Cheap to be explicit. }
+  FWorkExtIndex := -1;
   FConnCount := 0;
   FHighWater := 0;
   FTotalRequests := 0;
@@ -727,10 +739,13 @@ begin
   end;
   SetLength(FTlsSessions, ConnectionCount);
   SetLength(FProtocols, ConnectionCount);
+  SetLength(FHttp, ConnectionCount);
   SetLength(FStreamModes, ConnectionCount);
   SetLength(FStreamProducers, ConnectionCount);
   for I := 0 to ConnectionCount - 1 do
   begin
+    { fd 0 is STDIN: a zeroed FileFd would mean "stream standard input". }
+    FHttp[I].FileFd := -1;
     FStreamModes[I] := bmEmpty;
     FStreamProducers[I] := nil;
   end;
@@ -758,28 +773,34 @@ begin
   FBridge.Free;
   FRequestArena.Done;
   for I := 0 to ConnectionCount - 1 do
-    if FConns[I].State <> csFree then
+    if Conn(I)^.State <> csFree then
     begin
-      if FConns[I].ReadBuf <> nil then
-        FPool.Release(FConns[I].ReadBuf, FConns[I].ReadCap);
-      if FConns[I].WriteBuf <> nil then
+      if Conn(I)^.ReadBuf <> nil then
+        FCore.Pool.Release(Conn(I)^.ReadBuf, Conn(I)^.ReadCap);
+      if Conn(I)^.WriteBuf <> nil then
       begin
-        { The SAME convention ReleaseSlot uses: a positive capacity means the
-          buffer came from the pool, a negative one means it was allocated
-          exactly (a large response, or a protocol's output). Releasing a
-          GetMem'd pointer to the pool leaks it - which is what the leak gate
-          caught here, one 10-byte protocol response at a time. }
-        if FConns[I].WriteCap > 0 then
-          FPool.Release(FConns[I].WriteBuf, FConns[I].WriteCap)
+        { A NEGATIVE capacity means a direct allocation (a large response, or a
+          protocol's output); anything else came from a pool class. }
+        if Conn(I)^.WriteCap < 0 then
+          FreeMem(Conn(I)^.WriteBuf)
         else
-          FreeMem(FConns[I].WriteBuf);
+          FCore.Pool.Release(Conn(I)^.WriteBuf, Conn(I)^.WriteCap);
       end;
-      fpClose(FConns[I].Fd);
+      fpClose(Conn(I)^.Fd);
+      { CLEAR THE POINTERS. FCore.Free below walks the same table and calls its
+        own ReleaseSlot, which returns any non-nil buffer to the pool again. Two
+        releases of one block push the same address onto a free list twice, and
+        the next two Acquires hand out the SAME memory to two connections - silent
+        cross-connection corruption, not a crash. Clearing here is what makes the
+        two passes independent. The leak gate cannot see this one: nothing is
+        lost, it is double-freed. }
+      Conn(I)^.ReadBuf := nil;
+      Conn(I)^.WriteBuf := nil;
+      Conn(I)^.ReadCap := 0;
+      Conn(I)^.WriteCap := 0;
     end;
-  if FListenFd >= 0 then
-    fpClose(FListenFd);
-  if FReserveFd >= 0 then
-    fpClose(FReserveFd);
+  { The listener and the EMFILE reserve belong to the core, which closes them in
+    its own destructor. Closing them here would be a double close. }
   { Last resort: a lifecycle still here means its slot never closed. Finishing
     and freeing it is the difference between a clean shutdown and a leak that the
     leak check blames on whatever test runs next. }
@@ -825,8 +846,10 @@ begin
     arena. Without this the process leaks exactly one body at shutdown - small,
     but "small" is how leaks get accepted. }
   FResp.ReleaseBody;
-  FPool.Free;
-  FMultiplexer.Free;
+  { The core owns the multiplexer, the pool, the listener and the table, so it
+    frees them. LAST, after the per-slot interface arrays above are cleared, so a
+    protocol's OnClosed never runs against a destroyed core. }
+  FCore.Free;
   inherited;
 end;
 
@@ -850,26 +873,19 @@ begin
 
     The kernel CLAMPS this to net.core.somaxconn (4096 here), so asking for more is
     pointless and asking for less is a self-inflicted limit. }
-  FListenFd := ListenOnPort(Word(FPort), Bound, 4096, Fam, Err);
-  if FListenFd < 0 then
+  { THE BIND IS THE CORE'S. It owns the listener and the multiplexer now, so it
+    does the dual-stack bind, the set-non-blocking, the watch and the EMFILE
+    reserve. The backlog is a policy, set through Config in the constructor.
+
+    What stays here is HTTP's: the middleware chain and the TLS credentials,
+    both of which are built once at boot rather than per request. }
+  if not FCore.Listen then
   begin
-    WriteLn(StdErr, 'bind failed on port ', FPort, ': ', Err);
+    WriteLn(StdErr, 'bind failed on port ', FPort);
     Exit;
   end;
-  FListenFamily := Fam;
-  if Bound <> 0 then
-    FBoundPort := Bound
-  else
-    FBoundPort := FPort;
-
-  SetNonBlocking(FListenFd);
-  FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
-
-  { Reserve one descriptor. If the process later runs out of fds, closing this
-    gives exactly enough room to accept and reject the pending connection, so
-    the loop makes progress instead of spinning on a listener that can never be
-    drained. }
-  FReserveFd := fpOpen('/dev/null', O_RDONLY);
+  FListenFamily := FCore.ListenFamily;
+  FBoundPort := FCore.BoundPort;
 
   { BUILD THE MIDDLEWARE CHAIN ONCE. With no chain registered FDispatch stays
     nil and dispatch is a direct call, so the default path pays one Assigned
@@ -924,17 +940,16 @@ end;
 
 function TReactor.AdoptListener(AFd: Integer): Boolean;
 begin
-  Result := False;
-  if AFd < 0 then
-    Exit;
   { The supervisor already bound and listened. Do not bind again: with N workers
     inheriting ONE descriptor, a second bind would fail (and, with SO_REUSEPORT,
-    would create N separate listeners - the strategy we did NOT choose here). }
-  FListenFd := AFd;
-  SetNonBlocking(FListenFd);
-  FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
-  FReserveFd := fpOpen('/dev/null', O_RDONLY);
-  Result := True;
+    would create N separate listeners - the strategy we did NOT choose here).
+
+    The core adopts it, so the listener and the reserve fd live in one place. }
+  Result := FCore.AdoptListener(AFd);
+  if not Result then
+    Exit;
+  FListenFamily := FCore.ListenFamily;
+  FBoundPort := FCore.BoundPort;
 end;
 
 procedure TReactor.Stop;
@@ -1152,7 +1167,7 @@ var
   Sent: Integer;
   OutSlice: TSlice;
 begin
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
 
   { Flush what is queued. }
   while P^.WriteLen > 0 do
@@ -1182,14 +1197,14 @@ begin
     end;
     { Stay in csWriting and keep write interest armed for the next flush. }
     P^.State := csWriting;
-    FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+    FCore.WantWrite(P);
     Exit;
   end;
 
   { Nothing left: back to reading. Re-arm read interest, which is what the
     protocol path needs after every flush. }
   P^.State := csReading;
-  FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));
+  FCore.WantRead(P);
 end;
 
 procedure TReactor.SwapProtocol(ASlot: Integer; const AOldOutput: TSlice);
@@ -1198,7 +1213,7 @@ var
   Next: IConnectionProtocol;
   NewOutput: TSlice;
 begin
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
 
   { The old protocol's parting output - a 101 response, for WebSocket. Queued
     through the write buffer so it is flushed before anything the replacement
@@ -1251,7 +1266,7 @@ begin
   end;
 
   P^.State := csWriting;
-  FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+  FCore.WantWrite(P);
 
   { KNOWN GAP, stated rather than hidden: bytes that arrived in the SAME read as
     the upgrade request are held by the OLD protocol and are lost when it is
@@ -1269,7 +1284,7 @@ var
   OutSlice: TSlice;
   Buf: array[0..16383] of Byte;
 begin
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
   if FProtocols[ASlot] = nil then
     Exit;
 
@@ -1312,7 +1327,7 @@ begin
       Exit;
     end;
     P^.State := csWriting;
-    FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+    FCore.WantWrite(P);
     Exit;
   end;
 
@@ -1343,7 +1358,7 @@ begin
   Now64 := Int64(GetTickCount64);
   for I := 0 to ConnectionCount - 1 do
   begin
-    P := @FConns[I];
+    P := Conn(I);
     if P^.State = csFree then
       Continue;
     { Never reap mid-write: an in-flight response must be flushed. }
@@ -1359,9 +1374,9 @@ begin
       HandshakeDeadlineMs is 0 for a plaintext connection and is cleared when the
       handshake completes, so this is one comparison on a path that is already
       walking every slot. }
-    if (P^.HandshakeDeadlineMs <> 0) and
-       (P^.TlsState = tlsHandshake) and
-       (Now64 - P^.HandshakeDeadlineMs > FHandshakeTimeoutMs) then
+    if (HttpFor(P)^.HandshakeDeadlineMs <> 0) and
+       (HttpFor(P)^.TlsState = tlsHandshake) and
+       (Now64 - HttpFor(P)^.HandshakeDeadlineMs > FHandshakeTimeoutMs) then
     begin
       CloseConnection(I);
       Continue;
@@ -1369,22 +1384,22 @@ begin
 
     { Slowloris guard: a request that has STARTED but not completed within the
       header budget is dropped, however slowly it trickles. }
-    if (P^.RequestStartMs <> 0) and
-       (Now64 - P^.RequestStartMs > HeaderTimeoutMs) then
+    if (HttpFor(P)^.RequestStartMs <> 0) and
+       (Now64 - HttpFor(P)^.RequestStartMs > HeaderTimeoutMs) then
     begin
       CloseConnection(I);
       Continue;
     end;
 
     { Keep-alive idle reaper. }
-    if Now64 - P^.LastActiveMs > IdleTimeoutMs then
+    if Now64 - HttpFor(P)^.LastActiveMs > IdleTimeoutMs then
       CloseConnection(I);
   end;
 end;
 
 function TReactor.GetBufferBytes: Int64;
 begin
-  Result := FPool.Outstanding;
+  Result := FCore.Pool.Outstanding;
 end;
 
 function TReactor.AsyncScheduler: IAsyncScheduler;
@@ -1432,7 +1447,7 @@ begin
       whatever connection now owns it. }
     if (Outcome.Slot < 0) or (Outcome.Slot >= ConnectionCount) then
       Continue;
-    P := @FConns[Outcome.Slot];
+    P := Conn(Outcome.Slot);
     if P^.State <> csWaiting then
       Continue;
 
@@ -1444,7 +1459,7 @@ begin
     begin
       AdvanceStage(Outcome.Slot, rsResponded);
       P^.State := csWriting;
-      FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Outcome.Slot + 1));
+      FCore.WantWrite(P);
     end
     else
     begin
@@ -1457,7 +1472,7 @@ end;
 
 function TReactor.GetBufferBlocks: Integer;
 begin
-  Result := FPool.BlocksLive;
+  Result := FCore.Pool.BlocksLive;
 end;
 
 procedure TReactor.ResetResponseState(ASlot: Integer; P: PConnection);
@@ -1467,10 +1482,10 @@ begin
     accounting. This clears only the per-RESPONSE description, which is what must
     not leak from one request into the next on a reused connection. }
   P^.WriteLen := 0;
-  P^.CloseAfterWrite := False;
-  P^.StreamBody := False;
+  HttpFor(P)^.CloseAfterWrite := False;
+  HttpFor(P)^.StreamBody := False;
   FStreamProducers[ASlot] := nil;
-  P^.StreamDone := False;
+  HttpFor(P)^.StreamDone := False;
   FStreamModes[ASlot] := bmEmpty;
   { FileFd is left alone on purpose: it is set to -1 in ReleaseSlot and on accept,
     and a descriptor still open here belongs to a stream that has not finished -
@@ -1566,163 +1581,62 @@ begin
   if Call = nil then
     Exit;
 
-  Idx := FreeOutboundSlot;
-  if Idx < 0 then
-  begin
-    { Full: fail closed with 503 rather than growing. The inbound side already
-      behaves this way when its pool refuses, and a proxy that queues without
-      limit is an OOM with a nicer name. }
-    if not BuildResponse(ASlot, Status503ServiceUnavailable,
-      'Service Unavailable' + #10, False) then
-      Exit(True);
-    AdvanceStage(ASlot, rsResponded);
-    P := @FConns[ASlot];
-    P^.State := csWriting;
-    Exit(True);
-  end;
-
-  FOutboundCalls[Idx] := Call;
-  FOutboundSlot[Idx] := ASlot;
-
   { Consume the request NOW, exactly as the offload path does: the answer comes
     back later and must not be re-parsed when the next bytes arrive. }
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
   Start := Integer(ARes.Consumed);
   Left := P^.ReadLen - Start;
   if Left > 0 then
     Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
   P^.ReadLen := Left;
-  P^.RequestStartMs := 0;
-  P^.State := csWaiting;
-  P^.WaitingOutbound := True;
+  HttpFor(P)^.RequestStartMs := 0;
 
-  { KICK IT OFF BEFORE ARMING. A freshly created call has no socket yet - the
-    exchange creates its connection on the FIRST Step - so arming here read
-    Socket = -1, watched nothing, and the call was never driven: the client hung
-    until it timed out. One Step starts the connect and gives us a descriptor.
+  { THE CORE DRIVES IT. SubmitOutbound claims an outbound slot, parks the
+    connection in ccWaiting, un-watches the inbound socket, steps the call once
+    so it has a descriptor, and arms that descriptor. All of that used to be
+    hand-rolled here - and the hand-rolled version shipped a bug where a
+    freshly created call had no socket yet, so nothing was watched and the client
+    hung until it timed out. The core's version does the Step first.
 
-    The first version of this had no Step and no sweep, which is a call that is
-    registered but unreachable - the same shape as a promise nobody resolves. }
-  Call.Step;
-
-  if Call.Socket >= 0 then
+    False means the outbound table is full: fail closed with 503 rather than
+    growing, because an unbounded queue of pending upstream calls is an OOM with
+    a nicer name. }
+  if not FCore.SubmitOutbound(ASlot, Call) then
   begin
-    if Call.NeedsWrite then
-      FMultiplexer.Watch(Call.Socket, [BW_IOWrite], OutboundTagBase + PtrUInt(Idx))
+    P^.WaitingOutbound := False;
+    if BuildResponse(ASlot, Status503ServiceUnavailable,
+      'Service Unavailable' + #10, False) then
+    begin
+      AdvanceStage(ASlot, rsResponded);
+      P^.State := csWriting;
+      FCore.WantWrite(P);
+    end
     else
-      FMultiplexer.Watch(Call.Socket, [BW_IORead], OutboundTagBase + PtrUInt(Idx));
+      FCore.Close(ASlot);
   end;
   Result := True;
 end;
 
-procedure TReactor.DriveOutbound(AIndex: Integer);
-var
-  Call: IOutboundCall;
-  Slot: Integer;
-  P: PConnection;
-  St: TOutboundState;
-  Status: Word;
-  Body: string;
-  Ok: Boolean;
-begin
-  if (AIndex < 0) or (AIndex >= MaxOutbound) then
-    Exit;
-  Call := FOutboundCalls[AIndex];
-  if Call = nil then
-    Exit;
-  Slot := FOutboundSlot[AIndex];
-
-  St := Call.Step;
-  case St of
-    osPending:
-      begin
-        { Re-arm: a call can want the other interest between turns, and one with
-          no descriptor is polled next sweep. }
-        if Call.Socket >= 0 then
-        begin
-          if Call.NeedsWrite then
-            FMultiplexer.Watch(Call.Socket, [BW_IOWrite], OutboundTagBase + PtrUInt(AIndex))
-          else
-            FMultiplexer.Watch(Call.Socket, [BW_IORead], OutboundTagBase + PtrUInt(AIndex));
-        end;
-        Exit;
-      end;
-    osDone:
-      begin
-        Status := 200;
-        Body := '';
-        Ok := Call.TakeResult(Status, Body);
-        Call.Close;
-        FOutboundCalls[AIndex] := nil;
-        FOutboundSlot[AIndex] := -1;
-        if (Slot >= 0) and (Slot < ConnectionCount) then
-        begin
-          P := @FConns[Slot];
-          P^.WaitingOutbound := False;
-          if not Ok then
-          begin
-            if BuildResponse(Slot, Status502BadGateway,
-              'Bad Gateway' + #10, False) then
-            begin
-              AdvanceStage(Slot, rsResponded);
-              P^.State := csWriting;
-              FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Slot + 1));
-            end
-            else
-              CloseConnection(Slot);
-          end
-          else if BuildResponse(Slot, Status, Body, True) then
-          begin
-            AdvanceStage(Slot, rsResponded);
-            P^.State := csWriting;
-            FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Slot + 1));
-          end
-          else
-            CloseConnection(Slot);
-        end;
-      end;
-    osFailed:
-      begin
-        Call.Close;
-        FOutboundCalls[AIndex] := nil;
-        FOutboundSlot[AIndex] := -1;
-        if (Slot >= 0) and (Slot < ConnectionCount) then
-        begin
-          P := @FConns[Slot];
-          P^.WaitingOutbound := False;
-          if BuildResponse(Slot, Status502BadGateway,
-            'Bad Gateway: ' + Call.Error + #10, False) then
-          begin
-            AdvanceStage(Slot, rsResponded);
-            P^.State := csWriting;
-            FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Slot + 1));
-          end
-          else
-            CloseConnection(Slot);
-        end;
-      end;
-  end;
-end;
 
 procedure TReactor.StartTls(ASlot: Integer);
 var
   P: PConnection;
   St: TTlsStep;
 begin
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
   if not FTlsEnabled then
   begin
-    P^.TlsState := tlsPlain;
+    HttpFor(P)^.TlsState := tlsPlain;
     Exit;
   end;
   FTlsSessions[ASlot] := NewTlsSession;
-  P^.TlsState := tlsHandshake;
+  HttpFor(P)^.TlsState := tlsHandshake;
   try
     St := FTlsSessions[ASlot].Start(FTlsCred, P^.Fd);
   except
     { A session that cannot even start is a per-connection failure, not a reason
       to take the server down. Close it and count it. }
-    P^.TlsState := tlsFailed;
+    HttpFor(P)^.TlsState := tlsFailed;
     CloseTls(ASlot);
     CloseConnection(ASlot);
     Exit;
@@ -1730,14 +1644,14 @@ begin
   case St of
     tsDone:
       begin
-        P^.TlsState := tlsReady;
+        HttpFor(P)^.TlsState := tlsReady;
         { Usable: the budget no longer applies. }
-        P^.HandshakeDeadlineMs := 0;
+        HttpFor(P)^.HandshakeDeadlineMs := 0;
       end;
-    tsWantRead, tsWantWrite: P^.TlsState := tlsHandshake;
+    tsWantRead, tsWantWrite: HttpFor(P)^.TlsState := tlsHandshake;
     tsFailed:
       begin
-        P^.TlsState := tlsFailed;
+        HttpFor(P)^.TlsState := tlsFailed;
         CloseTls(ASlot);
         CloseConnection(ASlot);
       end;
@@ -1755,12 +1669,12 @@ var
   St: TTlsStep;
 begin
   Result := False;
-  P := @FConns[ASlot];
-  if P^.TlsState = tlsPlain then
+  P := Conn(ASlot);
+  if HttpFor(P)^.TlsState = tlsPlain then
     Exit(True);
-  if P^.TlsState = tlsReady then
+  if HttpFor(P)^.TlsState = tlsReady then
     Exit(True);
-  if P^.TlsState <> tlsHandshake then
+  if HttpFor(P)^.TlsState <> tlsHandshake then
     Exit(False);
   if FTlsSessions[ASlot] = nil then
     Exit(False);
@@ -1770,27 +1684,27 @@ begin
   case St of
     tsDone:
       begin
-        P^.TlsState := tlsReady;
-        P^.LastActiveMs := Int64(GetTickCount64);
+        HttpFor(P)^.TlsState := tlsReady;
+        HttpFor(P)^.LastActiveMs := Int64(GetTickCount64);
         { Usable: the budget no longer applies. }
-        P^.HandshakeDeadlineMs := 0;
+        HttpFor(P)^.HandshakeDeadlineMs := 0;
         Result := True;
       end;
     tsWantRead:
       begin
-        P^.LastActiveMs := Int64(GetTickCount64);
-        FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));
+        HttpFor(P)^.LastActiveMs := Int64(GetTickCount64);
+        FCore.WantRead(P);
       end;
     tsWantWrite:
       begin
-        P^.LastActiveMs := Int64(GetTickCount64);
-        FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+        HttpFor(P)^.LastActiveMs := Int64(GetTickCount64);
+        FCore.WantWrite(P);
       end;
     tsFailed:
       begin
         if FTlsSessions[ASlot] <> nil then
           WriteLn(StdErr, 'TLS STEP FAILED: ', FTlsSessions[ASlot].LastError);
-        P^.TlsState := tlsFailed;
+        HttpFor(P)^.TlsState := tlsFailed;
         CloseTls(ASlot);
         CloseConnection(ASlot);
       end;
@@ -1819,18 +1733,37 @@ end;
 
   Returns the same shape as fpRecv: >0 bytes, 0 on clean EOF, -1 on would-block
   or error, with fpgeterrno set so the caller's existing branches still work. }
+function TReactor.HttpFor(P: PConnection): PConnHttp;
+begin
+  { Keyed on the slot index, which the accept path sets. Guarded because a
+    zeroed record would read slot 0 and silently share another connection's
+    state - worse than a crash. }
+  if (P = nil) or (P^.Slot < 0) or (P^.Slot >= ConnectionCount) then
+    Exit(@FHttp[0]);
+  Result := @FHttp[P^.Slot];
+end;
+
+function TReactor.Conn(ASlot: Integer): PConnection;
+begin
+  { One funnel for every table access in this unit. Today it points at the local
+    table; the migration's last step changes this one line to ask the core. }
+  if (ASlot < 0) or (ASlot >= ConnectionCount) then
+    Exit(nil);
+  Result := FCore.ConnectionAt(ASlot);
+end;
+
 function TReactor.ConnRecv(ASlot: Integer; ABuf: Pointer; ALen: Integer): Integer;
 var
   P: PConnection;
   St: TTlsStep;
   Count: Integer;
 begin
-  P := @FConns[ASlot];
-  if P^.TlsState <> tlsReady then
+  P := Conn(ASlot);
+  if HttpFor(P)^.TlsState <> tlsReady then
   begin
     { Plaintext, OR not yet handshaken. A caller that reaches here mid-handshake
       is a bug, but reading raw bytes then would be worse than refusing. }
-    if P^.TlsState <> tlsPlain then
+    if HttpFor(P)^.TlsState <> tlsPlain then
       Exit(0);
     Exit(fpRecv(P^.Fd, ABuf, ALen, 0));
   end;
@@ -1857,10 +1790,10 @@ var
   St: TTlsStep;
   Count: Integer;
 begin
-  P := @FConns[ASlot];
-  if P^.TlsState <> tlsReady then
+  P := Conn(ASlot);
+  if HttpFor(P)^.TlsState <> tlsReady then
   begin
-    if P^.TlsState <> tlsPlain then
+    if HttpFor(P)^.TlsState <> tlsPlain then
       Exit(-1);
     Exit(fpSend(P^.Fd, ABuf, ALen, 0));
   end;
@@ -1941,229 +1874,226 @@ begin
 end;
 
 procedure TReactor.ReleaseSlot(ASlot: Integer);
-var
-  P: PConnection;
 begin
-  P := @FConns[ASlot];
-  { Return pooled buffers immediately: a closed connection holding a buffer is
-    the leak this design exists to avoid. }
-  if P^.ReadBuf <> nil then
-  begin
-    FPool.Release(P^.ReadBuf, P^.ReadCap);
-    P^.ReadBuf := nil;
-  end;
-  if P^.WriteBuf <> nil then
-  begin
-    { Positive capacity means it came from the pool; negative means BuildResponse
-      allocated it exactly because the response exceeded every class. }
-    if P^.WriteCap > 0 then
-      FPool.Release(P^.WriteBuf, P^.WriteCap)
-    else
-      FreeMem(P^.WriteBuf);
-    P^.WriteBuf := nil;
-    P^.WriteCap := 0;
-  end;
-  P^.ReadLen := 0;
-  P^.ReadCap := 0;
-  P^.WriteLen := 0;
-  P^.WriteCap := 0;
-  P^.CloseAfterWrite := False;
-  { Close any streamed file and reset to -1. fd 0 is STDIN, so a zeroed field
-    would mean "stream standard input" - the reason this is set explicitly in
-    both the accept path and here. }
-  if P^.FileFd >= 0 then
-    fpClose(P^.FileFd);
-  P^.FileFd := -1;
-  P^.FileOffset := 0;
-  P^.FileRemaining := 0;
-  P^.StreamBody := False;
-  FStreamProducers[ASlot] := nil;
-  { CLEAR THE MODE TOO. ResetResponseState clears it per request, so a missing
-    clear here is currently masked - but only by that ordering. A connection that
-    dies mid-stream leaves bmStreaming in a slot about to be recycled, and the
-    next occupant would inherit it if ResetResponseState ever moved or a code path
-    reached OnWritable first. Parallel arrays must be released as a set, or the
-    invariant is invisible and fragile. }
-  FStreamModes[ASlot] := bmEmpty;
-  P^.StreamDone := False;
-  { THE COMPLETION FUNNEL. Every path that ends a connection passes through
-    here - a dead peer, an idle reap, a header timeout, a write error, a failed
-    stream, a refused offload, and a Connection: close after a flush - so
-    finishing unconditionally here is what makes rsCompleted an invariant rather
-    than a habit. Finish is idempotent, so a request already completed when its
-    response was flushed is not completed twice. }
-  FinishLifecycle(ASlot);
-  FinishScope(ASlot);
-  { The connection scope dies with the SOCKET, not with a request - this is the
-    only place in the close funnel that matches its lifetime. Placed after the
-    request scope so a request service is shut down before the connection
-    service it may depend on. }
-  FinishConnScope(ASlot);
-  { The TLS session holds the same fd, so it must be released before the fd is
-    closed and before the slot is reused. Close, not free: the interface refcount
-    frees it when the last reference goes. }
-  CloseTls(ASlot);
-  { Tell the protocol the connection is gone, then drop the reference. OnClosed
-    is where a protocol releases its own resources; the nil assignment is what
-    frees it, since this array holds the only reference. }
-  if FProtocols[ASlot] <> nil then
-  begin
-    FProtocols[ASlot].OnClosed;
-    FProtocols[ASlot] := nil;
-  end;
-  P^.State := csFree;
-  P^.Fd := -1;
-  FFreeNext[ASlot] := FFreeHead;
-  FFreeHead := ASlot;
-  Dec(FConnCount);
+  { The close funnel is the CORE's now: it unwatches the fd, closes it, calls
+    CoreOnClose (HTTP's per-slot cleanup), releases the pooled buffers and pushes
+    the slot back on the free list. Doing any of that here as well would be a
+    double free. }
+  FCore.Close(ASlot);
 end;
 
 procedure TReactor.CloseConnection(ASlot: Integer);
 begin
-  if FConns[ASlot].State = csFree then
+  { Idempotent in the core: a slot already free is a no-op. CoreOnClose fires
+    FOnConn(False), so it must not be fired again here. }
+  FCore.Close(ASlot);
+end;
+
+
+procedure TReactor.CoreOnAccept(const AConn: PCoreConnection);
+var
+  Slot: Integer;
+begin
+  Slot := AConn^.Slot;
+
+  { The core has already accepted the fd, set it non-blocking, applied
+    TCP_NODELAY from Config, assigned the slot and adopted the record. What is
+    left is HTTP's: the per-slot state, the protocol, and TLS. }
+  FHttp[Slot] := Default(TConnHttpState);
+  { -1, not 0. fd 0 is STDIN, and a zeroed FileFd would mean "stream standard
+    input". }
+  FHttp[Slot].FileFd := -1;
+  FHttp[Slot].LastActiveMs := Int64(GetTickCount64);
+  { The handshake budget starts HERE, at accept, and is never refreshed: a TLS
+    connection gets a fixed window to become usable. 0 means TLS is off, so the
+    comparison in the sweep never fires. }
+  if FTlsEnabled then
+    FHttp[Slot].HandshakeDeadlineMs := FHttp[Slot].LastActiveMs
+  else
+    FHttp[Slot].HandshakeDeadlineMs := 0;
+  FStreamProducers[Slot] := nil;
+  FStreamModes[Slot] := bmEmpty;
+
+  Inc(FConnCount);
+  if FConnCount > FHighWater then
+    FHighWater := FConnCount;
+
+  { A PROTOCOL, if a factory is set. Created after the fd is known and before
+    any byte arrives. }
+  if Assigned(FProtocolFactory) then
+    FProtocols[Slot] := FProtocolFactory;
+
+  { TLS FIRST, before any byte is read. StartTls may close the connection
+    itself, in which case State is already ccFree and the core will not re-arm
+    it. }
+  StartTls(Slot);
+  if AConn^.State = ccFree then
     Exit;
-  FMultiplexer.Unwatch(FConns[ASlot].Fd);
-  fpClose(FConns[ASlot].Fd);
-  ReleaseSlot(ASlot);
+
+  if Assigned(FOnConn) then
+    FOnConn(True);
+end;
+
+procedure TReactor.CoreOnClose(const AConn: PCoreConnection);
+var
+  Slot: Integer;
+begin
+  Slot := AConn^.Slot;
+  if (Slot < 0) or (Slot >= ConnectionCount) then
+    Exit;
+
+  { CAUTION, and it has bitten before: fd 0 is STDIN. }
+  if FHttp[Slot].FileFd >= 0 then
+    fpClose(FHttp[Slot].FileFd);
+  FHttp[Slot] := Default(TConnHttpState);
+  FHttp[Slot].FileFd := -1;
+
+  { The parallel arrays are released AS A SET. A connection that dies mid-stream
+    leaves bmStreaming in a slot about to be recycled, and the next occupant
+    would inherit it. }
+  FStreamProducers[Slot] := nil;
+  FStreamModes[Slot] := bmEmpty;
+
+  { THE COMPLETION FUNNEL. Every path that ends a connection passes through
+    here, so finishing unconditionally is what makes rsCompleted an invariant
+    rather than a habit. Finish is idempotent, so a request already completed
+    when its response was flushed is not completed twice. }
+  FinishLifecycle(Slot);
+  FinishScope(Slot);
+  { The connection scope dies with the SOCKET, not with a request - the only
+    place in the funnel that matches its lifetime. After the request scope, so a
+    request service shuts down before the connection service it may depend on. }
+  FinishConnScope(Slot);
+  { The TLS session holds the same fd, so it goes before the slot is reused.
+    Close, not free: the interface refcount frees it when the last reference
+    goes. }
+  CloseTls(Slot);
+
+  if FProtocols[Slot] <> nil then
+  begin
+    FProtocols[Slot].OnClosed;
+    FProtocols[Slot] := nil;
+  end;
+
+  { The core releases the buffers and pushes the slot onto the free list; doing
+    either here would double-free. }
+  Dec(FConnCount);
   if Assigned(FOnConn) then
     FOnConn(False);
 end;
 
-procedure TReactor.AcceptAll;
+procedure TReactor.CoreOnReadable(AConn: PCoreConnection);
+begin
+  OnReadable(AConn^.Slot);
+end;
+
+procedure TReactor.CoreOnWritable(AConn: PCoreConnection);
+begin
+  OnWritable(AConn^.Slot);
+end;
+
+{ Once per turn, before the core waits. All of this unit's time-based work lives
+  here; the core deliberately knows none of it. Returning False ends the loop,
+  which is how a drain finishes without polling. }
+function TReactor.CoreOnTurn: Boolean;
 var
-  Fd, Slot: Integer;
-  Err: cint;
-  Opt: cint;
+  Now64: Int64;
+begin
+  Result := True;
+  Now64 := Int64(GetTickCount64);
+
+  { SHUTDOWN FIRST, so no new work is taken on once Stop has been called.
+    DrainStep returns True only when it is safe to leave; breaking any earlier is
+    what used to truncate in-flight responses. }
+  if FShutdownPhase = spDraining then
+    if DrainStep then
+      Exit(False);
+
+  { A deadline makes --once-ms real. }
+  if (FDeadlineMs <> 0) and (Now64 >= FDeadlineMs) then
+    Exit(False);
+
+  { The process-wide stop request, set by a signal handler. Routing it through
+    Stop - rather than breaking here - is what puts SIGTERM on the same phase
+    transition as an explicit shutdown, so there is one exit path. }
+  if GStopRequested then
+    Stop;
+
+  { THE BRIDGE: every continuation posted from any thread runs here, on this
+    thread. One call per turn drains to quiescence, so a chained stage resolves
+    in this turn rather than one per turn. }
+  FBridge.DrainOnce;
+
+  { The timeout sweep, at most once a second. It must NOT run only on idle
+    turns: a client that trickles bytes keeps events arriving, and that is
+    exactly the client the handshake and header deadlines exist to catch. }
+  if (Now64 - FLastSweepMs >= FSweepIntervalMs) or (FLastSweepMs = 0) then
+  begin
+    FLastSweepMs := Now64;
+    SweepTimeouts;
+  end;
+end;
+
+{ Descriptors ran out, or the table is full, and a connection is still pending.
+  The core has accepted the fd and closes it afterwards; the reply is ours
+  because a 503 is HTTP and the core does not speak it. }
+procedure TReactor.CoreOnRefuse(AOwner: TReactorCore; AFd: Integer);
+var
   Msg: AnsiString;
 begin
-  while True do
+  Msg := 'HTTP/1.1 503 Service Unavailable'#13#10 +
+    'Content-Length: 0'#13#10 +
+    'Connection: close'#13#10#13#10;
+  fpSend(AFd, PAnsiChar(Msg), Length(Msg), 0);
+end;
+
+{ A registered external fd became ready. There is one: the offload pool's wake
+  fd, which the core dispatches by index so a worker's completion arrives as an
+  ordinary readiness event on this thread. }
+procedure TReactor.CoreOnExternal(AIndex: Integer);
+begin
+  if AIndex = FWorkExtIndex then
+    DrainWork;
+end;
+
+{ An outbound call finished. The core cannot answer - a 502 is HTTP - so the
+  reply is built here and queued for the core to flush. }
+procedure TReactor.CoreOnOutboundDone(ASlot: Integer; AState: TOutboundState;
+  ATakeResultOk: Boolean; AStatus: Word; const ABody: string);
+var
+  P: PConnection;
+begin
+  if (ASlot < 0) or (ASlot >= ConnectionCount) then
+    Exit;
+  P := Conn(ASlot);
+  if (P = nil) or (P^.State = ccFree) then
+    Exit;
+
+  P^.WaitingOutbound := False;
+
+  if not ATakeResultOk then
   begin
-    Fd := AcceptNonBlocking(FListenFd);
-    if Fd < 0 then
+    { A failed call, or a result that could not be taken, is a 502 - never a
+      silent close, which would leave the client guessing. }
+    if BuildResponse(ASlot, Status502BadGateway, 'Bad Gateway' + #10, False) then
     begin
-      { AcceptErrno, NOT fpgeterrno. accept4 is a direct libc external, so FPC's
-        errno variable is never written by it - verified: fpgeterrno returns 0
-        where libc's errno is 9. Reading the wrong variable meant this branch
-        never saw EMFILE and the loop spun at 100% CPU. }
-      Err := AcceptErrno;
-
-      { EAGAIN means "no more pending": exiting is correct and the common case. }
-      if (Err = ESysEAGAIN) or (Err = ESysEWOULDBLOCK) then
-        Exit;
-
-      { EMFILE/ENFILE means OUT OF DESCRIPTORS AND A CONNECTION IS STILL
-        PENDING. Exiting here leaves the listener readable, so epoll_wait returns
-        immediately and this loop spins at 100% CPU serving nobody. Spend the
-        reserve fd to accept the connection, reject it with 503, and reopen the
-        reserve. That drains the backlog and keeps the loop honest. }
-      if (Err = ESysEMFILE) or (Err = ESysENFILE) then
-      begin
-        Inc(FOutOfFds);
-        { Spend the reserve to reject the pending connection with a definite
-          answer rather than dropping it silently. }
-        if FReserveFd >= 0 then
-        begin
-          fpClose(FReserveFd);
-          FReserveFd := -1;
-          Fd := AcceptNonBlocking(FListenFd);
-          if Fd >= 0 then
-          begin
-            Msg := 'HTTP/1.1 503 Service Unavailable'#13#10 +
-              'Content-Length: 0'#13#10 +
-              'Connection: close'#13#10#13#10;
-            fpSend(Fd, PAnsiChar(Msg), Length(Msg), 0);
-            fpClose(Fd);
-          end;
-          FReserveFd := fpOpen('/dev/null', O_RDONLY);
-        end;
-
-        { ALWAYS pause, unconditionally. The previous guard tested
-          `FReserveFd < 0`, which is never true: closing the rejected fd frees a
-          slot, so the reserve reopens successfully and the pause never engaged
-          — the loop spun at 100% CPU (measured twice). The listener being
-          readable is the real condition, and it is readable whenever a
-          connection is pending, so the only safe move is to stop watching it
-          for a moment. 250 ms of backoff in exchange for not burning a core. }
-        FMultiplexer.Unwatch(FListenFd);
-        FAcceptPaused := True;
-        FAcceptPausedAtMs := Int64(GetTickCount64);
-        Exit;
-      end;
-
-      { Anything else (ECONNABORTED, EPROTO, ...) concerns one connection, not
-        the listener: skip it and keep accepting. }
-      Continue;
-    end;
-
-    if FFreeHead < 0 then
-    begin
-      fpClose(Fd);
-      Continue;
-    end;
-
-    Slot := FFreeHead;
-    FFreeHead := FFreeNext[Slot];
-
-    { No buffer is taken here. An accepted connection that never sends a byte
-      costs its record and nothing else - the whole point of lazy acquisition. }
-    FConns[Slot].Fd := Fd;
-    FConns[Slot].State := csReading;
-    FConns[Slot].ReadBuf := nil;
-    FConns[Slot].ReadLen := 0;
-    FConns[Slot].ReadCap := 0;
-    FConns[Slot].WriteBuf := nil;
-    FConns[Slot].WriteLen := 0;
-    FConns[Slot].WriteCap := 0;
-    FConns[Slot].RequestsServed := 0;
-    FConns[Slot].CloseAfterWrite := False;
-    { -1, not 0. fd 0 is STDIN. }
-    FConns[Slot].FileFd := -1;
-    FConns[Slot].FileOffset := 0;
-    FConns[Slot].FileRemaining := 0;
-    FConns[Slot].StreamBody := False;
-    FStreamProducers[Slot] := nil;
-    FConns[Slot].StreamDone := False;
-    FConns[Slot].RequestStartMs := 0;
-    FConns[Slot].LastActiveMs := Int64(GetTickCount64);
-    { The handshake budget starts HERE, at accept, and is never refreshed. A TLS
-      connection gets a fixed window to become usable; after that it is dropped
-      whether or not it is still trickling bytes. 0 means TLS is off, so the
-      comparison in the sweep is never reached. }
-    if FTlsEnabled then
-      FConns[Slot].HandshakeDeadlineMs := FConns[Slot].LastActiveMs
+      AdvanceStage(ASlot, rsResponded);
+      P^.State := csWriting;
+      FCore.WantWrite(P);
+    end
     else
-      FConns[Slot].HandshakeDeadlineMs := 0;
-    Inc(FConnCount);
-    if FConnCount > FHighWater then
-      FHighWater := FConnCount;
-
-    { TCP_NODELAY. Without it, Nagle holds a small header segment waiting for more
-      data while the peer delays its ACK - the classic ~40 ms stall. Measured:
-      /static on a 1 KiB file ran at 1,220 rps and 41 ms per request, because the
-      headers go in one send() and the body in a separate sendfile(), so the
-      second write waited on the first's ACK. Larger bodies never showed it:
-      their second segment is big enough for Nagle to flush immediately. }
-    Opt := 1;
-    fpSetSockOpt(Fd, IPPROTO_TCP, TCP_NODELAY, @Opt, SizeOf(Opt));
-
-    { A PROTOCOL, if a factory is set. Created per connection, after the fd is
-      known and before any byte arrives. }
-    if Assigned(FProtocolFactory) then
-      FProtocols[Slot] := FProtocolFactory;
-
-    { TLS FIRST, before any byte is read. StartTls may itself close the
-      connection (bad credentials), so check the state before arming interest. }
-    StartTls(Slot);
-    if FConns[Slot].State = csFree then
-    begin
-      { StartTls already closed it. Skip the rest of the accept body. }
-      Continue;
-    end;
-
-    FMultiplexer.Watch(Fd, [BW_IORead], PtrUInt(Slot + 1));
-    if Assigned(FOnConn) then
-      FOnConn(True);
+      FCore.Close(ASlot);
+    Exit;
   end;
+
+  if BuildResponse(ASlot, AStatus, ABody, True) then
+  begin
+    AdvanceStage(ASlot, rsResponded);
+    P^.State := csWriting;
+    FCore.WantWrite(P);
+  end
+  else
+    FCore.Close(ASlot);
 end;
 
 function TReactor.WriteCapacity(P: PConnection): PtrUInt;
@@ -2194,17 +2124,17 @@ begin
   else
     Exit(False);
 
-  NewBuf := FPool.Acquire(NewCap);
+  NewBuf := FCore.Pool.Acquire(NewCap);
   if NewBuf = nil then
     Exit(False);
 
   if (P^.ReadBuf <> nil) and (P^.ReadLen > 0) then
     Move(P^.ReadBuf^, NewBuf^, P^.ReadLen);
   if P^.ReadBuf <> nil then
-    FPool.Release(P^.ReadBuf, P^.ReadCap);
+    FCore.Pool.Release(P^.ReadBuf, P^.ReadCap);
 
   P^.ReadBuf := NewBuf;
-  P^.ReadCap := FPool.ClassSize(NewCap);
+  P^.ReadCap := FCore.Pool.ClassSize(NewCap);
   Result := True;
 end;
 
@@ -2215,13 +2145,13 @@ var
   Total: Int64;
   BodyLen: Int64;
   P: PConnection;
-  Conn: string;
+  ConnHdr: string;
 begin
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
   if AKeepAlive then
-    Conn := 'keep-alive'
+    ConnHdr := 'keep-alive'
   else
-    Conn := 'close';
+    ConnHdr := 'close';
 
   BodyLen := Length(ABody);
 
@@ -2244,7 +2174,7 @@ begin
     + 'Date: ' + HttpDateNow + #13#10
     + 'Content-Length: ' + IntToStr(BodyLen) + #13#10
     + 'Content-Type: text/plain'#13#10
-    + 'Connection: ' + Conn + #13#10
+    + 'Connection: ' + ConnHdr + #13#10
     + #13#10;
 
   Total := Int64(Length(Head)) + BodyLen;
@@ -2258,7 +2188,7 @@ begin
     if P^.WriteBuf <> nil then
     begin
       if P^.WriteCap > 0 then
-        FPool.Release(P^.WriteBuf, P^.WriteCap)
+        FCore.Pool.Release(P^.WriteBuf, P^.WriteCap)
       else
         FreeMem(P^.WriteBuf);
       P^.WriteBuf := nil;
@@ -2267,13 +2197,13 @@ begin
 
     if Total <= BufClassLarge then
     begin
-      P^.WriteBuf := FPool.Acquire(Total);
+      P^.WriteBuf := FCore.Pool.Acquire(Total);
       if P^.WriteBuf = nil then
       begin
         Result := False;
         Exit;
       end;
-      P^.WriteCap := FPool.ClassSize(Total);
+      P^.WriteCap := FCore.Pool.ClassSize(Total);
     end
     else
     begin
@@ -2292,7 +2222,7 @@ begin
   if BodyLen > 0 then
     Move(ABody[1], (P^.WriteBuf + Length(Head))^, BodyLen);
   P^.WriteLen := Integer(Total);
-  P^.CloseAfterWrite := not AKeepAlive;
+  HttpFor(P)^.CloseAfterWrite := not AKeepAlive;
   Result := True;
 end;
 
@@ -2311,7 +2241,7 @@ begin
     Exit(True);
   if AOut.Len > PtrUInt(MaxResponseBytes) then
     Exit;
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
 
   { RELEASE ANY EXISTING BUFFER FIRST. A flush empties WriteLen but leaves the
     allocation in place, so a second response on the same connection would
@@ -2324,7 +2254,7 @@ begin
   if P^.WriteBuf <> nil then
   begin
     if P^.WriteCap > 0 then
-      FPool.Release(P^.WriteBuf, P^.WriteCap)
+      FCore.Pool.Release(P^.WriteBuf, P^.WriteCap)
     else
       FreeMem(P^.WriteBuf);
     P^.WriteBuf := nil;
@@ -2339,7 +2269,7 @@ begin
   { Negative capacity marks a direct allocation, so ReleaseSlot frees rather
     than releasing to the pool - the same convention BuildResponse uses. }
   P^.WriteCap := -Integer(AOut.Len);
-  P^.CloseAfterWrite := ACloseAfter;
+  HttpFor(P)^.CloseAfterWrite := ACloseAfter;
   Result := True;
 end;
 
@@ -2351,7 +2281,7 @@ var
   P: PConnection;
 begin
   Result := False;
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
 
   { Connection is NOT set here. The dispatcher sets it before calling the
     handler, because choosing a body mode closes the headers - a late SetHeader
@@ -2374,25 +2304,25 @@ begin
     begin
       if P^.WriteBuf <> nil then
       begin
-        if P^.WriteCap > 0 then FPool.Release(P^.WriteBuf, P^.WriteCap)
+        if P^.WriteCap > 0 then FCore.Pool.Release(P^.WriteBuf, P^.WriteCap)
         else FreeMem(P^.WriteBuf);
         P^.WriteBuf := nil;
         P^.WriteCap := 0;
       end;
-      P^.WriteBuf := FPool.Acquire(HeadLen);
+      P^.WriteBuf := FCore.Pool.Acquire(HeadLen);
       if P^.WriteBuf = nil then Exit;
-      P^.WriteCap := FPool.ClassSize(HeadLen);
+      P^.WriteCap := FCore.Pool.ClassSize(HeadLen);
     end;
     Move(HeadBuf[0], P^.WriteBuf^, HeadLen);
     P^.WriteLen := Integer(HeadLen);
-    P^.CloseAfterWrite := not AKeepAlive;
-    P^.StreamBody := True;
+    HttpFor(P)^.CloseAfterWrite := not AKeepAlive;
+    HttpFor(P)^.StreamBody := True;
     { RESET, or the second streamed response on a keep-alive connection hangs:
       the drain loop is gated on `StreamBody and not StreamDone`, and StreamDone
       is still true from the previous request's completion. Same class of bug as
       the signed WriteCap - state that is initialised on accept but not on
       reuse. }
-    P^.StreamDone := False;
+    HttpFor(P)^.StreamDone := False;
     FStreamModes[ASlot] := AResponse.Mode;
     FStreamProducers[ASlot] := AResponse.Produces;
     Result := True;
@@ -2409,16 +2339,16 @@ begin
   begin
     if P^.WriteBuf <> nil then
     begin
-      if P^.WriteCap > 0 then FPool.Release(P^.WriteBuf, P^.WriteCap)
+      if P^.WriteCap > 0 then FCore.Pool.Release(P^.WriteBuf, P^.WriteCap)
       else FreeMem(P^.WriteBuf);
       P^.WriteBuf := nil;
       P^.WriteCap := 0;
     end;
     if Total <= BufClassLarge then
     begin
-      P^.WriteBuf := FPool.Acquire(Total);
+      P^.WriteBuf := FCore.Pool.Acquire(Total);
       if P^.WriteBuf = nil then Exit;
-      P^.WriteCap := FPool.ClassSize(Total);
+      P^.WriteCap := FCore.Pool.ClassSize(Total);
     end
     else
     begin
@@ -2432,8 +2362,8 @@ begin
   if AResponse.Body.Len > 0 then
     Move(AResponse.Body.P^, (P^.WriteBuf + HeadLen)^, AResponse.Body.Len);
   P^.WriteLen := Integer(Total);
-  P^.CloseAfterWrite := not AKeepAlive;
-  P^.StreamBody := False;
+  HttpFor(P)^.CloseAfterWrite := not AKeepAlive;
+  HttpFor(P)^.StreamBody := False;
   Result := True;
 end;
 
@@ -2444,10 +2374,10 @@ var
   Fd: cint;
   Size: Int64;
   P: PConnection;
-  Conn: string;
+  ConnHdr: string;
 begin
   Result := False;
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
 
   Fd := fpOpen(APath, O_RDONLY);
   if Fd < 0 then
@@ -2468,9 +2398,9 @@ begin
   end;
 
   if AKeepAlive then
-    Conn := 'keep-alive'
+    ConnHdr := 'keep-alive'
   else
-    Conn := 'close';
+    ConnHdr := 'close';
 
   { Content-Length is the FILE size, known before a single body byte is read.
     That is the point of sendfile: no buffering, so no need to know the body up
@@ -2479,7 +2409,7 @@ begin
     + 'Date: ' + HttpDateNow + #13#10
     + 'Content-Length: ' + IntToStr(Size) + #13#10
     + 'Content-Type: ' + AContentType + #13#10
-    + 'Connection: ' + Conn + #13#10
+    + 'Connection: ' + ConnHdr + #13#10
     + #13#10;
 
   { Headers only in the write buffer; the body streams straight from Fd. }
@@ -2488,33 +2418,33 @@ begin
     if P^.WriteBuf <> nil then
     begin
       if P^.WriteCap > 0 then
-        FPool.Release(P^.WriteBuf, P^.WriteCap)
+        FCore.Pool.Release(P^.WriteBuf, P^.WriteCap)
       else
         FreeMem(P^.WriteBuf);
       P^.WriteBuf := nil;
       P^.WriteCap := 0;
     end;
-    P^.WriteBuf := FPool.Acquire(Length(Head));
+    P^.WriteBuf := FCore.Pool.Acquire(Length(Head));
     if P^.WriteBuf = nil then
     begin
       fpClose(Fd);
       Exit;
     end;
-    P^.WriteCap := FPool.ClassSize(Length(Head));
+    P^.WriteCap := FCore.Pool.ClassSize(Length(Head));
   end;
 
   Move(Head[1], P^.WriteBuf^, Length(Head));
   P^.WriteLen := Length(Head);
-  P^.CloseAfterWrite := not AKeepAlive;
+  HttpFor(P)^.CloseAfterWrite := not AKeepAlive;
 
   { Queue the body. FileFd is now a REAL descriptor, which is what makes the
     streaming branch in OnWritable reachable. }
-  P^.FileFd := Fd;
-  P^.FileOffset := 0;
-  P^.FileRemaining := Size;
+  HttpFor(P)^.FileFd := Fd;
+  HttpFor(P)^.FileOffset := 0;
+  HttpFor(P)^.FileRemaining := Size;
 
   P^.State := csWriting;
-  FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+  FCore.WantWrite(P);
   Result := True;
 end;
 
@@ -2538,7 +2468,7 @@ var
   Ok: Boolean;
 begin
   Result := True;
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
   if (P^.ReadBuf = nil) or (P^.ReadLen = 0) then
     Exit(True);
 
@@ -2562,7 +2492,7 @@ begin
   end;
 
   Inc(FTotalRequests);
-  Inc(P^.RequestsServed);
+  Inc(HttpFor(P)^.RequestsServed);
   KeepAlive := Req.KeepAlive;
   { Clear the previous response's description BEFORE this one is built. On a
     reused connection the fields below otherwise carry over, which is the shape
@@ -2606,7 +2536,7 @@ begin
         if Left > 0 then
           Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
         P^.ReadLen := Left;
-        P^.RequestStartMs := 0;
+        HttpFor(P)^.RequestStartMs := 0;
         Exit(True);
       end;
       { The hook claimed it but the file could not be opened. Fall through to the
@@ -2645,7 +2575,7 @@ begin
       if Left > 0 then
         Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
       P^.ReadLen := Left;
-      P^.RequestStartMs := 0;
+      HttpFor(P)^.RequestStartMs := 0;
       { rsFollowup, NOT rsResponded: the work has been handed off and now
         outlives the response. The response is published from DrainWork when the
         answer actually exists, which is what makes this stage mean something. }
@@ -2752,7 +2682,7 @@ begin
     Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
   P^.ReadLen := Left;
   { The request completed, so the slowloris clock stops until the next one. }
-  P^.RequestStartMs := 0;
+  HttpFor(P)^.RequestStartMs := 0;
 
   { Bytes are queued, which is all rsResponded claims. It is NOT the end: the
     flush (OnWritable), a follow-up, or a failure still lie ahead. }
@@ -2766,7 +2696,7 @@ var
   P: PConnection;
   N, Space: Integer;
 begin
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
 
   { TLS HANDSHAKE FIRST. While it is in progress there are no HTTP bytes to read:
     the readiness IS the next handshake message. DriveTls advances exactly one
@@ -2776,7 +2706,7 @@ begin
     very first readable event went straight to ConnRecv, which refuses mid-
     handshake by returning 0 - indistinguishable from EOF - and the connection
     was closed before a single handshake step ran. }
-  if P^.TlsState <> tlsReady then
+  if HttpFor(P)^.TlsState <> tlsReady then
   begin
     if not DriveTls(ASlot) then
       Exit;
@@ -2811,7 +2741,7 @@ begin
         BuildResponse(ASlot, Status431RequestHeaderFieldsTooLarge,
           'Request Header Fields Too Large' + #10, False);
         P^.State := csWriting;
-        FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+        FCore.WantWrite(P);
         Exit;
       end;
       Space := P^.ReadCap - P^.ReadLen;
@@ -2822,9 +2752,9 @@ begin
     if N > 0 then
     begin
       Inc(P^.ReadLen, N);
-      P^.LastActiveMs := Int64(GetTickCount64);
-      if P^.RequestStartMs = 0 then
-        P^.RequestStartMs := P^.LastActiveMs;
+      HttpFor(P)^.LastActiveMs := Int64(GetTickCount64);
+      if HttpFor(P)^.RequestStartMs = 0 then
+        HttpFor(P)^.RequestStartMs := HttpFor(P)^.LastActiveMs;
       if not ServeRequests(ASlot) then
       begin
         CloseConnection(ASlot);
@@ -2837,12 +2767,12 @@ begin
         DrainWork found the state no longer csWaiting and dropped the result. }
       if P^.State = csWaiting then
       begin
-        FMultiplexer.Unwatch(P^.Fd);
+        FCore.Unwatch(P);
         Exit;
       end;
       if P^.State <> csReading then
       begin
-        FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+        FCore.WantWrite(P);
         Exit;
       end;
       Continue;
@@ -2873,7 +2803,7 @@ var
   StreamChunk: array[0..16383] of Byte;
   WireBuf: array[0..16415] of Byte;
 begin
-  P := @FConns[ASlot];
+  P := Conn(ASlot);
 
   { PROTOCOL PATH, before the TLS handshake block: a protocol connection has its
     own write/flush cycle and none of the HTTP response machinery below applies. }
@@ -2897,7 +2827,7 @@ begin
     here. The earlier version exited unconditionally for anything other than
     tlsReady, which meant a plaintext connection NEVER flushed its response -
     the request was served and the bytes were never written. }
-  if (P^.TlsState <> tlsReady) and (P^.TlsState <> tlsPlain) then
+  if (HttpFor(P)^.TlsState <> tlsReady) and (HttpFor(P)^.TlsState <> tlsPlain) then
   begin
     if not DriveTls(ASlot) then
       Exit;
@@ -2907,9 +2837,9 @@ begin
       further readable event will ever fire for it. curl pipelines its Finished
       and its HTTP request into one segment, which is exactly this case - without
       the drain the request sits in mbedTLS's buffer forever. }
-    if P^.TlsState = tlsReady then
+    if HttpFor(P)^.TlsState = tlsReady then
     begin
-      FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));
+      FCore.WantRead(P);
       if (FTlsSessions[ASlot] <> nil) and
          (FTlsSessions[ASlot].BytesAvailable > 0) then
         OnReadable(ASlot);
@@ -2917,7 +2847,7 @@ begin
     end;
     Exit;
   end;
-  WantClose := P^.CloseAfterWrite;
+  WantClose := HttpFor(P)^.CloseAfterWrite;
 
   while P^.WriteLen > 0 do
   begin
@@ -2943,7 +2873,7 @@ begin
   { A streamed body. Pull one bounded chunk at a time; AMax is capped by the
     write buffer, so the producer cannot overrun it - that bound is what replaces
     "await writer.ready" in a world without async/await. }
-  if P^.StreamBody and not P^.StreamDone then
+  if HttpFor(P)^.StreamBody and not HttpFor(P)^.StreamDone then
   begin
     while True do
     begin
@@ -2951,7 +2881,7 @@ begin
       if Streamed = bsNotReady then
       begin
         { Park: unwatch until something wakes us. The bridge is the wake path. }
-        FMultiplexer.Unwatch(P^.Fd);
+        FCore.Unwatch(P);
         Exit;
       end;
       if Streamed = bsError then
@@ -2961,7 +2891,7 @@ begin
       end;
       if (Streamed = bsDone) and (Produced = 0) then
       begin
-        P^.StreamDone := True;
+        HttpFor(P)^.StreamDone := True;
         Break;
       end;
       if Produced > 0 then
@@ -2982,7 +2912,7 @@ begin
       end;
       if Streamed = bsDone then
       begin
-        P^.StreamDone := True;
+        HttpFor(P)^.StreamDone := True;
         Break;
       end;
     end;
@@ -2992,7 +2922,7 @@ begin
       if WireLen > 0 then
         ConnSend(ASlot, @WireBuf[0], WireLen);
     end;
-    P^.StreamBody := False;
+    HttpFor(P)^.StreamBody := False;
   end;
 
   { Headers are flushed. If a file is queued, stream its body straight from the
@@ -3000,7 +2930,7 @@ begin
     copying them into user space, so a large static file costs no process memory.
     sendfile advances the offset itself on a partial send, so re-entering here
     after EAGAIN resumes exactly where it stopped. }
-  if (P^.FileFd >= 0) and (P^.TlsState <> tlsPlain) then
+  if (HttpFor(P)^.FileFd >= 0) and (HttpFor(P)^.TlsState <> tlsPlain) then
   begin
     { SENDFILE CANNOT BE USED UNDER TLS. sendfile(2) moves bytes kernel-to-kernel:
       they never enter user space, so they can never be encrypted. Using it on a
@@ -3011,13 +2941,13 @@ begin
       The file is read through user space instead and written via ConnSend. That
       costs the copy sendfile exists to avoid, which is the honest price of
       encrypting: zero-copy and end-to-end encryption are mutually exclusive. }
-    while P^.FileRemaining > 0 do
+    while HttpFor(P)^.FileRemaining > 0 do
     begin
-      if P^.FileRemaining > SizeOf(FTlsFileBuf) then
+      if HttpFor(P)^.FileRemaining > SizeOf(FTlsFileBuf) then
         N := SizeOf(FTlsFileBuf)
       else
-        N := Integer(P^.FileRemaining);
-      N := fpRead(P^.FileFd, FTlsFileBuf[0], N);
+        N := Integer(HttpFor(P)^.FileRemaining);
+      N := fpRead(HttpFor(P)^.FileFd, FTlsFileBuf[0], N);
       if N <= 0 then
       begin
         { EOF before Content-Length: the file shrank. Close rather than lie. }
@@ -3032,21 +2962,21 @@ begin
         CloseConnection(ASlot);
         Exit;
       end;
-      Inc(P^.FileOffset, Sent);
-      Dec(P^.FileRemaining, Sent);
+      Inc(HttpFor(P)^.FileOffset, Sent);
+      Dec(HttpFor(P)^.FileRemaining, Sent);
     end;
-    fpClose(P^.FileFd);
-    P^.FileFd := -1;
+    fpClose(HttpFor(P)^.FileFd);
+    HttpFor(P)^.FileFd := -1;
   end
-  else if P^.FileFd >= 0 then
+  else if HttpFor(P)^.FileFd >= 0 then
   begin
-    while P^.FileRemaining > 0 do
+    while HttpFor(P)^.FileRemaining > 0 do
     begin
-      N := Integer(SendFileTo(P^.Fd, P^.FileFd, P^.FileOffset, P^.FileRemaining));
+      N := Integer(SendFileTo(P^.Fd, HttpFor(P)^.FileFd, HttpFor(P)^.FileOffset, HttpFor(P)^.FileRemaining));
       if N > 0 then
       begin
-        Inc(P^.FileOffset, N);
-        Dec(P^.FileRemaining, N);
+        Inc(HttpFor(P)^.FileOffset, N);
+        Dec(HttpFor(P)^.FileRemaining, N);
         Continue;
       end;
       if N = 0 then
@@ -3064,8 +2994,8 @@ begin
       Exit;
     end;
     { Done: close the file. The slot release also does this defensively. }
-    fpClose(P^.FileFd);
-    P^.FileFd := -1;
+    fpClose(HttpFor(P)^.FileFd);
+    HttpFor(P)^.FileFd := -1;
   end;
 
   { Flushed. "Connection: close" ends the conversation; otherwise release the
@@ -3086,7 +3016,7 @@ begin
   FinishScope(ASlot);
 
   P^.State := csReading;
-  FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));
+  FCore.WantRead(P);
 
   { A pipelined request may already be sitting in the read buffer. }
   if P^.ReadLen > 0 then
@@ -3097,9 +3027,9 @@ begin
       Exit;
     end;
     if P^.State = csWaiting then
-      FMultiplexer.Unwatch(P^.Fd)
+      FCore.Unwatch(P)
     else if P^.State = csWriting then
-      FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+      FCore.WantWrite(P);
   end;
 end;
 
@@ -3114,20 +3044,13 @@ begin
   Now64 := Int64(GetTickCount64);
   Active := 0;
 
-  { STOP ACCEPTING, on THIS thread. Stop() only sets the phase; closing the
-    listener there would race AcceptAll, which may be walking that fd in the
-    event array. Doing it here means every reactor mutation still happens on one
-    thread - the rule the rest of this unit already follows. }
-  if FListenFd >= 0 then
-  begin
-    FMultiplexer.Unwatch(FListenFd);
-    fpClose(FListenFd);
-    FListenFd := -1;
-  end;
+  { STOP ACCEPTING, on THIS thread - the core closes the listener itself, on the
+    loop's thread, because closing it from Stop would race the accept path. }
+  FCore.StopAccepting;
 
   for I := 0 to ConnectionCount - 1 do
   begin
-    P := @FConns[I];
+    P := Conn(I);
     if P^.State = csFree then
       Continue;
 
@@ -3160,7 +3083,7 @@ begin
       problem as a stalled TLS handshake, and it gets the same answer. }
     for I := 0 to ConnectionCount - 1 do
     begin
-      P := @FConns[I];
+      P := Conn(I);
       if P^.State = csFree then
         Continue;
       Inc(FDrainedWhileActive);
@@ -3176,135 +3099,25 @@ begin
 end;
 
 procedure TReactor.Run;
-var
-  N, I: Integer;
-  Slot: Integer;
-  Tag: PtrUInt;
-  Ready: TIoReady;
-  Now64: Int64;
 begin
-  { Create the offload pool only if the app actually uses it, and register its
-    eventfd with the multiplexer so a completion arrives as an ordinary
-    readiness event. That keeps every reactor mutation on this one thread - a
-    worker never touches reactor state. }
+  { The offload pool's completion descriptor is registered with the CORE as an
+    external fd, so a worker's completion arrives as an ordinary readiness event
+    on the reactor thread. A worker never touches reactor state. }
   if Assigned(FOffload) and (FWorkPool = nil) then
   begin
     FWorkPool := TWorkPool.Create(FOffloadThreads);
     FWorkPool.Direct := FOffloadDirect;
-    FMultiplexer.Watch(FWorkPool.WakeFd, [BW_IORead], WorkWakeTag);
+    FWorkExtIndex := FCore.AddExternal(FWorkPool.WakeFd);
   end;
 
   FRunning := True;
-  while FRunning do
-  begin
-    { One clock read per turn, used by the deadline and the sweep alike. }
-    Now64 := Int64(GetTickCount64);
-
-    { SHUTDOWN. Checked before anything else so that, once Stop has been called,
-      no new work is taken on. DrainStep returns True when it is safe to leave -
-      and only then does the loop exit. Note what is NOT done here: the loop does
-      not Break on the stop request. Breaking immediately is what truncated
-      in-flight responses. }
-    if FShutdownPhase = spDraining then
-      if DrainStep then
-        Break;
-    { A deadline makes --once-ms real. Checked per turn; the 100 ms Wait timeout
-      bounds how late it can fire. }
-    if (FDeadlineMs <> 0) and (Now64 >= FDeadlineMs) then
-      Break;
-    { The process-wide stop request, set by a signal handler. Without this check
-      the handler's flag is written and never read, so SIGTERM is ignored and
-      the process cannot be shut down - which is exactly what happened.
-
-      IT MUST DRAIN, NOT BREAK. This used to `Break`, which left the loop
-      immediately and handed the connections to Destroy - truncating exactly the
-      in-flight responses the drain exists to finish. Turning the flag into a
-      Stop() call routes SIGTERM through the same phase transition as an
-      explicit shutdown, so there is one exit path rather than two with
-      different behaviour. }
-    if GStopRequested then
-      Stop;
-    N := FMultiplexer.Wait(@FEvents[0], Length(FEvents), 100);
-    { Timeout sweep, at most once a second.
-
-      It used to run only when N = 0, i.e. only on a fully idle turn. That is
-      wrong for a stalled handshake: a client that holds a connection open while
-      trickling bytes keeps events arriving, so the loop is never idle and the
-      sweep never runs - the exact client the handshake deadline exists to catch.
-      Once a second bounds the work (10,000 slot checks a second is nothing) while
-      staying responsive; the 100 ms wait bounds how late it can fire. }
-    if (Now64 - FLastSweepMs >= FSweepIntervalMs) or (FLastSweepMs = 0) then
-    begin
-      FLastSweepMs := Now64;
-      SweepTimeouts;
-    end;
-
-    { THE BRIDGE. Every continuation posted from any thread runs here, on this
-      thread, before the next wait. One call per loop turn is the whole contract:
-      it drains to quiescence, so a chained stage resolves in this turn rather
-      than one per turn. }
-    FBridge.DrainOnce;
-
-    { Resume accepting regardless of activity. While paused the listener is
-      unwatched, so N can be non-zero for OTHER connections and a sweep-only
-      check would never run — leaving accept paused forever. }
-    if FAcceptPaused and
-       (Int64(GetTickCount64) - FAcceptPausedAtMs >= FAcceptRetryMs) then
-    begin
-      FAcceptPaused := False;
-      if FReserveFd < 0 then
-        FReserveFd := fpOpen('/dev/null', O_RDONLY);
-      FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
-    end;
-    for I := 0 to N - 1 do
-    begin
-      Tag := FEvents[I].Tag;
-      Ready := FEvents[I].Ready;
-
-      if Tag = 0 then
-      begin
-        AcceptAll;
-        Continue;
-      end;
-
-      { Completions from the offload pool. A sentinel tag, because the value is
-        a wake fd rather than a connection slot. }
-      if Tag = WorkWakeTag then
-      begin
-        DrainWork;
-        Continue;
-      end;
-
-      { OUTBOUND COMPLETIONS, in their own tag range above every connection tag. }
-      if (Tag >= OutboundTagBase) and (Tag < OutboundTagBase + PtrUInt(MaxOutbound)) then
-      begin
-        DriveOutbound(Integer(Tag - OutboundTagBase));
-        Continue;
-      end;
-
-      Slot := Integer(Tag) - 1;
-      if (Slot < 0) or (Slot >= ConnectionCount) then
-        Continue;
-      if FConns[Slot].State = csFree then
-        Continue;
-
-      if (BW_IOError in Ready) or (BW_IOHangup in Ready) then
-      begin
-        { Drain what was already delivered: a peer that sent a request then
-          half-closed still deserves a response. }
-        if BW_IORead in Ready then
-          OnReadable(Slot);
-        if (FConns[Slot].State <> csFree) and (FConns[Slot].WriteLen = 0) then
-          CloseConnection(Slot);
-        Continue;
-      end;
-
-      if BW_IORead in Ready then
-        OnReadable(Slot)
-      else if BW_IOWrite in Ready then
-        OnWritable(Slot);
-    end;
-  end;
+  { THE LOOP IS THE CORE'S. It owns the listener, the table, the event array and
+    the wait; this unit's per-turn work is CoreOnTurn and its per-event work is
+    the hooks. Everything the old loop did by hand - accept, tag dispatch,
+    outbound completion, the accept-pause backoff - now lives on the other side
+    of the seam. }
+  FCore.Run;
+  FRunning := False;
 end;
 
 end.
