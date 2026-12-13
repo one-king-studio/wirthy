@@ -139,6 +139,16 @@ buf-probe:
 >     -o$(DEBUG_BIN)/buf-probe $(EXAMPLES)/buf_probe.pas
 > @for m in none fixed8k alloc slab; do $(DEBUG_BIN)/buf-probe $$m; done
 
+# Supervisor bus ceiling: one no-listener TReactorCore loop draining N
+# socketpair fds, to find out how many events/s the event bus supervisor can
+# absorb before it becomes the bottleneck. See docs/research/event-bus-ceiling.md.
+bus-bench:
+> @mkdir -p $(DEBUG_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support -Fu$(SRC)/net \
+>     -FU$(RELUNITS) -FE$(DEBUG_BIN) \
+>     -o$(DEBUG_BIN)/bus-bench $(EXAMPLES)/bus_bench.pas
+> @for n in 1 2 4 8; do echo "--- $$n pairs"; $(DEBUG_BIN)/bus-bench $$n 4; done
+
 # The POC measurement: N concurrent connections on ONE thread. Builds the two
 # binaries, then runs the sweep. Needs `ab` as the reference client - see
 # scripts/poc.sh for why our own load generator is not trusted for this.
