@@ -4,6 +4,13 @@ Does throughput scale when the operator spends more cores? Measured with `wrk`
 against `--workers N`, on Linux, where each worker binds its own `SO_REUSEPORT`
 socket and the kernel distributes connections between accept queues.
 
+## READ THIS FIRST: the main table is PLAINTEXT
+
+The headline scaling numbers below were taken **without TLS**. That is not a
+detail — TLS moves the handshake and the record framing into the worker, so it is
+the case most likely to scale differently. `scale_workers.sh` sets no TLS flag;
+the TLS measurements are in their own section further down.
+
 ## The machine is 6 physical cores, 12 threads — and that shapes everything
 
 ```
@@ -89,6 +96,49 @@ a single headline figure.
 - **Single-threaded reactor per worker.** That is the architecture: no locks, no
   sharing, one core per worker. Scaling past the physical core count is not
   expected to help, and does not.
+
+## TLS scaling — where the CPU actually goes
+
+Measured separately, `--tls-self-signed`, `wrk -t4 -c50 -d4s..5s`, two or three
+runs per row on a settled machine.
+
+| Workers | RPS | Per-core | vs 1 | Client `-t` |
+| --- | --- | --- | --- | --- |
+| 1 | 71,548 | 71,548 | 1.0× | 4 |
+| 2 | 138,061 | 69,030 | 1.9× | 4 |
+| 3 | **204,375** | **68,125** | **2.9×** | 4 |
+| 4 | 183,888 | 45,972 | 2.6× | 4 |
+| 6 | 148,025 | 24,671 | 2.1× | 2 |
+
+Three runs at 3 workers: 203,888 / 202,613 / 206,824 — the tightest and most
+trustworthy row.
+
+**TLS scales to 3 workers at 95% per-core efficiency** (68,125 rps/worker against a
+71,548 single-worker baseline). At the *same* worker count, plaintext sits at 94%
+(80,987 against 85,889) — so the honest reading is that the two scale essentially
+identically, not that TLS is better or worse at scaling.
+
+An earlier draft of this document claimed TLS scaled more efficiently than
+plaintext and invented a reason for it. The numbers do not support that: 95.2%
+versus 94.3% at 3 workers is inside the noise, and the explanation was a story
+about CPU saturation that the data does not license.
+
+**The 4- and 6-worker rows are NOT a TLS result.** They fall off because the
+client and the server share 6 physical cores: at 4 workers with `-t4` there are 8
+threads on 6 cores, and reducing the client to `-t2` drops absolute throughput to
+156k while raising nothing. Above 3 workers this box cannot host both sides of
+the test. Those rows are flagged rather than presented as server behaviour.
+
+### TLS vs plaintext at the same worker count
+
+| Workers | Plaintext | TLS | TLS as % |
+| --- | --- | --- | --- |
+| 1 | 85,889 | 71,548 | 83% |
+| 3 | 242,961 | 204,375 | 84% |
+
+The TLS cost is a **constant ~16%** of throughput at both worker counts, which is
+what a per-request CPU cost looks like when it scales with the work rather than
+with the worker count.
 
 ## What this says about the architecture
 
