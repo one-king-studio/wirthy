@@ -108,6 +108,11 @@ type
       decides which runs, so none of them inspects the path. }
     function ActHealth(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { The echo route bench.sh measures to price PARSING rather than the constant
+      path: /health returns a fixed body, so its cost is almost all reactor,
+      whereas this one reads the request and echoes it back. }
+    function ActProbe(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActStats(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActSlow(const ARequest: TRequest;
@@ -292,6 +297,11 @@ begin
   { The whole dispatch table, in one place, instead of a chain of SliceEq calls
     that every request walked in source order. Adding a route is one line. }
   FRouter.Get('/health', ActHealth);
+  { Measured by scripts/bench.sh, which has been pricing the /probe row against
+    a 404 because this route was never registered. wrk caught it by reporting
+    every response as non-2xx; ab had reported "Failed requests: 0" because it
+    counts transport failures, not status codes. }
+  FRouter.Get('/probe', ActProbe);
   FRouter.Get('/stats', ActStats);
   FRouter.Get('/slow', ActSlow);
   FRouter.Get('/file', ActFile);
@@ -316,6 +326,19 @@ begin
   AResponse.Status := 200;
   AResponse.SetHeader('Content-Type', 'text/plain');
   AResponse.SetBodyText('ok');
+  Result := True;
+end;
+
+function TDemoApp.ActProbe(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+begin
+  { ECHO THE TARGET BACK. The point of this route is that it touches the request:
+    /health returns a constant, so the difference between the two rows is what
+    reading and re-emitting the request costs. A constant here would make the
+    comparison meaningless. }
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText(SliceText(ARequest.Target));
   Result := True;
 end;
 

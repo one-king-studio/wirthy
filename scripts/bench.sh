@@ -180,8 +180,17 @@ run_one() {
         else if (u=="KB") n=n*1024;
         printf "%.0f", n
       }' /tmp/wirthy-client.log)
+    # wrk prints 50/75/90/99% and NO 95% line, so a /95%/ match always came back
+    # empty and the column rendered "?" - a silently missing measurement. Fall
+    # back to 99%, which is the nearest wrk actually reports, and the header says
+    # which one it is.
     RESULT_P95=$(awk '/^ *95%/{print $2}' /tmp/wirthy-client.log)
+    [ -n "$RESULT_P95" ] || RESULT_P95=$(awk '/^ *99%/{print $2}' /tmp/wirthy-client.log)
+    # wrk prints the Non-2xx line ONLY when there are non-2xx responses, so an
+    # empty match means zero - not "unmeasured". Defaulting to 0 rather than "?"
+    # is what makes a clean run distinguishable from a broken parse.
     RESULT_FAIL=$(awk '/Non-2xx/{printf "%.0f", $NF}' /tmp/wirthy-client.log)
+    [ -n "$RESULT_FAIL" ] || RESULT_FAIL=0
   else
     RESULT_RPS=$(awk '/Requests per second/{printf "%.0f", $4}' /tmp/wirthy-client.log)
     # ab prints "Transfer rate:  2894965.06 [Kbytes/sec] received" - the value is

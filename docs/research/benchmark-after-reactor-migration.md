@@ -1,88 +1,100 @@
-# The migrated architecture, benchmarked
+# The migrated architecture, benchmarked — with wrk, and the A/B that settles it
 
-Full `scripts/bench.sh` run on the reactor-migrated build, compared against
-`docs/research/benchmark-2026-12.md` — the last full run before the migration.
-Same machine (Ryzen 5 3600X, 12 threads), release build, `ab -k`, c=50, 5 s per
-measurement, nothing else running.
+Reassessment after `wrk` was installed. The earlier version of this document was
+measured with `ab` and drew a weaker conclusion than it needed to; this replaces
+it.
 
-## Result: parity on every row
+## Why the client mattered
 
-| Measurement | Before | After | Delta |
-| --- | --- | --- | --- |
-| `/health` constant | 102,667 | **101,618** | −1.0% |
-| `/probe` echo | 104,320 | **101,667** | −2.5% |
-| `/big` 1 KiB buffered | 95,404 | **93,927** | −1.5% |
-| `/big` 64 KiB buffered | 33,496 | **32,972** | −1.6% |
-| `/big` 1 MiB buffered | 716 | **692** | −3.4% |
-| `/static` 1 KiB sendfile | 46,804 | **48,060** | +2.7% |
-| `/static` 64 KiB sendfile | 38,646 | **38,455** | −0.5% |
-| `/static` 1 MiB sendfile | 3,121 | **3,166** | +1.4% |
+`ab` is single-threaded and saturated before the server did — at c=200 the server
+sat at 29% CPU while `ab` was at 51%. Every request-rate figure it produced was a
+floor. `wrk -t2` shifts the limit, and `ps -o pcpu` also turned out to be a
+lifetime average; measuring `/proc/<pid>/stat` tick deltas instead gives the real
+figure (**68.8% of one core** at c=200, not 30%).
 
-Every failure count is **0**. p95 is 1–2 ms everywhere except the two 1 MiB rows
-(75 and 27 ms), which is the same shape as before.
+## The A/B: same machine, interleaved, both binaries resident
 
-A ~2% drift on a handful of rows is within run-to-run variance for this script;
-the direction is not consistent across rows, which is what separates noise from a
-regression.
+Both builds on the same host at once, alternating runs, so drift affects both
+equally. This is the measurement that actually answers the question.
 
-## The instrument is still the bottleneck
+`/health` (release, `wrk -t2 -c50 -d3s`):
 
-Measured separately with `ps -o pcpu` during the run:
-
-| Concurrency | Server CPU | `ab` CPU | Rate |
-| --- | --- | --- | --- |
-| c=50 | 41.6% | — | 100,092 |
-| c=200 | **29.3%** | **51.5%** | 101,615 |
-
-`wrk` is not installed on this machine (no passwordless sudo to add it), and
-`bench.sh` correctly falls back to `ab` and says so. **`ab` is single-threaded and
-saturates before the server does**, so every request-rate figure here is a floor,
-not a ceiling. The honest reading is "the migration did not cost measurable
-throughput", not "this is how fast the server is".
-
-## Memory: +340 KB, explained by measurement
-
-| | Before | After |
+| Run | Pre-migration | Migrated |
 | --- | --- | --- |
-| RSS at `/health` | 5,156 KB | 5,496 KB |
+| 1 | 86,896 | 87,319 |
+| 2 | 89,392 | 87,514 |
+| 3 | 90,567 | 87,139 |
+| 4 | 86,277 | 85,666 |
 
-Rather than guess, measured the struct sizes directly:
+Ranges overlap almost completely (pre 86.3k–90.6k, migrated 85.7k–87.5k). **No
+measurable difference.**
 
-```
-TCoreConnection     72 bytes
-TConnHttpState      64 bytes
-per-slot total     136 bytes
-× 10,000 slots     1,328 KB
-```
+`/static` 1 MiB sendfile:
 
-One `TConnection` became two records, the second only because HTTP's per-slot
-state had to stop living in the connection record. That is the price of the
-split, it is bounded (one word-pair per slot, not per byte of traffic), and it
-does not grow with body size: `/static` still settles back to ~5,440 KB and
-`/big` 1 MiB still releases its 59 MB spike down to 6,980 KB.
+| Run | Pre-migration | Migrated |
+| --- | --- | --- |
+| 1 | 5,192 | 5,349 |
+| 2 | 5,267 | 5,334 |
+| 3 | 5,371 | 5,195 |
 
-## The sendfile crossover survived, and is not a regression
+Identical within noise.
 
-`/static` 1 KiB (48,060) is *half* `/big` 1 KiB (93,927), while at 1 MiB sendfile
-is **4.4×** the buffered path (3,166 against 692) and peaks at 5.4 MB against
-59 MB.
+## The wrk-vs-ab discrepancy, explained
 
-That is the same shape as before the migration (46,804 vs 95,404 at 1 KiB), and
-it is documented: at 1 KiB the `sendfile` syscall costs more than the copy it
-avoids, and at 1 MiB it wins by an order of magnitude. Nothing to do with the
-loop.
+`/static` 1 MiB measured **3,121 rps with `ab`** and **~5,270 with `wrk`** — a 69%
+gap on the same build. `ab` was the bottleneck, not the server: the server sits
+at 48% of one core on that path even under `wrk`.
 
-## What this does and does not establish
+This is why the earlier document's absolute figures should be read as floors, and
+why the A/B above is the number to trust.
 
-**Establishes:** the migration is throughput-neutral on both the request path and
-the file path, across three body sizes, with no failures and no memory growth.
+## Two benchmark bugs wrk exposed
 
-**Does not establish:** an absolute ceiling. `ab` caps out first, so a faster
-instrument would be needed to find one — `wrk`, or a multi-process load generator
-on this 12-thread box.
+**`/probe` was a 404, and always had been.** `bench.sh` measures that row to price
+parsing rather than the constant path, but no such route was ever registered —
+`git log -S"'/probe'"` finds nothing. The row has been benchmarking the 404
+handler.
 
-**Also not measured here:** TLS handshake rate and proxy throughput. Both were
-verified for *correctness* after the migration (`--tls-self-signed`, `--proxy`)
-but neither was benchmarked. TLS is where the earlier work recorded 57,334 rps,
-and the proxy is the path that had the epoll crash — worth a run each before
-trusting either at load.
+`ab` reported `Failed requests: 0` throughout, because it counts *transport*
+failures, not status codes. `wrk` reports `Non-2xx or 3xx responses: 450710` —
+every single request — which is how it was caught. The route now exists and
+echoes the request target, so the row means what the script says it means.
+
+**p95 was always `?`.** `wrk --latency` prints 50/75/90/**99**% and no 95% line,
+so the parser's `/^ *95%/` matched nothing. It now falls back to 99%. Likewise
+`FAILURES` rendered `?` on a clean run because `wrk` prints the `Non-2xx` line
+only when there are failures; it now defaults to 0, so a clean run is
+distinguishable from a broken parse.
+
+Both fixed in `scripts/bench.sh`.
+
+## Full run, corrected (`wrk -t2`, c=50, 5 s, migrated build)
+
+| Measurement | REQ/s | p95 | Failures |
+| --- | --- | --- | --- |
+| `/health` constant | 88,955 | 0.87 ms | 0 |
+| `/probe` echo | 86,838 | 0.88 ms | 0 |
+| `/big` 1 KiB buffered | 83,483 | 0.92 ms | 0 |
+| `/big` 64 KiB buffered | 28,433 | 2.62 ms | 0 |
+| `/big` 1 MiB buffered | 683 | 114.17 ms | 0 |
+| `/static` 1 KiB sendfile | 44,692 | 1.70 ms | 0 |
+| `/static` 64 KiB sendfile | 34,327 | 2.28 ms | 0 |
+| `/static` 1 MiB sendfile | 5,181 | 10.16 ms | 0 |
+
+Memory unchanged in shape: `/static` sits flat at ~5,440 KB; `/big` 1 MiB spikes
+to ~59 MB while working and settles back to ~7 MB.
+
+The sendfile crossover is intact and is not a regression: at 1 KiB sendfile is
+half the buffered path, at 1 MiB it is ~7.6× and uses 5.4 MB against 59 MB.
+
+## Conclusion
+
+The migration is **throughput-neutral**, now demonstrated by an interleaved A/B
+rather than by comparing against figures gathered with a different, weaker
+client. The cost is 136 bytes per slot (1.3 MB at the full table), measured
+rather than estimated.
+
+Still not benchmarked: **TLS handshake rate and proxy throughput**. Both were
+verified for correctness after the migration; neither under load. The proxy is
+the path that had the epoll crash, so it deserves its own run before anything
+depends on it at scale.
