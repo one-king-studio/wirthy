@@ -33,20 +33,6 @@ uses
 
 const
   ConnectionCount = 10000;
-  { Tag values 1..ConnectionCount are connection slots and 0 is the listener, so
-    the offload wake fd needs a tag outside that range. }
-  WorkWakeTag = PtrUInt($FFFFFFFF);
-
-  { Outbound call tags sit ABOVE every connection tag, so Slot+1 dispatch cannot
-    collide with them. Connection tags are 1..ConnectionCount, so any base above
-    that is safe; the offset keeps room for the two sentinels. }
-  OutboundTagBase = PtrUInt($10000);
-
-  { How many upstream calls may be in flight at once. Bounded so a proxy under
-    load refuses rather than growing: the inbound side already has
-    ConnectionCount slots, and an outbound call is only ever created by an
-    inbound request, so this needs to be no larger. }
-  MaxOutbound = 512;
 
   { A keep-alive connection may sit idle this long before it is reaped. Generous
     because a browser holding a socket for the next click is normal. }
@@ -340,13 +326,10 @@ type
       all, which is what the socket test caught. }
     FTerminalRan: Boolean;
     FOffload: TOffloadHook;
-    { Outbound calls in flight, in PARALLEL ARRAYS rather than a record holding an
-      interface: an interface field would make the container managed, which is the
-      same reason FTlsSessions and FProtocols are parallel. FOutboundSlot is the
-      connection waiting on each call. }
+    { Outbound calls are driven by the CORE now (SubmitOutbound), so the reactor
+      keeps no call table of its own. FOutbound is the hook that CREATES a call;
+      the core owns it from there. }
     FOutbound: TOutboundHook;
-    FOutboundCalls: array of IOutboundCall;
-    FOutboundSlot: array of Integer;
     FFileHook: TFileHook;
     FWorkPool: TWorkPool;
     { The core-assigned index for the work pool's wake fd. -1 when unused. }
@@ -387,7 +370,6 @@ type
     FLastSweepMs: Int64;
     FSweepIntervalMs: Integer;
     FScratch: array[0..MaxHeaders - 1] of THeader;
-    FEvents: array[0..255] of TIoEvent;
     { ---- the hooks the core calls. HTTP's half of the loop. ---- }
     { A connection was accepted. Initialise HTTP's per-slot state, create the
       protocol, start TLS. The core has already set the fd, the slot index and
@@ -510,7 +492,6 @@ type
       const ARes: TParseResult): Boolean;
     { The outbound call itself is driven by the core; its completion arrives
       through CoreOnOutboundDone. }
-    function FreeOutboundSlot: Integer;
     { Advance the handshake by exactly ONE step and re-arm interest accordingly.
       Returns True when the connection is ready (or plaintext) and the caller may
       continue; False when it has been parked, failed or closed. }
@@ -730,13 +711,6 @@ begin
   SetLength(FRequestLifecycles, ConnectionCount);
   SetLength(FRequestScopes, ConnectionCount);
   SetLength(FConnScopes, ConnectionCount);
-  SetLength(FOutboundCalls, MaxOutbound);
-  SetLength(FOutboundSlot, MaxOutbound);
-  for I := 0 to MaxOutbound - 1 do
-  begin
-    FOutboundCalls[I] := nil;
-    FOutboundSlot[I] := -1;
-  end;
   SetLength(FTlsSessions, ConnectionCount);
   SetLength(FProtocols, ConnectionCount);
   SetLength(FHttp, ConnectionCount);
@@ -1551,18 +1525,8 @@ end;
   Does NOT handshake here: it creates the session and arms read interest. The
   handshake advances one step per readiness event in DriveTls, because a blocking
   handshake on a non-blocking fd is a CPU spin (see NetTls). }
-{ Claim a free outbound slot, or -1 when full. Scanning is fine: MaxOutbound is
-  small and a call is claimed once per request that needs one. }
-function TReactor.FreeOutboundSlot: Integer;
-var
-  I: Integer;
-begin
-  for I := 0 to MaxOutbound - 1 do
-    if FOutboundSlot[I] < 0 then
-      Exit(I);
-  Result := -1;
-end;
-
+{ The outbound call is driven by the core from here on; the reactor only supplies
+  the hook that creates it. }
 function TReactor.TryOutbound(ASlot: Integer; const AReq: TRequest;
   const ARes: TParseResult): Boolean;
 var
