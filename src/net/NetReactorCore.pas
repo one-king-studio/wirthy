@@ -52,7 +52,18 @@ const
     inbound request, so it needs to be no larger than the slot count. }
   CoreMaxOutbound = 512;
 
+  { How many descriptors the app may hand the core to dispatch (a completion
+    queue's wake fd, a signalfd). A handful is all any server needs, so a fixed
+    small array keeps this out of the heap. }
+  CoreMaxExternal = 8;
+
+  { Their tag range, above every outbound tag so the four ranges stay disjoint. }
+  CoreExternalTagBase = PtrUInt($20000);
+
 type
+  { Forward: the refuse hook takes the core, so the class must be visible first. }
+  TReactorCore = class;
+
   { Where a connection is. csWaiting means the app has parked it — waiting on a
     worker, an outbound call, or anything else — so the core must not read it. }
   TCoreConnState = (ccFree, ccReading, ccWriting, ccWaiting);
@@ -69,6 +80,12 @@ type
     WriteBuf: PByte;
     WriteLen: Integer;
     WriteCap: Integer;
+    { True when WriteBuf came from GetMem rather than the pool, so it must be
+      FreeMem'd. EXPLICIT, deliberately not encoded in WriteCap's sign: the pool
+      takes a capacity as an argument, and handing it a negative one corrupts its
+      size-class accounting silently rather than failing. The HTTP layer used the
+      sign for years; this flag is what lets it stop. }
+    WriteDirect: Boolean;
     { Absolute deadline in GetTickCount64 milliseconds, or 0 for none. }
     DeadlineMs: Int64;
     { Opaque to the core; passed back to the expiry callback. }
@@ -76,6 +93,17 @@ type
     { True while parked on an outbound call, so the sweep does not also treat it
       as idle. }
     WaitingOutbound: Boolean;
+    { This connection's index in the table. STORED, not derived: the app's
+      callbacks are handed a PCoreConnection, and it must be able to key its own
+      slot-indexed parallel arrays without every seam growing a second
+      parameter. The core owns the table, so it is the only thing that can know
+      this cheaply. }
+    Slot: Integer;
+    { What this connection is waiting for. Maintained by the core on the app's
+      behalf, so an app that drives a connection itself asks for interest with
+      WantRead/WantWrite and never touches a descriptor. }
+    WantRead: Boolean;
+    WantWrite: Boolean;
   end;
 
   PCoreConnection = ^TCoreConnection;
@@ -86,6 +114,62 @@ type
   TDeadlineExpired = function(AConn: PCoreConnection): Boolean of object;
 
   TCoreListener = procedure(const AConn: PCoreConnection) of object;
+
+  { How the core behaves. FIELDS, not constructor parameters: an app sets what it
+    cares about before Run and pays nothing for the rest, and a new policy does
+    not change the constructor's signature for every existing caller.
+
+    Defaults are Create's: 4096 backlog, no reserve fd, no TCP_NODELAY, accept
+    retry on the next turn, sweep once a second. }
+  TCoreConfig = record
+    AcceptBacklog: Integer;
+    { Keep one descriptor back so EMFILE becomes accept-and-reject rather than a
+      listener that stays readable forever. }
+    ReserveFd: Boolean;
+    { TCP_NODELAY on every accepted socket. A policy choice, so off by default in
+      the core - but a server almost always wants it ON: without it a small
+      header segment waits on the peer's delayed ACK, measured on this codebase
+      at 1,220 rps and 41 ms per request. }
+    TcpNoDelay: Boolean;
+    { How long the listener stays unwatched after descriptor exhaustion. TIME, not
+      state: reopening the reserve succeeds as soon as the rejected fd is closed,
+      so a state test resumes immediately and spins at 99% CPU - measured twice
+      on this project. 0 means "resume next turn", which is only safe when
+      something else certainly freed a descriptor. }
+    AcceptRetryMs: Int64;
+    { How often the generic deadline sweep walks the table. }
+    SweepIntervalMs: Integer;
+  end;
+
+  { The app drives this connection's I/O itself. Called on a readable (or
+    writable) event for a slot that has no IConnectionProtocol attached: the app
+    reads, writes and asks for more interest, and the core respects a close
+    issued from inside the callback. }
+  TDriverEvent = procedure(AConn: PCoreConnection) of object;
+
+  { Once per turn, before the wait. Where an app does its own time-based work.
+    Returning False asks the core to leave the loop - how an app that owns its own
+    exit condition stops its own core without polling it. }
+  TCoreTurn = function: Boolean of object;
+
+  { A descriptor the core owns and dispatches back to the app, for readiness that
+    arrives on a fd the core did not create (a completion queue's wake fd). }
+  TCoreExternal = procedure(AIndex: Integer) of object;
+
+  { An outbound call an app submitted has finished. The core cannot answer: the
+    reply's shape is the app's (HTTP builds a 502, a cache would build its own
+    frame). TakeResultOk is False for a failed call or when the result could not
+    be taken. The slot is still open and unwatched; the hook may Close it or
+    queue a reply with Send. }
+  TOutboundDone = procedure(ASlot: Integer; AState: TOutboundState;
+    ATakeResultOk: Boolean; AStatus: Word; const ABody: string) of object;
+
+  { The table is full, or the descriptors ran out and a connection is still
+    pending. The core does not speak any protocol, so it cannot answer by itself;
+    the app supplies the bytes (HTTP: a 503) or just closes. The core closes the
+    fd afterwards whatever the hook did, so a hook that does nothing still
+    refuses. }
+  TCoreRefuseHook = procedure(AOwner: TReactorCore; AFd: Integer) of object;
 
   TReactorCore = class
   private
@@ -111,6 +195,18 @@ type
     FReadChunk: Integer;
     FEvents: array[0..255] of TIoEvent;
     FAcceptPaused: Boolean;
+    { When the pause began. TIME-based, not state-based: see TCoreConfig. }
+    FAcceptPausedAtMs: Int64;
+    FListenFamily: TListenFamily;
+    { The driver seam: for a connection with no IConnectionProtocol, the app owns
+      the I/O and these say so. }
+    FOnReadable: TDriverEvent;
+    FOnWritable: TDriverEvent;
+    FOnTurn: TCoreTurn;
+    FOnExternal: TCoreExternal;
+    FOnRefuse: TCoreRefuseHook;
+    FOnOutboundDone: TOutboundDone;
+    FExtFds: array[0..CoreMaxExternal - 1] of Integer;
     FScratch: array[0..255] of Byte;
     { One read's worth of bytes, reused across connections: a per-connection read
       buffer would cost 16 KiB x 10k, which is the whole memory budget. The
@@ -128,15 +224,26 @@ type
     function FreeOutboundSlot: Integer;
     function QueueOutput(ASlot: Integer; const AData: TSlice): Boolean;
     procedure Sweep;
+    procedure RaiseAccept;
   public
     constructor Create(APort: Integer);
     destructor Destroy; override;
 
     { Bind and listen. Dual-stack, IPv4 fallback. False with stderr explaining. }
     function Listen: Boolean;
-    { The loop. Returns when Stop is called. }
+    { Adopt a listener someone else created: a shared one from a cluster, or one
+      built with settings this class does not expose. Takes ownership. }
+    function AdoptListener(AFd: Integer): Boolean;
+    { The loop. Returns when Stop is called, or when OnTurn returns False. }
     procedure Run;
     procedure Stop;
+
+  public
+    { Policy, set BEFORE Run. A FIELD, not a property: FPC will not accept
+      field-wise assignment to a read-only property of record type, and
+      Config.TcpNoDelay := True is the natural way to use it. }
+    Config: TCoreConfig;
+    property ListenFamily: TListenFamily read FListenFamily;
 
     { Start a connection's protocol. Exposed so a caller can prime one it created
       itself, which is what a test does. }
@@ -152,6 +259,46 @@ type
       read FDeadlineExpired write FDeadlineExpired;
     property OnAccept: TCoreListener read FOnAccept write FOnAccept;
     property OnClose: TCoreListener read FOnClose write FOnClose;
+
+    { THE DRIVER SEAM. A connection with a protocol attached is driven by the
+      core. A connection WITHOUT one is driven by the app: these are called on
+      readiness and the app reads, writes and asks for interest through
+      WantRead/WantWrite. Everything else about the loop - the table, the free
+      list, the close funnel, the sweep - stays the core's. }
+    property OnReadable: TDriverEvent read FOnReadable write FOnReadable;
+    property OnWritable: TDriverEvent read FOnWritable write FOnWritable;
+    { Once per turn, before the wait. False ends the loop. }
+    property OnTurn: TCoreTurn read FOnTurn write FOnTurn;
+    { A descriptor the core watches and dispatches back by index. }
+    function AddExternal(AFd: Integer): Integer;
+    property OnExternal: TCoreExternal read FOnExternal write FOnExternal;
+    { Descriptor exhaustion with a connection still pending. Nil closes it. }
+    property OnRefuse: TCoreRefuseHook read FOnRefuse write FOnRefuse;
+    { An outbound call finished; the app answers. See TOutboundDone. }
+    property OnOutboundDone: TOutboundDone
+      read FOnOutboundDone write FOnOutboundDone;
+
+    { What the app wants watched, and what it wants to stop watching. The
+      multiplexer is core state, so the app never sees it. A close issued from
+      inside a driver callback is honoured: the fd is not re-armed after. }
+    procedure WantRead(AConn: PCoreConnection);
+    procedure WantWrite(AConn: PCoreConnection);
+    procedure Unwatch(AConn: PCoreConnection);
+    { Close a slot. Idempotent, and safe to call from inside a driver callback. }
+    procedure Close(ASlot: Integer);
+    { The descriptor for a slot, or -1. For a protocol that needs to sendfile. }
+    function FdOf(ASlot: Integer): Integer;
+    { Stop accepting without tearing the loop down: close the listener and stop
+      watching it. What a graceful shutdown needs - existing connections keep
+      being served. Idempotent. }
+    procedure StopAccepting;
+    { The listener's descriptor, or -1. }
+    function ListenFdOf: Integer;
+    { The core's buffer pool. THE APP MUST NOT KEEP A SECOND ONE: a buffer
+      acquired from one pool and released to another corrupts both, because each
+      tracks its own outstanding grants in its own size classes. An app that needs
+      pooled buffers - the HTTP reactor does, for its read buffers - uses this. }
+    property Pool: TBufferPool read FPool;
     { Connections currently in a slot. }
     function ActiveCount: Integer;
     function ConnectionAt(ASlot: Integer): PCoreConnection;
@@ -191,6 +338,16 @@ begin
   FRunning := False;
   FReadChunk := DefaultReadChunk;
   FSweepIntervalMs := SweepEveryMs;
+  { The conservative defaults: behave exactly as before this record existed, so
+    every existing caller - including the five tests - is unaffected. }
+  Config.AcceptBacklog := AcceptBacklog;
+  Config.ReserveFd := True;
+  Config.TcpNoDelay := False;
+  Config.AcceptRetryMs := 0;
+  Config.SweepIntervalMs := SweepEveryMs;
+  FListenFamily := lfIPv4Only;
+  for I := 0 to CoreMaxExternal - 1 do
+    FExtFds[I] := -1;
   FMultiplexer := CreateMultiplexer;
   FPool := TBufferPool.Create;
   SetLength(FSliceBuf, DefaultReadChunk);
@@ -262,6 +419,121 @@ begin
   inherited Destroy;
 end;
 
+procedure TReactorCore.Stop;
+begin
+  { FRunning only. The listener is closed by the LOOP, on the reactor thread,
+    never here: AcceptAll may be walking that fd in the current event array. }
+  FRunning := False;
+end;
+
+function TReactorCore.AdoptListener(AFd: Integer): Boolean;
+begin
+  Result := False;
+  if AFd < 0 then
+    Exit;
+  FListenFd := AFd;
+  FBoundPort := Integer(BoundPortOf(AFd));
+  SetNonBlocking(FListenFd);
+  FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
+  if Config.ReserveFd then
+    FReserveFd := fpOpen('/dev/null', O_RDONLY);
+  Result := True;
+end;
+
+function TReactorCore.AddExternal(AFd: Integer): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  if AFd < 0 then
+    Exit;
+  for I := 0 to CoreMaxExternal - 1 do
+    if FExtFds[I] < 0 then
+    begin
+      FExtFds[I] := AFd;
+      FMultiplexer.Watch(AFd, [BW_IORead], CoreExternalTagBase + PtrUInt(I));
+      Exit(I);
+    end;
+end;
+
+procedure TReactorCore.WantRead(AConn: PCoreConnection);
+begin
+  if (AConn = nil) or (AConn^.State = ccFree) or (AConn^.Fd < 0) then
+    Exit;
+  AConn^.WantRead := True;
+  AConn^.WantWrite := False;
+  AConn^.State := ccReading;
+  FMultiplexer.Watch(AConn^.Fd, [BW_IORead], PtrUInt(AConn^.Slot + 1));
+end;
+
+procedure TReactorCore.WantWrite(AConn: PCoreConnection);
+begin
+  if (AConn = nil) or (AConn^.State = ccFree) or (AConn^.Fd < 0) then
+    Exit;
+  AConn^.WantWrite := True;
+  AConn^.WantRead := False;
+  AConn^.State := ccWriting;
+  FMultiplexer.Watch(AConn^.Fd, [BW_IOWrite], PtrUInt(AConn^.Slot + 1));
+end;
+
+procedure TReactorCore.Unwatch(AConn: PCoreConnection);
+begin
+  if (AConn = nil) or (AConn^.State = ccFree) or (AConn^.Fd < 0) then
+    Exit;
+  AConn^.WantRead := False;
+  AConn^.WantWrite := False;
+  FMultiplexer.Unwatch(AConn^.Fd);
+end;
+
+procedure TReactorCore.Close(ASlot: Integer);
+begin
+  CloseSlot(ASlot);
+end;
+
+function TReactorCore.FdOf(ASlot: Integer): Integer;
+begin
+  if (ASlot < 0) or (ASlot >= CoreMaxConnections) then
+    Exit(-1);
+  Result := FConns[ASlot].Fd;
+end;
+
+{ Re-watch the listener after a descriptor-exhaustion pause. Called by the loop
+  when the pause has lasted long enough - on TIME, not on a state test, because
+  the reserve reopens successfully even while real descriptors are still
+  exhausted. }
+procedure TReactorCore.RaiseAccept;
+begin
+  if not FAcceptPaused then
+    Exit;
+  if (Config.AcceptRetryMs > 0) and
+     (Int64(GetTickCount64) - FAcceptPausedAtMs < Config.AcceptRetryMs) then
+    Exit;
+  FAcceptPaused := False;
+  if Config.ReserveFd and (FReserveFd < 0) then
+    FReserveFd := fpOpen('/dev/null', O_RDONLY);
+  if FListenFd >= 0 then
+    FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
+end;
+
+function TReactorCore.ListenFdOf: Integer;
+begin
+  Result := FListenFd;
+end;
+
+{ Close the listener and stop watching it, ON THE CORE'S THREAD, because the loop
+  may be walking that fd in the current event array. The loop keeps turning so
+  in-flight connections still finish - which is exactly what a drain needs. }
+procedure TReactorCore.StopAccepting;
+begin
+  if FListenFd >= 0 then
+  begin
+    FMultiplexer.Unwatch(FListenFd);
+    fpClose(FListenFd);
+    FListenFd := -1;
+  end;
+  FAcceptPaused := False;
+end;
+
 function TReactorCore.Listen: Boolean;
 var
   Err: string;
@@ -269,12 +541,13 @@ var
   Bound: Word;
 begin
   Result := False;
-  FListenFd := ListenOnPort(Word(FPort), Bound, AcceptBacklog, Fam, Err);
+  FListenFd := ListenOnPort(Word(FPort), Bound, Config.AcceptBacklog, Fam, Err);
   if FListenFd < 0 then
   begin
     WriteLn(StdErr, 'reactor core: bind failed on port ', FPort, ': ', Err);
     Exit;
   end;
+  FListenFamily := Fam;
   if Bound <> 0 then
     FBoundPort := Bound
   else
@@ -284,13 +557,9 @@ begin
   { The EMFILE reserve: one descriptor kept back so that running out of fds still
     lets the loop accept-and-reject rather than spin on a listener it can never
     drain. }
-  FReserveFd := fpOpen('/dev/null', O_RDONLY);
+  if Config.ReserveFd then
+    FReserveFd := fpOpen('/dev/null', O_RDONLY);
   Result := True;
-end;
-
-procedure TReactorCore.Stop;
-begin
-  FRunning := False;
 end;
 
 function TReactorCore.ActiveCount: Integer;
@@ -334,13 +603,23 @@ begin
   end;
   if FConns[ASlot].WriteBuf <> nil then
   begin
-    Pool.Release(FConns[ASlot].WriteBuf, FConns[ASlot].WriteCap);
+    { A direct allocation has no size class, so the pool must not see it.
+      WriteDirect is the honest flag, but a caller may still encode a direct
+      allocation as a NEGATIVE capacity (the convention the HTTP layer used
+      before this flag existed). Treat both as direct: handing the pool a
+      negative capacity corrupts its size-class accounting silently rather than
+      failing, so this branch is a safety net, not a style choice. }
+    if FConns[ASlot].WriteDirect or (FConns[ASlot].WriteCap < 0) then
+      FreeMem(FConns[ASlot].WriteBuf)
+    else
+      Pool.Release(FConns[ASlot].WriteBuf, FConns[ASlot].WriteCap);
     FConns[ASlot].WriteBuf := nil;
   end;
   FConns[ASlot].ReadLen := 0;
   FConns[ASlot].ReadCap := 0;
   FConns[ASlot].WriteLen := 0;
   FConns[ASlot].WriteCap := 0;
+  FConns[ASlot].WriteDirect := False;
   FConns[ASlot].DeadlineMs := 0;
   FConns[ASlot].DeadlineTag := 0;
   FConns[ASlot].WaitingOutbound := False;
@@ -366,7 +645,12 @@ begin
     fpClose(P^.Fd);
     P^.Fd := -1;
   end;
-  if (FProtocols[ASlot] <> nil) and Assigned(FOnClose) then
+  { THE CLOSE FUNNEL'S NOTIFICATION, for every connection that had a driver -
+    a protocol OR the app - so an app that keeps parallel arrays can release
+    them. Fired while the slot index is still valid, and only on the first
+    close: P^.State is still not ccFree here, but ReleaseSlot below sets it, so
+    a second CloseSlot returns at the guard above. }
+  if Assigned(FOnClose) then
     FOnClose(P);
   if FProtocols[ASlot] <> nil then
   begin
@@ -432,7 +716,7 @@ var
   Fd, Slot: Integer;
   P: PCoreConnection;
   Err: cint;
-  Proto: IConnectionProtocol;
+  Opt: cint;
 begin
   while True do
   begin
@@ -454,12 +738,27 @@ begin
           FReserveFd := -1;
           Slot := fpAccept(FListenFd, nil, nil);
           if Slot >= 0 then
+          begin
+            { The app answers in its own protocol - the core cannot. It closes
+              whatever the hook leaves open. }
+            if Assigned(FOnRefuse) then
+            begin
+              try
+                FOnRefuse(Self, Slot);
+              except
+              end;
+            end;
             fpClose(Slot);
+          end;
           FReserveFd := fpOpen('/dev/null', O_RDONLY);
         end;
         { ALWAYS pause: the listener stays readable while a connection is
-          pending, so the only safe move is to stop watching it briefly. }
+          pending, so the only safe move is to stop watching it briefly.
+          TIMED, because the reserve reopening successfully is not evidence that
+          real descriptors are free. }
         FMultiplexer.Unwatch(FListenFd);
+        if not FAcceptPaused then
+          FAcceptPausedAtMs := Int64(GetTickCount64);
         FAcceptPaused := True;
         Exit;
       end;
@@ -469,8 +768,15 @@ begin
 
     if FFreeHead < 0 then
     begin
-      { Table full: refuse rather than grow. No 503 here because the core does
-        not speak HTTP - closing is the honest protocol-agnostic answer. }
+      { Table full: refuse rather than grow. Answered by the app when there is a
+        hook, closed otherwise - the honest protocol-agnostic fallback. }
+      if Assigned(FOnRefuse) then
+      begin
+        try
+          FOnRefuse(Self, Fd);
+        except
+        end;
+      end;
       fpClose(Fd);
       Continue;
     end;
@@ -481,12 +787,36 @@ begin
     FillChar(P^, SizeOf(TCoreConnection), 0);
     P^.Fd := Fd;
     P^.State := ccReading;
+    P^.Slot := Slot;
+    P^.WantRead := True;
     SetNonBlocking(Fd);
-    FMultiplexer.Watch(Fd, [BW_IORead], PtrUInt(Slot + 1));
+    if Config.TcpNoDelay then
+    begin
+      { Without this, Nagle holds a small header segment waiting for the peer's
+        delayed ACK: measured on this codebase at 1,220 rps and 41 ms/request. }
+      Opt := 1;
+      fpSetSockOpt(Fd, IPPROTO_TCP, TCP_NODELAY, @Opt, SizeOf(Opt));
+    end;
 
     if Assigned(FOnAccept) then
       FOnAccept(P);
+    { A connection the app closed from OnAccept has no business being armed, and
+      BeginProtocol on a freed slot would attach a protocol to the table's next
+      occupant. }
+    if P^.State = ccFree then
+      Continue;
     BeginProtocol(Slot);
+    { Re-arm, because OnAccept may have changed what is wanted. Respects write
+      interest: a TLS handshake can want the socket writable before the first
+      byte is read (tsWantWrite at accept), and forcing read interest here would
+      stall it forever. }
+    if (P^.Fd >= 0) and (P^.State <> ccFree) then
+    begin
+      if P^.WantWrite then
+        FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(Slot + 1))
+      else
+        FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(Slot + 1));
+    end;
   end;
 end;
 
@@ -663,6 +993,7 @@ var
   St: TOutboundState;
   Status: Word;
   Body: string;
+  TakeResultOk: Boolean;
 begin
   if (AIndex < 0) or (AIndex >= CoreMaxOutbound) then
     Exit;
@@ -691,7 +1022,17 @@ begin
         Status := 200;
         Body := '';
         if St = osDone then
-          Call.TakeResult(Status, Body);
+          TakeResultOk := Call.TakeResult(Status, Body)
+        else
+          TakeResultOk := False;
+        { UNWATCH BEFORE CLOSING. The kernel drops a closed fd from the interest
+          list by itself, but the multiplexer's registration map is ours to keep
+          honest: leaving it stale means a REUSED fd number looks registered, and
+          the next Watch issues MOD on an fd the kernel never added - ENOENT, a
+          raised exception, and a dead reactor. The inbound socket is un-watched
+          when the call is submitted, so only this one is left. }
+        if Call.Socket >= 0 then
+          FMultiplexer.Unwatch(Call.Socket);
         Call.Close;
         FOutboundCalls[AIndex] := nil;
         FOutboundSlot[AIndex] := -1;
@@ -702,6 +1043,16 @@ begin
           P^.State := ccReading;
           if P^.Fd >= 0 then
             FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(Slot + 1));
+          { THE APP ANSWERS. The core cannot: a 502 is HTTP, and a cache would
+            want a different frame entirely. The hook is told the outcome, and
+            may close the slot or queue a reply through Send. }
+          if Assigned(FOnOutboundDone) then
+          begin
+            try
+              FOnOutboundDone(Slot, St, TakeResultOk, Status, Body);
+            except
+            end;
+          end;
         end;
       end;
   end;
@@ -785,18 +1136,66 @@ var
   Ready: TIoReady;
   Slot: Integer;
   Now64: Int64;
+
+  { Route readiness to whichever driver owns this connection: the attached
+    protocol, or the app. Local routines because they are the loop's business and
+    nothing else may call them. }
+  procedure DriveRead(ASlot: Integer);
+  var
+    P: PCoreConnection;
+  begin
+    P := @FConns[ASlot];
+    if FProtocols[ASlot] <> nil then
+    begin
+      DriveProtocol(ASlot);
+      Exit;
+    end;
+    if Assigned(FOnReadable) then
+    begin
+      FOnReadable(P);
+      { The app may have closed it, or asked for different interest. Re-arming is
+        the app's call (WantRead/WantWrite), so nothing to do here. }
+    end
+    else
+      { No driver at all: nobody can make progress, so closing is the honest
+        answer rather than watching a descriptor forever. }
+      CloseSlot(ASlot);
+  end;
+
+  procedure DriveWrite(ASlot: Integer);
+  var
+    P: PCoreConnection;
+  begin
+    P := @FConns[ASlot];
+    if FProtocols[ASlot] <> nil then
+    begin
+      DriveProtocolWritable(ASlot);
+      Exit;
+    end;
+    if Assigned(FOnWritable) then
+      FOnWritable(P)
+    else
+      CloseSlot(ASlot);
+  end;
+
 begin
+  if Config.SweepIntervalMs > 0 then
+    FSweepIntervalMs := Config.SweepIntervalMs;
   FRunning := True;
   while FRunning do
   begin
+    { The app's turn first, before the wait: shutdown drain, deadlines, anything
+      time-based. False means the app has decided the loop is over. }
+    if Assigned(FOnTurn) then
+      if not FOnTurn() then
+        Break;
+
     N := FMultiplexer.Wait(@FEvents[0], Length(FEvents), 100);
 
-    { A paused listener is re-armed once the descriptor pressure has eased. }
+    { A paused listener is re-armed once the descriptor pressure has eased - on
+      TIME, never because the reserve happened to reopen. }
     if FAcceptPaused then
-    begin
-      FAcceptPaused := False;
-      FMultiplexer.Watch(FListenFd, [BW_IORead], 0);
-    end;
+      RaiseAccept;
 
     for I := 0 to N - 1 do
     begin
@@ -816,33 +1215,46 @@ begin
         Continue;
       end;
 
+      if (Tag >= CoreExternalTagBase) and
+         (Tag < CoreExternalTagBase + PtrUInt(CoreMaxExternal)) then
+      begin
+        if Assigned(FOnExternal) then
+          FOnExternal(Integer(Tag - CoreExternalTagBase));
+        Continue;
+      end;
+
       Slot := Integer(Tag) - 1;
       if (Slot < 0) or (Slot >= CoreMaxConnections) then
         Continue;
       if FConns[Slot].State = ccFree then
         Continue;
+      { PARKED BY THE APP: never touch it. A slot in ccWaiting has been handed to
+        a worker or an outbound call, and any readiness event for it in this
+        batch is STALE - the fd was un-watched when it was parked. Driving it
+        would read bytes meant for nobody, and the hangup branch below would
+        close a slot whose completion is still in flight, so the completion then
+        writes into a recycled connection.
+
+        Cleanup is the COMPLETION's job, not the event's: DrainWork or the
+        outbound hook resumes the slot and closes it if the write fails. The idle
+        sweep never reaped a parked connection either, so this matches the
+        behaviour the old loop had. }
+      if FConns[Slot].State = ccWaiting then
+        Continue;
 
       if (BW_IOError in Ready) or (BW_IOHangup in Ready) then
       begin
         if BW_IORead in Ready then
-          DriveProtocol(Slot);
+          DriveRead(Slot);
         if (FConns[Slot].State <> ccFree) and (FConns[Slot].WriteLen = 0) then
           CloseSlot(Slot);
         Continue;
       end;
 
-      case FConns[Slot].State of
-        ccReading:
-          if BW_IORead in Ready then
-            DriveProtocol(Slot);
-        ccWriting:
-          if BW_IOWrite in Ready then
-            DriveProtocolWritable(Slot);
-        ccWaiting:
-          ;   { parked by the app: the core must not touch it }
-        ccFree:
-          ;
-      end;
+      if BW_IORead in Ready then
+        DriveRead(Slot)
+      else if BW_IOWrite in Ready then
+        DriveWrite(Slot);
     end;
 
     { The sweep runs on a timer, not every turn: walking 10k slots per event

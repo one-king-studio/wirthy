@@ -63,6 +63,32 @@ type
     constructor Create(ACore: TReactorCore);
   end;
 
+  { THE DRIVER SEAM, exercised the way a real app uses it: no protocol factory
+    at all, so the core owns the table and the close funnel while THIS class owns
+    the bytes. This is the shape the HTTP reactor needs, because the built-in HTTP
+    path has no IConnectionProtocol and its send must go through TLS when TLS is
+    on - so the flush belongs here, not in the core.
+
+    If this fixture cannot be written without touching the core's internals, the
+    seam is wrong - the same rule the protocol boundary is judged by. }
+  TDriverEcho = class
+  private
+    FCore: TReactorCore;
+    FTurnCount: Integer;
+    FStopAfterTurns: Integer;
+  public
+    { Read, queue the answer through the core, then ask for write interest. }
+    procedure OnReadable(AConn: PCoreConnection);
+    { Flush what was queued. The app flushes, because the app owns the mechanism:
+      plain send here, TLS in the real reactor. }
+    procedure OnWritable(AConn: PCoreConnection);
+    function OnTurn: Boolean;
+    property Core: TReactorCore read FCore write FCore;
+    property TurnCount: Integer read FTurnCount;
+    { 0 means never stop; otherwise OnTurn returns False after this many turns. }
+    property StopAfterTurns: Integer read FStopAfterTurns write FStopAfterTurns;
+  end;
+
   TNetReactorCoreTest = class(TTestCase)
   private
     FCore: TReactorCore;
@@ -88,6 +114,12 @@ type
     procedure TheCoreCarriesNoHttpDependency;
     { A slot is recycled after close, so the table does not leak. }
     procedure SlotsAreReleasedAfterClose;
+    { THE DRIVER SEAM: no protocol factory at all. The app reads, queues and
+      flushes, and the core still owns the table and the close funnel. This is
+      the shape the HTTP reactor uses. }
+    procedure AConnectionWithNoProtocolIsDrivenByTheApp;
+    { OnTurn returning False ends the loop - how an app stops its own core. }
+    procedure OnTurnFalseEndsTheLoop;
   end;
 
 implementation
@@ -191,6 +223,80 @@ begin
     FCore.Run;
   except
   end;
+end;
+
+{ ---- driver seam fixture ---- }
+
+{ Called for a connection with NO protocol attached - the core hands over the
+  bytes and says "you drive it". Read into a stack buffer, answer, queue the
+  answer through the core, then ask for write interest so OnWritable flushes it.
+
+  Note what is NOT done here: no recv, no send, no descriptor arithmetic beyond
+  the read. The read is the app's because only the app knows whether to decrypt
+  it first. }
+procedure TDriverEcho.OnReadable(AConn: PCoreConnection);
+var
+  Buf: array[0..1023] of Byte;
+  N: Integer;
+  Msg: AnsiString;
+  Wire: TSlice;
+begin
+  N := fpRecv(AConn^.Fd, @Buf[0], SizeOf(Buf), 0);
+  if N = 0 then
+  begin
+    { The peer is gone. Closing is emphatic here, and the core must honour it
+      even though it called us: that is the whole point of Close being safe from
+      inside a callback. }
+    FCore.Close(AConn^.Slot);
+    Exit;
+  end;
+  if N < 0 then
+  begin
+    { would-block: nothing more to read right now. }
+    FCore.WantRead(AConn);
+    Exit;
+  end;
+
+  Msg := 'drv:';
+  SetLength(Msg, 4 + N);
+  Move(Buf[0], Msg[5], N);
+  Wire := SliceOf(PAnsiChar(Msg), PtrUInt(Length(Msg)));
+  if FCore.Send(AConn^.Slot, Wire) then
+    FCore.WantWrite(AConn)
+  else
+    FCore.Close(AConn^.Slot);
+end;
+
+procedure TDriverEcho.OnWritable(AConn: PCoreConnection);
+var
+  Sent: Integer;
+begin
+  while AConn^.WriteLen > 0 do
+  begin
+    Sent := fpSend(AConn^.Fd, AConn^.WriteBuf, AConn^.WriteLen, 0);
+    if Sent < 0 then
+    begin
+      { Would-block: stay in write interest and come back. }
+      FCore.WantWrite(AConn);
+      Exit;
+    end;
+    if Sent = 0 then
+    begin
+      FCore.Close(AConn^.Slot);
+      Exit;
+    end;
+    if Sent < AConn^.WriteLen then
+      Move((AConn^.WriteBuf + Sent)^, AConn^.WriteBuf^, AConn^.WriteLen - Sent);
+    Dec(AConn^.WriteLen, Sent);
+  end;
+  { Drained: back to reading. }
+  FCore.WantRead(AConn);
+end;
+
+function TDriverEcho.OnTurn: Boolean;
+begin
+  Inc(FTurnCount);
+  Result := (FStopAfterTurns = 0) or (FTurnCount < FStopAfterTurns);
 end;
 
 procedure TNetReactorCoreTest.Start(AMake: TProtocolFactory);
@@ -376,6 +482,81 @@ begin
     fpClose(Fd);
   finally
     Stop;
+  end;
+end;
+
+{ THE DRIVER SEAM. No protocol factory is set, so every accepted connection has
+  no IConnectionProtocol - the core cannot drive it and must hand it to the app.
+  What is asserted is the whole contract: readable and writable hooks are called,
+  Send queues through the core, WantRead/WantWrite move interest, and a close
+  issued from inside a hook is honoured rather than overwritten. }
+procedure TNetReactorCoreTest.AConnectionWithNoProtocolIsDrivenByTheApp;
+var
+  Drv: TDriverEcho;
+  Client: Integer;
+begin
+  Drv := TDriverEcho.Create;
+
+  { Deliberately NOT FCore.ProtocolFactory: nil is the case under test. }
+  FCore := TReactorCore.Create(0);
+  FCore.OnReadable := Drv.OnReadable;
+  FCore.OnWritable := Drv.OnWritable;
+  Drv.Core := FCore;
+  AssertTrue('the core listens', FCore.Listen);
+  FPort := FCore.BoundPort;
+  AssertTrue('a port was bound', FPort > 0);
+  FRunner := TCoreRunner.Create(FCore);
+  FRunner.Start;
+  Sleep(120);
+  try
+    Client := Connect;
+    AssertTrue('connected to the core', Client >= 0);
+    try
+      { Round trip through the app's own flush path, not the core's. }
+      AssertEquals('the app drove the connection', 'drv:ping',
+        Exchange(Client, 'ping', 8, 2000));
+
+      { A SECOND round trip on the same socket. This is the regression that
+        matters: a driver seam that only worked once would pass the first assert
+        and fail here, because interest would never be re-armed. }
+      AssertEquals('and stayed usable', 'drv:pong',
+        Exchange(Client, 'pong', 8, 2000));
+    finally
+      fpClose(Client);
+    end;
+  finally
+    Stop;
+    { OnTurn is not assigned in this test, so the core's per-turn hook must be
+      absent-safe rather than required. }
+    AssertEquals('no turns without an OnTurn hook', 0, Drv.TurnCount);
+    Drv.Free;
+  end;
+end;
+
+procedure TNetReactorCoreTest.OnTurnFalseEndsTheLoop;
+var
+  Drv: TDriverEcho;
+begin
+  Drv := TDriverEcho.Create;
+  Drv.StopAfterTurns := 3;
+  FCore := TReactorCore.Create(0);
+  FCore.OnReadable := Drv.OnReadable;
+  FCore.OnWritable := Drv.OnWritable;
+  FCore.OnTurn := Drv.OnTurn;
+  Drv.Core := FCore;
+  AssertTrue('the core listens', FCore.Listen);
+  FPort := FCore.BoundPort;
+  FRunner := TCoreRunner.Create(FCore);
+  FRunner.Start;
+  try
+    { The loop must exit on its own, without Stop being called. WaitFor on a
+      thread with a 100 ms wait timeout means a wedged loop hangs the suite -
+      which is the failure worth catching, so no timeout is faked here. }
+    FRunner.WaitFor;
+    AssertEquals('three turns and out', 3, Drv.TurnCount);
+  finally
+    Stop;
+    Drv.Free;
   end;
 end;
 
