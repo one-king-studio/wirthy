@@ -35,6 +35,10 @@ const
     8 MiB is a ceiling that stops a hostile peer rather than a normal limit. }
   RespDefaultMaxBytes = 8 * 1024 * 1024;
   RespDefaultMaxItems = 1000000;
+  { A streamed string may arrive in many chunks; each costs 16 bytes to
+    remember. 4096 chunks is far beyond anything a real peer sends and bounds the
+    bookkeeping independently of MaxBytes. }
+  MaxStreamChunks = 4096;
 
 type
   TDecodeResult = (drComplete, drNeedMore, drError);
@@ -288,6 +292,13 @@ var
   Dst: PByte;
   Acc: PByte;
   AccLen: PtrUInt;
+  ChunkCount: Integer;
+  ChunkSpans: array[0..MaxStreamChunks - 1] of record
+    Offset: PtrUInt;
+    Len: PtrUInt;
+  end;
+  K: Integer;
+  At: PtrUInt;
 begin
   { Accumulate by copying each chunk into a growing arena block. The arena cannot
     realloc, so chunks are collected into a chain of temp buffers... which would
@@ -300,6 +311,7 @@ begin
   Total := 0;
   Acc := nil;
   AccLen := 0;
+  ChunkCount := 0;
   while True do
   begin
     R := ReadLine(P, Line, LineLen);
@@ -317,20 +329,38 @@ begin
       Exit(drNeedMore);
     if Total + PtrUInt(ChunkLen) > P.Limits.MaxBytes then
       Exit(SetError(P, cekSizeExceeded, 'streamed string exceeds MaxBytes'));
-    { Append this chunk to a fresh arena block, copying the previous one across.
-      Bounded by MaxBytes and by the chunk count, so the copying is the O(n^2)
-      cost the SPEC documents. }
-    Dst := P.Arena^.Alloc(Total + PtrUInt(ChunkLen));
-    if AccLen > 0 then
-      Move(Acc^, Dst^, AccLen);
-    Move((P.Data + P.Pos)^, (Dst + AccLen)^, ChunkLen);
+    { RECORD the chunk, do not accumulate it. The arena cannot realloc, so the
+      first version allocated a fresh block per chunk and copied everything
+      already received into it - O(n^2) in the chunk count, and the one genuinely
+      quadratic path left in either codec.
+
+      Every chunk is already contiguous in the input buffer, so remembering
+      (offset, length) is enough: one allocation after the ;0 terminator, then one
+      Move per chunk. Same lesson as fcl-json's scan-then-copy, which I had
+      applied to JSON's strings and not here. }
+    if ChunkCount >= Length(ChunkSpans) then
+      Exit(SetError(P, cekSizeExceeded, 'too many streamed chunks'));
+    ChunkSpans[ChunkCount].Offset := P.Pos;
+    ChunkSpans[ChunkCount].Len := PtrUInt(ChunkLen);
+    Inc(ChunkCount);
     Inc(AccLen, PtrUInt(ChunkLen));
     Total := AccLen;
-    Acc := Dst;
     Inc(P.Pos, PtrUInt(ChunkLen));
     if (P.Data[P.Pos] <> 13) or (P.Data[P.Pos + 1] <> 10) then
       Exit(SetError(P, cekBadLength, 'streamed chunk missing CRLF'));
     Inc(P.Pos, 2);
+  end;
+  { ONE allocation, one Move per chunk. }
+  if AccLen > 0 then
+  begin
+    Dst := P.Arena^.Alloc(AccLen);
+    At := 0;
+    for K := 0 to ChunkCount - 1 do
+    begin
+      Move((P.Data + ChunkSpans[K].Offset)^, (Dst + At)^, ChunkSpans[K].Len);
+      Inc(At, ChunkSpans[K].Len);
+    end;
+    Acc := Dst;
   end;
   AValue := ValueKindOf(P.Arena, vkBytes, Acc, AccLen);
   Result := drComplete;
