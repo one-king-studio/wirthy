@@ -24,29 +24,33 @@ JSON (fcl-json)  format: JSON    impl: heap objects, TJSONData
 
 | Codec | Bytes | Encode µs | Decode µs |
 | --- | --- | --- | --- |
-| RESP (ours) | 457 | 8.20 | 8.15 |
-| JSON (ours) | 386 | 6.20 | 8.35 |
-| JSON (fcl-json) | 541 | 20.75 | 14.80 |
+| RESP (ours) | 457 | 5.80 | 7.10 |
+| JSON (ours) | 386 | 5.85 | 7.25 |
+| JSON (fcl-json) | 541 | 20.55 | 14.45 |
 
 ```
-FORMAT effect (ours JSON / RESP):    encode 0.76x   decode 1.02x
-IMPL effect   (fcl / ours JSON):     encode 3.35x   decode 1.77x
-RESP vs fcl-json (what you'd MEASURE): encode 2.53x  decode 1.82x
+FORMAT effect (ours JSON / RESP):    encode 1.01x   decode 1.02x
+IMPL effect   (fcl / ours JSON):     encode 3.51x   decode 1.99x
+RESP vs fcl-json (what you'd MEASURE): encode 3.54x  decode 2.04x
 ```
 
 ### ~100 KB nested, mixed content
 
 | Codec | Bytes | Encode µs | Decode µs |
 | --- | --- | --- | --- |
-| RESP (ours) | 48,862 | 790 | 803 |
-| JSON (ours) | 42,057 | 603 | 830 |
-| JSON (fcl-json) | 56,962 | 2,193 | 1,633 |
+| RESP (ours) | 48,862 | 555 | 700 |
+| JSON (ours) | 42,057 | 563 | 728 |
+| JSON (fcl-json) | 56,962 | 2,190 | 1,610 |
 
 ```
-FORMAT effect:                          encode 0.76x   decode 1.03x
-IMPL effect:                            encode 3.64x   decode 1.97x
-RESP vs fcl-json:                       encode 2.78x   decode 2.03x
+FORMAT effect:                          encode 1.01x   decode 1.04x
+IMPL effect:                            encode 3.89x   decode 2.21x
+RESP vs fcl-json:                       encode 3.95x   decode 2.30x
 ```
+
+**On scalar-heavy documents the formats are at PARITY.** The earlier version of
+this table said 0.76× — RESP losing. That was my number parser copying every
+number into an `AnsiString`, and it is now parsed in place.
 
 ### ~100 KB, long strings — BEFORE the fcl-json port, then AFTER
 
@@ -80,29 +84,30 @@ fcl-json on long strings (190 µs vs 287), where before it was 2× slower.
 ## What this corrects
 
 **1. "RESP is 2.5–2.8× faster than JSON" is an artefact of comparing against
-fcl-json.** The format effect at encode is **0.76×** — RESP is *slower* — while my
-arena JSON is 3.4–3.6× faster than fcl-json. The apparent RESP advantage is almost
-entirely **my implementation**, not the wire format. Anyone quoting "RESP beats
-JSON by 2.5×" is measuring fcl-json's heap objects.
+fcl-json.** The format effect on mixed documents is **1.01× encode and 1.04×
+decode — parity** — while my arena JSON is 3.9× faster than fcl-json. The apparent
+RESP advantage is almost entirely **my implementation**, not the wire format.
+Anyone quoting "RESP beats JSON by 2.5×" is measuring fcl-json's heap objects.
 
-**2. For number-heavy data there is no format advantage at all.** 0.76× encode and
-1.03× decode. RESP's integers are ASCII decimal, exactly like JSON's, and a JSON
-number is not delimiter-scanned — the parser reads digits and stops. Length
-prefixes only pay where the alternative is *scanning*.
+**2. On scalar-heavy data there is no format advantage at all.** 1.01× encode, 1.04×
+decode. RESP's integers are ASCII decimal, exactly like JSON's, and a JSON number
+is not delimiter-scanned — the parser reads digits and stops. Length prefixes only
+pay where the alternative is *scanning*.
 
 **3. For long strings the format effect is real — and my first measurement
-overstated it.** After porting fcl-json's run-copy technique it is **3.76× encode
-and 2.33× decode**, not 8.56× and 7.15×. The remaining gap is genuine and exactly
+overstated it.** After porting fcl-json's run-copy technique it is **7.35× encode
+and 3.52× decode**, not 8.56× and 7.15×. The remaining gap is genuine and exactly
 where the claims put it: a JSON string must find its closing quote and check every
 byte for an escape; a RESP bulk string reads a length and copies n bytes. But the
 first figures measured my naive encoder as much as the format.
 
-**4. My decomposition of the earlier claim was too generous to myself.** The first
-verdict said the mixed-document result was "parity, so RESP is fine". The measured
-format effect is **0.76× at encode** — a consistent, reproducible *loss* on
-scalar-heavy documents, not parity. It is small in absolute terms (8.2 µs vs
-6.2 µs per 1 KB document) but it is not noise, and it was hidden by rounding the
-conclusion to "roughly equal".
+**4. I twice concluded RESP was losing on scalars, and was twice measuring
+myself.** First the verdict was "parity"; then a closer measurement said "0.76×, a
+real loss"; now, after removing a per-number heap allocation, it is parity again —
+1.01×. The lesson is not that the number moved but that **three successive
+conclusions about the FORMAT were really conclusions about MY CODE**. A format
+comparison is only as good as the faster of the two implementations being honest
+about its own allocation strategy.
 
 **5. fcl-json is not slow — it is doing more.** It produces *larger* output (541 B
 vs 386 B; 56,962 vs 42,057), because it escapes and formats differently. Some of
