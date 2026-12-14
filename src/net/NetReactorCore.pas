@@ -200,6 +200,10 @@ type
     FReadChunk: Integer;
     FEvents: array[0..255] of TIoEvent;
     FAcceptPaused: Boolean;
+    { Why the last Listen failed, or '' when it succeeded. The core cannot log
+      this itself - src/net is index 2 and src/log is index 5 - so it hands the
+      text up and the caller decides what to do with it. }
+    FLastError: string;
     { When the pause began. TIME-based, not state-based: see TCoreConfig. }
     FAcceptPausedAtMs: Int64;
     FListenFamily: TListenFamily;
@@ -234,7 +238,13 @@ type
     constructor Create(APort: Integer);
     destructor Destroy; override;
 
-    { Bind and listen. Dual-stack, IPv4 fallback. False with stderr explaining. }
+    { Bind and listen. Dual-stack, IPv4 fallback.
+
+      On failure the reason is available from LastError. HANDED UP RATHER THAN
+      PRINTED: src/net is index 2 and src/log is index 5, so logging here would
+      be a wrong-way dependency. This is architecture.md's rule applied - pass a
+      value, not a dependency. A property rather than an out parameter so the
+      thirty existing call sites keep compiling. }
     function Listen: Boolean;
     { Adopt a listener someone else created: a shared one from a cluster, or one
       built with settings this class does not expose. Takes ownership. }
@@ -299,6 +309,10 @@ type
     procedure StopAccepting;
     { The listener's descriptor, or -1. }
     function ListenFdOf: Integer;
+    { Why the last Listen failed, or '' when it succeeded. The core cannot log
+      this itself - src/net is index 2 and src/log is index 5 - so it hands the
+      text up and the caller decides. }
+    property LastError: string read FLastError;
     { The core's buffer pool. THE APP MUST NOT KEEP A SECOND ONE: a buffer
       acquired from one pool and released to another corrupts both, because each
       tracks its own outstanding grants in its own size classes. An app that needs
@@ -547,10 +561,16 @@ var
   Bound: Word;
 begin
   Result := False;
+  FLastError := '';
   FListenFd := ListenOnPort(Word(FPort), Bound, Config.AcceptBacklog, Fam, Err);
   if FListenFd < 0 then
   begin
-    WriteLn(StdErr, 'reactor core: bind failed on port ', FPort, ': ', Err);
+    { HANDED UP, NOT PRINTED. src/net is index 2 and src/log is index 5, so a
+      WriteLn(StdErr, ...) here is the closest thing this library has to an
+      escape hatch - and replacing it with the logger would need the wrong-way
+      edge. The caller knows the port and the context; it can log once, with a
+      level. }
+    FLastError := Format('bind failed on port %d: %s', [FPort, Err]);
     Exit;
   end;
   FListenFamily := Fam;

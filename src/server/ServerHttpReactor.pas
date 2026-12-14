@@ -29,7 +29,7 @@ uses
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
   ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetOutbound, NetListen,
-  NetTlsCert, NetReactorCore;
+  NetTlsCert, NetReactorCore, LogCore, LogFacade;
 
 const
   ConnectionCount = 10000;
@@ -855,7 +855,10 @@ begin
     both of which are built once at boot rather than per request. }
   if not FCore.Listen then
   begin
-    WriteLn(StdErr, 'bind failed on port ', FPort);
+    { The core cannot log - src/net is index 2 and src/log is index 5 - so it
+      hands the reason up and this layer logs it once, with a level. }
+    TLog.Error('bind failed', [LogField('port', IntToStr(FPort)),
+      LogField('reason', FCore.LastError)]);
     Exit;
   end;
   FListenFamily := FCore.ListenFamily;
@@ -899,14 +902,15 @@ begin
   begin
     if not GenerateLocalhostCert(FGeneratedCert, Err) then
     begin
-      WriteLn(StdErr, 'TLS: could not generate a self-signed certificate: ', Err);
+      TLog.Error('TLS: could not generate a self-signed certificate',
+        [LogField('reason', Err)]);
       Exit;
     end;
     FTlsCred.CertPem := FGeneratedCert.CertPem;
     FTlsCred.KeyPem := FGeneratedCert.KeyPem;
-    WriteLn(StdErr, 'TLS: generated an EPHEMERAL self-signed certificate for ',
-      'localhost. It is not authenticated by anybody and changes on every ',
-      'restart - supply --tls-cert for anything a client must pin.');
+    TLog.Warn('TLS: generated an EPHEMERAL self-signed certificate for '
+      + 'localhost. It is not authenticated by anybody and changes on every '
+      + 'restart - supply --tls-cert for anything a client must pin.');
   end;
 
   Result := True;
@@ -1665,7 +1669,8 @@ begin
     tsFailed:
       begin
         if FTlsSessions[ASlot] <> nil then
-          WriteLn(StdErr, 'TLS STEP FAILED: ', FTlsSessions[ASlot].LastError);
+          TLog.Error('TLS step failed',
+            [LogField('reason', FTlsSessions[ASlot].LastError)]);
         HttpFor(P)^.TlsState := tlsFailed;
         CloseTls(ASlot);
         CloseConnection(ASlot);
@@ -2626,7 +2631,7 @@ begin
   except
     on E: Exception do
     begin
-      WriteLn(StdErr, 'DISPATCH FAILED: ', E.Message);
+      TLog.Error('dispatch failed', [LogField('reason', E.Message)]);
       Inc(FHandlerFailures);
       Result := False;
       Exit;

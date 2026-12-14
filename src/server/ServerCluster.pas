@@ -47,7 +47,7 @@ interface
 uses
   SysUtils, Classes, BaseUnix, Sockets, NetMultiplexer,
   HttpTypes, HttpRouter, HttpContext, HttpLifecycle, ContainerRegistry,
-  ServerHttpReactor, ServerSettings, NetListen;
+  ServerHttpReactor, ServerSettings, NetListen, LogCore, LogFacade;
 
 type
   { Called on a worker's reactor after the built-in propagation and before Run,
@@ -232,7 +232,8 @@ begin
   Result := ListenOnPort(Word(FPort), Bound, 4096, Fam, Err);
   if Result < 0 then
   begin
-    WriteLn(StdErr, 'cluster: bind failed on port ', FPort, ': ', Err);
+    TLog.Error('bind failed',
+      [LogField('port', IntToStr(FPort)), LogField('reason', Err)]);
     Exit(-1);
   end;
   SetNonBlocking(Result);
@@ -307,7 +308,9 @@ begin
     RunWorker;      { never returns }
   end;
   if P < 0 then
-    WriteLn(StdErr, 'cluster: fork failed for worker ', AIndex, ': errno ', fpgeterrno);
+    TLog.Error('fork failed for worker',
+      [LogField('worker', IntToStr(AIndex)),
+       LogField('errno', IntToStr(fpgeterrno))]);
   Result := P;
 end;
 
