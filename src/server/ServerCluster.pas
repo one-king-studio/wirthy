@@ -93,8 +93,7 @@ type
     FBusEnabled: Boolean;
     { Set in the CHILD by SpawnWorker before RunWorker, so the child knows which
       pair is its own among the N it inherited. }
-    FWorkerIndex: Integer;
-    procedure MakeBusPairs;
+    FWorkerIndex: Integer;    procedure MakeBusPairs;
     procedure CloseBusEndsExcept(AIndex: Integer; AKeepSupervisor: Boolean);
     procedure SupervisorOnExternal(AIndex: Integer);
     function SupervisorOnTurn: Boolean;
@@ -121,6 +120,27 @@ type
     function BuildWorkerReactor: TReactor;
     property Strategy: TClusterStrategy read FStrategy;
     property Restarts: Integer read FRestarts;
+
+    { ---- the bus pair bookkeeping, exposed so it can be ASSERTED without
+      forking.
+
+      A forked test is a hanging test: the child calls Halt and the runner waits
+      forever. So the parts that are easy to get wrong - how many pairs exist,
+      which end each side keeps, and that a close actually closes - are reachable
+      here, the same way BuildWorkerReactor makes the settings propagation
+      reachable. }
+    procedure PrepareBusPairs;
+    procedure CloseChildEnds(AIndex: Integer);
+    { The SUPERVISOR closes every worker end, after the fork. It must hold the
+      worker ends until the children exist - that is how they inherit them - so
+      this is a separate step rather than part of MakeBusPairs. Keeping them
+      would mean the supervisor holds both halves of each pipe and so can never
+      observe a worker dying. }
+    procedure CloseSupervisorEnds;
+    function BusEnabled: Boolean;
+    function BusSuperEndOf(AIndex: Integer): Integer;
+    function BusWorkerEndOf(AIndex: Integer): Integer;
+    function BusPairCount: Integer;
     { The settings every worker reactor is built with. Written as a WHOLE
       record, because a record read from a property cannot have its fields
       assigned individually and that limitation is the point: there is exactly
@@ -433,6 +453,58 @@ begin
       end;
     end;
   end;
+end;
+
+procedure TCluster.CloseSupervisorEnds;
+var
+  I: Integer;
+begin
+  { EVERY worker end, after the fork. Keeping them would leave the supervisor
+    holding both halves of each pipe - so it would hold a writer open on its own
+    reader and could never observe a worker dying. }
+  for I := 0 to High(FBusWorkerEnd) do
+    if FBusWorkerEnd[I] >= 0 then
+    begin
+      fpClose(FBusWorkerEnd[I]);
+      FBusWorkerEnd[I] := -1;
+    end;
+end;
+
+procedure TCluster.PrepareBusPairs;
+begin
+  { The public face of MakeBusPairs, so a test can create the pairs WITHOUT
+    forking. A forked test is a hanging test: the child ends in Halt and the
+    runner waits forever, so the fork itself is never exercised in the suite. }
+  MakeBusPairs;
+end;
+
+procedure TCluster.CloseChildEnds(AIndex: Integer);
+begin
+  CloseBusEndsExcept(AIndex, False);
+end;
+
+function TCluster.BusEnabled: Boolean;
+begin
+  Result := FBusEnabled;
+end;
+
+function TCluster.BusSuperEndOf(AIndex: Integer): Integer;
+begin
+  if (AIndex < 0) or (AIndex > High(FBusSuperEnd)) then
+    Exit(-1);
+  Result := FBusSuperEnd[AIndex];
+end;
+
+function TCluster.BusWorkerEndOf(AIndex: Integer): Integer;
+begin
+  if (AIndex < 0) or (AIndex > High(FBusWorkerEnd)) then
+    Exit(-1);
+  Result := FBusWorkerEnd[AIndex];
+end;
+
+function TCluster.BusPairCount: Integer;
+begin
+  Result := Length(FBusSuperEnd);
 end;
 
 procedure TCluster.SupervisorOnExternal(AIndex: Integer);
