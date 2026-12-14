@@ -22,6 +22,13 @@ When the two disagree, the runtime wins: order work by what the reactor makes
 possible, not by what a web framework conventionally provides. A Redis clone
 needs logging, IPC and observability; it does not need views or sessions.
 
+**`docs/design/runtime-not-framework.md` is the durable statement of this.** It
+carries the evidence that the code has already taken the runtime path (a
+listener-less core, a supervisor that is a reactor, serialization below HTTP, a
+per-turn log drain), why the batteries nevertheless look like a web framework's,
+and three questions that classify new work as runtime infrastructure, application
+library, or battery. Read it before ordering anything.
+
 Development is spec-first and test-driven throughout. The artifact chain lives
 under `docs/features/<Feature>/` and no feature starts without its `FEATURE.md`.
 

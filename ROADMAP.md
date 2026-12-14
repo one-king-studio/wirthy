@@ -1,11 +1,24 @@
 # Roadmap
 
-A runtime and its batteries, in dependency order. **The reactor is the product;
-Laravel parity is how the batteries are scoped**, not the goal itself — see
-`AGENTS.md` for why that distinction matters. Each feature follows the artifact
-chain (`FEATURE.md` → `SPEC.md` → `TODO.md` → `DONE.md`) under
-`docs/features/<Feature_Name>/`. A feature is not started until its `FEATURE.md`
-exists; it is not done until `make check` passes and its `DONE.md` is written.
+**A runtime and its batteries, in dependency order.**
+
+Wirthy is a **runtime for Free Pascal** — a non-blocking reactor plus the
+libraries it needs to host real server applications — not "Laravel for Pascal".
+The batteries exist because the runtime ships no package manager, so whatever an
+application needs has to come with it. **The reactor is the product; the battery
+list is how scope is decided.**
+
+Read `docs/design/runtime-not-framework.md` before ordering anything here: it
+records the distinction, the evidence in the code that has already taken it, and
+the three questions that classify new work. The short version is that work is
+ordered by **what the reactor makes possible**, not by what a web framework
+conventionally provides next.
+
+Each feature follows the artifact chain (`FEATURE.md` → `SPEC.md` → `TODO.md` →
+`DONE.md`) under `docs/features/<Feature_Name>/`. A feature is not started until
+its `FEATURE.md` exists; it is not done until `make check` passes and its
+`DONE.md` is written. **Done means measured and gated, not "matches a
+counterpart".**
 
 Two consequences worth stating up front, because the tier numbering below has
 been read as a build order and it is not one:
@@ -82,11 +95,36 @@ Ordered by what a real application needs first, not by what is interesting.
 | 15 | `Queues` | jobs, workers, retries, delayed dispatch |
 | 16 | `Storage` | local filesystem service |
 
-## Tier 3 — Parity completions
+## Tier 3 — Re-read, not a parity list
 
-Scheduling, mail, notifications, broadcasting, authorization policies, rate
-limiting, pagination, file uploads, localization, testing helpers (`assertSee`,
-etc.), a CLI console (`make:*`-style generators), and an `Artisan` equivalent.
+This tier was originally written as feature-for-feature parity with a web
+framework, and **that framing was wrong for several entries**. It is kept as a
+checklist of things a real application may ask for, but each is answered the way
+a runtime answers it rather than the way a framework would. See
+`docs/design/runtime-not-framework.md` for the classification questions.
+
+| Item | The runtime's answer |
+| --- | --- |
+| Scheduling | a reactor with timers — the Async Core already supplies them. Not a cron clone. |
+| Broadcasting | the event bus, cross-process. There is no third-party websocket service to bridge to. |
+| Notifications | a channel is a sink; the service-container pattern already models it. |
+| Mail | a battery, and framework-shaped: worth building, ordered behind the runtime work. |
+| Authorization policies | a battery, built on `Auth`. |
+| Rate limiting | a reactor-adjacent capability — a counter with a window, not a middleware convention. |
+| Pagination | an application library concern; belongs with `view`/`http`, not the runtime. |
+| File uploads | mostly `Http_Foundation` (multipart parsing); no new library. |
+| Localization | a battery, framework-shaped. |
+| Testing helpers (`assertSee`) | application-library sugar over the suites that already exist. |
+| A CLI console | **a CLI over the runtime**, not a generator for framework scaffolding — there is no package manager for scaffolding to serve. |
+| An `Artisan` equivalent | the same answer: the useful part is command dispatch and lifecycle, not code generation. |
+
+Two entries are deliberately **not** planned as framework counterparts:
+
+- **Queues with a broker.** In-process by default, because there is no broker to
+  connect to and the bus already covers fire-and-forget. Durable delivery is
+  `src/queue`'s job and stays a separate library.
+- **A cache facade over drivers.** The cache is a RESP server on the reactor, not
+  a facade over a third-party store.
 
 ## Deferred and rejected
 
