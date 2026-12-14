@@ -97,6 +97,11 @@ type
     { The app's service container. Booting it eagerly is the design: singletons
       are built before serving so Resolve needs no lock. }
     FContainer: TServiceContainer;
+    { The log configuration, held so BuildLogService — a METHOD, not a closure —
+      can read it. A closure capturing a local cannot bind to TServiceBuilder,
+      because that type is `of object`. }
+    FLogCfg: TLogConfig;
+    function BuildLogService(const ACtx: IServiceContext): TService;
     { A request-scoped counter service, to prove the scope is real on a
       benchmarked route rather than only in tests. }
     function ActCtx(const ARequest: TRequest; var AResponse: TResponse;
@@ -149,7 +154,7 @@ type
     procedure BuildRoutes;
     property Router: TRouter read FRouter;
     property Container: TServiceContainer read FContainer;
-    constructor Create;
+    constructor Create(AConfig: TConfigStore = nil);
     destructor Destroy; override;    function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     { Claim the blocking routes for the pool. Returning True means "do not run
@@ -251,14 +256,27 @@ begin
   Name := AName;
 end;
 
-constructor TDemoApp.Create;
+constructor TDemoApp.Create(AConfig: TConfigStore);
+var
+  LogCfg: TLogConfig;
 begin
   inherited Create;
   FStreamLeft := 0;
   SFiles := TStringList.Create;
   FRouter := TRouter.Create;
   BuildRoutes;
+  { LOGGING FIRST, because everything after it may want to log.
+
+    Built from the config store when one is supplied, so --log-level and
+    --log-sinks are honoured. An unknown level RAISES here rather than
+    defaulting: a logger that silently ignores `--log-level wran` leaves the
+    operator believing they configured something. Falls back to defaults for a
+    nil store, which is what a test does. }
+  FLogCfg := DefaultLogConfig;
+  if AConfig <> nil then
+    FLogCfg := LogConfigFromStore(AConfig);
   FContainer := TServiceContainer.Create;
+  FContainer.RegisterSingleton(LogServiceId, BuildLogService);
   FContainer.RegisterSingleton('app.name',
     function(const ACtx: IServiceContext): TService
     begin
@@ -270,33 +288,14 @@ begin
     begin
       Result := TProbeService.Create;
     end);
-  { THE LOGGING SERVICE. Registering it is what makes the TLog facade live: the
-    facade keeps a pointer published by TLogService.Boot, and with no service
-    registered every TLog call is a silent no-op.
-
-    That was a real regression: the first version of the call-site conversion
-    replaced thirteen working WriteLn(StdErr, ...) calls with TLog calls in an
-    app that never registered a service, so all thirteen became silence, and
-    every test still passed because the tests boot their own container. Found by
-    asking "is anything draining this queue" rather than by a failing gate - which
-    is the argument for wiring a feature into the app it is for, not just the
-    tests that exercise it.
-
-    A non-capturing anonymous function is fine here: the `of object` restriction
-    only bites when the closure captures a local.
-
-    ponytail: built from DefaultLogConfig rather than from the config store,
-    because TDemoApp is constructed after Config.Boot with no reference to it.
-    --log-level is therefore not honoured yet; wiring it means passing the store
-    (or a TLogConfig) into this constructor, which is a real change to the app's
-    boot sequence rather than a line here. Console at warn is the behaviour this
-    replaces, so nothing regresses while that is pending. }
-  FContainer.RegisterSingleton(LogServiceId,
-    function(const ACtx: IServiceContext): TService
-    begin
-      Result := TLogService.Create(DefaultLogConfig);
-    end);
   FContainer.Boot;
+end;
+
+function TDemoApp.BuildLogService(const ACtx: IServiceContext): TService;
+begin
+  { A METHOD rather than a closure: TServiceBuilder is `of object`, so a closure
+    capturing a local will not bind to it. The config lives in FLogCfg. }
+  Result := TLogService.Create(FLogCfg);
 end;
 
 destructor TDemoApp.Destroy;
@@ -1153,6 +1152,16 @@ begin
     'server private key PEM, inline'));
   Config.Declare(DeclareString(CfgTlsSelfSigned, '',
     'generate an ephemeral self-signed certificate when no cert is given'));
+  { LOGGING. Declared so `--log-level` and the rest are honoured; an unknown
+    level is refused at boot rather than silently defaulted. }
+  Config.Declare(DeclareString('log.level', 'warn',
+    'logging threshold: trace, debug, info, warn, error, fatal or off'));
+  Config.Declare(DeclareString('log.sinks', 'console',
+    'comma-separated: console, file, null'));
+  Config.Declare(DeclareString('log.file', '',
+    'path for the file sink, when log.sinks names it'));
+  Config.Declare(DeclareString('log.mode', 'async',
+    'async (fire and forget, the reactor default) or sync'));
   try
     Config.LoadFile(ConfigPath);
   except
@@ -1264,6 +1273,31 @@ begin
         printed by the reactor says so. An explicit --tls-cert always wins. }
       Config.SetOverride(CfgTlsSelfSigned, '1');
     end
+    else if (Arg = '--log-level') and (I < ParamCount) then
+    begin
+      Inc(I);
+      { The OVERRIDE layer, like every other flag, so precedence stays one rule:
+        default < file < env < flag. An unknown level is refused at boot inside
+        LogConfigFromStore rather than silently defaulting. }
+      Config.SetOverride('log.level', ParamStr(I));
+    end
+    else if (Arg = '--log-sinks') and (I < ParamCount) then
+    begin
+      Inc(I);
+      Config.SetOverride('log.sinks', ParamStr(I));
+    end
+    else if (Arg = '--log-file') and (I < ParamCount) then
+    begin
+      Inc(I);
+      Config.SetOverride('log.file', ParamStr(I));
+    end
+    else if Arg = '--log-sync' then
+    begin
+      { Diagnostics only: deliver inline instead of fire-and-forget. Useful when
+        a crash must not lose the last records, which is exactly what a queued
+        sink cannot promise. Never a production setting on the reactor. }
+      Config.SetOverride('log.mode', 'sync');
+    end
     else if Arg = '--config' then
     begin
       { Consumed during the pre-scan; skipping its value keeps the loop honest
@@ -1328,7 +1362,21 @@ begin
     end;
   end;
 
-  App := TDemoApp.Create;
+  { CONSTRUCTION IS INSIDE THE BOUNDARY. The logging config is validated here,
+    and an unknown --log-level must exit 2 with a one-line message - not surface
+    as an unhandled exception, which is exactly the distinction the boot code
+    already makes for every other refusal: an operator should not have to tell
+    "bad invocation" and "server bug" apart by reading a stack trace. }
+  try
+    App := TDemoApp.Create(Config);
+  except
+    on E: Exception do
+    begin
+      WriteLn(StdErr, 'wirthy-server: ', E.Message);
+      ExitCode := 2;
+      Exit;
+    end;
+  end;
   App.FilePath := DemoFile;
   App.SlowMs := SlowMs;
   App.OffloadEnabled := OffloadMode;
