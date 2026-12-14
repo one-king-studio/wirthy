@@ -453,3 +453,28 @@ shape from the name.
     Result := TLogService.Create(FConfig);
   end;
   ```
+
+## ADDITION: `published` cannot be a record field name
+
+- **Symptom:** `Error: Record types cannot have published sections`, pointing at
+  a field declaration that has nothing to do with visibility.
+- **Cause:** `published` is a Pascal **visibility directive**, so `Published: Int64;`
+  inside a record is parsed as the start of a section, not as a field. The message
+  is at least honest here, but it names the section rather than the field.
+- **Rule:** do not name a field after any visibility directive — `published`,
+  `private`, `protected`, `public`. `PublishedCount` reads well and compiles.
+
+## ADDITION: `Dispatch` collides with `TObject.Dispatch`
+
+- **Symptom:** `Warning: (treated as error) An inherited method is hidden by
+  "Dispatch(const TBusEvent;out Int64);"`. Under `-Sew` the warning is fatal.
+- **Cause:** `TObject` already has a `Dispatch` (the message-dispatch entry
+  point used with `message` handlers). Declaring your own is legal but hides it,
+  and the gate rejects warnings.
+- **Rule:** pick a name that says what it does — `DeliverTo`, `Handle`, `Route`.
+  The same applies to any method name that appears on `TObject`:
+  `Free`, `Destroy`, `ClassName`, `ToString`, `Equals`, `GetHashCode`,
+  `NewInstance`, `InheritsFrom`, `MethodAddress`, `FieldAddress`.
+
+Both of these cost a compile cycle each on the event bus, and neither error
+points at the real cause on the first read.
