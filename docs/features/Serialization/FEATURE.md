@@ -6,11 +6,13 @@
 
 Two things, and the first is the point:
 
-1. **`TValue`** — a POD, arena-owned representation of a typed value: null,
-   boolean, integer, double, string/bytes, list, map. The shape everything
-   serializes *to* and *from*.
-2. **Codecs** for it — **RESP3** (with RESP2 compatibility on the wire) and
-   **JSON**, both producing and consuming `TValue`.
+1. **`TValue`** — a POD, arena-owned representation of a typed value covering the
+   **full RESP3 type set**: null, boolean, int64, bignum, double, bytes,
+   simple-string, simple-error, blob-error, verbatim, list, map, set, and
+   attribute-attached values. The shape everything serializes *to* and *from*.
+2. **Codecs** for it — **RESP3** (all of it, including streamed forms; with RESP2
+   compatibility on the wire) and **JSON**, both producing and consuming
+   `TValue`.
 
 It is the serialization substrate the rest of the runtime shares. It is not a
 protocol; it knows nothing about sockets, HTTP or Redis.
@@ -35,23 +37,94 @@ since the events design — the codec lives in `src/support` (index 1), so `even
 
 ## Why RESP3 as the primary format
 
-Its type set maps almost 1:1 onto `TValue`:
+Its type set maps onto `TValue` — and with **full RESP3 support** (see below), onto
+a deliberately wider one:
 
-| RESP3 | `TValue` | Prefix |
+| RESP3 | Prefix | `TValue` |
 | --- | --- | --- |
-| Null | null | `_` |
-| Boolean | bool | `#t` / `#f` |
-| Integer | int64 | `:123` |
-| Double | double | `,1.5` |
-| Bulk string / Blob | bytes | `$len` / `=` |
-| Array | list | `*n` |
-| Map | map | `%n` |
-| Set | set | `~n` |
+| Blob string | `$` | bytes |
+| Streamed string | `$?` + `;chunks` | bytes (assembled) |
+| Simple string | `+` | simple-string |
+| Simple error | `-` | simple-error |
+| Blob error | `!` | blob-error |
+| Number | `:` | int64 |
+| Big number | `(` | bignum (arbitrary precision, as text) |
+| Double | `,` | double |
+| Boolean | `#` | bool |
+| Null | `_` | null |
+| Verbatim string | `=` | verbatim (format tag + bytes) |
+| Array | `*` | list |
+| Streamed array | `*?` + `.` | list (assembled) |
+| Set | `~` | set |
+| Streamed set | `~?` + `.` | set (assembled) |
+| Map | `%` | map |
+| Streamed map | `%?` + `.` | map (assembled) |
+| Attribute | `|` | attribute (map-shaped, attached) |
+| Push | `>` | push (array-shaped, out-of-band) |
 
 Because it is **length-prefixed and binary-safe**, parsing needs no delimiter
 scanning and no escaping, and bytes that are not valid UTF-8 survive round-trip —
-which JSON cannot do without base64. For a bus and a cache protocol that is
-decisive. JSON is the *interoperable* format; RESP3 is the *efficient* one.
+which JSON cannot do without base64. JSON is the *interoperable* format; RESP3 is
+the *efficient* one.
+
+## Full RESP3 is supported, including streaming
+
+This is a deliberate scope decision: implement **all** of RESP3, not a subset.
+The type table above is the checklist. Three families need care beyond the
+obvious:
+
+### 1. Streamed strings — `$?`
+
+The length is unknown until the data ends, so the string arrives as chunks:
+
+```
+$?\r\n
+;4\r\nHell\r\n
+;5\r\no wor\r\n
+;1\r\nd\r\n
+;0\r\n            ← terminator, an empty chunk
+```
+
+The `;0\r\n` is the end marker. A decoder must **accumulate** chunks until it is
+seen; the final value is one `bytes` value, indistinguishable from a `$n` string
+once assembled.
+
+### 2. Streamed aggregates — `*?`, `~?`, `%?`
+
+Length unknown until the terminator `.` (a lone dot + CRLF):
+
+```
+*?\r\n
+:1\r\n
+:2\r\n
+:3\r\n
+.\r\n
+```
+
+For `%?` the emitter must send an **even** number of elements, since each pair is
+key then value — an odd count is a protocol error the decoder must catch rather
+than mis-pair.
+
+### 3. Attributes and pushes
+
+- **Attribute** (`|`): a map-shaped block that *precedes* a reply. A decoder must
+  attach it to the value that follows rather than returning it as the value.
+- **Push** (`>`): array-shaped, out-of-band, may arrive **interleaved with the
+  reply** to an in-flight command. A decoder must surface it separately so a
+  caller is not left with a push where it expected its reply.
+
+### The design consequence this forces
+
+Streamed strings and streamed aggregates mean the decoder **cannot be a pure
+"parse one value from a complete buffer" function**. It needs an incremental state
+machine that can suspend mid-value. That affects `TValue`'s construction (a list
+built up in chunks is not a single allocation) and it is why the incremental
+contract in the acceptance criteria is not optional.
+
+For an **event bus** that is easy to sidestep — events are small and complete — but
+for a **cache protocol** it is unavoidable: `redis-cli` and real clients will send
+streamed forms, and a decoder that silently rejects `$?` is not RESP3.
+
 
 ## The trap that shapes the whole design
 
@@ -97,9 +170,15 @@ request without a single heap allocation in the steady state.
 - One `TValue` that both codecs share, so a value read from RESP can be written
   as JSON and vice versa.
 - **POD**: `FillChar`-safe, `Move`-safe, no managed fields, no refcounting.
-- RESP3 in and out, with **RESP2 compatibility** so a RESP2 client works.
-- JSON in and out, good enough for HTTP bodies today.
+- **Complete RESP3**: every type, including streamed strings, streamed
+  aggregates, push, attributes, sets, verbatim strings, errors and bignums.
+- **RESP2 compatibility** both ways, with RESP3-only types degraded explicitly
+  rather than emitted as invalid RESP2.
+- JSON in and out, good enough for HTTP bodies today, with a **total** mapping
+  from `TValue` — including the types JSON has no native form for.
 - Pure: bytes in, `TValue` out. No sockets, no threads, no protocol state.
+- **Incremental**: the decoder is a resumable state machine, because streamed
+  forms cannot be parsed from a single complete buffer.
 - Bounded: every parse is limited by caller-supplied caps and depth, so hostile
   input cannot exhaust memory or stack.
 
@@ -118,29 +197,47 @@ request without a single heap allocation in the steady state.
 
 ### Functional Requirements
 
-- [ ] `TValue` supports: null, boolean, int64, double, bytes, list, map.
-      (Set is mapped onto list or map; see "What it is not".)
+- [ ] `TValue` supports every RESP3 type: null, bool, int64, bignum, double,
+      bytes, simple-string, simple-error, blob-error, verbatim (with format tag),
+      list, map, **set**, and attribute-attached values.
 - [ ] Constructors/destructors are arena-scoped: `Done`/`Reset` on the arena
       frees every node in O(1).
 - [ ] RESP3 encode for every supported type.
-- [ ] RESP3 decode for every supported type, including `%` map, `,` double, `#`
-      boolean and `_` null.
+- [ ] RESP3 decode for every supported type, including `%` map, `~` set,
+      `,` double, `#` boolean, `_` null, `(` bignum, `=` verbatim, `-`/`!` errors,
+      and `|` attributes.
+- [ ] **Streamed strings** (`$?`): decode assembles `;chunk` sequences until
+      `;0`, producing one bytes value. Encode can emit a streamed string when the
+      caller supplies chunks.
+- [ ] **Streamed aggregates** (`*?`, `~?`, `%?`): decode assembles until the `.`
+      terminator. For `%?`, an odd element count is a protocol error, not a
+      mis-paired map.
+- [ ] **Push** (`>`): decoded and surfaced separately from the in-flight reply, so
+      a caller is never handed a push where it expected a reply.
+- [ ] **Incremental decode**: the parser is a state machine that suspends
+      mid-value and reports "need more bytes", so `$?`/`*?` and any truncated
+      buffer are handled without losing position.
 - [ ] **RESP2 compatibility both ways**: decode treats RESP2 replies as valid
-      input, and an encoder flag emits RESP2 (`*` for maps, no `,`/`#`/`_`) for
-      clients that never sent `HELLO 3`.
+      input, and an encoder flag emits RESP2 (`*` for maps, no `,`/`#`/`_`/
+      streamed forms) for clients that never sent `HELLO 3`. RESP2 has no set,
+      push, attribute, double or boolean — the encoder must degrade them
+      explicitly rather than silently emitting invalid RESP2.
 - [ ] JSON encode for every supported type, with correct string escaping
       (`"`, `\`, control chars) and UTF-8 passthrough.
 - [ ] JSON decode for every supported type, with correct escape handling and
       surrogate pairs.
+- [ ] **JSON mapping is total**: every `TValue` type has a defined JSON rendering
+      (bignum → string, bytes → base64 with a marker, verbatim → string, errors →
+      `{error: ...}`), and the mapping is documented, because JSON has no
+      equivalent for several RESP3 types. Unmappable is not an option — it would
+      make the cross-codec property conditional.
 - [ ] Round-trip is exact for: null, bool, int64 (including min/max), double
-      (including inf/nan policy), empty bytes, embedded NUL in bytes, empty list,
-      empty map, nested structures to the depth limit.
+      (including inf/-inf/nan policy), empty bytes, embedded NUL in bytes, empty
+      list, empty map, empty set, nested structures to the depth limit.
 - [ ] A value decoded from RESP3 encodes to equivalent JSON, and vice versa —
       the cross-codec property is tested, not assumed.
-- [ ] Empty bulk string and null bulk string are **distinct** and both survive
-      round-trip. (RESP2 conflates these; the conflation must be explicit.)
-- [ ] Parsers are incremental-safe: a truncated buffer reports "need more" rather
-      than corrupting state.
+- [ ] Empty bulk string and null are **distinct** and both survive round-trip.
+      (RESP2 conflates them; the conflation must be explicit.)
 
 ### Non-Functional Requirements
 
@@ -215,21 +312,30 @@ the feature.
 | **RESP2/RESP3 divergence** — a value round-trips in one and not the other | Cross-codec and cross-version round-trip matrix in the test plan |
 | **Two codecs drift** — JSON grows behaviour RESP lacks | Both encode the same `TValue`; the cross-codec test is the guard |
 | **Scope creep into a protocol** — someone adds socket handling here | Stated in "What it is not": this is a codec, `src/cache` owns the protocol |
+| **Incremental decode is harder than it looks** — a resumable state machine, not a function | Explicitly designed as a state machine from the start; "need more bytes" is an acceptance criterion, not a refactor later |
+| **Streamed forms break a naive parser** — `$?`/`*?`/`%?` are not parseable from one buffer | Chunk assembly and `.`-terminator tests are acceptance criteria; an odd `%?` element count must error rather than mis-pair |
+| **Push interleaved with a reply** — a caller receives a push where it expected its reply | Push is surfaced out-of-band and separately tested; the decoder must never substitute one for the other |
+| **Unbounded streamed input** — a `$?` with no `;0` is an infinite stream | The same caller-supplied byte cap applies to assembled streamed values, so an unterminated stream fails cleanly |
+| **JSON cannot represent bignum/set/push natively** | The mapping is documented and **total** (bignum → string, bytes → base64 with marker, etc.); "unmappable" is not permitted, or the cross-codec property becomes conditional |
 
 ## Out of Scope
 
 - **The RESP protocol driver** (connection state, `HELLO`, command dispatch) —
-  that is the cache feature.
-- **RESP3 push types** (`>`) and **streamed aggregates** (`?`) — neither is needed
-  to move an event or answer a cache command; both are additive later.
-- **Sets** (`~`) as a distinct `TValue` type. Map onto a list for v1; a set type
-  can be added when something needs set semantics rather than list semantics.
-- **Verbatim strings** (`=`), **big numbers** (`(`), **attributes** (`|`) —
-  deferred. Recorded so their absence is a decision, not an oversight.
+  that is the cache feature. This is the codec.
 - **Schema/type mapping** from Pascal records to `TValue` — reflection over
   published properties is a much larger feature. Typed events use explicit
   encode/decode written by the caller; see Notes.
 - **Compression** and any transport concerns.
+
+**Nothing else in RESP3 is out of scope.** Push, streamed strings, streamed
+aggregates, attributes, sets, verbatim strings, errors, bignums and doubles are
+all in — see the type table above. An earlier draft of this document deferred
+push and streaming; that was wrong for a stated reason worth keeping: a decoder
+that silently rejects `$?` or `*?` is not RESP3, and real clients send them.
+
+The one **deliberate degradation** is RESP2 output, where the protocol has no
+representations for sets, pushes, attributes, doubles, booleans, or streaming.
+Those must be explicitly mapped or refused rather than emitted as invalid RESP2.
 
 ## Future Considerations
 
@@ -244,13 +350,19 @@ the feature.
 
 ## Notes
 
-**ICE:** Impact 9, Confidence 8, Ease 6.
+**ICE:** Impact 9, Confidence 7, Ease 5.
 
 Impact 9 because three separate features are blocked on it and it removes a
-duplicated codec. Confidence 8 because the format is fully specified, the type set
-is settled, and the failure mode of the earlier attempt is understood precisely
-rather than vaguely. Ease 6: the codecs are straightforward; the care is all in
-lifetime, bounds and the RESP2/RESP3 matrix.
+duplicated codec. Confidence 7 because the format is fully specified and the
+failure mode of the earlier attempt is understood precisely rather than vaguely —
+but **full RESP3 including streamed forms is materially more work than the subset
+this document first described**, and the incremental decoder has not been
+prototyped. Ease 5: the simple types are straightforward; the care is in lifetime,
+bounds, the RESP2/RESP3 matrix, and a resumable parser that can suspend mid-value.
+
+The scope was widened deliberately. A decoder that rejects `$?` or `*?` is not
+RESP3, and real clients send them, so a partial implementation would have been a
+claim the code could not back.
 
 **Typed events, given a `TValue`, mean this:**
 
