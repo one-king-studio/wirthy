@@ -364,3 +364,92 @@ into a caller buffer and returns nothing. Declaring it as returning `PAnsiChar`
 because the name suggests it does produces an **access violation at runtime** —
 the "returned pointer" is whatever is in RAX. Read the header; do not infer the
 shape from the name.
+
+## ADDITION: `class var` swallows every field declared AFTER it
+
+- **Symptom:** `Error: Illegal symbol for property access` on three `property`
+  declarations, none of which was touched. The properties read ordinary instance
+  fields.
+- **Cause:** in `{$mode delphi}`, `class var` applies to **every field that
+  follows it in the same visibility section**. Declaring one class variable at
+  the top of a `private` section silently made `FDefs`, `FCount`, `FBooted` and
+  `FGlobal` class variables too — and a property cannot have a class variable as
+  its read specifier.
+- **The compiler does not say this.** "Illegal symbol for property access" points
+  at the property, which is downstream. The field that changed meaning is
+  elsewhere.
+- **Rule:** declare `class var` **last** in its section, after every instance
+  field, and say so in a comment. Or give it its own `class var` section.
+
+  ```pascal
+  private
+    FDefs: array of TServiceDefinition;   { instance }
+    FCount: Integer;                      { instance }
+    { Declared LAST: everything after `class var` in this section would become a
+      class var too. }
+    class var FCurrent: TServiceContainer;
+  ```
+
+## ADDITION: a `class function` body needs the real `class` keyword
+
+- **Symptom:** `Fatal: Syntax error, "BEGIN" expected but "identifier
+  TSERVICECONTAINER" found`.
+- **Cause:** writing the body as `TServiceContainer.Current` when the declaration
+  was `class function Current`. A comment placed where the keyword belongs
+  (`{ class function } TServiceContainer.Current`) is still missing the keyword —
+  the comment is stripped and the qualifier is unrecognised.
+- **Rule:** the implementation must repeat `class`:
+
+  ```pascal
+  class function TServiceContainer.Current: TServiceContainer;
+  begin
+    ...
+  end;
+  ```
+
+## ADDITION: a class declaration cannot follow a procedure in the same `type` block
+
+- **Symptom:** `Warning: (treated as error) Unknown procedure directive had to be
+  ignored: "TLOGSERVICE"`, pointing at a line with no directive on it.
+- **Cause:** once a `function` or `procedure` has been declared, the `type`
+  section is over. A `TFoo = class(...)` after it is parsed as a **directive on
+  the preceding declaration**, and the identifier is reported as an unknown
+  directive name. Indentation does not matter; scope does.
+- **The error names the class, not the cause.** "Unknown procedure directive:
+  TLOGSERVICE" looks like a typo in a directive, and there is no directive.
+- **Rule:** open a new `type` block for every group of declarations that follows
+  a routine:
+
+  ```pascal
+  function LogConfigFromStore(const AStore: TConfigStore): TLogConfig;
+
+  type
+    TLogService = class(TService)
+      ...
+    end;
+  ```
+
+## ADDITION: an anonymous closure will not bind to an `of object` type
+
+- **Symptom:** `Incompatible type for arg no. 2: Got "anonymous
+  function(const IServiceContext): TService;", expected "<procedure variable type
+  of function(const IServiceContext): TService of object>"`.
+- **Cause:** `of object` means a **method reference** with a hidden `Self`. An
+  anonymous function that captures a local is a different calling convention and
+  cannot be converted, even when the signatures look identical.
+- **Rule:** when the target type is `of object` and the builder needs state,
+  store the state in a field and pass a method:
+
+  ```pascal
+  type
+    TMyTest = class(TTestCase)
+    private
+      FConfig: TLogConfig;
+      function BuildService(const ACtx: IServiceContext): TService;
+    end;
+
+  function TMyTest.BuildService(const ACtx: IServiceContext): TService;
+  begin
+    Result := TLogService.Create(FConfig);
+  end;
+  ```
