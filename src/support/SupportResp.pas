@@ -687,6 +687,8 @@ function EncodeValue(const AValue: TValue; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean; forward;
 function EncodeHeader(ABuf: PByte; ACap, AAt: PtrUInt;
   APrefix: AnsiString; ANum: Int64): Boolean; forward;
+{ Forward because EncodeAggregate needs it and the body sits later. }
+function DigitCount(AValue: Int64): Integer; forward;
 
 function EncodeAggregate(const AValue: TValue; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean;
@@ -727,7 +729,11 @@ begin
     Total := Total div 2;   { elements -> pairs }
   if not EncodeHeader(ABuf, ACap, AAt, Prefix, Total) then
     Exit(False);
-  At := AAt + PtrUInt(Length(Prefix) + Length(IntToStr(Total)) + 2);
+  { DigitCount, not Length(IntToStr(Total)): the latter allocates a string just
+    to measure it, once per aggregate - the same per-value allocation removed from
+    the scalar path and from the JSON encoder. Found by grepping for the PATTERN
+    rather than fixing only the site the benchmark happened to exercise. }
+  At := AAt + PtrUInt(Length(Prefix) + DigitCount(Total) + 2);
 
   State := nil;
   Idx := 0;
@@ -783,6 +789,7 @@ function EncodeValue(const AValue: TValue; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean;
 var
   Head: AnsiString;
+  BlobPrefix: PtrUInt;
   D: Double;
 begin
   AWritten := 0;
@@ -901,19 +908,35 @@ begin
           Exit;
         end;
 
-        Head := Head + AnsiString(IntToStr(Int64(AValue.DataLen))) + #13#10;
-        Result := PutText(ABuf, ACap, AAt, Head);
-        if not Result then
+        { Written in place. The concatenation built a fresh AnsiString for every
+          string value on the wire - the largest remaining per-value allocation in
+          the encoder, and invisible to a benchmark that only contains a few. }
+        BlobPrefix := AAt;
+        if not PutBytes(ABuf, ACap, BlobPrefix, PByte(@Head[1]), PtrUInt(Length(Head))) then
           Exit;
+        Inc(BlobPrefix, PtrUInt(Length(Head)));
+        if not PutInt64(ABuf, ACap, BlobPrefix, AValue.DataLen) then
+          Exit;
+        Inc(BlobPrefix, PtrUInt(DigitCount(Int64(AValue.DataLen))));
+        if not PutText(ABuf, ACap, BlobPrefix, #13#10) then
+          Exit;
+        Inc(BlobPrefix, 2);
         if AValue.DataLen > 0 then
-          Result := PutBytes(ABuf, ACap, AAt + PtrUInt(Length(Head)),
-            AValue.Data, AValue.DataLen);
+          Result := PutBytes(ABuf, ACap, BlobPrefix, AValue.Data, AValue.DataLen)
+        else
+          Result := True;
         if not Result then
           Exit;
-        Result := PutText(ABuf, ACap,
-          AAt + PtrUInt(Length(Head)) + AValue.DataLen, #13#10);
+        { Advance past the payload, then the trailing CRLF. The first version of
+          this reused the OLD offset formula - AAt + Length(Head) + DataLen -
+          which was correct when Head had been built by concatenation and so
+          contained the digits and the CRLF itself. Head is now just the prefix,
+          so that offset pointed into the payload and the frame was malformed. A
+          test caught it on the very first blob. }
+        Inc(BlobPrefix, AValue.DataLen);
+        Result := PutText(ABuf, ACap, BlobPrefix, #13#10);
         if Result then
-          AWritten := PtrUInt(Length(Head)) + AValue.DataLen + 2;
+          AWritten := BlobPrefix - AAt + 2;
       end;
     vkArray, vkSet, vkMap, vkPush:
       begin
@@ -941,17 +964,5 @@ begin
   Result := EncodeValue(AValue, AOpts, ABuf, ACap, 0, AWritten);
 end;
 
-{ A map needs an even element count in both versions; check before encoding so a
-  caller learns about the bug rather than a client mis-pairing. }
-function RespValidateMap(const AValue: TValue; out AErr: TCodecError): Boolean;
-begin
-  AErr := CodecError(cekNone, 0, '');
-  Result := True;
-  if (AValue.Kind = vkMap) and Odd(AValue.Total) then
-  begin
-    AErr := CodecError(cekOddMapPairs, 0, 'map has an odd element count');
-    Result := False;
-  end;
-end;
 
 end.
