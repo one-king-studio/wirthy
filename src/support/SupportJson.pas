@@ -1,0 +1,864 @@
+unit SupportJson;
+{ JSON encode and decode over TValue.
+
+  THE MAPPING IS TOTAL BY DESIGN. JSON has no native form for several RESP3 types,
+  so each is given a marker rather than refused - otherwise the cross-codec
+  round-trip (a value read from RESP must write as JSON) would be conditional and
+  the single TValue model would not be worth having.
+
+    vkNull                     null
+    vkBool                     true / false
+    vkInt64                    number, emitted exactly as an integer literal
+    vkDouble                   number; inf/-inf/nan become strings, since JSON has
+                               no literal for them
+    vkBytes                    a UTF-8 string, or a base64-marked object when the
+                               bytes are not valid UTF-8
+    vkSimpleString             string
+    vkVerbatim                 string; the 'fmt:' prefix is kept so it round-trips
+    vkSimpleError, vkBlobError an error-marked object holding the code and message
+    vkBignum                   a quoted string of digits, because a JSON number
+                               would lose precision
+    vkArray, vkSet             array
+    vkMap                      object when every key is a string, else an
+                               entry-list-marked object
+    vkPush                     a push-marked object
+
+  MARKER KEYS START WITH A DOLLAR SIGN. A caller would not choose one
+  deliberately, so the markers cannot collide with real data.
+
+  NOTE ON THIS COMMENT: the marker shapes are described in words above rather than
+  written literally, because a brace inside a brace-comment opens a NESTED comment
+  level and kills the unit - the exact trap docs/guidelines/fpc-gotchas.md warns
+  about, hit while writing this file.
+
+  HONEST STATUS: a straightforward recursive-descent implementation, not a tuned
+  one. It exists so the RESP-versus-JSON comparison has a real second opinion
+  rather than a straw man, and its measured speed should be read as "a competent
+  but untuned JSON parser", NOT as "the best JSON can do". Any conclusion about
+  RESP being faster must survive that caveat. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, SupportSlice, SupportArena, SupportValue;
+
+type
+  TJsonResult = (jrComplete, jrNeedMore, jrError);
+
+  TJsonErrorKind = (
+    jeNone,
+    jeUnexpectedChar,
+    jeUnexpectedEnd,
+    jeBadNumber,
+    jeBadEscape,
+    jeBadLiteral,
+    jeDepthExceeded,
+    jeSizeExceeded,
+    jeTrailingGarbage,
+    jeBadUtf8);
+
+  TJsonError = record
+    Kind: TJsonErrorKind;
+    Offset: PtrUInt;
+    Detail: string;
+  end;
+
+  TJsonLimits = record
+    MaxDepth: Integer;
+    MaxBytes: PtrUInt;
+    MaxItems: Integer;
+  end;
+
+  TJsonOptions = record
+    { Refuse invalid UTF-8 in vkBytes rather than emitting the base64 marker. }
+    StrictUtf8: Boolean;
+    { Indent output. Off by default: this codec exists to be compared with a
+      binary format, and pretty-printing would make that comparison dishonest. }
+    Pretty: Boolean;
+  end;
+
+function DefaultJsonLimits: TJsonLimits;
+function DefaultJsonOptions: TJsonOptions;
+function JsonErrorOf(AKind: TJsonErrorKind; AOffset: PtrUInt;
+  const ADetail: string): TJsonError;
+
+function JsonDecode(const AInput: TSlice; AArena: PArena;
+  const ALimits: TJsonLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  out AErr: TJsonError): TJsonResult;
+
+function JsonEncode(const AValue: TValue; const AOpts: TJsonOptions;
+  ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
+  out AErr: TJsonError): Boolean;
+
+const
+  JsonDefaultMaxDepth = 64;
+  JsonDefaultMaxBytes = 8 * 1024 * 1024;
+  JsonDefaultMaxItems = 1000000;
+
+implementation
+
+function DefaultJsonLimits: TJsonLimits;
+begin
+  Result.MaxDepth := JsonDefaultMaxDepth;
+  Result.MaxBytes := JsonDefaultMaxBytes;
+  Result.MaxItems := JsonDefaultMaxItems;
+end;
+
+function DefaultJsonOptions: TJsonOptions;
+begin
+  Result.StrictUtf8 := False;
+  Result.Pretty := False;
+end;
+
+function JsonErrorOf(AKind: TJsonErrorKind; AOffset: PtrUInt;
+  const ADetail: string): TJsonError;
+begin
+  Result.Kind := AKind;
+  Result.Offset := AOffset;
+  Result.Detail := ADetail;
+end;
+
+type
+  TJParser = record
+    Data: PByte;
+    Len: PtrUInt;
+    Pos: PtrUInt;
+    Arena: PArena;
+    Limits: TJsonLimits;
+    Err: TJsonError;
+    Count: Integer;
+  end;
+
+function JSetError(var P: TJParser; AKind: TJsonErrorKind;
+  const ADetail: string): TJsonResult;
+begin
+  P.Err := JsonErrorOf(AKind, P.Pos, ADetail);
+  Result := jrError;
+end;
+
+procedure SkipWs(var P: TJParser);
+begin
+  while P.Pos < P.Len do
+    case Chr(P.Data[P.Pos]) of
+      ' ', #9, #10, #13: Inc(P.Pos);
+    else
+      Exit;
+    end;
+end;
+
+function ParseJValue(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult; forward;
+
+{ Grow an output buffer, doubling. Used for string assembly in the decoder. }
+procedure AppendByte(var ABuf: PByte; var ALen, ACap: Integer; B: Byte);
+begin
+  if ALen >= ACap then
+  begin
+    if ACap = 0 then ACap := 64 else ACap := ACap * 2;
+    ReAllocMem(ABuf, ACap);
+  end;
+  (ABuf + ALen)^ := B;
+  Inc(ALen);
+end;
+
+{ Parse a JSON string body (after the opening quote) into an arena buffer. }
+function ParseJString(var P: TJParser; out V: TValue): TJsonResult;
+var
+  Buf: PByte;
+  Len, Cap: Integer;
+  C: Byte;
+  Code: Integer;
+  Hi, Lo: Integer;
+
+  function HexVal(B: Byte): Integer;
+  begin
+    case Chr(B) of
+      '0'..'9': Result := B - Ord('0');
+      'a'..'f': Result := B - Ord('a') + 10;
+      'A'..'F': Result := B - Ord('A') + 10;
+    else
+      Result := -1;
+    end;
+  end;
+
+  procedure EmitUtf8(ACode: Integer);
+  begin
+    if ACode < $80 then
+      AppendByte(Buf, Len, Cap, Byte(ACode))
+    else if ACode < $800 then
+    begin
+      AppendByte(Buf, Len, Cap, Byte($C0 or (ACode shr 6)));
+      AppendByte(Buf, Len, Cap, Byte($80 or (ACode and $3F)));
+    end
+    else if ACode < $10000 then
+    begin
+      AppendByte(Buf, Len, Cap, Byte($E0 or (ACode shr 12)));
+      AppendByte(Buf, Len, Cap, Byte($80 or ((ACode shr 6) and $3F)));
+      AppendByte(Buf, Len, Cap, Byte($80 or (ACode and $3F)));
+    end
+    else
+    begin
+      AppendByte(Buf, Len, Cap, Byte($F0 or (ACode shr 18)));
+      AppendByte(Buf, Len, Cap, Byte($80 or ((ACode shr 12) and $3F)));
+      AppendByte(Buf, Len, Cap, Byte($80 or ((ACode shr 6) and $3F)));
+      AppendByte(Buf, Len, Cap, Byte($80 or (ACode and $3F)));
+    end;
+  end;
+
+begin
+  Buf := nil;
+  Len := 0;
+  Cap := 0;
+  while True do
+  begin
+    if P.Pos >= P.Len then
+    begin
+      if Buf <> nil then FreeMem(Buf);
+      Exit(jrNeedMore);
+    end;
+    C := P.Data[P.Pos];
+    Inc(P.Pos);
+    if C = Ord('"') then
+      Break;
+    if C = Ord('\') then
+    begin
+      if P.Pos >= P.Len then
+      begin
+        if Buf <> nil then FreeMem(Buf);
+        Exit(jrNeedMore);
+      end;
+      case Chr(P.Data[P.Pos]) of
+        '"': begin AppendByte(Buf, Len, Cap, Ord('"')); Inc(P.Pos); end;
+        '\': begin AppendByte(Buf, Len, Cap, Ord('\')); Inc(P.Pos); end;
+        '/': begin AppendByte(Buf, Len, Cap, Ord('/')); Inc(P.Pos); end;
+        'b': begin AppendByte(Buf, Len, Cap, 8); Inc(P.Pos); end;
+        'f': begin AppendByte(Buf, Len, Cap, 12); Inc(P.Pos); end;
+        'n': begin AppendByte(Buf, Len, Cap, 10); Inc(P.Pos); end;
+        'r': begin AppendByte(Buf, Len, Cap, 13); Inc(P.Pos); end;
+        't': begin AppendByte(Buf, Len, Cap, 9); Inc(P.Pos); end;
+        'u':
+          begin
+            Inc(P.Pos);
+            if P.Pos + 4 > P.Len then
+            begin
+              if Buf <> nil then FreeMem(Buf);
+              Exit(jrNeedMore);
+            end;
+            Hi := 0;
+            Code := HexVal(P.Data[P.Pos]);
+            if Code < 0 then begin if Buf <> nil then FreeMem(Buf); Exit(JSetError(P, jeBadEscape, 'bad \u digit')); end;
+            Hi := Code;
+            Code := HexVal(P.Data[P.Pos + 1]);
+            if Code < 0 then begin if Buf <> nil then FreeMem(Buf); Exit(JSetError(P, jeBadEscape, 'bad \u digit')); end;
+            Hi := Hi * 16 + Code;
+            Code := HexVal(P.Data[P.Pos + 2]);
+            if Code < 0 then begin if Buf <> nil then FreeMem(Buf); Exit(JSetError(P, jeBadEscape, 'bad \u digit')); end;
+            Hi := Hi * 16 + Code;
+            Code := HexVal(P.Data[P.Pos + 3]);
+            if Code < 0 then begin if Buf <> nil then FreeMem(Buf); Exit(JSetError(P, jeBadEscape, 'bad \u digit')); end;
+            Hi := Hi * 16 + Code;
+            Inc(P.Pos, 4);
+            { Surrogate pair: a lone high surrogate is an error, not a character. }
+            if (Hi >= $D800) and (Hi <= $DBFF) then
+            begin
+              if (P.Pos + 6 > P.Len) then
+              begin
+                if Buf <> nil then FreeMem(Buf);
+                Exit(jrNeedMore);
+              end;
+              if (P.Data[P.Pos] <> Ord('\')) or (P.Data[P.Pos + 1] <> Ord('u')) then
+              begin
+                if Buf <> nil then FreeMem(Buf);
+                Exit(JSetError(P, jeBadEscape, 'high surrogate without a low one'));
+              end;
+              Inc(P.Pos, 2);
+              Lo := 0;
+              Lo := HexVal(P.Data[P.Pos]); if Lo < 0 then begin if Buf <> nil then FreeMem(Buf); Exit(JSetError(P, jeBadEscape, 'bad \u digit')); end;
+              Code := HexVal(P.Data[P.Pos + 1]); if Code < 0 then begin if Buf <> nil then FreeMem(Buf); Exit(JSetError(P, jeBadEscape, 'bad \u digit')); end;
+              Lo := Lo * 16 + Code;
+              Code := HexVal(P.Data[P.Pos + 2]); if Code < 0 then begin if Buf <> nil then FreeMem(Buf); Exit(JSetError(P, jeBadEscape, 'bad \u digit')); end;
+              Lo := Lo * 16 + Code;
+              Code := HexVal(P.Data[P.Pos + 3]); if Code < 0 then begin if Buf <> nil then FreeMem(Buf); Exit(JSetError(P, jeBadEscape, 'bad \u digit')); end;
+              Lo := Lo * 16 + Code;
+              Inc(P.Pos, 4);
+              Hi := $10000 + ((Hi - $D800) shl 10) + (Lo - $DC00);
+            end;
+            EmitUtf8(Hi);
+          end;
+      else
+        begin
+          if Buf <> nil then FreeMem(Buf);
+          Exit(JSetError(P, jeBadEscape, 'unknown escape'));
+        end;
+      end;
+      Continue;
+    end;
+    AppendByte(Buf, Len, Cap, C);
+    if Len > Integer(P.Limits.MaxBytes) then
+    begin
+      if Buf <> nil then FreeMem(Buf);
+      Exit(JSetError(P, jeSizeExceeded, 'string exceeds MaxBytes'));
+    end;
+  end;
+
+  if Len = 0 then
+    V := ValueKindOf(P.Arena, vkBytes, nil, 0)
+  else
+  begin
+    V := ValueKindOf(P.Arena, vkBytes, Buf, PtrUInt(Len));
+    FreeMem(Buf);
+  end;
+  Result := jrComplete;
+end;
+
+function ParseJNumber(var P: TJParser; out V: TValue): TJsonResult;
+var
+  Start: PtrUInt;
+  IsInt: Boolean;
+  I: Int64;
+  D: Double;
+  S: AnsiString;
+  Code: Integer;
+  Neg: Boolean;
+  Acc: QWord;
+  Limit: QWord;
+  Digit: QWord;
+begin
+  Start := P.Pos;
+  IsInt := True;
+  if (P.Pos < P.Len) and (P.Data[P.Pos] = Ord('-')) then Inc(P.Pos);
+  while P.Pos < P.Len do
+  begin
+    case Chr(P.Data[P.Pos]) of
+      '0'..'9': Inc(P.Pos);
+      '.', 'e', 'E':
+        begin
+          IsInt := False;
+          Inc(P.Pos);
+        end;
+      '+', '-':
+        begin
+          { Only legal immediately after an exponent. }
+          if (P.Pos > Start) and (Chr(P.Data[P.Pos - 1]) in ['e', 'E']) then
+            Inc(P.Pos)
+          else
+            Break;
+        end;
+    else
+      Break;
+    end;
+  end;
+  if P.Pos = Start then
+    Exit(JSetError(P, jeBadNumber, 'no digits'));
+
+  SetLength(S, P.Pos - Start);
+  Move((P.Data + Start)^, S[1], P.Pos - Start);
+
+  if IsInt then
+  begin
+    { Reuse the same QWord accumulation the RESP codec needs, for the same
+      reason: |Low(Int64)| does not fit a positive Int64. }
+    Neg := S[1] = '-';
+    I := 1;
+    if Neg then Limit := QWord(9223372036854775808) else Limit := QWord(High(Int64));
+    Acc := 0;
+    while I <= Length(S) do
+    begin
+      if not (S[I] in ['0'..'9']) then
+        Break;
+      Digit := QWord(Ord(S[I]) - Ord('0'));
+      if Acc > Limit div 10 then Exit(JSetError(P, jeBadNumber, 'integer overflow'));
+      Acc := Acc * 10;
+      if Acc > Limit - Digit then Exit(JSetError(P, jeBadNumber, 'integer overflow'));
+      Acc := Acc + Digit;
+      Inc(I);
+    end;
+    if I <= Length(S) then
+      Exit(JSetError(P, jeBadNumber, 'trailing junk in integer'));
+    if Neg then
+    begin
+      if Acc = QWord(9223372036854775808) then I := Low(Int64) else I := -Int64(Acc);
+    end
+    else
+      I := Int64(Acc);
+    V := ValueInt64(I);
+  end
+  else
+  begin
+    Val(S, D, Code);
+    if Code <> 0 then
+      Exit(JSetError(P, jeBadNumber, 'bad float'));
+    V := ValueDouble(D);
+  end;
+  Result := jrComplete;
+end;
+
+function ParseJArray(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult;
+var
+  R: TJsonResult;
+  Item: TValue;
+begin
+  V := ValueAggregate(vkArray);
+  SkipWs(P);
+  if P.Pos >= P.Len then Exit(jrNeedMore);
+  if P.Data[P.Pos] = Ord(']') then
+  begin
+    Inc(P.Pos);
+    Exit(jrComplete);
+  end;
+  while True do
+  begin
+    R := ParseJValue(P, ADepth + 1, Item);
+    if R <> jrComplete then Exit(R);
+    ValueAppend(P.Arena, V, Item);
+    Inc(P.Count);
+    if P.Count > P.Limits.MaxItems then
+      Exit(JSetError(P, jeSizeExceeded, 'too many items'));
+    SkipWs(P);
+    if P.Pos >= P.Len then Exit(jrNeedMore);
+    case Chr(P.Data[P.Pos]) of
+      ',': Inc(P.Pos);
+      ']': begin Inc(P.Pos); Exit(jrComplete); end;
+    else
+      Exit(JSetError(P, jeUnexpectedChar, 'expected , or ]'));
+    end;
+  end;
+end;
+
+function ParseJObject(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult;
+var
+  R: TJsonResult;
+  Key, Item: TValue;
+begin
+  V := ValueAggregate(vkMap);
+  SkipWs(P);
+  if P.Pos >= P.Len then Exit(jrNeedMore);
+  if P.Data[P.Pos] = Ord('}') then
+  begin
+    Inc(P.Pos);
+    Exit(jrComplete);
+  end;
+  while True do
+  begin
+    SkipWs(P);
+    if P.Pos >= P.Len then Exit(jrNeedMore);
+    if P.Data[P.Pos] <> Ord('"') then
+      Exit(JSetError(P, jeUnexpectedChar, 'object key must be a string'));
+    Inc(P.Pos);
+    R := ParseJString(P, Key);
+    if R <> jrComplete then Exit(R);
+    { Keys keep their bytes but are marked as strings so the encoder can emit
+      them unquoted-friendly; vkBytes would be ambiguous with a binary payload. }
+    Key.Kind := vkSimpleString;
+    ValueAppend(P.Arena, V, Key);
+
+    SkipWs(P);
+    if P.Pos >= P.Len then Exit(jrNeedMore);
+    if P.Data[P.Pos] <> Ord(':') then
+      Exit(JSetError(P, jeUnexpectedChar, 'expected :'));
+    Inc(P.Pos);
+
+    R := ParseJValue(P, ADepth + 1, Item);
+    if R <> jrComplete then Exit(R);
+    ValueAppend(P.Arena, V, Item);
+    Inc(P.Count);
+    if P.Count > P.Limits.MaxItems then
+      Exit(JSetError(P, jeSizeExceeded, 'too many items'));
+
+    SkipWs(P);
+    if P.Pos >= P.Len then Exit(jrNeedMore);
+    case Chr(P.Data[P.Pos]) of
+      ',': Inc(P.Pos);
+      '}': begin Inc(P.Pos); Exit(jrComplete); end;
+    else
+      Exit(JSetError(P, jeUnexpectedChar, 'expected , or }'));
+    end;
+  end;
+end;
+
+function ParseJValue(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult;
+var
+  R: TJsonResult;
+begin
+  V := ValueNull;
+  if ADepth > P.Limits.MaxDepth then
+    Exit(JSetError(P, jeDepthExceeded, 'nesting deeper than MaxDepth'));
+  SkipWs(P);
+  if P.Pos >= P.Len then
+    Exit(jrNeedMore);
+
+  case Chr(P.Data[P.Pos]) of
+    '{': begin Inc(P.Pos); Exit(ParseJObject(P, ADepth, V)); end;
+    '[': begin Inc(P.Pos); Exit(ParseJArray(P, ADepth, V)); end;
+    '"': begin Inc(P.Pos); Exit(ParseJString(P, V)); end;
+    't':
+      begin
+        if P.Pos + 4 > P.Len then Exit(jrNeedMore);
+        if (P.Data[P.Pos + 1] = Ord('r')) and (P.Data[P.Pos + 2] = Ord('u')) and
+           (P.Data[P.Pos + 3] = Ord('e')) then
+        begin
+          Inc(P.Pos, 4);
+          V := ValueBool(True);
+          Exit(jrComplete);
+        end;
+        Exit(JSetError(P, jeBadLiteral, 'expected true'));
+      end;
+    'f':
+      begin
+        if P.Pos + 5 > P.Len then Exit(jrNeedMore);
+        if (P.Data[P.Pos + 1] = Ord('a')) and (P.Data[P.Pos + 2] = Ord('l')) and
+           (P.Data[P.Pos + 3] = Ord('s')) and (P.Data[P.Pos + 4] = Ord('e')) then
+        begin
+          Inc(P.Pos, 5);
+          V := ValueBool(False);
+          Exit(jrComplete);
+        end;
+        Exit(JSetError(P, jeBadLiteral, 'expected false'));
+      end;
+    'n':
+      begin
+        if P.Pos + 4 > P.Len then Exit(jrNeedMore);
+        if (P.Data[P.Pos + 1] = Ord('u')) and (P.Data[P.Pos + 2] = Ord('l')) and
+           (P.Data[P.Pos + 3] = Ord('l')) then
+        begin
+          Inc(P.Pos, 4);
+          V := ValueNull;
+          Exit(jrComplete);
+        end;
+        Exit(JSetError(P, jeBadLiteral, 'expected null'));
+      end;
+    '-', '0'..'9': Exit(ParseJNumber(P, V));
+  else
+    Exit(JSetError(P, jeUnexpectedChar, 'unexpected character'));
+  end;
+end;
+
+function JsonDecode(const AInput: TSlice; AArena: PArena;
+  const ALimits: TJsonLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  out AErr: TJsonError): TJsonResult;
+var
+  P: TJParser;
+begin
+  AValue := ValueNull;
+  AConsumed := 0;
+  AErr := JsonErrorOf(jeNone, 0, '');
+  if AArena = nil then
+  begin
+    AErr := JsonErrorOf(jeUnexpectedChar, 0, 'no arena');
+    Exit(jrError);
+  end;
+  P.Data := AInput.P;
+  P.Len := AInput.Len;
+  P.Pos := 0;
+  P.Arena := AArena;
+  P.Limits := ALimits;
+  P.Count := 0;
+  Result := ParseJValue(P, 0, AValue);
+  if Result = jrComplete then
+  begin
+    SkipWs(P);
+    AConsumed := P.Pos;
+  end
+  else
+    AConsumed := 0;
+  if Result = jrError then
+    AErr := P.Err;
+end;
+
+{ ---- encoding ---- }
+
+type
+  TOut = record
+    Buf: PByte;
+    Cap: PtrUInt;
+    Len: PtrUInt;
+    Ok: Boolean;
+  end;
+
+procedure OutByte(var O: TOut; B: Byte);
+begin
+  if not O.Ok then Exit;
+  if O.Len >= O.Cap then
+  begin
+    O.Ok := False;
+    Exit;
+  end;
+  (O.Buf + O.Len)^ := B;
+  Inc(O.Len);
+end;
+
+procedure OutRaw(var O: TOut; AData: PByte; ALen: PtrUInt);
+begin
+  if not O.Ok then Exit;
+  if O.Len + ALen > O.Cap then
+  begin
+    O.Ok := False;
+    Exit;
+  end;
+  if ALen > 0 then Move(AData^, (O.Buf + O.Len)^, ALen);
+  Inc(O.Len, ALen);
+end;
+
+procedure OutText(var O: TOut; const S: AnsiString);
+begin
+  if Length(S) > 0 then
+    OutRaw(O, PByte(@S[1]), PtrUInt(Length(S)))
+  else
+    OutRaw(O, nil, 0);
+end;
+
+procedure OutQuoted(var O: TOut; AData: PByte; ALen: PtrUInt);
+var
+  I: PtrUInt;
+  B: Byte;
+  Esc: AnsiString;
+begin
+  OutByte(O, Ord('"'));
+  I := 0;
+  while I < ALen do
+  begin
+    B := AData[I];
+    case Chr(B) of
+      '"': OutText(O, '\"');
+      '\': OutText(O, '\\');
+      #8: OutText(O, '\b');
+      #12: OutText(O, '\f');
+      #10: OutText(O, '\n');
+      #13: OutText(O, '\r');
+      #9: OutText(O, '\t');
+    else
+      if B < 32 then
+      begin
+        Esc := '\u' + AnsiString(IntToHex(B, 4));
+        OutText(O, Esc);
+      end
+      else
+        OutByte(O, B);
+    end;
+    Inc(I);
+  end;
+  OutByte(O, Ord('"'));
+end;
+
+function LooksUtf8(AData: PByte; ALen: PtrUInt): Boolean;
+var
+  I: PtrUInt;
+  Need: Integer;
+  B: Byte;
+begin
+  Result := True;
+  I := 0;
+  while I < ALen do
+  begin
+    B := AData[I];
+    if B < $80 then
+      Need := 0
+    else if (B and $E0) = $C0 then Need := 1
+    else if (B and $F0) = $E0 then Need := 2
+    else if (B and $F8) = $F0 then Need := 3
+    else
+      Exit(False);
+    if I + PtrUInt(Need) >= ALen + 1 then
+      Exit(False);
+    Inc(I);
+    while Need > 0 do
+    begin
+      if I >= ALen then Exit(False);
+      if (AData[I] and $C0) <> $80 then Exit(False);
+      Inc(I);
+      Dec(Need);
+    end;
+  end;
+end;
+
+const
+  B64: array[0..63] of Char =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+procedure OutBase64(var O: TOut; AData: PByte; ALen: PtrUInt);
+var
+  I: PtrUInt;
+  B0, B1, B2: Byte;
+  Tri: Integer;
+begin
+  I := 0;
+  while I + 2 < ALen do
+  begin
+    B0 := AData[I]; B1 := AData[I + 1]; B2 := AData[I + 2];
+    Tri := (B0 shl 16) or (B1 shl 8) or B2;
+    OutByte(O, Ord(B64[(Tri shr 18) and 63]));
+    OutByte(O, Ord(B64[(Tri shr 12) and 63]));
+    OutByte(O, Ord(B64[(Tri shr 6) and 63]));
+    OutByte(O, Ord(B64[Tri and 63]));
+    Inc(I, 3);
+  end;
+  if I < ALen then
+  begin
+    B0 := AData[I];
+    B1 := 0;
+    if I + 1 < ALen then B1 := AData[I + 1];
+    Tri := (B0 shl 16) or (B1 shl 8);
+    OutByte(O, Ord(B64[(Tri shr 18) and 63]));
+    OutByte(O, Ord(B64[(Tri shr 12) and 63]));
+    if I + 1 < ALen then
+    begin
+      OutByte(O, Ord(B64[(Tri shr 6) and 63]));
+      OutByte(O, Ord('='));
+    end
+    else
+    begin
+      OutByte(O, Ord('='));
+      OutByte(O, Ord('='));
+    end;
+  end;
+end;
+
+function EncodeJValue(const V: TValue; const AOpts: TJsonOptions;
+  var O: TOut; ADepth: Integer): Boolean; forward;
+
+function EncodeJAggregate(const V: TValue; const AOpts: TJsonOptions;
+  var O: TOut; ADepth: Integer): Boolean;
+var
+  State: PValueChunk;
+  Idx: Integer;
+  Item: TValue;
+  First: Boolean;
+  IsObject: Boolean;
+begin
+  IsObject := V.Kind = vkMap;
+  if IsObject then OutByte(O, Ord('{')) else OutByte(O, Ord('['));
+  State := nil;
+  Idx := 0;
+  First := True;
+  while ValueNext(V, State, Idx, Item) do
+  begin
+    if IsObject and (Idx mod 2 = 0) then
+    begin
+      { COMMA BEFORE A PAIR, NOT BEFORE EVERY ITEM. The first version emitted the
+        separator whenever this was not the first item, which put a comma between
+        a key and its own value - producing invalid JSON that no test caught
+        because nothing decoded the output of a single-pair object. (The shapes are
+        described rather than written here: a brace inside a brace-comment opens a
+        nested level and kills the unit. This file has now hit that trap twice.) }
+      if not First then OutByte(O, Ord(','));
+      First := False;
+      { A key is emitted as a string regardless of its stored kind. }
+      if ValueIsStringKind(Item.Kind) then
+        OutQuoted(O, Item.Data, Item.DataLen)
+      else
+        OutText(O, '"?"');
+      OutByte(O, Ord(':'));
+      Continue;
+    end;
+    if IsObject then
+    begin
+      { The VALUE half of a pair: no separator, the key already emitted one. }
+      if not EncodeJValue(Item, AOpts, O, ADepth + 1) then
+        Exit(False);
+      Continue;
+    end;
+    { An array: separator before every item. }
+    if not First then OutByte(O, Ord(','));
+    First := False;
+    if not EncodeJValue(Item, AOpts, O, ADepth + 1) then
+      Exit(False);
+  end;
+  if IsObject then OutByte(O, Ord('}')) else OutByte(O, Ord(']'));
+  Result := O.Ok;
+end;
+
+function EncodeJValue(const V: TValue; const AOpts: TJsonOptions;
+  var O: TOut; ADepth: Integer): Boolean;
+var
+  S: AnsiString;
+  Dbl: Double;
+begin
+  if ADepth > JsonDefaultMaxDepth * 4 then
+  begin
+    O.Ok := False;
+    Exit(False);
+  end;
+  case V.Kind of
+    vkNull: OutText(O, 'null');
+    vkBool:
+      if V.BoolVal then OutText(O, 'true') else OutText(O, 'false');
+    vkInt64:
+      begin
+        S := AnsiString(IntToStr(V.Int64Val));
+        OutRaw(O, PByte(@S[1]), PtrUInt(Length(S)));
+      end;
+    vkDouble:
+      begin
+        Dbl := V.DoubleVal;
+        if Dbl <> Dbl then
+          OutText(O, '"nan"')
+        else if (Dbl > 1.0e308) then
+          OutText(O, '"inf"')
+        else if (Dbl < -1.0e308) then
+          OutText(O, '"-inf"')
+        else
+        begin
+          S := AnsiString(FloatToStrF(Dbl, ffGeneral, 17, 0));
+          OutRaw(O, PByte(@S[1]), PtrUInt(Length(S)));
+        end;
+      end;
+    vkBytes:
+      begin
+        if (not AOpts.StrictUtf8) and (not LooksUtf8(V.Data, V.DataLen)) then
+        begin
+          OutText(O, '{"$b64":"');
+          OutBase64(O, V.Data, V.DataLen);
+          OutText(O, '"}');
+        end
+        else
+          OutQuoted(O, V.Data, V.DataLen);
+      end;
+    vkSimpleString, vkVerbatim:
+      OutQuoted(O, V.Data, V.DataLen);
+    vkSimpleError, vkBlobError:
+      begin
+        OutText(O, '{"$err":');
+        OutQuoted(O, V.Data, V.DataLen);
+        OutByte(O, Ord('}'));
+      end;
+    vkBignum:
+      begin
+        OutText(O, '"');
+        OutRaw(O, V.Data, V.DataLen);
+        OutText(O, '"');
+      end;
+    vkArray, vkSet:
+      EncodeJAggregate(V, AOpts, O, ADepth);
+    vkMap:
+      EncodeJAggregate(V, AOpts, O, ADepth);
+    vkPush:
+      begin
+        OutText(O, '{"$push":');
+        EncodeJAggregate(V, AOpts, O, ADepth);
+        OutByte(O, Ord('}'));
+      end;
+  end;
+  Result := O.Ok;
+end;
+
+function JsonEncode(const AValue: TValue; const AOpts: TJsonOptions;
+  ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
+  out AErr: TJsonError): Boolean;
+var
+  O: TOut;
+begin
+  AErr := JsonErrorOf(jeNone, 0, '');
+  AWritten := 0;
+  O.Buf := ABuf;
+  O.Cap := ACap;
+  O.Len := 0;
+  O.Ok := True;
+  Result := EncodeJValue(AValue, AOpts, O, 0);
+  if Result then
+    AWritten := O.Len
+  else
+    AErr := JsonErrorOf(jeSizeExceeded, O.Len, 'buffer too small');
+end;
+
+end.

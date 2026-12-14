@@ -627,6 +627,8 @@ end;
 
 { ---- encoding ---- }
 
+{ Raw byte copy at AAt. Returns False when it would not fit, so a caller can
+  grow the buffer and retry rather than discover a truncated frame later. }
 function PutBytes(ABuf: PByte; ACap, AAt: PtrUInt; AData: PByte; ALen: PtrUInt): Boolean;
 begin
   Result := AAt + ALen <= ACap;
@@ -641,14 +643,50 @@ begin
   Result := PutBytes(ABuf, ACap, AAt, PByte(@S[1]), PtrUInt(Length(S)));
 end;
 
+{ Write an integer's decimal digits directly into the buffer.
+
+  NOT A MICRO-OPTIMISATION. The first encoder built ':1'#13#10 as an AnsiString per
+  scalar, so a 100 KB document with ~2,000 small values paid ~2,000 heap
+  allocations per encode. That is a property of the ENCODER, not of RESP, and it
+  made a benchmark comparing formats measure the allocator instead. }
+function PutInt64(ABuf: PByte; ACap, AAt: PtrUInt; AValue: Int64): Boolean;
+var
+  Tmp: array[0..23] of Byte;
+  N: Integer;
+  U: QWord;
+  Neg: Boolean;
+begin
+  Neg := AValue < 0;
+  if Neg then
+    U := QWord(-(AValue + 1)) + 1
+  else
+    U := QWord(AValue);
+  N := 0;
+  repeat
+    Tmp[N] := Byte(Ord('0') + (U mod 10));
+    U := U div 10;
+    Inc(N);
+  until U = 0;
+  Result := AAt + PtrUInt(N) + Ord(Neg) <= ACap;
+  if not Result then
+    Exit;
+  if Neg then
+  begin
+    (ABuf + AAt)^ := Ord('-');
+    Inc(AAt);
+  end;
+  while N > 0 do
+  begin
+    Dec(N);
+    (ABuf + AAt)^ := Tmp[N];
+    Inc(AAt);
+  end;
+end;
+
 function EncodeValue(const AValue: TValue; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean; forward;
-
 function EncodeHeader(ABuf: PByte; ACap, AAt: PtrUInt;
-  APrefix: AnsiString; ANum: Int64): Boolean;
-begin
-  Result := PutText(ABuf, ACap, AAt, APrefix + AnsiString(IntToStr(ANum)) + #13#10);
-end;
+  APrefix: AnsiString; ANum: Int64): Boolean; forward;
 
 function EncodeAggregate(const AValue: TValue; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean;
@@ -703,6 +741,44 @@ begin
   Result := True;
 end;
 
+{ Advance a cursor past an integer's decimal digits. }
+function DigitCount(AValue: Int64): Integer;
+var
+  U: QWord;
+begin
+  if AValue < 0 then
+    U := QWord(-(AValue + 1)) + 1
+  else
+    U := QWord(AValue);
+  Result := 0;
+  repeat
+    Inc(Result);
+    U := U div 10;
+  until U = 0;
+  if AValue < 0 then
+    Inc(Result);   { the sign }
+end;
+
+function EncodeHeader(ABuf: PByte; ACap, AAt: PtrUInt;
+  APrefix: AnsiString; ANum: Int64): Boolean;
+var
+  At: PtrUInt;
+begin
+  { Prefix, digits, CRLF, written in place. No temporary AnsiString: building one
+    per scalar made the encoder pay a heap allocation per value, which a benchmark
+    then measured as though it were a property of the FORMAT. }
+  if Length(APrefix) = 0 then
+    Exit(False);
+  At := AAt;
+  if not PutBytes(ABuf, ACap, At, PByte(@APrefix[1]), PtrUInt(Length(APrefix))) then
+    Exit(False);
+  Inc(At, PtrUInt(Length(APrefix)));
+  if not PutInt64(ABuf, ACap, At, ANum) then
+    Exit(False);
+  Inc(At, PtrUInt(DigitCount(ANum)));
+  Result := PutText(ABuf, ACap, At, #13#10);
+end;
+
 function EncodeValue(const AValue: TValue; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean;
 var
@@ -724,27 +800,34 @@ begin
       end;
     vkBool:
       begin
+        { Fixed 3 or 4 byte forms; no construction needed. }
         if AOpts.Version = rv2 then
-        begin
-          if AValue.BoolVal then
-            Head := ':1'#13#10
-          else
-            Head := ':0'#13#10;
-        end
-        else if AValue.BoolVal then
-          Head := '#t'#13#10
-        else
-          Head := '#f'#13#10;
+          if AValue.BoolVal then Head := ':1'#13#10 else Head := ':0'#13#10
+        else if AValue.BoolVal then Head := '#t'#13#10 else Head := '#f'#13#10;
         Result := PutText(ABuf, ACap, AAt, Head);
         if Result then
           AWritten := PtrUInt(Length(Head));
       end;
     vkInt64:
       begin
-        Head := ':' + AnsiString(IntToStr(AValue.Int64Val)) + #13#10;
-        Result := PutText(ABuf, ACap, AAt, Head);
-        if Result then
-          AWritten := PtrUInt(Length(Head));
+        { No temporary string: see EncodeHeader. A per-value allocation here was
+          the dominant cost for scalar-heavy documents and made the benchmark
+          measure the allocator rather than the format.
+
+          SIZE CHECKED FIRST. The caller's contract is that a failed encode leaves
+          the buffer UNTOUCHED so it can grow and retry; writing ':' before
+          discovering the CRLF will not fit breaks that, and a test caught it. }
+        AWritten := 1 + PtrUInt(DigitCount(AValue.Int64Val)) + 2;
+        if AAt + AWritten > ACap then
+        begin
+          AWritten := 0;
+          Exit(False);
+        end;
+        (ABuf + AAt)^ := Ord(':');
+        PutInt64(ABuf, ACap, AAt + 1, AValue.Int64Val);
+        (ABuf + AAt + AWritten - 2)^ := 13;
+        (ABuf + AAt + AWritten - 1)^ := 10;
+        Result := True;
       end;
     vkDouble:
       begin
