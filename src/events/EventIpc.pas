@@ -94,6 +94,8 @@ type
     procedure AddWorker(AIndex: Integer; AFd: Integer);
     procedure RemoveWorker(AIndex: Integer);
     function WorkerCount: Integer;
+    { The fd for a registered worker, or -1. The reactor needs it to watch. }
+    function WorkerFd(AIndex: Integer): Integer;
 
     { A listener in the SUPERVISOR process. }
     procedure Subscribe(const AName: string; AListener: TBusListener);
@@ -257,6 +259,16 @@ end;
 function TBusSupervisor.WorkerCount: Integer;
 begin
   Result := Length(FLinks);
+end;
+
+function TBusSupervisor.WorkerFd(AIndex: Integer): Integer;
+var
+  L: PBusWorkerLink;
+begin
+  L := LinkOf(AIndex);
+  if L = nil then
+    Exit(-1);
+  Result := L^.Fd;
 end;
 
 procedure TBusSupervisor.Subscribe(const AName: string; AListener: TBusListener);

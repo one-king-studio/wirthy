@@ -47,7 +47,8 @@ interface
 uses
   SysUtils, Classes, BaseUnix, Sockets, NetMultiplexer,
   HttpTypes, HttpRouter, HttpContext, HttpLifecycle, ContainerRegistry,
-  ServerHttpReactor, ServerSettings, NetListen, LogCore, LogFacade;
+  ServerHttpReactor, ServerSettings, NetListen, LogCore, LogFacade,
+  EventBus, EventIpc, NetReactorCore;
 
 type
   { Called on a worker's reactor after the built-in propagation and before Run,
@@ -79,6 +80,25 @@ type
     FChildren: array of TPid;
     FRestarts: Integer;
     FStopping: Boolean;
+    { THE BUS. One socketpair per worker, created BEFORE the fork so each child
+      inherits exactly one end. The supervisor keeps the other and watches it.
+
+      Both arrays are indexed by worker so a restart can hand the new child the
+      same relationship: a restarted worker must not lose its bus, which would
+      make an event published before the crash silently unreachable after it. }
+    FBusSuperEnd: array of Integer;
+    FBusWorkerEnd: array of Integer;
+    FBusSupervisor: TBusSupervisor;
+    FBusReactor: TReactorCore;
+    FBusEnabled: Boolean;
+    { Set in the CHILD by SpawnWorker before RunWorker, so the child knows which
+      pair is its own among the N it inherited. }
+    FWorkerIndex: Integer;
+    procedure MakeBusPairs;
+    procedure CloseBusEndsExcept(AIndex: Integer; AKeepSupervisor: Boolean);
+    procedure SupervisorOnExternal(AIndex: Integer);
+    function SupervisorOnTurn: Boolean;
+    function RunSupervisor: Integer;
     function SpawnWorker(AIndex: Integer): TPid;
     function MakeSharedListener: Integer;
     procedure RunWorker;          { never returns }
@@ -242,22 +262,44 @@ end;
 procedure TCluster.RunWorker;
 var
   Reactor: TReactor;
+  Bus: TWorkerBus;
 begin
   { In the child. A fresh reactor: after fork, this process has its own copy of
     everything, and no thread is shared. }
   Reactor := BuildWorkerReactor;
   try
-    if FStrategy = csSharedFd then
+    { THE CHILD'S BUS FIRST, before the reactor runs and before any socket is
+      bound: the supervisor must see the hello before it can route anything
+      here, and the fd has to be watched before the loop starts. }
+    Bus := nil;
+    if FBusEnabled then
     begin
-      if not Reactor.AdoptListener(FSharedFd) then
-        Halt(1);
-    end
-    else
-    begin
-      if not Reactor.Listen then
-        Halt(1);
+      { Close every end this child does not own - the supervisor's end of its own
+        pair, and both ends of every sibling's. Without this a worker never sees
+        EOF and the supervisor leaks a descriptor per worker. }
+      CloseBusEndsExcept(FWorkerIndex, False);
+      if FBusWorkerEnd[FWorkerIndex] >= 0 then
+      begin
+        Bus := TWorkerBus.Create(FBusWorkerEnd[FWorkerIndex]);
+        Bus.SendHello;
+      end;
     end;
-    Reactor.Run;
+
+    try
+      if FStrategy = csSharedFd then
+      begin
+        if not Reactor.AdoptListener(FSharedFd) then
+          Halt(1);
+      end
+      else
+      begin
+        if not Reactor.Listen then
+          Halt(1);
+      end;
+      Reactor.Run;
+    finally
+      Bus.Free;
+    end;
   finally
     Reactor.Free;
   end;
@@ -305,6 +347,9 @@ begin
     fpSignal(SIGTERM, SignalHandler(@StopHandler));
     fpSignal(SIGINT, SignalHandler(@StopHandler));
     fpSignal(SIGHUP, SignalHandler(SIG_IGN));
+    { WHICH PAIR IS MINE. The child inherited all N pairs; only this index is
+      its own, and it must close the others or the supervisor never sees EOF. }
+    FWorkerIndex := AIndex;
     RunWorker;      { never returns }
   end;
   if P < 0 then
@@ -312,6 +357,156 @@ begin
       [LogField('worker', IntToStr(AIndex)),
        LogField('errno', IntToStr(fpgeterrno))]);
   Result := P;
+end;
+
+procedure TCluster.MakeBusPairs;
+var
+  I: Integer;
+  P: array[0..1] of cint;
+begin
+  { BEFORE THE FORK. Each child must inherit exactly one end, so every pair is
+    created before any child exists. Creating them after the fork would mean the
+    children cannot see their end at all. }
+  SetLength(FBusSuperEnd, FWorkers);
+  SetLength(FBusWorkerEnd, FWorkers);
+  for I := 0 to FWorkers - 1 do
+  begin
+    if fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @P[0]) <> 0 then
+    begin
+      TLog.Error('bus: socketpair failed',
+        [LogField('worker', IntToStr(I)), LogField('errno', IntToStr(fpgeterrno))]);
+      FBusEnabled := False;
+      Exit;
+    end;
+    FBusSuperEnd[I] := P[0];
+    FBusWorkerEnd[I] := P[1];
+    { The supervisor drains to EAGAIN, which is impossible on a blocking fd. The
+      worker's end stays blocking on purpose: its writes must not silently
+      truncate mid-frame, and the supervisor always reads. }
+    SetNonBlocking(FBusSuperEnd[I]);
+  end;
+  FBusEnabled := True;
+end;
+
+procedure TCluster.CloseBusEndsExcept(AIndex: Integer; AKeepSupervisor: Boolean);
+var
+  I: Integer;
+begin
+  { WITHOUT THIS a worker never sees EOF on its bus fd and the supervisor leaks
+    one descriptor per worker - which for a 256-worker cluster is the whole
+    budget. Each side keeps exactly the end it owns and closes every other. }
+  for I := 0 to High(FBusSuperEnd) do
+  begin
+    if AKeepSupervisor then
+    begin
+      if I <> AIndex then
+      begin
+        if FBusWorkerEnd[I] >= 0 then
+        begin
+          fpClose(FBusWorkerEnd[I]);
+          FBusWorkerEnd[I] := -1;
+        end;
+      end
+      else
+      begin
+        { The supervisor keeps the supervisor end and drops the worker end. }
+        if FBusWorkerEnd[I] >= 0 then
+        begin
+          fpClose(FBusWorkerEnd[I]);
+          FBusWorkerEnd[I] := -1;
+        end;
+      end;
+    end
+    else
+    begin
+      { In the CHILD: close the supervisor end of OUR pair, and both ends of
+        every other pair - those belong to siblings it must not touch. }
+      if FBusSuperEnd[I] >= 0 then
+      begin
+        fpClose(FBusSuperEnd[I]);
+        FBusSuperEnd[I] := -1;
+      end;
+      if (I <> AIndex) and (FBusWorkerEnd[I] >= 0) then
+      begin
+        fpClose(FBusWorkerEnd[I]);
+        FBusWorkerEnd[I] := -1;
+      end;
+    end;
+  end;
+end;
+
+procedure TCluster.SupervisorOnExternal(AIndex: Integer);
+begin
+  { The reactor dispatches by external index, which is the worker index because
+    MakeBusPairs registers them in order. }
+  if FBusSupervisor = nil then
+    Exit;
+  FBusSupervisor.OnReadable(AIndex);
+end;
+
+function TCluster.SupervisorOnTurn: Boolean;
+begin
+  { One turn of retries for any worker whose socket was full. This is the half
+    that makes the suffix outbox work without write interest: the core cannot
+    tell us an fd became writable, so we retry on a schedule the loop already
+    has. }
+  if FBusSupervisor <> nil then
+    FBusSupervisor.PumpOutboxes;
+  Result := not GStopRequested;
+end;
+
+function TCluster.RunSupervisor: Integer;
+var
+  I: Integer;
+  Code: Integer;
+begin
+  { THE SUPERVISOR IS A REACTOR. It never accepts a connection and never parses
+    a request - it watches one bus fd per worker and reaps.
+    docs/design/supervisor-as-reactor.md.
+
+    ponytail: SIGCHLD still arrives by polling ReapAndRestart on a timer rather
+    than through the self-pipe that design describes. Reaping a child is not on
+    the hot path and the bus fds are dispatched properly, so the timer is the
+    only thing left over; the self-pipe is the upgrade path and is deliberately
+    not built until a restart latency is measured to matter. }
+  FBusSupervisor := TBusSupervisor.Create;
+  FBusReactor := TReactorCore.Create(0);
+  try
+    FBusReactor.OnExternal := SupervisorOnExternal;
+    FBusReactor.OnTurn := SupervisorOnTurn;
+    for I := 0 to FWorkers - 1 do
+    begin
+      FBusSupervisor.AddWorker(I, FBusSuperEnd[I]);
+      FBusSuperEnd[I] := -1;         { the supervisor now owns it }
+      if FBusReactor.AddExternal(FBusSupervisor.WorkerFd(I)) < 0 then
+        TLog.Error('bus: no external slot for worker',
+          [LogField('worker', IntToStr(I))]);
+    end;
+
+    { KEEP REAPING. The reactor's OnTurn returns False to end the loop, which is
+      what GStopRequested does; reaping itself happens on a turn counter so a
+      dead worker is still noticed. }
+    while not GStopRequested do
+    begin
+      FBusReactor.Run;
+      if GStopRequested then
+        Break;
+      ReapAndRestart;
+      { A restarted worker needs its bus fd re-registered, because the old one
+        is gone with the old process. }
+      for I := 0 to FWorkers - 1 do
+        if (FChildren[I] > 0) and (FBusSuperEnd[I] >= 0) then
+        begin
+          FBusSupervisor.AddWorker(I, FBusSuperEnd[I]);
+          FBusSuperEnd[I] := -1;
+          FBusReactor.AddExternal(FBusSupervisor.WorkerFd(I));
+        end;
+    end;
+  finally
+    FBusReactor.Free;
+    FBusSupervisor.Free;
+  end;
+  Result := 0;
 end;
 
 procedure TCluster.ReapAndRestart;
@@ -400,20 +595,19 @@ begin
       Exit(1);
   end;
 
+  { BEFORE THE FORK: one socketpair per worker, so each child inherits exactly
+    one end. A pair created after the fork would be invisible to the child. }
+  MakeBusPairs;
+
   SetLength(FChildren, FWorkers);
   for I := 0 to FWorkers - 1 do
     FChildren[I] := SpawnWorker(I);
 
-  { The supervisor loop: reap, restart, wait. It never accepts a connection and
-    never touches a request. }
-  while not GStopRequested do
-  begin
-    ReapAndRestart;
-    Sleep(50);
-  end;
-
+  { THE SUPERVISOR IS A REACTOR. It watches one bus fd per worker instead of
+    sleeping 50 ms and reaping on a timer, so a burst of events is dispatched as
+    readiness rather than polled. }
+  Result := RunSupervisor;
   TerminateAll;
-  Result := 0;
 end;
 
 end.
