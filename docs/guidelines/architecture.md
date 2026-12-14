@@ -17,7 +17,7 @@ rule:
     src/support    leaf helpers               uses: async? (no — see below)
     src/container  DI / service container     uses: support
     src/config     configuration              uses: support
-    src/log        structured logging         uses: support
+    src/log        structured logging         uses: support, async (AsyncQueue)
     src/events     event bus (local + IPC)    uses: support, log
     src/cache      cache contract             uses: support, log
     src/queue      jobs and workers           uses: support, log, events
