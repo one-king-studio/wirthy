@@ -1,0 +1,439 @@
+unit SupportValue;
+{ TValue: a typed value that both a RESP3 codec and a JSON codec can encode and
+  decode, without either knowing about the other.
+
+  WHY A SHARED MODEL. Two independent parse trees would drift: a value read from a
+  RESP client must be writeable as JSON, or the abstraction bought nothing. One
+  model, two codecs, and the cross-codec round-trip is an acceptance criterion.
+
+  POD BY CONSTRUCTION, NOT BY CONVENTION. Every field is a scalar, a pointer or a
+  sub-range of itself; there is no string, no interface, no dynamic array. That is
+  what lets a TValue sit inside the reactor's FillChar'd and Move'd state, which
+  docs/guidelines/fpc-gotchas.md forbids for managed records. SizeOf(TValue) is
+  pinned by a test so a future managed field fails loudly instead of silently
+  corrupting connection state.
+
+  ARENA-OWNED. Everything a value points at is allocated from a caller-supplied
+  TArena. There is no refcount, so there are no cycles to break and no hidden
+  lifetime: Reset on the arena frees the whole graph in O(1). A TValue does NOT
+  remember its arena, so a value must not outlive it - the one rule a POD value
+  cannot enforce.
+
+  AGGREGATES ARE CHAINS, NOT ARRAYS. An arena cannot realloc and a streamed RESP3
+  aggregate has no known length up front, so a list is a chain of chunks that grow
+  geometrically (4, 8, 16, ...). Sequential traversal is O(1) per item; random
+  access is O(n) and deliberately absent.
+
+  Measured: SizeOf(TValue) = 24, every arm 8-byte aligned, chunk header 40 bytes.
+  See docs/features/Serialization/Serialization_v1.SPEC.md ("Measured layout"),
+  including why fixed 8-item chunks were rejected - 208 bytes for a one-item
+  aggregate, which is the common case for an event. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, SupportArena;
+
+const
+  { First chunk holds 4 items; each subsequent chunk doubles. Chosen by
+    measurement, not taste: a smaller first chunk is what keeps a one-item
+    aggregate cheap, which is the common case. }
+  ValueFirstCapacity = 4;
+
+type
+  TValueKind = (
+    vkNull,
+    vkBool,
+    vkInt64,
+    vkDouble,
+    { String-shaped kinds. All share one variant arm. }
+    vkBytes,          { RESP3 $ blob string; also an assembled $? stream }
+    vkSimpleString,   { + }
+    vkSimpleError,    { - }
+    vkBlobError,      { ! }
+    vkVerbatim,       { = : Data begins with a 3-byte format tag then ':' }
+    vkBignum,         { ( : arbitrary precision, kept as text so no precision is lost }
+    { Aggregate kinds. All share one variant arm. }
+    vkArray,          { * and *? }
+    vkSet,            { ~ and ~? }
+    vkMap,            { % and %? : even Total, key at even index }
+    vkPush);          { > : array-shaped, out of band }
+
+  PValueChunk = ^TValueChunk;
+  PValue = ^TValue;
+
+  TValue = record
+    Kind: TValueKind;
+    case TValueKind of
+      vkNull:    ();
+      vkBool:    (BoolVal: Boolean);
+      vkInt64:   (Int64Val: Int64);
+      vkDouble:  (DoubleVal: Double);
+      { ONE arm for six kinds: multi-label variant arms are legal in delphi mode
+        and verified to compile. An arm per kind would duplicate Data/DataLen six
+        times and make every Kind check a chance to read the wrong one. }
+      vkBytes, vkSimpleString, vkSimpleError, vkBlobError, vkVerbatim, vkBignum:
+                 (Data: PByte; DataLen: PtrUInt);
+      { Likewise one arm for the four aggregate kinds. }
+      vkArray, vkSet, vkMap, vkPush:
+                 (Head: PValueChunk; Total: Integer);
+  end;
+
+  { A block of values. Cap grows geometrically across the chain. Items is
+    declared with one element and Cap entries actually follow inline, so
+    SizeOf(TValueChunk) is the header plus Items[0]. }
+  TValueChunk = record
+    Count: Integer;                  { items used in this chunk }
+    Cap: Integer;                    { entries this chunk can hold; 4, 8, 16, ... }
+    Next: PValueChunk;               { nil when last }
+    Items: array[0..0] of TValue;    { Cap entries follow }
+  end;
+
+  { Raised when an operation that needs an aggregate is handed a scalar. }
+  EValueNotAggregate = class(Exception);
+
+  { Arena bytes for one chunk of ACap items. Items[0] is inside SizeOf, so the
+    extra is (ACap - 1). Getting this wrong under-allocates by one value. }
+  function ChunkBytes(ACap: Integer): PtrUInt;
+
+  { Bounds-safe access to the Nth item of a chunk.
+
+    REQUIRED, not stylistic: Items is declared array[0..0] so that SizeOf is the
+    header plus one value, which makes any literal Items[1] a RANGE CHECK ERROR
+    under the test build. Pointer arithmetic past the first element is the
+    standard idiom for a variable-length record tail, and routing every access
+    through here means the trick appears once. }
+  function ChunkItem(AChunk: PValueChunk; AIndex: Integer): PValue;
+
+  { How many bytes ACap values occupy, for a caller sizing an arena. }
+  function ValueChainBytes(ACap: Integer): PtrUInt;
+
+  { ---- construction. Every one allocates from AArena. ---- }
+  function ValueNull: TValue;
+  function ValueBool(AB: Boolean): TValue;
+  function ValueInt64(AI: Int64): TValue;
+  function ValueDouble(AD: Double): TValue;
+  { Copies AData into the arena: the source may be freed or reused afterwards. }
+  function ValueBytes(AArena: PArena; AData: PByte; ALen: PtrUInt): TValue;
+  function ValueBytesOf(AArena: PArena; const AText: AnsiString): TValue;
+  { A plain `string` is UTF-8 in this build, so this is a byte copy. }
+  function ValueString(AArena: PArena; const AText: string): TValue;
+  { ACopy is NOT optional in spirit: ALen bytes are copied from AData. }
+  function ValueKindOf(AArena: PArena; AKind: TValueKind;
+    AData: PByte; ALen: PtrUInt): TValue;
+  { A verbatim string: three format bytes then ':', then the data. Stored as-is
+    so the encoder round-trips it byte for byte. }
+  function ValueVerbatim(AArena: PArena; const AFmt: AnsiString;
+    AData: PByte; ALen: PtrUInt): TValue;
+  function ValueBignum(AArena: PArena; const ADigits: AnsiString): TValue;
+
+  { An empty aggregate of the given kind. Only array/set/map/push are valid. }
+  function ValueAggregate(AKind: TValueKind): TValue;
+
+  { Append one item. The item is COPIED by value, but anything it points at must
+    already be arena-owned (which it is, if it came from these constructors).
+    Raises EValueNotAggregate if AList is not an aggregate. }
+  procedure ValueAppend(AArena: PArena; var AList: TValue; const AItem: TValue);
+
+  { Sequential traversal. AState is nil and AIndex 0 to start; both are in/out.
+    Returns False when the list is exhausted. }
+  function ValueNext(const AList: TValue; var AState: PValueChunk;
+    var AIndex: Integer; out AItem: TValue): Boolean;
+
+  { The item at APos, or False when out of range. O(n): the chain has no index. }
+  function ValueAt(const AList: TValue; APos: Integer; out AItem: TValue): Boolean;
+
+  { True for the four aggregate kinds. }
+  function ValueIsAggregate(AKind: TValueKind): Boolean;
+  { True for the six string-shaped kinds. }
+  function ValueIsStringKind(AKind: TValueKind): Boolean;
+
+  { A stable, human-readable name for a kind. Used in error Detail and in tests;
+    deliberately not the wire prefix, because those differ between RESP2 and 3. }
+  function ValueKindName(AKind: TValueKind): string;
+
+implementation
+
+function ChunkBytes(ACap: Integer): PtrUInt;
+begin
+  if ACap <= 0 then
+    Exit(0);
+  Result := SizeOf(TValueChunk) + PtrUInt(ACap - 1) * SizeOf(TValue);
+end;
+
+function ValueChainBytes(ACap: Integer): PtrUInt;
+var
+  Remaining, Cap: Integer;
+begin
+  Result := 0;
+  Remaining := ACap;
+  Cap := ValueFirstCapacity;
+  { NO CLAMPING. ValueAppend always allocates a chunk at its FULL capacity, so
+    the last chunk holds 4/8/16 slots even when one is used. Clamping here would
+    under-report and make a caller size an arena too small. }
+  while Remaining > 0 do
+  begin
+    Inc(Result, ChunkBytes(Cap));
+    Dec(Remaining, Cap);
+    Cap := Cap * 2;
+  end;
+end;
+
+function ChunkItem(AChunk: PValueChunk; AIndex: Integer): PValue;
+begin
+  { Items is array[0..0], so this walks the tail by pointer arithmetic. Doing it
+    in one place is why every other access stays readable. }
+  Result := PValue(PByte(@AChunk^.Items[0]) + PtrUInt(AIndex) * SizeOf(TValue));
+end;
+
+function ValueNull: TValue;
+begin
+  FillChar(Result, SizeOf(Result), 0);
+  Result.Kind := vkNull;
+end;
+
+function ValueBool(AB: Boolean): TValue;
+begin
+  FillChar(Result, SizeOf(Result), 0);
+  Result.Kind := vkBool;
+  Result.BoolVal := AB;
+end;
+
+function ValueInt64(AI: Int64): TValue;
+begin
+  FillChar(Result, SizeOf(Result), 0);
+  Result.Kind := vkInt64;
+  Result.Int64Val := AI;
+end;
+
+function ValueDouble(AD: Double): TValue;
+begin
+  FillChar(Result, SizeOf(Result), 0);
+  Result.Kind := vkDouble;
+  Result.DoubleVal := AD;
+end;
+
+function ValueKindOf(AArena: PArena; AKind: TValueKind;
+  AData: PByte; ALen: PtrUInt): TValue;
+var
+  Dst: PByte;
+begin
+  FillChar(Result, SizeOf(Result), 0);
+  Result.Kind := AKind;
+  Result.DataLen := ALen;
+  if ALen = 0 then
+  begin
+    { A zero-length string still distinguishes itself from null by Kind, so no
+      allocation is needed - and allocating zero bytes would be wasteful. }
+    Result.Data := nil;
+    Exit;
+  end;
+  Dst := AArena^.Alloc(ALen);
+  Move(AData^, Dst^, ALen);
+  Result.Data := Dst;
+end;
+
+function ValueBytes(AArena: PArena; AData: PByte; ALen: PtrUInt): TValue;
+begin
+  Result := ValueKindOf(AArena, vkBytes, AData, ALen);
+end;
+
+function ValueBytesOf(AArena: PArena; const AText: AnsiString): TValue;
+begin
+  if Length(AText) = 0 then
+    Result := ValueKindOf(AArena, vkBytes, nil, 0)
+  else
+    Result := ValueKindOf(AArena, vkBytes, PByte(@AText[1]), PtrUInt(Length(AText)));
+end;
+
+function ValueString(AArena: PArena; const AText: string): TValue;
+var
+  B: AnsiString;
+begin
+  { A plain string is UTF-8 in this build (see fpc-gotchas.md: cwstring plus
+    explicit encoding at boundaries), so a byte copy preserves it. }
+  B := AnsiString(AText);
+  if Length(B) = 0 then
+    Result := ValueKindOf(AArena, vkSimpleString, nil, 0)
+  else
+    Result := ValueKindOf(AArena, vkSimpleString,
+      PByte(@B[1]), PtrUInt(Length(B)));
+end;
+
+function ValueVerbatim(AArena: PArena; const AFmt: AnsiString;
+  AData: PByte; ALen: PtrUInt): TValue;
+var
+  FmtLen: Integer;
+  Total: PtrUInt;
+  Dst: PByte;
+begin
+  FmtLen := Length(AFmt);
+  if FmtLen <> 3 then
+    raise Exception.CreateFmt('ValueVerbatim: format tag must be 3 bytes, got %d',
+      [FmtLen]);
+  { Stored WITH its 'fmt:' prefix so the encoder is a straight copy and cannot
+    disagree with the decoder about what is included. }
+  Total := PtrUInt(FmtLen) + 1 + ALen;
+  FillChar(Result, SizeOf(Result), 0);
+  Result.Kind := vkVerbatim;
+  Result.DataLen := Total;
+  Dst := AArena^.Alloc(Total);
+  Move(AFmt[1], Dst^, FmtLen);
+  (Dst + FmtLen)^ := Ord(':');
+  if ALen > 0 then
+    Move(AData^, (Dst + FmtLen + 1)^, ALen);
+  Result.Data := Dst;
+end;
+
+function ValueBignum(AArena: PArena; const ADigits: AnsiString): TValue;
+begin
+  if Length(ADigits) = 0 then
+    Result := ValueKindOf(AArena, vkBignum, nil, 0)
+  else
+    Result := ValueKindOf(AArena, vkBignum,
+      PByte(@ADigits[1]), PtrUInt(Length(ADigits)));
+end;
+
+function ValueAggregate(AKind: TValueKind): TValue;
+begin
+  if not ValueIsAggregate(AKind) then
+    raise EValueNotAggregate.CreateFmt(
+      'ValueAggregate: %s is not an aggregate kind', [ValueKindName(AKind)]);
+  FillChar(Result, SizeOf(Result), 0);
+  Result.Kind := AKind;
+  Result.Head := nil;
+  Result.Total := 0;
+end;
+
+procedure ValueAppend(AArena: PArena; var AList: TValue; const AItem: TValue);
+var
+  Cur, Fresh: PValueChunk;
+  Bytes: PtrUInt;
+begin
+  if not ValueIsAggregate(AList.Kind) then
+    raise EValueNotAggregate.CreateFmt(
+      'ValueAppend: %s is not an aggregate kind', [ValueKindName(AList.Kind)]);
+
+  if AList.Head = nil then
+  begin
+    Bytes := ChunkBytes(ValueFirstCapacity);
+    Fresh := PValueChunk(AArena^.AllocZeroed(Bytes));
+    Fresh^.Cap := ValueFirstCapacity;
+    Fresh^.Count := 0;
+    Fresh^.Next := nil;
+    AList.Head := Fresh;
+  end;
+
+  Cur := AList.Head;
+  while Cur^.Next <> nil do
+    Cur := Cur^.Next;
+
+  if Cur^.Count >= Cur^.Cap then
+  begin
+    Bytes := ChunkBytes(Cur^.Cap * 2);
+    Fresh := PValueChunk(AArena^.AllocZeroed(Bytes));
+    Fresh^.Cap := Cur^.Cap * 2;
+    Fresh^.Count := 0;
+    Fresh^.Next := nil;
+    Cur^.Next := Fresh;
+    Cur := Fresh;
+  end;
+
+  ChunkItem(Cur, Cur^.Count)^ := AItem;
+  Inc(Cur^.Count);
+  Inc(AList.Total);
+end;
+
+function ValueNext(const AList: TValue; var AState: PValueChunk;
+  var AIndex: Integer; out AItem: TValue): Boolean;
+begin
+  Result := False;
+  FillChar(AItem, SizeOf(AItem), 0);
+  if not ValueIsAggregate(AList.Kind) then
+    Exit;
+  if AState = nil then
+  begin
+    AState := AList.Head;
+    AIndex := 0;
+  end
+  else
+  begin
+    Inc(AIndex);
+    while (AState <> nil) and (AIndex >= AState^.Count) do
+    begin
+      AState := AState^.Next;
+      AIndex := 0;
+    end;
+  end;
+  while (AState <> nil) and (AState^.Count = 0) do
+  begin
+    AState := AState^.Next;
+    AIndex := 0;
+  end;
+  if AState = nil then
+    Exit;
+  if AIndex >= AState^.Count then
+    Exit;
+  AItem := ChunkItem(AState, AIndex)^;
+  Result := True;
+end;
+
+function ValueAt(const AList: TValue; APos: Integer; out AItem: TValue): Boolean;
+var
+  State: PValueChunk;
+  Idx, Seen: Integer;
+  V: TValue;
+begin
+  FillChar(AItem, SizeOf(AItem), 0);
+  Result := False;
+  if APos < 0 then
+    Exit;
+  State := nil;
+  Idx := 0;
+  Seen := 0;
+  while ValueNext(AList, State, Idx, V) do
+  begin
+    if Seen = APos then
+    begin
+      AItem := V;
+      Exit(True);
+    end;
+    Inc(Seen);
+  end;
+end;
+
+function ValueIsAggregate(AKind: TValueKind): Boolean;
+begin
+  Result := AKind in [vkArray, vkSet, vkMap, vkPush];
+end;
+
+function ValueIsStringKind(AKind: TValueKind): Boolean;
+begin
+  Result := AKind in [vkBytes, vkSimpleString, vkSimpleError, vkBlobError,
+    vkVerbatim, vkBignum];
+end;
+
+function ValueKindName(AKind: TValueKind): string;
+begin
+  { `case` in Pascal is a STATEMENT, not an expression: each arm must assign. }
+  case AKind of
+    vkNull: Result := 'null';
+    vkBool: Result := 'bool';
+    vkInt64: Result := 'int64';
+    vkDouble: Result := 'double';
+    vkBytes: Result := 'bytes';
+    vkSimpleString: Result := 'simple-string';
+    vkSimpleError: Result := 'simple-error';
+    vkBlobError: Result := 'blob-error';
+    vkVerbatim: Result := 'verbatim';
+    vkBignum: Result := 'bignum';
+    vkArray: Result := 'array';
+    vkSet: Result := 'set';
+    vkMap: Result := 'map';
+    vkPush: Result := 'push';
+  end;
+end;
+
+end.

@@ -16,7 +16,7 @@ uses
     cwstring immediately after it for non-ASCII text. See fpc-gotchas.md. }
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, fpcunit, testregistry, consoletestrunner,
-  TestSupportVersion, TestSupportArena, TestSupportSlice,
+  TestSupportVersion, TestSupportArena, TestSupportSlice, TestSupportValue,
   TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
   TestNetBufferPool, TestHttpReactor, TestNetAsyncBridge, TestHttpResponse,
   TestHttpLifecycle, TestHttpRouter, TestContainerRegistry, TestNetTls,
