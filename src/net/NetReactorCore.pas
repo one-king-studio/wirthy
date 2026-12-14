@@ -53,9 +53,14 @@ const
   CoreMaxOutbound = 512;
 
   { How many descriptors the app may hand the core to dispatch (a completion
-    queue's wake fd, a signalfd). A handful is all any server needs, so a fixed
-    small array keeps this out of the heap. }
-  CoreMaxExternal = 8;
+    queue's wake fd, a signalfd).
+
+    RAISED FROM 8 FOR THE EVENT BUS. The supervisor watches ONE fd per worker,
+    and ResolveWorkerCount permits up to 256, so 8 would have silently capped a
+    cluster at eight workers - with the failure appearing only once someone asked
+    for more than that. 256 Integer entries is 1 KiB, so the old "a handful is all
+    any server needs" held only until the bus existed. }
+  CoreMaxExternal = 256;
 
   { Their tag range, above every outbound tag so the four ranges stay disjoint. }
   CoreExternalTagBase = PtrUInt($20000);
