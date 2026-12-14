@@ -17,6 +17,7 @@ uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, fpcunit, testregistry, consoletestrunner,
   TestSupportVersion, TestSupportArena, TestSupportSlice, TestSupportValue,
+  TestSupportResp,
   TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
   TestNetBufferPool, TestHttpReactor, TestNetAsyncBridge, TestHttpResponse,
   TestHttpLifecycle, TestHttpRouter, TestContainerRegistry, TestNetTls,

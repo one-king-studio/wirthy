@@ -369,14 +369,23 @@ Each becomes a named `Tfpcunit` `TTestCase` method.
 
 ## Open Questions
 
-1. **`vkSet` ordering.** RESP3 sets are unordered, but a chain preserves insertion
-   order. Does `TValue` promise set order? Proposal: **yes, preserve insertion
-   order** and document that a set is "an array with set semantics", because
-   discarding the order we already have costs work for no gain.
-2. **Attribute attachment.** Does an `|` block replace or augment the following
-   value's `TValue`? Proposal: a side-channel out-parameter on the decoder, so
-   the value itself stays clean and a caller that ignores attributes loses
-   nothing.
+All resolved. Recorded with the reasoning, because each shapes a test that cannot
+be written until it is settled.
+
+1. ~~**`vkSet` ordering.**~~ **DECIDED: insertion order is preserved.** A chain
+   preserves order for free, and RESP3 sets are unordered *from the reader's point
+   of view* — which means a peer that sends order is not wrong, and discarding it
+   would cost work to lose information. Documented as "a set is an array with set
+   semantics": the container does not deduplicate, so a caller that needs set
+   membership must dedupe itself. Stated explicitly because the opposite
+   assumption is the natural one and would be silently wrong.
+
+2. ~~**Attribute attachment.**~~ **DECIDED: side-channel out-parameter.** The
+   decoder takes an optional `out AAttributes: TValue` (a map). The value stays
+   clean, a caller that ignores attributes loses nothing, and nobody has to model
+   "a value that is also annotated". An attribute-only reply leaves the value as
+   `vkNull` with attributes populated, which is the honest reading.
+
 3. ~~`ChunkCapacity`.~~ **Resolved by measurement.** Fixed 8-item chunks cost
    208 B for a one-item aggregate — 8.67× a flat array — and a one-item aggregate
    is the *common* event case (a small map). Geometric growth (4, 8, 16, …) costs

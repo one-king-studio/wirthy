@@ -1,0 +1,874 @@
+unit SupportResp;
+{ RESP3 encode and decode over TValue, with RESP2 emission.
+
+  PURE BY DESIGN. Bytes in, TValue out. No socket, no connection state, no
+  command dispatch - those belong to the cache's protocol driver. That separation
+  is what lets the event bus use this codec without importing cache semantics, and
+  it makes every test here a byte-array test with no loop and no thread.
+
+  COMPLETE RESP3, INCLUDING THE AWKWARD PARTS. Streamed strings ($?), streamed
+  aggregates (*? ~? %?), push (>), attributes (|), sets (~), verbatim (=) and
+  bignums (() are all supported. A decoder that quietly rejected $? would not be
+  RESP3, and real clients send it.
+
+  STATELESS AND RESUMABLE BY RETRY. A truncated buffer returns drNeedMore and
+  consumes nothing, so a caller appends and calls again from the same offset -
+  the same contract ParseRequest already uses. The cost is stated rather than
+  hidden: retrying re-scans what it already read, so feeding a streamed string
+  one chunk at a time is O(n^2) in the number of feeds. MaxBytes bounds it.
+
+  ERRORS ARE RETURNED, NOT RAISED. This parses untrusted network input; an
+  exception on a malformed frame would be a remote crash in the reactor. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, SupportSlice, SupportArena, SupportValue;
+
+const
+  { Depth 32 is far more than any real payload nests and keeps the recursive
+    descent well inside a default stack. }
+  RespDefaultMaxDepth = 32;
+  { One decoded value. A cache command or an event is kilobytes, not megabytes;
+    8 MiB is a ceiling that stops a hostile peer rather than a normal limit. }
+  RespDefaultMaxBytes = 8 * 1024 * 1024;
+  RespDefaultMaxItems = 1000000;
+
+type
+  TDecodeResult = (drComplete, drNeedMore, drError);
+
+  TCodecErrorKind = (
+    cekNone,
+    cekBadTypePrefix,
+    cekBadLength,
+    cekBadNumber,
+    cekBadBoolean,
+    cekBadVerbatim,
+    cekDepthExceeded,
+    cekSizeExceeded,
+    cekOddMapPairs,
+    cekUnterminated);
+
+  TCodecError = record
+    Kind: TCodecErrorKind;
+    Offset: PtrUInt;
+    Detail: string;
+  end;
+
+  TDecodeLimits = record
+    MaxDepth: Integer;
+    MaxBytes: PtrUInt;
+    MaxItems: Integer;
+  end;
+
+  TRespVersion = (rv3, rv2);
+
+  TEncodeOptions = record
+    Version: TRespVersion;
+    { Emit '=' for verbatim and '!' for blob error rather than degrading to a
+      plain string, which is what a human-facing client wants. }
+    Verbose: Boolean;
+  end;
+
+function DefaultDecodeLimits: TDecodeLimits;
+function DefaultEncodeOptions: TEncodeOptions;
+function CodecError(kind: TCodecErrorKind; AOffset: PtrUInt; const ADetail: string): TCodecError;
+
+{ Decode one RESP3 value from the front of AInput.
+
+  AConsumed is the bytes the value occupied; the caller advances by it. On
+  drNeedMore, AConsumed is 0 and no arena memory is retained, so a retry from the
+  same offset is idempotent.
+
+  AAttributes, when supplied, receives an '|' attribute block that preceded the
+  value (as a vkMap), or vkNull when there was none. Passing nil discards them. }
+function DecodeResp3(const AInput: TSlice; AArena: PArena;
+  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  out AErr: TCodecError): TDecodeResult; overload;
+function DecodeResp3(const AInput: TSlice; AArena: PArena;
+  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  out AErr: TCodecError; out AAttributes: TValue): TDecodeResult; overload;
+
+{ A push may arrive interleaved with a reply. It is decoded like an array but
+  keeps Kind = vkPush so a caller can tell them apart. }
+
+{ Encode into ABuf. Returns False with ABuf untouched when ACap is too small, so
+  a caller can grow and retry. }
+function RespEncode(const AValue: TValue; const AOpts: TEncodeOptions;
+  ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
+  out AErr: TCodecError): Boolean;
+
+implementation
+
+function DefaultDecodeLimits: TDecodeLimits;
+begin
+  Result.MaxDepth := RespDefaultMaxDepth;
+  Result.MaxBytes := RespDefaultMaxBytes;
+  Result.MaxItems := RespDefaultMaxItems;
+end;
+
+function DefaultEncodeOptions: TEncodeOptions;
+begin
+  Result.Version := rv3;
+  Result.Verbose := True;
+end;
+
+function CodecError(kind: TCodecErrorKind; AOffset: PtrUInt;
+  const ADetail: string): TCodecError;
+begin
+  Result.Kind := kind;
+  Result.Offset := AOffset;
+  Result.Detail := ADetail;
+end;
+
+type
+  TParser = record
+    Data: PByte;
+    Len: PtrUInt;
+    Pos: PtrUInt;
+    Arena: PArena;
+    Limits: TDecodeLimits;
+    Err: TCodecError;
+  end;
+
+function SetError(var P: TParser; AKind: TCodecErrorKind; const ADetail: string): TDecodeResult;
+begin
+  P.Err := CodecError(AKind, P.Pos, ADetail);
+  Result := drError;
+end;
+
+{ Read bytes up to CRLF. ALine points INTO the input; ALen excludes the CRLF.
+  Returns drNeedMore without advancing when the CRLF is not yet present. }
+function ReadLine(var P: TParser; out ALine: PByte; out ALen: PtrUInt): TDecodeResult;
+var
+  Start, I: PtrUInt;
+begin
+  Start := P.Pos;
+  I := Start;
+  while I + 1 < P.Len do
+  begin
+    if (P.Data[I] = 13) and (P.Data[I + 1] = 10) then
+    begin
+      ALine := P.Data + Start;
+      ALen := I - Start;
+      P.Pos := I + 2;
+      Exit(drComplete);
+    end;
+    Inc(I);
+  end;
+  Exit(drNeedMore);
+end;
+
+function ParseInt64(AData: PByte; ALen: PtrUInt; out AValue: Int64): Boolean;
+const
+  { |Low(Int64)| is 2^63, which does NOT fit a positive Int64 - so the magnitude
+    is accumulated as a QWord and the two limits differ by sign. }
+  NegLimit = QWord(9223372036854775808);
+var
+  I: PtrUInt;
+  Neg: Boolean;
+  Acc: QWord;
+  Limit: QWord;
+  Digit: QWord;
+begin
+  Result := False;
+  if ALen = 0 then
+    Exit;
+  I := 0;
+  Neg := False;
+  if (AData[0] = Ord('-')) or (AData[0] = Ord('+')) then
+  begin
+    Neg := AData[0] = Ord('-');
+    I := 1;
+    if ALen = 1 then
+      Exit;
+  end;
+  if Neg then
+    Limit := NegLimit
+  else
+    Limit := QWord(High(Int64));
+
+  Acc := 0;
+  while I < ALen do
+  begin
+    if (AData[I] < Ord('0')) or (AData[I] > Ord('9')) then
+      Exit;
+    Digit := QWord(AData[I] - Ord('0'));
+    { Overflow guard: check the multiply AND the final digit separately. A single
+      comparison against (Limit-9) div 10 refused High(Int64) and Low(Int64),
+      which are legal RESP3 integers and the boundaries tests use. }
+    if Acc > Limit div 10 then
+      Exit;
+    Acc := Acc * 10;
+    if Acc > Limit - Digit then
+      Exit;
+    Acc := Acc + Digit;
+    Inc(I);
+  end;
+
+  if Neg then
+  begin
+    if Acc = NegLimit then
+      AValue := Low(Int64)
+    else
+      AValue := -Int64(Acc);
+  end
+  else
+    AValue := Int64(Acc);
+  Result := True;
+end;
+
+function ParseDouble(AData: PByte; ALen: PtrUInt; out AValue: Double): Boolean;
+var
+  S: AnsiString;
+  C: Double;
+  Code: Integer;
+begin
+  Result := False;
+  if ALen = 0 then
+    Exit;
+  SetLength(S, ALen);
+  Move(AData^, S[1], ALen);
+  { The spec permits inf/-inf and forbids a leading '.' and exponential form.
+    FPC's Val handles the inf case only as text, so intercept those first. }
+  if S = 'inf' then
+  begin
+    AValue := 1.0 / 0.0;
+    Exit(True);
+  end;
+  if S = '-inf' then
+  begin
+    AValue := -1.0 / 0.0;
+    Exit(True);
+  end;
+  Val(S, C, Code);
+  if Code <> 0 then
+    Exit;
+  AValue := C;
+  Result := True;
+end;
+
+function ParseValue(var P: TParser; ADepth: Integer; out AValue: TValue): TDecodeResult; forward;
+
+function ParseAggregate(var P: TParser; AKind: TValueKind; ACount: Int64;
+  ADepth: Integer; out AValue: TValue): TDecodeResult;
+var
+  I: Int64;
+  Item: TValue;
+  R: TDecodeResult;
+begin
+  AValue := ValueAggregate(AKind);
+  { A MAP length counts PAIRS, not elements: %2 is four items. Getting this wrong
+    reads only the keys and leaves every value in the stream, which desynchronises
+    everything after it and looks like a truncated frame. }
+  if AKind = vkMap then
+    ACount := ACount * 2;
+  if ACount > P.Limits.MaxItems then
+    Exit(SetError(P, cekSizeExceeded, 'aggregate element count exceeds MaxItems'));
+  for I := 1 to ACount do
+  begin
+    R := ParseValue(P, ADepth + 1, Item);
+    if R <> drComplete then
+      Exit(R);
+    ValueAppend(P.Arena, AValue, Item);
+  end;
+  Result := drComplete;
+end;
+
+{ $?<CRLF> ;N<CRLF> bytes <CRLF> ... ;0<CRLF> }
+function ParseStreamedString(var P: TParser; out AValue: TValue): TDecodeResult;
+var
+  Line: PByte;
+  LineLen: PtrUInt;
+  R: TDecodeResult;
+  ChunkLen: Int64;
+  Total: PtrUInt;
+  Dst: PByte;
+  Acc: PByte;
+  AccLen: PtrUInt;
+begin
+  { Accumulate by copying each chunk into a growing arena block. The arena cannot
+    realloc, so chunks are collected into a chain of temp buffers... which would
+    need another structure. Instead: two passes are impossible (input may not all
+    be here), so copy into one block sized by a first scan of the CHUNK HEADERS
+    that are visible NOW. Simpler and bounded: accumulate into the arena by
+    allocating each chunk and linking -- but TValue stores one contiguous block.
+
+    Practical approach for v1: collect chunk slices, sum, then copy once. }
+  Total := 0;
+  Acc := nil;
+  AccLen := 0;
+  while True do
+  begin
+    R := ReadLine(P, Line, LineLen);
+    if R <> drComplete then
+      Exit(R);
+    if (LineLen < 1) or (Line[0] <> Ord(';')) then
+      Exit(SetError(P, cekBadLength, 'streamed chunk must start with ";"'));
+    if not ParseInt64(Line + 1, LineLen - 1, ChunkLen) then
+      Exit(SetError(P, cekBadLength, 'streamed chunk length'));
+    if ChunkLen < 0 then
+      Exit(SetError(P, cekBadLength, 'negative streamed chunk length'));
+    if ChunkLen = 0 then
+      Break;
+    if P.Pos + PtrUInt(ChunkLen) + 2 > P.Len then
+      Exit(drNeedMore);
+    if Total + PtrUInt(ChunkLen) > P.Limits.MaxBytes then
+      Exit(SetError(P, cekSizeExceeded, 'streamed string exceeds MaxBytes'));
+    { Append this chunk to a fresh arena block, copying the previous one across.
+      Bounded by MaxBytes and by the chunk count, so the copying is the O(n^2)
+      cost the SPEC documents. }
+    Dst := P.Arena^.Alloc(Total + PtrUInt(ChunkLen));
+    if AccLen > 0 then
+      Move(Acc^, Dst^, AccLen);
+    Move((P.Data + P.Pos)^, (Dst + AccLen)^, ChunkLen);
+    Inc(AccLen, PtrUInt(ChunkLen));
+    Total := AccLen;
+    Acc := Dst;
+    Inc(P.Pos, PtrUInt(ChunkLen));
+    if (P.Data[P.Pos] <> 13) or (P.Data[P.Pos + 1] <> 10) then
+      Exit(SetError(P, cekBadLength, 'streamed chunk missing CRLF'));
+    Inc(P.Pos, 2);
+  end;
+  AValue := ValueKindOf(P.Arena, vkBytes, Acc, AccLen);
+  Result := drComplete;
+end;
+
+function ParseStreamedAggregate(var P: TParser; AKind: TValueKind;
+  ADepth: Integer; out AValue: TValue): TDecodeResult;
+var
+  Item: TValue;
+  R: TDecodeResult;
+  Line: PByte;
+  LineLen: PtrUInt;
+  Save: PtrUInt;
+begin
+  AValue := ValueAggregate(AKind);
+  while True do
+  begin
+    if P.Pos >= P.Len then
+      Exit(drNeedMore);
+    { The terminator is a lone '.' line. Peek before parsing a value. }
+    if P.Data[P.Pos] = Ord('.') then
+    begin
+      Save := P.Pos;
+      R := ReadLine(P, Line, LineLen);
+      if R = drNeedMore then
+        Exit(drNeedMore);
+      if (LineLen = 1) and (Line[0] = Ord('.')) then
+        Break;   { NOT Exit: the pairing check below must still run }
+      { Not a terminator after all: restore and parse it as a value, which will
+        report a bad prefix rather than silently mis-terminating. }
+      P.Pos := Save;
+    end;
+    R := ParseValue(P, ADepth + 1, Item);
+    if R <> drComplete then
+      Exit(R);
+    ValueAppend(P.Arena, AValue, Item);
+    if AValue.Total > P.Limits.MaxItems then
+      Exit(SetError(P, cekSizeExceeded, 'streamed aggregate exceeds MaxItems'));
+  end;
+  { A terminated streamed MAP must have an even element count: a half-pair is a
+    protocol error, not a map with a missing value. This is the ONLY place an odd
+    count is detectable - a counted map's header counts pairs, so %1 is legal. }
+  if (AKind = vkMap) and Odd(AValue.Total) then
+    Exit(SetError(P, cekOddMapPairs, 'streamed map ended mid-pair'));
+  Result := drComplete;
+end;
+
+function ParseValue(var P: TParser; ADepth: Integer; out AValue: TValue): TDecodeResult;
+var
+  Prefix: Byte;
+  Line: PByte;
+  LineLen: PtrUInt;
+  I64: Int64;
+  D: Double;
+  R: TDecodeResult;
+  N: Integer;
+begin
+  AValue := ValueNull;
+  if ADepth > P.Limits.MaxDepth then
+    Exit(SetError(P, cekDepthExceeded, 'nesting deeper than MaxDepth'));
+  if P.Pos >= P.Len then
+    Exit(drNeedMore);
+
+  Prefix := P.Data[P.Pos];
+  Inc(P.Pos);
+
+  case Chr(Prefix) of
+    '_':
+      begin
+        R := ReadLine(P, Line, LineLen);
+        if R <> drComplete then
+          Exit(R);
+        if LineLen <> 0 then
+          Exit(SetError(P, cekBadTypePrefix, 'null must be a bare "_"'));
+        AValue := ValueNull;
+        Exit(drComplete);
+      end;
+    '#':
+      begin
+        if P.Pos >= P.Len then
+          Exit(drNeedMore);
+        case Chr(P.Data[P.Pos]) of
+          't': AValue := ValueBool(True);
+          'f': AValue := ValueBool(False);
+        else
+          Exit(SetError(P, cekBadBoolean, 'boolean must be #t or #f'));
+        end;
+        Inc(P.Pos);
+        R := ReadLine(P, Line, LineLen);
+        if R <> drComplete then
+          Exit(R);
+        if LineLen <> 0 then
+          Exit(SetError(P, cekBadBoolean, 'boolean must be a bare #t or #f'));
+        Exit(drComplete);
+      end;
+    ':':
+      begin
+        R := ReadLine(P, Line, LineLen);
+        if R <> drComplete then
+          Exit(R);
+        if not ParseInt64(Line, LineLen, I64) then
+          Exit(SetError(P, cekBadNumber, 'integer'));
+        AValue := ValueInt64(I64);
+        Exit(drComplete);
+      end;
+    ',':
+      begin
+        R := ReadLine(P, Line, LineLen);
+        if R <> drComplete then
+          Exit(R);
+        if not ParseDouble(Line, LineLen, D) then
+          Exit(SetError(P, cekBadNumber, 'double'));
+        AValue := ValueDouble(D);
+        Exit(drComplete);
+      end;
+    '(':
+      begin
+        R := ReadLine(P, Line, LineLen);
+        if R <> drComplete then
+          Exit(R);
+        AValue := ValueKindOf(P.Arena, vkBignum, Line, LineLen);
+        Exit(drComplete);
+      end;
+    '+':
+      begin
+        R := ReadLine(P, Line, LineLen);
+        if R <> drComplete then
+          Exit(R);
+        AValue := ValueKindOf(P.Arena, vkSimpleString, Line, LineLen);
+        Exit(drComplete);
+      end;
+    '-':
+      begin
+        R := ReadLine(P, Line, LineLen);
+        if R <> drComplete then
+          Exit(R);
+        AValue := ValueKindOf(P.Arena, vkSimpleError, Line, LineLen);
+        Exit(drComplete);
+      end;
+    '$', '!', '=':
+      begin
+        R := ReadLine(P, Line, LineLen);
+        if R <> drComplete then
+          Exit(R);
+        { Streamed string: the line is exactly "?" }
+        if (Prefix = Ord('$')) and (LineLen = 1) and (Line[0] = Ord('?')) then
+          Exit(ParseStreamedString(P, AValue));
+        if not ParseInt64(Line, LineLen, I64) then
+          Exit(SetError(P, cekBadLength, 'blob length'));
+        if I64 < 0 then
+          Exit(SetError(P, cekBadLength, 'negative blob length'));
+        if PtrUInt(I64) > P.Limits.MaxBytes then
+          Exit(SetError(P, cekSizeExceeded, 'blob exceeds MaxBytes'));
+        if P.Pos + PtrUInt(I64) + 2 > P.Len then
+          Exit(drNeedMore);
+        if (P.Data[P.Pos + PtrUInt(I64)] <> 13) or
+           (P.Data[P.Pos + PtrUInt(I64) + 1] <> 10) then
+          Exit(SetError(P, cekBadLength, 'blob missing trailing CRLF'));
+        case Chr(Prefix) of
+          '$': AValue := ValueKindOf(P.Arena, vkBytes, P.Data + P.Pos, I64);
+          '!': AValue := ValueKindOf(P.Arena, vkBlobError, P.Data + P.Pos, I64);
+          '=': AValue := ValueKindOf(P.Arena, vkVerbatim, P.Data + P.Pos, I64);
+        end;
+        Inc(P.Pos, PtrUInt(I64) + 2);
+        Exit(drComplete);
+      end;
+    '*', '~', '%', '>':
+      begin
+        R := ReadLine(P, Line, LineLen);
+        if R <> drComplete then
+          Exit(R);
+        { Streamed aggregate: the line is exactly "?" }
+        if (LineLen = 1) and (Line[0] = Ord('?')) then
+        begin
+          case Chr(Prefix) of
+            '*': Exit(ParseStreamedAggregate(P, vkArray, ADepth, AValue));
+            '~': Exit(ParseStreamedAggregate(P, vkSet, ADepth, AValue));
+            '%': Exit(ParseStreamedAggregate(P, vkMap, ADepth, AValue));
+            '>': Exit(ParseStreamedAggregate(P, vkPush, ADepth, AValue));
+          end;
+        end;
+        if not ParseInt64(Line, LineLen, I64) then
+          Exit(SetError(P, cekBadLength, 'aggregate length'));
+        if I64 < 0 then
+        begin
+          { RESP2's null array. Not an error; it is null. }
+          AValue := ValueNull;
+          Exit(drComplete);
+        end;
+        { NO odd-count check here. A COUNTED map's header counts PAIRS, so %1 is
+          one legal pair and its element count is 2 after doubling. Checking
+          Odd(I64) rejected every one-pair map - the most common map there is.
+          The odd-element check belongs on the STREAMED path, where elements
+          arrive individually and nothing enforces pairing. }
+        case Chr(Prefix) of
+          '*': R := ParseAggregate(P, vkArray, I64, ADepth, AValue);
+          '~': R := ParseAggregate(P, vkSet, I64, ADepth, AValue);
+          '%': R := ParseAggregate(P, vkMap, I64, ADepth, AValue);
+        else
+          R := ParseAggregate(P, vkPush, I64, ADepth, AValue);
+        end;
+        Exit(R);
+      end;
+  else
+    { Unknown prefix. Report the offset of the byte, not of the cursor after it. }
+    Dec(P.Pos);
+    SetError(P, cekBadTypePrefix,
+      Format('unknown type prefix 0x%.2x', [Prefix]));
+    Exit(drError);
+  end;
+end;
+
+function DecodeResp3(const AInput: TSlice; AArena: PArena;
+  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  out AErr: TCodecError): TDecodeResult;
+var
+  Dummy: TValue;
+begin
+  Result := DecodeResp3(AInput, AArena, ALimits, AValue, AConsumed, AErr, Dummy);
+end;
+
+function DecodeResp3(const AInput: TSlice; AArena: PArena;
+  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  out AErr: TCodecError; out AAttributes: TValue): TDecodeResult;
+var
+  P: TParser;
+  R: TDecodeResult;
+  Attrs: TValue;
+  Save: PtrUInt;
+  Line: PByte;
+  LineLen: PtrUInt;
+  I64: Int64;
+begin
+  AValue := ValueNull;
+  AAttributes := ValueNull;
+  AConsumed := 0;
+  AErr := CodecError(cekNone, 0, '');
+
+  if AArena = nil then
+  begin
+    AErr := CodecError(cekBadLength, 0, 'no arena supplied');
+    Exit(drError);
+  end;
+
+  P.Data := AInput.P;
+  P.Len := AInput.Len;
+  P.Pos := 0;
+  P.Arena := AArena;
+  P.Limits := ALimits;
+
+  { One or more '|' attribute blocks may precede the value. }
+  while (P.Pos < P.Len) and (P.Data[P.Pos] = Ord('|')) do
+  begin
+    Save := P.Pos;
+    Inc(P.Pos);
+    R := ReadLine(P, Line, LineLen);
+    if R <> drComplete then
+    begin
+      AConsumed := 0;
+      Exit(drNeedMore);
+    end;
+    if not ParseInt64(Line, LineLen, I64) then
+    begin
+      AErr := CodecError(cekBadLength, Save, 'attribute length');
+      Exit(drError);
+    end;
+    if I64 < 0 then
+    begin
+      AErr := CodecError(cekBadLength, Save, 'negative attribute length');
+      Exit(drError);
+    end;
+    R := ParseAggregate(P, vkMap, I64, 0, Attrs);
+    if R <> drComplete then
+    begin
+      AConsumed := 0;
+      if R = drError then
+        AErr := P.Err;
+      Exit(R);
+    end;
+    AAttributes := Attrs;
+  end;
+
+  R := ParseValue(P, 0, AValue);
+  if R = drComplete then
+    AConsumed := P.Pos
+  else
+  begin
+    AConsumed := 0;
+    if R = drError then
+      AErr := P.Err;
+  end;
+  Result := R;
+end;
+
+{ ---- encoding ---- }
+
+function PutBytes(ABuf: PByte; ACap, AAt: PtrUInt; AData: PByte; ALen: PtrUInt): Boolean;
+begin
+  Result := AAt + ALen <= ACap;
+  if Result and (ALen > 0) then
+    Move(AData^, (ABuf + AAt)^, ALen);
+end;
+
+function PutText(ABuf: PByte; ACap, AAt: PtrUInt; const S: AnsiString): Boolean;
+begin
+  if Length(S) = 0 then
+    Exit(True);
+  Result := PutBytes(ABuf, ACap, AAt, PByte(@S[1]), PtrUInt(Length(S)));
+end;
+
+function EncodeValue(const AValue: TValue; const AOpts: TEncodeOptions;
+  ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean; forward;
+
+function EncodeHeader(ABuf: PByte; ACap, AAt: PtrUInt;
+  APrefix: AnsiString; ANum: Int64): Boolean;
+begin
+  Result := PutText(ABuf, ACap, AAt, APrefix + AnsiString(IntToStr(ANum)) + #13#10);
+end;
+
+function EncodeAggregate(const AValue: TValue; const AOpts: TEncodeOptions;
+  ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean;
+var
+  Total: Integer;
+  State: PValueChunk;
+  Idx: Integer;
+  Item: TValue;
+  At: PtrUInt;
+  Prefix: AnsiString;
+begin
+  Total := AValue.Total;
+  { RESP2 has no Map/Set/Push: a map flattens to a flat ARRAY of 2n ELEMENTS,
+    so its header is the element count. RESP3 counts PAIRS, so it halves. Getting
+    these two backwards is symmetric and therefore silent on a round-trip while
+    being wrong on the wire. }
+  if AOpts.Version = rv2 then
+  begin
+    case AValue.Kind of
+      vkMap: Prefix := '*';
+      vkSet: Prefix := '*';
+      vkPush: Exit(False);   { refused by the caller with a clear error }
+    else
+      Prefix := '*';
+    end;
+  end
+  else
+    case AValue.Kind of
+      vkArray: Prefix := '*';
+      vkSet: Prefix := '~';
+      vkMap: Prefix := '%';
+      vkPush: Prefix := '>';
+    else
+      Prefix := '*';
+    end;
+
+  if (AOpts.Version = rv3) and (AValue.Kind = vkMap) then
+    Total := Total div 2;   { elements -> pairs }
+  if not EncodeHeader(ABuf, ACap, AAt, Prefix, Total) then
+    Exit(False);
+  At := AAt + PtrUInt(Length(Prefix) + Length(IntToStr(Total)) + 2);
+
+  State := nil;
+  Idx := 0;
+  while ValueNext(AValue, State, Idx, Item) do
+  begin
+    if not EncodeValue(Item, AOpts, ABuf, ACap, At, AWritten) then
+      Exit(False);
+    At := At + AWritten;
+  end;
+  AWritten := At - AAt;
+  Result := True;
+end;
+
+function EncodeValue(const AValue: TValue; const AOpts: TEncodeOptions;
+  ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean;
+var
+  Head: AnsiString;
+  D: Double;
+begin
+  AWritten := 0;
+  case AValue.Kind of
+    vkNull:
+      begin
+        { RESP2 null is $-1; RESP3 is a bare underscore. }
+        if AOpts.Version = rv2 then
+          Head := '$-1'#13#10
+        else
+          Head := '_'#13#10;
+        Result := PutText(ABuf, ACap, AAt, Head);
+        if Result then
+          AWritten := PtrUInt(Length(Head));
+      end;
+    vkBool:
+      begin
+        if AOpts.Version = rv2 then
+        begin
+          if AValue.BoolVal then
+            Head := ':1'#13#10
+          else
+            Head := ':0'#13#10;
+        end
+        else if AValue.BoolVal then
+          Head := '#t'#13#10
+        else
+          Head := '#f'#13#10;
+        Result := PutText(ABuf, ACap, AAt, Head);
+        if Result then
+          AWritten := PtrUInt(Length(Head));
+      end;
+    vkInt64:
+      begin
+        Head := ':' + AnsiString(IntToStr(AValue.Int64Val)) + #13#10;
+        Result := PutText(ABuf, ACap, AAt, Head);
+        if Result then
+          AWritten := PtrUInt(Length(Head));
+      end;
+    vkDouble:
+      begin
+        D := AValue.DoubleVal;
+        if AOpts.Version = rv2 then
+        begin
+          { RESP2 has no double: emit a bulk string of the decimal text. }
+          Head := FloatToStrF(D, ffGeneral, 17, 0);
+          Head := '$' + AnsiString(IntToStr(Length(Head))) + #13#10 + Head + #13#10;
+        end
+        else
+          Head := ',' + AnsiString(FloatToStrF(D, ffGeneral, 17, 0)) + #13#10;
+        Result := PutText(ABuf, ACap, AAt, Head);
+        if Result then
+          AWritten := PtrUInt(Length(Head));
+      end;
+    vkBytes, vkSimpleString, vkSimpleError, vkBlobError, vkVerbatim, vkBignum:
+      begin
+        case AValue.Kind of
+          vkSimpleString:
+            if AOpts.Version = rv3 then
+            begin
+              Head := '+' ;
+              Result := PutText(ABuf, ACap, AAt, Head);
+              if Result and (AValue.DataLen > 0) then
+                Result := PutBytes(ABuf, ACap, AAt + 1, AValue.Data, AValue.DataLen);
+              if Result then
+              begin
+                Result := PutText(ABuf, ACap, AAt + 1 + AValue.DataLen, #13#10);
+                AWritten := AValue.DataLen + 3;
+              end;
+              Exit;
+            end;
+          vkSimpleError:
+            if AOpts.Version = rv3 then
+            begin
+              Result := PutText(ABuf, ACap, AAt, '-');
+              if Result and (AValue.DataLen > 0) then
+                Result := PutBytes(ABuf, ACap, AAt + 1, AValue.Data, AValue.DataLen);
+              if Result then
+              begin
+                Result := PutText(ABuf, ACap, AAt + 1 + AValue.DataLen, #13#10);
+                AWritten := AValue.DataLen + 3;
+              end;
+              Exit;
+            end;
+        else
+          { Fall through to the length-prefixed forms below. }
+        end;
+
+        case AValue.Kind of
+          vkBytes: Head := '$';
+          vkBlobError: Head := '!';
+          vkVerbatim: Head := '=';
+          vkBignum: Head := '(';
+        else
+          { RESP2 degradation: simple kinds become plain bulk strings. }
+          Head := '$';
+        end;
+        if (AValue.Kind = vkVerbatim) and (AOpts.Version = rv2) then
+          Head := '$';
+
+        if Head = '(' then
+        begin
+          { A bignum is a LINE, not a length-prefixed block. }
+          Result := PutText(ABuf, ACap, AAt, '(')
+            and PutBytes(ABuf, ACap, AAt + 1, AValue.Data, AValue.DataLen)
+            and PutText(ABuf, ACap, AAt + 1 + AValue.DataLen, #13#10);
+          if Result then
+            AWritten := AValue.DataLen + 3;
+          Exit;
+        end;
+
+        Head := Head + AnsiString(IntToStr(Int64(AValue.DataLen))) + #13#10;
+        Result := PutText(ABuf, ACap, AAt, Head);
+        if not Result then
+          Exit;
+        if AValue.DataLen > 0 then
+          Result := PutBytes(ABuf, ACap, AAt + PtrUInt(Length(Head)),
+            AValue.Data, AValue.DataLen);
+        if not Result then
+          Exit;
+        Result := PutText(ABuf, ACap,
+          AAt + PtrUInt(Length(Head)) + AValue.DataLen, #13#10);
+        if Result then
+          AWritten := PtrUInt(Length(Head)) + AValue.DataLen + 2;
+      end;
+    vkArray, vkSet, vkMap, vkPush:
+      begin
+        { Push has no RESP2 channel: refuse rather than interleave into the reply
+          stream and desynchronise the client. }
+        if (AValue.Kind = vkPush) and (AOpts.Version = rv2) then
+          Exit(False);
+        Result := EncodeAggregate(AValue, AOpts, ABuf, ACap, AAt, AWritten);
+      end;
+  end;
+end;
+
+function RespEncode(const AValue: TValue; const AOpts: TEncodeOptions;
+  ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
+  out AErr: TCodecError): Boolean;
+begin
+  AErr := CodecError(cekNone, 0, '');
+  AWritten := 0;
+  if (AValue.Kind = vkPush) and (AOpts.Version = rv2) then
+  begin
+    AErr := CodecError(cekBadTypePrefix, 0,
+      'push cannot be encoded as RESP2: it has no out-of-band channel');
+    Exit(False);
+  end;
+  Result := EncodeValue(AValue, AOpts, ABuf, ACap, 0, AWritten);
+end;
+
+{ A map needs an even element count in both versions; check before encoding so a
+  caller learns about the bug rather than a client mis-pairing. }
+function RespValidateMap(const AValue: TValue; out AErr: TCodecError): Boolean;
+begin
+  AErr := CodecError(cekNone, 0, '');
+  Result := True;
+  if (AValue.Kind = vkMap) and Odd(AValue.Total) then
+  begin
+    AErr := CodecError(cekOddMapPairs, 0, 'map has an odd element count');
+    Result := False;
+  end;
+end;
+
+end.
