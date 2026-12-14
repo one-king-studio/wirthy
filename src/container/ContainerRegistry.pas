@@ -143,6 +143,18 @@ type
     FGlobal: TServiceScope;
     function IndexOf(const AId: string): Integer;
     function AddDef(const AId: string): Integer;
+    { The process-wide container a FACADE resolves through, or nil. A class var
+      rather than an instance field because its whole purpose is to be reachable
+      without an instance - that is what "the container is globally available"
+      means, and it is the one deliberate global in this library.
+
+      DECLARED LAST, AFTER every instance field, and that placement is load
+      bearing: once `class var` appears in a section, every field declared after
+      it in the SAME section is also a class var. Putting this first silently
+      turned FDefs/FCount/FBooted/FGlobal into class variables, and the compiler
+      then rejected the properties that read them with "Illegal symbol for
+      property access" rather than naming the real cause. }
+    class var FCurrent: TServiceContainer;
   public
     constructor Create;
     destructor Destroy; override;
@@ -181,6 +193,14 @@ type
     property Booted: Boolean read FBooted;
     property Count: Integer read FCount;
     property Global: TServiceScope read FGlobal;
+
+    { The process-wide container, or nil when none is booted.
+
+      Set at Boot, cleared at Shutdown ONLY if it is still this container, so
+      booting B and then shutting down A does not strand B. Returns nil rather
+      than raising: a facade must be usable in a finalization block, and a log
+      line there must not turn a clean exit into a crash. }
+    class function Current: TServiceContainer;
   end;
 
 implementation
@@ -350,6 +370,15 @@ begin
   inherited;
 end;
 
+class function TServiceContainer.Current: TServiceContainer;
+begin
+  { A plain read, deliberately unguarded by a lock: it is published once at Boot
+    and cleared once at Shutdown, both of which happen before any thread exists
+    in this program's boot sequence. Adding a lock here would put one on the
+    logging fast path for a value that does not change per request. }
+  Result := FCurrent;
+end;
+
 function TServiceContainer.IndexOf(const AId: string): Integer;
 var
   I: Integer;
@@ -442,6 +471,14 @@ var
 begin
   if FBooted then
     Exit;
+  { Publish BEFORE building the singletons: a singleton's Boot that logs - and
+    one will - must find a current container, or the first message a server ever
+    emits is silently dropped.
+
+    Set unconditionally rather than only when nil. Booting a second container
+    makes IT current, which is what a test fixture expects and what "the
+    container is globally available" has to mean once more than one exists. }
+  FCurrent := Self;
   { Seal FIRST: a singleton whose builder registers something would otherwise
     mutate the table mid-iteration. }
   FBooted := True;
@@ -623,6 +660,14 @@ var
   I: Integer;
   S: TService;
 begin
+  { Unpublish FIRST, and only if we are the current one. Two reasons for the
+    ordering:
+      - a facade must not be able to resolve INTO a container that is
+        mid-teardown, because a scope or a singleton may already be gone;
+      - booting B then shutting down A must not strand B.
+    The guard is the second, and it is the one a test can prove. }
+  if FCurrent = Self then
+    FCurrent := nil;
   FGlobal.Free;
   FGlobal := nil;
   { Reverse registration order: a singleton registered later may depend on an

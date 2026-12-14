@@ -98,6 +98,11 @@ type
     procedure ConnectionServiceNeedsAConnectionScope;
     procedure ASwappedRegistrationChangesTheConsumer;
     procedure TheSameConsumerWorksWithTheRealDependency;
+    { The process-wide accessor a FACADE resolves through. Set at Boot, cleared
+      at Shutdown, so a facade is never handed a container that is gone. }
+    procedure CurrentIsNilBeforeBoot;
+    procedure BootSetsCurrentAndShutdownClearsIt;
+    procedure ShutdownOfAnotherContainerDoesNotClearCurrent;
   end;
 
 implementation
@@ -755,6 +760,42 @@ begin
   finally
     C.Free;
   end;
+end;
+
+procedure TContainerTest.CurrentIsNilBeforeBoot;
+begin
+  { FC was created by SetUp but never booted. A facade may be called at any
+    time, so the accessor must answer a question rather than raise one. }
+  AssertNull('no container is current before any Boot', TServiceContainer.Current);
+end;
+
+procedure TContainerTest.BootSetsCurrentAndShutdownClearsIt;
+begin
+  FC.Boot;
+  AssertSame('Boot publishes the container', FC, TServiceContainer.Current);
+  FC.Shutdown;
+  AssertNull('Shutdown clears it', TServiceContainer.Current);
+end;
+
+procedure TContainerTest.ShutdownOfAnotherContainerDoesNotClearCurrent;
+var
+  Other: TServiceContainer;
+begin
+  { The "only if it is still this container" rule. Without it, booting A, then
+    booting B, then shutting down A would clear the accessor while B is still
+    live and serving requests. The facade would silently go quiet. }
+  FC.Boot;
+  Other := TServiceContainer.Create;
+  try
+    Other.Boot;
+    FC.Shutdown;              { A is NOT current; its shutdown must not clear B }
+    AssertSame('shutting down a different container leaves the current one',
+      Other, TServiceContainer.Current);
+  finally
+    Other.Free;               { Destroy -> Shutdown, which clears the accessor }
+  end;
+  AssertNull('the real current container is cleared when it goes away',
+    TServiceContainer.Current);
 end;
 
 initialization
