@@ -522,9 +522,14 @@ begin
     fkPublish:
       begin
         Inc(FStats.PublishedCount);
+        { COUNT SELF TOO. The first version counted only OTHER workers, so a
+          worker that was the sole listener for a name looked like "nobody
+          interested" and the event was counted NoRoute and dropped without ever
+          being written back - which broke fan-out to self, an explicit
+          acceptance criterion. Interest is interest, whoever holds it. }
         Workers := 0;
         for I := 0 to High(FLinks) do
-          if (I <> AIndex) and (not FLinks[I].Dead)
+          if (not FLinks[I].Dead)
             and (FLinks[I].Names <> nil)
             and (FLinks[I].Names.IndexOf(F.Name) >= 0) then
             Inc(Workers);
