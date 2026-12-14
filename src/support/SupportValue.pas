@@ -132,6 +132,19 @@ type
   { An empty aggregate of the given kind. Only array/set/map/push are valid. }
   function ValueAggregate(AKind: TValueKind): TValue;
 
+  { Pre-size a COUNTED aggregate so its items land in ONE chunk.
+
+    V8's "allocate the final shape once" idea, applied where the count is
+    actually known: RESP's *N header states the element count before any element
+    arrives. One chunk large enough for every item means ValueAppend never walks
+    the chain (Head^.Next stays nil) and never allocates a second chunk. Measured
+    need: Append costs 24 ns/item against a 53.9 ns/element decode floor.
+
+    Appending MORE than ACount still works - it just grows geometrically as
+    before - so this is an optimisation, not a contract. ACount of 0 or less is a
+    no-op. }
+  procedure ValueReserve(AArena: PArena; var AList: TValue; ACount: Integer);
+
   { Append one item. The item is COPIED by value, but anything it points at must
     already be arena-owned (which it is, if it came from these constructors).
     Raises EValueNotAggregate if AList is not an aggregate. }
@@ -305,6 +318,21 @@ begin
   Result.Kind := AKind;
   Result.Head := nil;
   Result.Total := 0;
+end;
+
+procedure ValueReserve(AArena: PArena; var AList: TValue; ACount: Integer);
+var
+  Fresh: PValueChunk;
+begin
+  if (ACount <= 0) or (not ValueIsAggregate(AList.Kind)) then
+    Exit;
+  if AList.Head <> nil then
+    Exit;   { already started; growth stays geometric }
+  Fresh := PValueChunk(AArena^.AllocZeroed(ChunkBytes(ACount)));
+  Fresh^.Cap := ACount;
+  Fresh^.Count := 0;
+  Fresh^.Next := nil;
+  AList.Head := Fresh;
 end;
 
 procedure ValueAppend(AArena: PArena; var AList: TValue; const AItem: TValue);

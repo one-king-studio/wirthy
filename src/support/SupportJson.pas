@@ -686,6 +686,42 @@ begin
   Result := (B = Ord('"')) or (B = Ord('\')) or (B < 32);
 end;
 
+
+{ Write an Int64's decimal digits into the output, without a temporary string. }
+function OutInt64(var O: TOut; AValue: Int64): Boolean;
+var
+  Tmp: array[0..23] of Byte;
+  N: Integer;
+  U: QWord;
+  Neg: Boolean;
+begin
+  Neg := AValue < 0;
+  if Neg then
+    U := QWord(-(AValue + 1)) + 1
+  else
+    U := QWord(AValue);
+  N := 0;
+  repeat
+    Tmp[N] := Byte(Ord('0') + (U mod 10));
+    U := U div 10;
+    Inc(N);
+  until U = 0;
+  if O.Len + PtrUInt(N) + Ord(Neg) > O.Cap then
+    Exit(False);
+  if Neg then
+  begin
+    (O.Buf + O.Len)^ := Ord('-');
+    Inc(O.Len);
+  end;
+  while N > 0 do
+  begin
+    Dec(N);
+    (O.Buf + O.Len)^ := Tmp[N];
+    Inc(O.Len);
+  end;
+  Result := True;
+end;
+
 procedure OutQuoted(var O: TOut; AData: PByte; ALen: PtrUInt);
 var
   I, RunStart: PtrUInt;
@@ -887,8 +923,12 @@ begin
       if V.BoolVal then OutText(O, 'true') else OutText(O, 'false');
     vkInt64:
       begin
-        S := AnsiString(IntToStr(V.Int64Val));
-        OutRaw(O, PByte(@S[1]), PtrUInt(Length(S)));
+        { Digits written straight into the output. AnsiString(IntToStr(..)) here
+          allocated once per integer - the same defect removed from the DECODE
+          side, sitting unnoticed on the ENCODE side because the benchmark that
+          found the decode one did not encode integers at scale. }
+        if not OutInt64(O, V.Int64Val) then
+          O.Ok := False;
       end;
     vkDouble:
       begin

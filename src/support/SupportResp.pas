@@ -226,28 +226,40 @@ end;
 
 function ParseDouble(AData: PByte; ALen: PtrUInt; out AValue: Double): Boolean;
 var
-  S: AnsiString;
+  Buf: array[0..63] of AnsiChar;
   C: Double;
   Code: Integer;
 begin
+  { NO ANSISTRING. The first version did SetLength(S, ALen) + Move - one heap
+    allocation per double - which is the same defect removed from JSON's number
+    path. A double's textual form is at most ~24 characters, so a stack buffer
+    removes the allocation entirely; anything longer than 63 is a number no
+    double can represent and is refused rather than truncated.
+
+    Found by auditing RESPLfor the PATTERN after fixing it in JSON, rather than
+    assuming the fix had transferred. }
   Result := False;
   if ALen = 0 then
     Exit;
-  SetLength(S, ALen);
-  Move(AData^, S[1], ALen);
+  if ALen >= SizeOf(Buf) then
+    Exit;
+  Move(AData^, Buf[0], ALen);
+  Buf[ALen] := #0;
+
   { The spec permits inf/-inf and forbids a leading '.' and exponential form.
     FPC's Val handles the inf case only as text, so intercept those first. }
-  if S = 'inf' then
+  if (ALen = 3) and (Buf[0] = 'i') and (Buf[1] = 'n') and (Buf[2] = 'f') then
   begin
     AValue := 1.0 / 0.0;
     Exit(True);
   end;
-  if S = '-inf' then
+  if (ALen = 4) and (Buf[0] = '-') and (Buf[1] = 'i') and (Buf[2] = 'n') and
+     (Buf[3] = 'f') then
   begin
     AValue := -1.0 / 0.0;
     Exit(True);
   end;
-  Val(S, C, Code);
+  Val(PAnsiChar(@Buf[0]), C, Code);
   if Code <> 0 then
     Exit;
   AValue := C;
@@ -271,6 +283,10 @@ begin
     ACount := ACount * 2;
   if ACount > P.Limits.MaxItems then
     Exit(SetError(P, cekSizeExceeded, 'aggregate element count exceeds MaxItems'));
+  { THE COUNT IS KNOWN, so size the chain for it once (V8's buffer-then-allocate).
+    Items then land in a single chunk: no chain walk per append, no second
+    allocation. Appending more still works, it just grows as before. }
+  ValueReserve(P.Arena, AValue, Integer(ACount));
   for I := 1 to ACount do
   begin
     R := ParseValue(P, ADepth + 1, Item);
