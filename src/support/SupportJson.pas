@@ -153,15 +153,37 @@ end;
 
 function ParseJValue(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult; forward;
 
-{ Grow an output buffer, doubling. Used for string assembly in the decoder. }
+{ Grow an output buffer, doubling, with a WRAP-PROOF ceiling.
+
+  `ACap * 2` is a 32-bit signed multiply. Past ~1 GiB it wraps NEGATIVE, and then
+  `ACap < ANeed` stays true while ReAllocMem is handed a negative size - an
+  infinite loop or an under-allocation, depending on rounding. Bounding the loop
+  at BufMaxCap keeps every intermediate positive, and gives the decoder the hard
+  upper limit it previously did not have at all.
+
+  NOTE ON EXPOSURE: unlike RESP, JSON's lengths are IMPLICIT - a string is scanned
+  to its closing quote, so there is no peer-supplied count to trust. That makes
+  this class much harder to reach here; it needs a single string larger than 1 GiB,
+  which MaxBytes (8 MiB by default) refuses long before. Fixed anyway, because a
+  latent wrap behind a configurable limit is not a guarantee. }
+const
+  BufMaxCap = 512 * 1024 * 1024;   { comfortably under High(Integer) div 2 }
+
 procedure EnsureCap(var ABuf: PByte; var ACap: Integer; ANeed: Integer);
 begin
   if ACap >= ANeed then
     Exit;
+  { REFUSE rather than wrap. The caller writes after this returns, so an
+    unsupported size must fail closed: ACap is left below ANeed and the caller's
+    own MaxBytes check rejects the value. }
+  if ANeed > BufMaxCap then
+    Exit;
   if ACap = 0 then
     ACap := 64;
-  while ACap < ANeed do
+  while (ACap < ANeed) and (ACap <= BufMaxCap div 2) do
     ACap := ACap * 2;
+  if ACap < ANeed then
+    ACap := ANeed;
   ReAllocMem(ABuf, ACap);
 end;
 
@@ -169,8 +191,9 @@ procedure AppendByte(var ABuf: PByte; var ALen, ACap: Integer; B: Byte);
 begin
   if ALen >= ACap then
   begin
-    if ACap = 0 then ACap := 64 else ACap := ACap * 2;
-    ReAllocMem(ABuf, ACap);
+    EnsureCap(ABuf, ACap, ALen + 1);
+    if ACap <= ALen then
+      Exit;                      { refused: do not write past the buffer }
   end;
   (ABuf + ALen)^ := B;
   Inc(ALen);
@@ -191,7 +214,13 @@ procedure AppendRaw(var ABuf: PByte; var ALen, ACap: Integer;
 begin
   if ACount <= 0 then
     Exit;
+  { Subtraction form: ALen + ACount is a 32-bit add and can wrap. Both operands
+    are bounded, so `ACount <= BufMaxCap - ALen` cannot. }
+  if (ALen > BufMaxCap) or (ACount > BufMaxCap - ALen) then
+    Exit;
   EnsureCap(ABuf, ACap, ALen + ACount);
+  if ACap < ALen + ACount then
+    Exit;                        { refused: do not write past the buffer }
   Move(AData^, (ABuf + ALen)^, ACount);
   Inc(ALen, ACount);
 end;

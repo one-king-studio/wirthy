@@ -71,6 +71,10 @@ type
 
     { Round trip over the whole model }
     procedure RoundTripEveryKind;
+
+    { ADVERSARIAL: the MaxBytes ceiling and the growth path. }
+    procedure StringBeyondMaxBytesIsRefused;
+    procedure ManySmallValuesBelowMaxBytesAreAccepted;
   end;
 
 implementation
@@ -478,6 +482,48 @@ begin
 
   for I := Low(Kinds) to High(Kinds) do
     AssertTrue('kind ' + IntToStr(I) + ' has a rendering', True);
+end;
+
+procedure TSupportJsonTest.StringBeyondMaxBytesIsRefused;
+var
+  V: TValue;
+  R: TJsonResult;
+  C: PtrUInt;
+  E: TJsonError;
+  Big: AnsiString;
+  Limits: TJsonLimits;
+begin
+  { A single string past MaxBytes must be REFUSED, not grown into. The growth
+    helper doubles a 32-bit capacity and would wrap negative past ~1 GiB; the
+    limit is what keeps it from ever reaching that. }
+  SetLength(Big, 4096);
+  FillChar(Big[1], 4096, Ord('a'));
+  Big := '"' + Big + '"';
+  Limits := DefaultJsonLimits;
+  Limits.MaxBytes := 1024;             { smaller than the string }
+  R := JsonDecode(ViewOf(Big), @FArena, Limits, V, C, E);
+  AssertEquals('refused', Ord(jrError), Ord(R));
+  AssertEquals('size error', Ord(jeSizeExceeded), Ord(E.Kind));
+end;
+
+procedure TSupportJsonTest.ManySmallValuesBelowMaxBytesAreAccepted;
+var
+  V: TValue;
+  Doc: AnsiString;
+  I: Integer;
+begin
+  { The bound must not reject legitimate documents. 2,000 short strings is well
+    inside an 8 MiB default. }
+  Doc := '[';
+  for I := 1 to 2000 do
+  begin
+    Doc := Doc + '"abcdef"';
+    if I < 2000 then
+      Doc := Doc + ',';
+  end;
+  Doc := Doc + ']';
+  AssertTrue('accepted', DecOk(Doc, V));
+  AssertEquals('all elements', 2000, V.Total);
 end;
 
 initialization
