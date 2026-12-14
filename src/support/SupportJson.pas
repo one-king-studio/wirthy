@@ -373,7 +373,9 @@ var
   IsInt: Boolean;
   I: Int64;
   D: Double;
-  S: AnsiString;
+  NumBuf: array[0..63] of AnsiChar;
+  NumLen: Integer;
+  B: Byte;
   Code: Integer;
   Neg: Boolean;
   Acc: QWord;
@@ -407,49 +409,56 @@ begin
   if P.Pos = Start then
     Exit(JSetError(P, jeBadNumber, 'no digits'));
 
-  SetLength(S, P.Pos - Start);
-  Move((P.Data + Start)^, S[1], P.Pos - Start);
+  NumLen := Integer(P.Pos - Start);
 
   if IsInt then
   begin
-    { Reuse the same QWord accumulation the RESP codec needs, for the same
-      reason: |Low(Int64)| does not fit a positive Int64. }
-    Neg := S[1] = '-';
-    { SKIP THE SIGN. Starting the digit loop at index 1 meant a negative number
-      broke on its own '-' immediately and was reported as "trailing junk" - so
-      every negative integer and double failed to decode. No test covered a
-      negative JSON number until this one, which is exactly why the coverage
-      mattered. }
-    if Neg or (S[1] = '+') then
-      I := 2
+    { Scan the digits IN PLACE. The first version copied the number into an
+      AnsiString and indexed that: one heap allocation per number on the parse
+      path. Reuse the QWord accumulation the RESP codec needs, for the same
+      reason - |Low(Int64)| does not fit a positive Int64. }
+    Neg := P.Data[Start] = Ord('-');
+    if Neg or (P.Data[Start] = Ord('+')) then
+      I := 1
     else
-      I := 1;
+      I := 0;
     if Neg then Limit := QWord(9223372036854775808) else Limit := QWord(High(Int64));
     Acc := 0;
-    while I <= Length(S) do
+    while I < NumLen do
     begin
-      if not (S[I] in ['0'..'9']) then
+      B := P.Data[Start + PtrUInt(I)];
+      if (B < Ord('0')) or (B > Ord('9')) then
         Break;
-      Digit := QWord(Ord(S[I]) - Ord('0'));
+      Digit := QWord(B - Ord('0'));
       if Acc > Limit div 10 then Exit(JSetError(P, jeBadNumber, 'integer overflow'));
       Acc := Acc * 10;
       if Acc > Limit - Digit then Exit(JSetError(P, jeBadNumber, 'integer overflow'));
       Acc := Acc + Digit;
       Inc(I);
     end;
-    if I <= Length(S) then
+    if I < NumLen then
       Exit(JSetError(P, jeBadNumber, 'trailing junk in integer'));
     if Neg then
     begin
-      if Acc = QWord(9223372036854775808) then I := Low(Int64) else I := -Int64(Acc);
+      if Acc = QWord(9223372036854775808) then
+        V := ValueInt64(Low(Int64))
+      else
+        V := ValueInt64(-Int64(Acc));
     end
     else
-      I := Int64(Acc);
-    V := ValueInt64(I);
+      V := ValueInt64(Int64(Acc));
   end
   else
   begin
-    Val(S, D, Code);
+    { A double needs a NUL-terminated buffer for Val. Copy into the STACK, not
+      the heap: a JSON number that fits a double is at most ~24 characters, and
+      63 covers every legitimate form with room to spare. Longer than that is a
+      number no double can represent, so it is refused rather than truncated. }
+    if NumLen >= SizeOf(NumBuf) then
+      Exit(JSetError(P, jeBadNumber, 'number too long for a double'));
+    Move((P.Data + Start)^, NumBuf[0], NumLen);
+    NumBuf[NumLen] := #0;
+    Val(PAnsiChar(@NumBuf[0]), D, Code);
     if Code <> 0 then
       Exit(JSetError(P, jeBadNumber, 'bad float'));
     V := ValueDouble(D);
