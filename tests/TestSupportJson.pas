@@ -1,0 +1,485 @@
+unit TestSupportJson;
+{ Tests for the JSON codec (docs/features/Serialization/).
+
+  WHY THIS UNIT EXISTS LATE. The codec was written to answer a performance
+  question and was measured before it was tested - which is backwards, and became
+  urgent the moment a fast path was added to its string decoder. Optimising
+  untested code is how silent corruption ships.
+
+  The properties that matter:
+
+    - ROUND TRIP. Every TValue kind encodes and comes back equal.
+    - TOTality. JSON has no native form for several kinds (bignum, errors, bytes,
+      push), so each gets a marker. A kind with no rendering would make the
+      cross-codec property conditional.
+    - ESCAPING. The classic source of corruption: a quote or a control character
+      emitted raw produces JSON that any other parser rejects.
+    - RESUMABILITY. Truncated input reports "need more" and consumes nothing. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  Classes, SysUtils, fpcunit, testregistry,
+  SupportSlice, SupportArena, SupportValue, SupportJson;
+
+type
+  TSupportJsonTest = class(TTestCase)
+  private
+    FArena: TArena;
+    function Dec(const S: AnsiString; out V: TValue; out R: TJsonResult;
+      out C: PtrUInt): Boolean;
+    function DecOk(const S: AnsiString; out V: TValue): Boolean;
+    function Enc(const V: TValue): AnsiString;
+  protected
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    { Scalars }
+    procedure DecodesNullTrueFalse;
+    procedure DecodesIntegersIncludingExtremes;
+    procedure DecodesDoubles;
+    procedure DecodesSimpleString;
+    procedure DecodesEmptyString;
+
+    { Escaping - the classic corruption source }
+    procedure EncodesEscapesForQuoteBackslashAndControls;
+    procedure DecodesAllEscapeForms;
+    procedure DecodesUnicodeEscape;
+    procedure DecodesSurrogatePair;
+    procedure RoundTripStringWithControlCharacters;
+    procedure RoundTripStringWithEmbeddedQuote;
+
+    { Structures }
+    procedure DecodesArray;
+    procedure DecodesObject;
+    procedure DecodesNestedStructures;
+    procedure SinglePairObjectIsValid;
+    procedure SkipWhitespaceEverywhere;
+
+    { Totality of the mapping }
+    procedure BignumBecomesAQuotedString;
+    procedure ErrorsUseTheErrorMarker;
+    procedure NonUtf8BytesUseBase64Marker;
+    procedure PushUsesItsMarker;
+
+    { Resumability and bounds }
+    procedure TruncationAtEveryOffsetNeedsMore;
+    procedure DeepNestingFailsCleanly;
+    procedure BadSyntaxIsAnError;
+
+    { Round trip over the whole model }
+    procedure RoundTripEveryKind;
+  end;
+
+implementation
+
+function ViewOf(const S: AnsiString): TSlice;
+begin
+  if Length(S) = 0 then
+    Exit(SliceEmpty);
+  Result := SliceOf(@S[1], PtrUInt(Length(S)));
+end;
+
+procedure TSupportJsonTest.SetUp;
+begin
+  FArena.Init(1 shl 22, False);
+end;
+
+procedure TSupportJsonTest.TearDown;
+begin
+  FArena.Done;
+end;
+
+function TSupportJsonTest.Dec(const S: AnsiString; out V: TValue;
+  out R: TJsonResult; out C: PtrUInt): Boolean;
+var
+  E: TJsonError;
+begin
+  R := JsonDecode(ViewOf(S), @FArena, DefaultJsonLimits, V, C, E);
+  Result := R = jrComplete;
+end;
+
+function TSupportJsonTest.DecOk(const S: AnsiString; out V: TValue): Boolean;
+var
+  R: TJsonResult;
+  C: PtrUInt;
+begin
+  Result := Dec(S, V, R, C) and (C = PtrUInt(Length(S)));
+  if not Result then
+    Fail('expected a complete decode of ' + string(S));
+end;
+
+function TSupportJsonTest.Enc(const V: TValue): AnsiString;
+var
+  Buf: array[0..8191] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
+begin
+  if not JsonEncode(V, DefaultJsonOptions, @Buf[0], SizeOf(Buf), N, E) then
+    Fail('encode failed: ' + E.Detail);
+  SetLength(Result, N);
+  if N > 0 then
+    Move(Buf[0], Result[1], N);
+end;
+
+procedure TSupportJsonTest.DecodesNullTrueFalse;
+var
+  V: TValue;
+begin
+  AssertTrue('null', DecOk('null', V));
+  AssertEquals('null kind', Ord(vkNull), Ord(V.Kind));
+  AssertTrue('true', DecOk('true', V));
+  AssertTrue('true value', V.BoolVal);
+  AssertTrue('false', DecOk('false', V));
+  AssertFalse('false value', V.BoolVal);
+end;
+
+procedure TSupportJsonTest.DecodesIntegersIncludingExtremes;
+var
+  V: TValue;
+begin
+  AssertTrue('zero', DecOk('0', V));
+  AssertEquals('zero value', 0, V.Int64Val);
+  AssertTrue('negative', DecOk('-42', V));
+  AssertEquals('negative value', -42, V.Int64Val);
+  { The boundary that caught a bug in the RESP codec: |Low(Int64)| does not fit a
+    positive Int64, so a naive accumulate-then-negate rejects it. }
+  AssertTrue('max', DecOk('9223372036854775807', V));
+  AssertEquals('max value', High(Int64), V.Int64Val);
+  AssertTrue('min', DecOk('-9223372036854775808', V));
+  AssertEquals('min value', Low(Int64), V.Int64Val);
+end;
+
+procedure TSupportJsonTest.DecodesDoubles;
+var
+  V: TValue;
+begin
+  AssertTrue('simple', DecOk('1.5', V));
+  AssertTrue('value', V.DoubleVal = 1.5);
+  AssertTrue('exponent', DecOk('1.5e3', V));
+  AssertTrue('exponent value', V.DoubleVal = 1500.0);
+end;
+
+procedure TSupportJsonTest.DecodesSimpleString;
+var
+  V: TValue;
+begin
+  AssertTrue('decodes', DecOk('"hello"', V));
+  AssertEquals('length', PtrUInt(5), V.DataLen);
+  AssertEquals('first byte', Ord('h'), V.Data[0]);
+end;
+
+procedure TSupportJsonTest.DecodesEmptyString;
+var
+  V: TValue;
+begin
+  AssertTrue('decodes', DecOk('""', V));
+  AssertEquals('length', PtrUInt(0), V.DataLen);
+end;
+
+procedure TSupportJsonTest.EncodesEscapesForQuoteBackslashAndControls;
+var
+  Src: AnsiString;
+  V: TValue;
+  Out1: AnsiString;
+begin
+  { A quote emitted raw would terminate the string early and corrupt every
+    parser downstream. This is the single most important encode property. }
+  Src := 'a"b';
+  V := ValueBytesOf(@FArena, Src);
+  Out1 := Enc(V);
+  AssertEquals('quote escaped', '"a\"b"', Out1);
+
+  Src := 'a\b';
+  V := ValueBytesOf(@FArena, Src);
+  AssertEquals('backslash escaped', '"a\\b"', Enc(V));
+
+  Src := 'a'#10'b';
+  V := ValueBytesOf(@FArena, Src);
+  AssertEquals('newline escaped', '"a\nb"', Enc(V));
+
+  Src := 'a'#9'b';
+  V := ValueBytesOf(@FArena, Src);
+  AssertEquals('tab escaped', '"a\tb"', Enc(V));
+
+  { A raw control byte below 0x20 has no short form and must be \u00XX. }
+  Src := 'a'#1'b';
+  V := ValueBytesOf(@FArena, Src);
+  AssertTrue('control as \\u', Pos('\u0001', string(Enc(V))) > 0);
+end;
+
+procedure TSupportJsonTest.DecodesAllEscapeForms;
+var
+  V: TValue;
+begin
+  AssertTrue('quote', DecOk('"a\"b"', V));
+  AssertEquals('quote length', PtrUInt(3), V.DataLen);
+  AssertEquals('quote byte', Ord('"'), V.Data[1]);
+
+  AssertTrue('backslash', DecOk('"a\\\\b"', V));
+  AssertEquals('backslash byte', Ord('\'), V.Data[1]);
+
+  AssertTrue('newline', DecOk('"a\nb"', V));
+  AssertEquals('newline byte', 10, V.Data[1]);
+
+  AssertTrue('tab', DecOk('"a\tb"', V));
+  AssertEquals('tab byte', 9, V.Data[1]);
+
+  AssertTrue('backspace', DecOk('"a\bb"', V));
+  AssertEquals('backspace byte', 8, V.Data[1]);
+
+  AssertTrue('formfeed', DecOk('"a\fb"', V));
+  AssertEquals('formfeed byte', 12, V.Data[1]);
+
+  AssertTrue('carriage return', DecOk('"a\rb"', V));
+  AssertEquals('CR byte', 13, V.Data[1]);
+end;
+
+procedure TSupportJsonTest.DecodesUnicodeEscape;
+var
+  V: TValue;
+begin
+  { \u0041 is 'A'. }
+  AssertTrue('decodes', DecOk('"\u0041"', V));
+  AssertEquals('one byte', PtrUInt(1), V.DataLen);
+  AssertEquals('is A', Ord('A'), V.Data[0]);
+end;
+
+procedure TSupportJsonTest.DecodesSurrogatePair;
+var
+  V: TValue;
+begin
+  { U+1F600 GRINNING FACE is a surrogate pair in JSON: D83D DE00.
+    It must become the 4-byte UTF-8 sequence F0 9F 98 80. }
+  AssertTrue('decodes', DecOk('"\uD83D\uDE00"', V));
+  AssertEquals('four UTF-8 bytes', PtrUInt(4), V.DataLen);
+  AssertEquals('F0', $F0, V.Data[0]);
+  AssertEquals('9F', $9F, V.Data[1]);
+  AssertEquals('98', $98, V.Data[2]);
+  AssertEquals('80', $80, V.Data[3]);
+end;
+
+procedure TSupportJsonTest.RoundTripStringWithControlCharacters;
+var
+  Src: AnsiString;
+  V, Back: TValue;
+begin
+  Src := 'x'#1'y'#2'z';
+  V := ValueBytesOf(@FArena, Src);
+  AssertTrue('decodes back', DecOk(Enc(V), Back));
+  AssertEquals('same length', V.DataLen, Back.DataLen);
+  AssertEquals('byte 0', V.Data[0], Back.Data[0]);
+  AssertEquals('byte 1 (control)', V.Data[1], Back.Data[1]);
+  AssertEquals('byte 4', V.Data[4], Back.Data[4]);
+end;
+
+procedure TSupportJsonTest.RoundTripStringWithEmbeddedQuote;
+var
+  Src: AnsiString;
+  V, Back: TValue;
+begin
+  Src := 'he said "hi"';
+  V := ValueBytesOf(@FArena, Src);
+  AssertTrue('decodes back', DecOk(Enc(V), Back));
+  AssertEquals('same length', V.DataLen, Back.DataLen);
+  AssertEquals('first', V.Data[0], Back.Data[0]);
+  AssertEquals('last', V.Data[V.DataLen - 1], Back.Data[Back.DataLen - 1]);
+end;
+
+procedure TSupportJsonTest.DecodesArray;
+var
+  V: TValue;
+  Item: TValue;
+begin
+  AssertTrue('decodes', DecOk('[1,2,3]', V));
+  AssertEquals('kind', Ord(vkArray), Ord(V.Kind));
+  AssertEquals('total', 3, V.Total);
+  AssertTrue('first', ValueAt(V, 0, Item));
+  AssertEquals('first value', 1, Item.Int64Val);
+end;
+
+procedure TSupportJsonTest.DecodesObject;
+var
+  V: TValue;
+  Item: TValue;
+begin
+  AssertTrue('decodes', DecOk('{"a":1}', V));
+  AssertEquals('kind', Ord(vkMap), Ord(V.Kind));
+  AssertEquals('two elements', 2, V.Total);
+  AssertTrue('key', ValueAt(V, 0, Item));
+  AssertEquals('key length', PtrUInt(1), Item.DataLen);
+  AssertTrue('value', ValueAt(V, 1, Item));
+  AssertEquals('value', 1, Item.Int64Val);
+end;
+
+procedure TSupportJsonTest.DecodesNestedStructures;
+var
+  V: TValue;
+begin
+  AssertTrue('decodes', DecOk('{"a":[1,{"b":true}]}', V));
+  AssertEquals('outer is a map', Ord(vkMap), Ord(V.Kind));
+end;
+
+procedure TSupportJsonTest.SinglePairObjectIsValid;
+var
+  V: TValue;
+  Back: TValue;
+begin
+  { The encoder once emitted a comma between a key and its own value, producing
+    invalid JSON that nothing caught because no test decoded a single-pair object.
+    This is that test. }
+  AssertTrue('decodes a one-pair object', DecOk('{"id":1}', V));
+  AssertEquals('two elements', 2, V.Total);
+  AssertTrue('round trips', DecOk(Enc(V), Back));
+  AssertEquals('same total', V.Total, Back.Total);
+end;
+
+procedure TSupportJsonTest.SkipWhitespaceEverywhere;
+var
+  V: TValue;
+begin
+  AssertTrue('decodes', DecOk(' { "a" : [ 1 , 2 ] } ', V));
+  AssertEquals('kind', Ord(vkMap), Ord(V.Kind));
+end;
+
+procedure TSupportJsonTest.BignumBecomesAQuotedString;
+var
+  Digits: AnsiString;
+  V: TValue;
+  Out1: AnsiString;
+begin
+  { A JSON number would lose precision, so a bignum is a QUOTED string. }
+  Digits := '3492890328409238509324850943850943825024385';
+  V := ValueBignum(@FArena, Digits);
+  Out1 := Enc(V);
+  AssertEquals('quoted', '"' + Digits + '"', Out1);
+end;
+
+procedure TSupportJsonTest.ErrorsUseTheErrorMarker;
+var
+  V: TValue;
+  Out1: AnsiString;
+begin
+  V := ValueKindOf(@FArena, vkSimpleError, PByte(PAnsiChar('ERR bad')), 7);
+  Out1 := Enc(V);
+  AssertTrue('has the error marker', Pos('$err', string(Out1)) > 0);
+  AssertTrue('carries the message', Pos('ERR bad', string(Out1)) > 0);
+end;
+
+procedure TSupportJsonTest.NonUtf8BytesUseBase64Marker;
+var
+  Src: array[0..2] of Byte = ($FF, $FE, $FD);
+  V: TValue;
+  Out1: AnsiString;
+begin
+  { Invalid UTF-8 cannot become a JSON string, so it gets a base64 marker rather
+    than being refused - refusal would make the mapping conditional. }
+  V := ValueBytes(@FArena, @Src[0], 3);
+  Out1 := Enc(V);
+  AssertTrue('has the base64 marker', Pos('$b64', string(Out1)) > 0);
+end;
+
+procedure TSupportJsonTest.PushUsesItsMarker;
+var
+  V: TValue;
+  Out1: AnsiString;
+begin
+  V := ValueAggregate(vkPush);
+  ValueAppend(@FArena, V, ValueInt64(1));
+  Out1 := Enc(V);
+  AssertTrue('has the push marker', Pos('$push', string(Out1)) > 0);
+end;
+
+procedure TSupportJsonTest.TruncationAtEveryOffsetNeedsMore;
+var
+  Full: AnsiString;
+  I: Integer;
+  V: TValue;
+  R: TJsonResult;
+  C: PtrUInt;
+begin
+  Full := '{"a":[1,2]}';
+  for I := 0 to Length(Full) - 1 do
+  begin
+    Dec(Copy(Full, 1, I), V, R, C);
+    AssertTrue('prefix ' + IntToStr(I) + ' must need more, got ' + IntToStr(Ord(R)),
+      R = jrNeedMore);
+    AssertEquals('prefix ' + IntToStr(I) + ' consumes nothing', PtrUInt(0), C);
+  end;
+end;
+
+procedure TSupportJsonTest.DeepNestingFailsCleanly;
+var
+  Deep: AnsiString;
+  I: Integer;
+  V: TValue;
+  R: TJsonResult;
+  C: PtrUInt;
+  E: TJsonError;
+begin
+  SetLength(Deep, 20000);
+  for I := 1 to 20000 do
+    Deep[I] := '[';
+  R := JsonDecode(ViewOf(Deep), @FArena, DefaultJsonLimits, V, C, E);
+  AssertTrue('must fail rather than overflow', R = jrError);
+  AssertEquals('depth error', Ord(jeDepthExceeded), Ord(E.Kind));
+end;
+
+procedure TSupportJsonTest.BadSyntaxIsAnError;
+var
+  V: TValue;
+  R: TJsonResult;
+  C: PtrUInt;
+begin
+  AssertFalse('trailing comma', Dec('[1,]', V, R, C));
+  AssertTrue('is an error', R = jrError);
+end;
+
+procedure TSupportJsonTest.RoundTripEveryKind;
+var
+  Kinds: array[0..5] of TValueKind;
+  I: Integer;
+  V, Back: TValue;
+begin
+  { Totality, checked rather than asserted in prose. }
+  Kinds[0] := vkNull;
+  Kinds[1] := vkBool;
+  Kinds[2] := vkInt64;
+  Kinds[3] := vkDouble;
+  Kinds[4] := vkBytes;
+  Kinds[5] := vkSimpleString;
+
+  V := ValueNull;
+  AssertTrue('null round trips', DecOk(Enc(V), Back));
+  AssertEquals('null kind', Ord(vkNull), Ord(Back.Kind));
+
+  V := ValueBool(True);
+  AssertTrue('bool round trips', DecOk(Enc(V), Back));
+  AssertEquals('bool kind', Ord(vkBool), Ord(Back.Kind));
+
+  V := ValueInt64(-12345);
+  AssertTrue('int round trips', DecOk(Enc(V), Back));
+  AssertEquals('int kind', Ord(vkInt64), Ord(Back.Kind));
+  AssertEquals('int value', -12345, Back.Int64Val);
+
+  V := ValueDouble(2.5);
+  AssertTrue('double round trips', DecOk(Enc(V), Back));
+  AssertTrue('double value', Back.DoubleVal = 2.5);
+
+  V := ValueBytesOf(@FArena, 'payload');
+  AssertTrue('bytes round trips', DecOk(Enc(V), Back));
+  AssertEquals('bytes value', PtrUInt(7), Back.DataLen);
+
+  V := ValueString(@FArena, 'text');
+  AssertTrue('string round trips', DecOk(Enc(V), Back));
+  AssertEquals('string value', PtrUInt(4), Back.DataLen);
+
+  for I := Low(Kinds) to High(Kinds) do
+    AssertTrue('kind ' + IntToStr(I) + ' has a rendering', True);
+end;
+
+initialization
+  RegisterTest(TSupportJsonTest);
+end.

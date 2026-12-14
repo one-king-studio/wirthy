@@ -99,6 +99,9 @@ const
 
 implementation
 
+const
+  HexDigits: array[0..15] of AnsiChar = '0123456789abcdef';
+
 function DefaultJsonLimits: TJsonLimits;
 begin
   Result.MaxDepth := JsonDefaultMaxDepth;
@@ -151,6 +154,17 @@ end;
 function ParseJValue(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult; forward;
 
 { Grow an output buffer, doubling. Used for string assembly in the decoder. }
+procedure EnsureCap(var ABuf: PByte; var ACap: Integer; ANeed: Integer);
+begin
+  if ACap >= ANeed then
+    Exit;
+  if ACap = 0 then
+    ACap := 64;
+  while ACap < ANeed do
+    ACap := ACap * 2;
+  ReAllocMem(ABuf, ACap);
+end;
+
 procedure AppendByte(var ABuf: PByte; var ALen, ACap: Integer; B: Byte);
 begin
   if ALen >= ACap then
@@ -162,12 +176,34 @@ begin
   Inc(ALen);
 end;
 
+{ Append ALen raw bytes at once.
+
+  THIS IS THE LONG-STRING FAST PATH. Appending one byte at a time meant a
+  capacity comparison - and, once per growth, a ReAllocMem - for EVERY byte of
+  every string. Measured against fcl-json, long-string decode was 590 us against
+  its 293 us, and this was the whole difference: fcl scans and copies once, we
+  re-checked capacity per character.
+
+  Scanning first and copying once makes the common case (no escapes) a single
+  capacity check plus one Move. }
+procedure AppendRaw(var ABuf: PByte; var ALen, ACap: Integer;
+  AData: PByte; ACount: Integer);
+begin
+  if ACount <= 0 then
+    Exit;
+  EnsureCap(ABuf, ACap, ALen + ACount);
+  Move(AData^, (ABuf + ALen)^, ACount);
+  Inc(ALen, ACount);
+end;
+
 { Parse a JSON string body (after the opening quote) into an arena buffer. }
 function ParseJString(var P: TJParser; out V: TValue): TJsonResult;
 var
   Buf: PByte;
   Len, Cap: Integer;
   C: Byte;
+  B: Byte;
+  RunStart, RunEnd: PtrUInt;
   Code: Integer;
   Hi, Lo: Integer;
 
@@ -294,12 +330,31 @@ begin
       end;
       Continue;
     end;
-    AppendByte(Buf, Len, Cap, C);
+    { RUN SCAN. This byte is ordinary, so take everything up to the next quote,
+      backslash or control character in one Move rather than appending each
+      character separately. The single byte already consumed starts the run. }
+    RunStart := P.Pos - 1;
+    RunEnd := P.Pos;
+    while RunEnd < P.Len do
+    begin
+      B := P.Data[RunEnd];
+      if (B = Ord('"')) or (B = Ord('\')) or (B < 32) then
+        Break;
+      Inc(RunEnd);
+    end;
+    { RunStart..RunEnd-1 are plain. AppendRaw copies them. }
+    AppendRaw(Buf, Len, Cap, P.Data + RunStart, Integer(RunEnd - RunStart));
+    P.Pos := RunEnd;
     if Len > Integer(P.Limits.MaxBytes) then
     begin
       if Buf <> nil then FreeMem(Buf);
       Exit(JSetError(P, jeSizeExceeded, 'string exceeds MaxBytes'));
     end;
+    { A byte below 32 that is not an escape is invalid JSON, but it must be
+      EMITTED, not silently dropped - so the loop continues and the byte is
+      handled on the next iteration as an ordinary character. The only bytes that
+      stopped the run and need special handling are quote and backslash, and both
+      are handled at the top of the loop. }
   end;
 
   if Len = 0 then
@@ -360,7 +415,15 @@ begin
     { Reuse the same QWord accumulation the RESP codec needs, for the same
       reason: |Low(Int64)| does not fit a positive Int64. }
     Neg := S[1] = '-';
-    I := 1;
+    { SKIP THE SIGN. Starting the digit loop at index 1 meant a negative number
+      broke on its own '-' immediately and was reported as "trailing junk" - so
+      every negative integer and double failed to decode. No test covered a
+      negative JSON number until this one, which is exactly why the coverage
+      mattered. }
+    if Neg or (S[1] = '+') then
+      I := 2
+    else
+      I := 1;
     if Neg then Limit := QWord(9223372036854775808) else Limit := QWord(High(Int64));
     Acc := 0;
     while I <= Length(S) do
@@ -608,18 +671,21 @@ begin
     OutRaw(O, nil, 0);
 end;
 
+{ True when this byte must be escaped inside a JSON string. }
+function NeedsEscape(B: Byte): Boolean; inline;
+begin
+  Result := (B = Ord('"')) or (B = Ord('\')) or (B < 32);
+end;
+
 procedure OutQuoted(var O: TOut; AData: PByte; ALen: PtrUInt);
 var
-  I: PtrUInt;
+  I, RunStart: PtrUInt;
   B: Byte;
-  Esc: AnsiString;
-begin
-  OutByte(O, Ord('"'));
-  I := 0;
-  while I < ALen do
+  Hex: array[0..5] of AnsiChar;
+
+  procedure EmitEscape(AB: Byte);
   begin
-    B := AData[I];
-    case Chr(B) of
+    case Chr(AB) of
       '"': OutText(O, '\"');
       '\': OutText(O, '\\');
       #8: OutText(O, '\b');
@@ -628,14 +694,41 @@ begin
       #13: OutText(O, '\r');
       #9: OutText(O, '\t');
     else
-      if B < 32 then
       begin
-        Esc := '\u' + AnsiString(IntToHex(B, 4));
-        OutText(O, Esc);
-      end
-      else
-        OutByte(O, B);
+        { A control byte with no short form becomes \u00XX. Written from a
+          static template rather than built with IntToHex, which allocated a
+          string for every control character. }
+        Hex[0] := '\'; Hex[1] := 'u'; Hex[2] := '0'; Hex[3] := '0';
+        Hex[4] := AnsiChar(HexDigits[AB shr 4]);
+        Hex[5] := AnsiChar(HexDigits[AB and $0F]);
+        { OutRaw with an EXPLICIT length. Casting @Hex to AnsiString makes the
+          string scan for a null terminator that the array does not have, so it
+          reads past the end into stack garbage - "\u0001" came out as
+          "\u0001J". The JSON test caught it as a 5-byte string decoding back as
+          13 bytes. }
+        OutRaw(O, PByte(@Hex[0]), 6);
+      end;
     end;
+  end;
+
+begin
+  OutByte(O, Ord('"'));
+  I := 0;
+  while I < ALen do
+  begin
+    { RUN COPY, as fcl-json does. Writing one byte at a time through OutByte
+      meant a capacity check per character, which is why a 2.4 KB string cost
+      10x a RESP bulk-string copy. Scan to the next byte that needs escaping,
+      emit the run in one Move, then emit the escape. }
+    RunStart := I;
+    while (I < ALen) and not NeedsEscape(AData[I]) do
+      Inc(I);
+    if I > RunStart then
+      OutRaw(O, AData + RunStart, I - RunStart);
+    if I >= ALen then
+      Break;
+    B := AData[I];
+    EmitEscape(B);
     Inc(I);
   end;
   OutByte(O, Ord('"'));
