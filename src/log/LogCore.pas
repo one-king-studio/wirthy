@@ -34,7 +34,16 @@ uses
 
 const
   { Eight is plenty for a log line and keeps the record POD-sized and copyable.
-    Fields past this are dropped and counted, never written out of bounds. }
+    Fields past this are dropped and counted, never written out of bounds.
+
+    ponytail: fields are FLAT key/value strings, not a tree. A nested structure
+    would need an allocation per level on a path that must stay cheap, and the
+    record must remain copyable into a bounded queue. The ceiling is a field
+    whose value is itself structured - an array of ids, say - which has to be
+    formatted by the caller. The upgrade path is a TValue overload alongside
+    these, once a caller genuinely needs depth; TValue is arena-owned, so that
+    overload will need an arena passed in, which is exactly the plumbing this
+    flat shape avoids. }
   LogMaxFields = 8;
 
   { How much Drain will deliver in one pass. A flood must not make one reactor
@@ -201,7 +210,16 @@ type
   { Writes one line to stderr per record.
 
     stderr, not stdout, because a log must not corrupt a program's real output.
-    Flushed every line: a buffered log that vanishes on a crash is not a log. }
+    Flushed every line: a buffered log that vanishes on a crash is not a log.
+
+    ponytail: this sink BLOCKS. A full stderr pipe stalls the writer, and on the
+    reactor thread that is the head-of-line blocking docs/research/blocking-io.md
+    measured. It is safe here only because the dispatcher never calls a sink from
+    the reactor's stack in lmAsync - Drain runs on a later turn, and the queue is
+    bounded so a stalled sink drops rather than grows. The upgrade path, if a
+    blocked drain ever shows up in a profile, is a bounded ring buffer drained by
+    a dedicated thread started AFTER fork. Not built because it has not been
+    measured to matter, and a thread is a large thing to add on suspicion. }
   TConsoleLogSink = class(TInterfacedObject, ILogSink)
   private
     FMin: TLogLevel;

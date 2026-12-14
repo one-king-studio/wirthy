@@ -52,7 +52,7 @@ Nothing above this tier is useful until a request can be routed and answered.
 | 2 | `Configuration` | env + config files; the server cannot boot without it | support |
 | 3 | `Http_Foundation` | request, response, headers, cookies, status | support |
 | 4 | `Routing` | verbs, path params, middleware binding | http |
-| 5 | `Io_Reactor` | epoll, connection lifecycle, **10k/thread**, benchmark | async, log, config |
+| 5 | `Io_Reactor` | epoll, connection lifecycle, **10k/thread**, benchmark | async, config |
 | 6 | `Server_Kernel` | boot, middleware pipeline, graceful shutdown | all above |
 
 `Io_Reactor` is where the two targets are won or lost, and it is intentionally

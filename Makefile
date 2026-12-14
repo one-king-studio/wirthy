@@ -149,6 +149,17 @@ bus-bench:
 >     -o$(DEBUG_BIN)/bus-bench $(EXAMPLES)/bus_bench.pas
 > @for n in 1 2 4 8; do echo "--- $$n pairs"; $(DEBUG_BIN)/bus-bench $$n 4; done
 
+# What logging costs, and whether the fire-and-forget path holds up. Reports the
+# REJECTED call (what an idle-level server pays per request), the accepted
+# enqueue (a copy and a push, no I/O), the drain, and the sink cost that is
+# deliberately NOT on the reactor's stack. See docs/features/Logging/.
+log-bench:
+> @mkdir -p $(DEBUG_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support -Fu$(SRC)/log \
+>     -FU$(RELUNITS) -FE$(DEBUG_BIN) \
+>     -o$(DEBUG_BIN)/log-bench $(EXAMPLES)/logbench.pas
+> @$(DEBUG_BIN)/log-bench
+
 # The POC measurement: N concurrent connections on ONE thread. Builds the two
 # binaries, then runs the sweep. Needs `ab` as the reference client - see
 # scripts/poc.sh for why our own load generator is not trusted for this.

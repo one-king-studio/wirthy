@@ -199,34 +199,88 @@ optimisation; `lmSync` on the reactor thread is the head-of-line blocking
       2. `TServiceBuilder` is `of object`, so an anonymous closure that captures
          a local will not bind to it. Use a method reference.
 
-### Phase 6: Absorb the 13 existing call sites
+### Phase 6: Absorb the 13 existing call sites — DONE
 
-- [ ] Replace `WriteLn(StdErr, ...)` in `src/server/ServerCluster.pas` (2) and
-      `src/net/NetReactorCore.pas` (1) with the facade
-- [ ] **Note**: `NetReactorCore` is index 2 and **may not** use `src/log` (5).
-      Its one diagnostic must therefore move up to the caller, or take an
-      injected sink — **decide here, do not smuggle the edge**. This is the one
-      task that may force a small design change rather than a substitution.
-- [ ] Replace the 5 sites in `src/server/ServerHttpReactor.pas`
-- [ ] **Test**: `TestBindFailureIsLoggedWithLevel` — integration, one line
-- [ ] **Test**: `TestForkFailureIsLoggedWithLevel`
+- [x] Replace `WriteLn(StdErr, ...)` in `src/server/ServerCluster.pas` (2) and
+      `src/server/ServerHttpReactor.pas` (5) with the facade
+- [x] **`NetReactorCore` handled WITHOUT the edge.** `src/net` is index 2 and
+      `src/log` is index 5, so the reactor cannot log. `TReactorCore.Listen` now
+      records the reason in a new `LastError` property and `src/server` logs it
+      once with the port — `architecture.md`'s "pass a value, not a dependency".
+      A property rather than `Listen(out AError)`, which is tidier in the
+      abstract but changes a signature with **thirty** call sites across `src/`,
+      `tests/` and `examples/`.
+- [x] All 13 routed; the only `WriteLn(StdErr, ...)` left in `src/` is inside
+      `LogCore`'s own console sink, which is where it belongs.
+- [x] Field-bearing calls rather than interpolated sentences, so a line is
+      filterable: `bind failed port=8080 reason=...` greps by port.
+- [x] **Verified against the real binary**, not only by unit test: a genuine
+      bind conflict was inconclusive on Linux because `SO_REUSEPORT` lets a
+      second server bind the same port, so the app-level path was proven by
+      `examples/logsmoke.pas` instead.
 
-### Phase 7: Docs and gates
+### The regression this phase introduced, and how it was found
 
-- [ ] `ponytail:` comment on the synchronous console sink, naming the blocking
-      ceiling and the ring-buffer upgrade path
-- [ ] `ponytail:` comment on the flat field model, naming the nesting ceiling and
-      the `TValue` upgrade path
-- [ ] Amend `docs/guidelines/architecture.md` if the `NetReactorCore` decision
-      above changes an edge
-- [ ] Correct `ROADMAP.md`'s `Io_Reactor` row, which lists `log` as a dependency
-      the reactor does not and cannot have
-- [ ] **Run**: `make test SUITE=TestLogCore`
-- [ ] **Run**: `make test SUITE=TestLogFacade`
-- [ ] **Run**: `make test`
-- [ ] **Run**: `make test-leak`
-- [ ] **Run**: `make check`
-- [ ] Rename this file to `Logging_v1.DONE.md`; update the `FEATURES.md` row
+The first version of the conversion replaced thirteen working `WriteLn` calls
+with `TLog.*` calls in an app that **never registered the logging service**. With
+no service, `FActive` is nil and every call is a silent no-op — so all thirteen
+diagnostics became silence, and **every test still passed**, because the tests
+boot their own container.
+
+Found by asking "is anything draining this queue?" rather than by a failing gate.
+Two halves to the fix: `TLogService` registered in `TDemoApp.Create`, and
+`TLog.Drain(64)` called from `CoreOnTurn` — without the second the queue fills in
+`lmAsync` and nothing is ever written.
+
+The lesson is the one worth keeping: **wiring a feature into the app it is for is
+a separate task from testing it.** A green gate is evidence about the units, not
+about the deployment.
+
+### Phase 7: Docs and gates — DONE
+
+- [x] `ponytail:` on the console sink, naming the blocking ceiling and the
+      ring-buffer upgrade path (a thread started after fork)
+- [x] `ponytail:` on the flat field model, naming the nesting ceiling and the
+      `TValue` overload as the upgrade path
+- [x] `ROADMAP.md`'s `Io_Reactor` row corrected — it listed `log` as a dependency
+      the reactor cannot have
+- [x] `make check` green four times through the phases; final: **798 tests, 0
+      failures, leak and isolation clean**
+- [x] Renamed to `Logging_v1.DONE.md`; `FEATURES.md` row updated with measured
+      figures
+
+### Verification and benchmarks added
+
+- [x] `examples/logbench.pas` (`make log-bench`) — the four numbers that matter.
+      **Debugged three times before it measured the right thing**, which is worth
+      recording: (a) it hung, because it emitted 100,000 into a 4,096 queue and
+      looped forever waiting for records the drop policy had discarded; (b) it
+      reported the DROP path, because the enqueue loop drained nothing and
+      1,995,904 of 2,000,000 were evicted; (c) it reported emit-plus-sink,
+      because the drain was inside the timed loop. Each wrong version produced a
+      quotable number for the wrong path.
+- [x] `examples/logsmoke.pas` — end-to-end: exactly two lines reach real stderr,
+      the pre-boot / sub-threshold / post-shutdown lines are absent, exit 0.
+
+### Measured (release `-O2`, 2,000,000 iterations)
+
+| Path | Cost | Note |
+| --- | --- | --- |
+| Rejected `Enabled` | **1.5 ns/op**, 0 allocations | what an idle-level server pays per request |
+| Accepted `Emit` (`lmAsync`) | **~237 ns/op** | a 160-byte record with 17 refcounted strings copied into the queue; 0 dropped |
+| `Drain`, per record | **~2.5 µs** | incl. formatting — the cost deliberately moved OFF the reactor |
+| Sink incl. formatting (`lmSync`) | **~1.7 µs** | for contrast: this is what a reactor-thread sink would have cost per line |
+
+`SizeOf(TLogRecord)` is **160 bytes**, which is where the enqueue cost lives: the
+record owns its strings because a queued `TSlice` would dangle, so each push is
+17 reference-count operations. It only runs on records the level admits.
+
+**Known gap, deliberately not closed:** `--log-level` is not honoured. `TDemoApp`
+is constructed after `Config.Boot` with no reference to the store, so the service
+is built from `DefaultLogConfig` (console at `warn`) — the behaviour this
+replaces, so nothing regresses. Wiring it means passing the store or a
+`TLogConfig` into the app's constructor, which is a change to the boot sequence
+rather than a line.
 
 ## Dependencies & Ordering
 
