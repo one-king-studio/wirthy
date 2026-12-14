@@ -74,6 +74,13 @@ type
     procedure UnterminatedStreamedStringIsNeedMore;
     procedure HugeBlobLengthIsNeedMoreNotACrash;
 
+    { ADVERSARIAL LENGTH HANDLING. Every one of these was a real hole. }
+    procedure HugeDeclaredCountDoesNotReserveMemory;
+    procedure MapPairCountOverflowIsRejected;
+    procedure HugeStreamedChunkIsRejected;
+    procedure BlobLengthNearInt64MaxIsNeedMore;
+    procedure DeclaredCountBeyondInputDoesNotAllocateByPeerNumber;
+
     { Encoding }
     procedure EncodesScalarsExactly;
     procedure RoundTripScalars;
@@ -621,6 +628,81 @@ begin
   AssertFalse('3 bytes is too few',
     RespEncode(ValueInt64(42), DefaultEncodeOptions, @B[0], 3, N, E));
   AssertEquals('nothing written', PtrUInt(0), N);
+end;
+
+{ ---- adversarial length handling ---- }
+
+procedure TSupportRespTest.HugeDeclaredCountDoesNotReserveMemory;
+var
+  V: TValue;
+  R: TDecodeResult;
+  C: PtrUInt;
+  Before, After: PtrUInt;
+begin
+  { `*1000000` in ten bytes used to reserve MaxItems x SizeOf(TValue) = ~24 MB
+    before parsing a single element. The reservation must be bounded by what
+    could actually arrive, which for an incomplete frame is nothing useful. }
+  Before := FArena.Used;
+  Dec('*1000000'#13#10, V, R, C);
+  After := FArena.Used;
+  AssertTrue('needs more', R = drNeedMore);
+  { One 4-item first chunk at most; nowhere near 24 MB. }
+  AssertTrue('reserved ' + IntToStr(After - Before) + ' bytes for 10 of input',
+    (After - Before) < 4096);
+end;
+
+procedure TSupportRespTest.MapPairCountOverflowIsRejected;
+var
+  V: TValue;
+  R: TDecodeResult;
+  C: PtrUInt;
+begin
+  { %4611686018427387904 doubles to exactly 2^63, which wraps to NEGATIVE in
+    Int64. A negative passes `> MaxItems`, so the loop ran zero times and every
+    element stayed in the stream. Bound first, then double. }
+  AssertFalse('rejected', Dec('%4611686018427387904'#13#10'+a'#13#10, V, R, C));
+  AssertEquals('error, not a silent desync', Ord(drError), Ord(R));
+end;
+
+procedure TSupportRespTest.HugeStreamedChunkIsRejected;
+var
+  V: TValue;
+  R: TDecodeResult;
+  C: PtrUInt;
+begin
+  { A chunk length near Int64Max made `P.Pos + PtrUInt(ChunkLen) + 2` wrap, so
+    the bounds check passed and the read ran off the end. }
+  AssertFalse('rejected', Dec('$?'#13#10';9223372036854775800'#13#10'xx'#13#10, V, R, C));
+  AssertTrue('is not a crash', (R = drError) or (R = drNeedMore));
+end;
+
+procedure TSupportRespTest.BlobLengthNearInt64MaxIsNeedMore;
+var
+  V: TValue;
+  R: TDecodeResult;
+  C: PtrUInt;
+begin
+  { Same wrap in the blob path: `P.Pos + PtrUInt(I64) + 2 > P.Len`. Refused by
+    MaxBytes before the addition now, so it cannot reach the arithmetic. }
+  AssertFalse('rejected', Dec('$9223372036854775806'#13#10, V, R, C));
+  AssertTrue('is an error or needs more', (R = drError) or (R = drNeedMore));
+end;
+
+procedure TSupportRespTest.DeclaredCountBeyondInputDoesNotAllocateByPeerNumber;
+var
+  V: TValue;
+  R: TDecodeResult;
+  C: PtrUInt;
+  Before, After: PtrUInt;
+begin
+  { A declared count far larger than the remaining input must not drive a
+    reservation sized by the peer's number. 100k declared, ~10 bytes present. }
+  Before := FArena.Used;
+  Dec('*100000'#13#10':1'#13#10, V, R, C);
+  After := FArena.Used;
+  AssertTrue('needs more', R = drNeedMore);
+  AssertTrue('reserved ' + IntToStr(After - Before) + ' bytes, input was 15',
+    (After - Before) < 65536);
 end;
 
 initialization

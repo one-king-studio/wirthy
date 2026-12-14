@@ -274,19 +274,42 @@ var
   I: Int64;
   Item: TValue;
   R: TDecodeResult;
+  Reserve: Integer;
 begin
   AValue := ValueAggregate(AKind);
   { A MAP length counts PAIRS, not elements: %2 is four items. Getting this wrong
     reads only the keys and leaves every value in the stream, which desynchronises
     everything after it and looks like a truncated frame. }
-  if AKind = vkMap then
-    ACount := ACount * 2;
+  { Doubling BEFORE the bound check is a signed-overflow hole: a peer sending
+    %4611686018427387904 makes ACount * 2 wrap to a NEGATIVE value, which then
+    passes `ACount > MaxItems` (a negative is not greater than the limit), the
+    loop runs zero times, and every element stays in the stream. Bound first,
+    then double. }
   if ACount > P.Limits.MaxItems then
     Exit(SetError(P, cekSizeExceeded, 'aggregate element count exceeds MaxItems'));
+  if AKind = vkMap then
+  begin
+    if ACount > P.Limits.MaxItems div 2 then
+      Exit(SetError(P, cekSizeExceeded, 'map pair count exceeds MaxItems'));
+    ACount := ACount * 2;
+  end;
   { THE COUNT IS KNOWN, so size the chain for it once (V8's buffer-then-allocate).
     Items then land in a single chunk: no chain walk per append, no second
     allocation. Appending more still works, it just grows as before. }
-  ValueReserve(P.Arena, AValue, Integer(ACount));
+  { RESERVE BY WHAT COULD ACTUALLY BE PRESENT, not by the declared count.
+
+    ValueReserve sizes a chunk for every declared element, so `*1000000` in ten
+    bytes of input reserved ~24 MB (MaxItems x SizeOf(TValue)) before a single
+    element was parsed - a 2.4-million-fold allocation amplification, and a free
+    DoS. Each element costs at least one byte on the wire, so the remaining input
+    length is an upper bound on the count that can really arrive; reserve
+    min(declared, remaining). Appending past that still grows geometrically, so
+    correctness is unaffected. }
+  if ACount > Integer(P.Len - P.Pos) then
+    Reserve := P.Len - P.Pos
+  else
+    Reserve := Integer(ACount);
+  ValueReserve(P.Arena, AValue, Reserve);
   for I := 1 to ACount do
   begin
     R := ParseValue(P, ADepth + 1, Item);
@@ -341,10 +364,17 @@ begin
       Exit(SetError(P, cekBadLength, 'negative streamed chunk length'));
     if ChunkLen = 0 then
       Break;
-    if P.Pos + PtrUInt(ChunkLen) + 2 > P.Len then
-      Exit(drNeedMore);
+    { BOUND BEFORE ARITHMETIC, in this order for a reason. Total and ChunkLen are
+      both attacker-controlled, so `Total + PtrUInt(ChunkLen)` and
+      `P.Pos + PtrUInt(ChunkLen) + 2` can each wrap and pass a `>` comparison.
+      Checking ChunkLen against MaxBytes first makes both sums bounded by
+      MaxBytes + P.Len, which cannot wrap. Same shape as the blob path. }
+    if PtrUInt(ChunkLen) > P.Limits.MaxBytes then
+      Exit(SetError(P, cekSizeExceeded, 'streamed chunk exceeds MaxBytes'));
     if Total + PtrUInt(ChunkLen) > P.Limits.MaxBytes then
       Exit(SetError(P, cekSizeExceeded, 'streamed string exceeds MaxBytes'));
+    if PtrUInt(ChunkLen) + 2 > P.Len - P.Pos then
+      Exit(drNeedMore);
     { RECORD the chunk, do not accumulate it. The arena cannot realloc, so the
       first version allocated a fresh block per chunk and copied everything
       already received into it - O(n^2) in the chunk count, and the one genuinely
@@ -530,7 +560,10 @@ begin
           Exit(SetError(P, cekBadLength, 'negative blob length'));
         if PtrUInt(I64) > P.Limits.MaxBytes then
           Exit(SetError(P, cekSizeExceeded, 'blob exceeds MaxBytes'));
-        if P.Pos + PtrUInt(I64) + 2 > P.Len then
+        { DIFFERENCE FORM, not sum form. `P.Pos + PtrUInt(I64) + 2 > P.Len` can
+          wrap when I64 is near High(Int64); P.Len - P.Pos cannot, because P.Pos
+          is always <= P.Len. Cheap, and it removes the whole class. }
+        if PtrUInt(I64) + 2 > P.Len - P.Pos then
           Exit(drNeedMore);
         if (P.Data[P.Pos + PtrUInt(I64)] <> 13) or
            (P.Data[P.Pos + PtrUInt(I64) + 1] <> 10) then
