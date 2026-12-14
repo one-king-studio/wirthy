@@ -19,7 +19,7 @@ uses
   HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls,
   HttpProtocol, HttpOutboundExchange, NetOutbound, NetProtocol,
   NetWebSocket, NetWebSocketFrame,
-  HttpWebSocketUpgrade, ServerSettings, ConfigStore;
+  HttpWebSocketUpgrade, ServerSettings, ConfigStore, LogCore, LogFacade;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -100,8 +100,7 @@ type
     { A request-scoped counter service, to prove the scope is real on a
       benchmarked route rather than only in tests. }
     function ActCtx(const ARequest: TRequest; var AResponse: TResponse;
-      const ACtx: TRequestContext): Boolean;
-    procedure OnStage(const AStage: TRequestStage);
+      const ACtx: TRequestContext): Boolean;    procedure OnStage(const AStage: TRequestStage);
     function HandleStreamFile(const ARequest: TRequest;
       var AResponse: TResponse): Boolean;
     { Route actions. One method per route is the point of routing: the table
@@ -151,8 +150,7 @@ type
     property Router: TRouter read FRouter;
     property Container: TServiceContainer read FContainer;
     constructor Create;
-    destructor Destroy; override;
-    function Handle(const ARequest: TRequest;
+    destructor Destroy; override;    function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     { Claim the blocking routes for the pool. Returning True means "do not run
       me inline": the reactor hands APath to a worker and parks the connection. }
@@ -271,6 +269,32 @@ begin
     function(const ACtx: IServiceContext): TService
     begin
       Result := TProbeService.Create;
+    end);
+  { THE LOGGING SERVICE. Registering it is what makes the TLog facade live: the
+    facade keeps a pointer published by TLogService.Boot, and with no service
+    registered every TLog call is a silent no-op.
+
+    That was a real regression: the first version of the call-site conversion
+    replaced thirteen working WriteLn(StdErr, ...) calls with TLog calls in an
+    app that never registered a service, so all thirteen became silence, and
+    every test still passed because the tests boot their own container. Found by
+    asking "is anything draining this queue" rather than by a failing gate - which
+    is the argument for wiring a feature into the app it is for, not just the
+    tests that exercise it.
+
+    A non-capturing anonymous function is fine here: the `of object` restriction
+    only bites when the closure captures a local.
+
+    ponytail: built from DefaultLogConfig rather than from the config store,
+    because TDemoApp is constructed after Config.Boot with no reference to it.
+    --log-level is therefore not honoured yet; wiring it means passing the store
+    (or a TLogConfig) into this constructor, which is a real change to the app's
+    boot sequence rather than a line here. Console at warn is the behaviour this
+    replaces, so nothing regresses while that is pending. }
+  FContainer.RegisterSingleton(LogServiceId,
+    function(const ACtx: IServiceContext): TService
+    begin
+      Result := TLogService.Create(DefaultLogConfig);
     end);
   FContainer.Boot;
 end;

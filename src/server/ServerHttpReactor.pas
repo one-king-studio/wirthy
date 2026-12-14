@@ -1969,6 +1969,19 @@ begin
   Result := True;
   Now64 := Int64(GetTickCount64);
 
+  { BEFORE ANYTHING ELSE, deliver whatever the application logged last turn.
+
+    This call is the OTHER HALF of fire-and-forget: Emit only enqueues, so
+    without a drain per turn the queue fills and records are dropped and nothing
+    is ever written - which is precisely the bug that shipped in the first
+    version of this wiring. BOUNDED (64) because an unbounded drain would let a
+    log flood extend one turn without limit, which is the same stall in a
+    different shape. Whatever is left waits for the noise to pass.
+
+    TLog is a no-op when no service is registered, so a test that builds a
+    reactor without a container pays one nil test. }
+  TLog.Drain(64);
+
   { SHUTDOWN FIRST, so no new work is taken on once Stop has been called.
     DrainStep returns True only when it is safe to leave; breaking any earlier is
     what used to truncate in-flight responses. }
