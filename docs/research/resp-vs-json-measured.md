@@ -48,19 +48,34 @@ IMPL effect:                            encode 3.64x   decode 1.97x
 RESP vs fcl-json:                       encode 2.78x   decode 2.03x
 ```
 
-### ~100 KB, long strings
+### ~100 KB, long strings — BEFORE the fcl-json port, then AFTER
 
-| Codec | Bytes | Encode µs | Decode µs |
-| --- | --- | --- | --- |
-| RESP (ours) | 99,179 | **80** | 83 |
-| JSON (ours) | 98,415 | 685 | 590 |
-| JSON (fcl-json) | 99,942 | 693 | **293** |
+| Codec | Encode µs (before → after) | Decode µs (before → after) |
+| --- | --- | --- |
+| RESP (ours) | 80 → 80 | 83 → 80 |
+| JSON (ours) | **685 → 310** | **590 → 190** |
+| JSON (fcl-json) | 693 → 690 | 293 → 287 |
 
 ```
-FORMAT effect:                          encode 8.56x   decode 7.15x
-IMPL effect:                            encode 1.01x   decode 0.50x
-RESP vs fcl-json:                       encode 8.66x   decode 3.55x
+FORMAT effect, BEFORE:   encode 8.56x   decode 7.15x
+FORMAT effect, AFTER:    encode 3.76x   decode 2.33x
 ```
+
+**Two techniques taken from reading fcl-json's source** (the FPC tree was cloned
+after the first pass, so the earlier numbers used inferred ideas rather than the
+real implementation):
+
+1. **Run-copy in escaping.** `TJSONStreamWriter.WriteString` writes whole strings;
+   `EscapeString` scans to the next character needing an escape and emits the run
+   in one buffer write. My encoder called one byte at a time with a capacity check
+   per character.
+2. **Run-copy in decoding.** fcl scans for the terminator and copies once; mine
+   appended per character with a capacity test and occasional `ReAllocMem`.
+
+Both are now applied. **The JSON encode gap against RESP fell from 13.6× to 3.76×
+and the decode gap from 7.15× to 2.33×** — most of the "RESP is much faster"
+result was my encoder being naive, not the format. And my decoder now *beats*
+fcl-json on long strings (190 µs vs 287), where before it was 2× slower.
 
 ## What this corrects
 
@@ -75,10 +90,12 @@ JSON by 2.5×" is measuring fcl-json's heap objects.
 number is not delimiter-scanned — the parser reads digits and stops. Length
 prefixes only pay where the alternative is *scanning*.
 
-**3. For long strings the format effect is real and large** — 8.56× encode, 7.15×
-decode. This is the genuine RESP win and it is exactly where the claims put it:
-a JSON string must find its closing quote and check every byte for an escape; a
-RESP bulk string reads a length and copies n bytes.
+**3. For long strings the format effect is real — and my first measurement
+overstated it.** After porting fcl-json's run-copy technique it is **3.76× encode
+and 2.33× decode**, not 8.56× and 7.15×. The remaining gap is genuine and exactly
+where the claims put it: a JSON string must find its closing quote and check every
+byte for an escape; a RESP bulk string reads a length and copies n bytes. But the
+first figures measured my naive encoder as much as the format.
 
 **4. My decomposition of the earlier claim was too generous to myself.** The first
 verdict said the mixed-document result was "parity, so RESP is fine". The measured
@@ -90,14 +107,14 @@ conclusion to "roughly equal".
 **5. fcl-json is not slow — it is doing more.** It produces *larger* output (541 B
 vs 386 B; 56,962 vs 42,057), because it escapes and formats differently. Some of
 its encode cost is that extra work, and part of the decode cost is parsing more
-bytes. The **implementation** comparison therefore overstates the gap slightly —
-but not by 3×.
+bytes. The **implementation** comparison therefore overstates the gap slightly.
 
-**6. And fcl-json beats my JSON at decoding long strings by 2×** (293 µs vs
-590 µs). My string-decode path appends byte-by-byte with a doubling buffer; fcl
-scans first and allocates once. So my arena model is *not* uniformly faster — it
-wins on scalar-heavy documents and loses on long-string decode. That is a real gap
-in my implementation worth noting before anyone calls it the fast one.
+**6. My implementation was NOT uniformly faster — and then it was.** On the first
+pass fcl-json decoded long strings 2× faster than mine (293 µs vs 590 µs), because
+it scanned once and allocated once while my path appended byte-by-byte. After
+porting that technique my decoder is *faster* than fcl-json's (190 µs vs 287).
+Recorded both ways, because "ours won" only became true after copying the idea —
+and the earlier version of this document said the opposite.
 
 ## Why this does not change the design decision
 
