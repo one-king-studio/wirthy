@@ -707,6 +707,18 @@ begin
     It does not decide anything, so a slow or buggy observer here can cost
     throughput but cannot change what is written to the socket. }
   Inc(StageCounts[AStage]);
+
+  { ONE LOG LINE PER COMPLETED REQUEST. rsCompleted fires exactly once on every
+    path, which is what makes it the right place for a per-request line - a
+    stage that could fire twice would double-count, and one that could be skipped
+    would lose requests silently.
+
+    At the default level (warn) this costs a single Enabled comparison and
+    allocates nothing; at --log-level info it is one record into the lmAsync
+    queue, drained on a later turn. That is the point of the logging design and
+    scripts/logcost.sh measures the difference. }
+  if AStage = rsCompleted then
+    TLog.Info('request completed', [LogField('stage', 'completed')]);
 end;
 
 function TDemoApp.HandleStreamFile(const ARequest: TRequest;
