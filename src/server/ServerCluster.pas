@@ -80,6 +80,12 @@ type
     FChildren: array of TPid;
     FRestarts: Integer;
     FStopping: Boolean;
+    { An absolute GetTickCount64 deadline for the SUPERVISOR, or 0 for none.
+      This is what makes `--once-ms` work with workers: the flag was honoured on
+      the single-worker path only, so `--workers 2 --once-ms 2000` ran forever -
+      which hung `make check` the first time the boot smoke gate ran. A bounded
+      run is what makes a cluster testable at all. }
+    FDeadlineMs: Int64;
     { THE BUS. One socketpair per worker, created BEFORE the fork so each child
       inherits exactly one end. The supervisor keeps the other and watches it.
 
@@ -120,6 +126,10 @@ type
     function BuildWorkerReactor: TReactor;
     property Strategy: TClusterStrategy read FStrategy;
     property Restarts: Integer read FRestarts;
+    { Absolute GetTickCount64 deadline for the supervisor, or 0 for none. Set
+      from `--once-ms` by the app so a cluster run is BOUNDED - without it,
+      `--workers 2 --once-ms 2000` never stops and a test harness hangs. }
+    property DeadlineMs: Int64 read FDeadlineMs write FDeadlineMs;
 
     { ---- the bus pair bookkeeping, exposed so it can be ASSERTED without
       forking.
@@ -529,6 +539,10 @@ begin
     has. }
   if FBusSupervisor <> nil then
     FBusSupervisor.PumpOutboxes;
+  { The bounded-run deadline. Returning False ends the loop, which the supervisor
+    then tears down via TerminateAll - the same exit path a signal takes. }
+  if (FDeadlineMs > 0) and (Int64(GetTickCount64) >= FDeadlineMs) then
+    Exit(False);
   Result := not GStopRequested;
 end;
 
@@ -563,7 +577,12 @@ begin
     { KEEP REAPING. The reactor's OnTurn returns False to end the loop, which is
       what GStopRequested does; reaping itself happens on a turn counter so a
       dead worker is still noticed. }
-    while not GStopRequested do
+    { ALSO STOP ON THE DEADLINE. Run returns as soon as OnTurn returns False, so
+      without this the loop re-enters it immediately and spins - the first
+      version checked only GStopRequested and `--workers 2 --once-ms 2000` ran
+      for ever with the reactor returning on every turn. }
+    while (not GStopRequested)
+      and ((FDeadlineMs <= 0) or (Int64(GetTickCount64) < FDeadlineMs)) do
     begin
       FBusReactor.Run;
       if GStopRequested then

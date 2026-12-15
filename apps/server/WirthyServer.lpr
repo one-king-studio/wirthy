@@ -1434,6 +1434,12 @@ begin
           would not appear until the process exited. Found by writing
           scripts/boot_smoke.sh, which waits for exactly this line. }
         Flush(Output);
+        { BOUND THE RUN. --once-ms was honoured on the single-worker path only,
+          so `--workers 2 --once-ms 2000` ran forever - which hung make check the
+          first time the boot smoke gate ran. The deadline is absolute, like the
+          single-worker one. }
+        if OnceMs > 0 then
+          Cluster.DeadlineMs := Int64(GetTickCount64) + OnceMs;
         ExitCode := Cluster.Run;
       finally
         Cluster.Free;
