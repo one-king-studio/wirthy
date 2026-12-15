@@ -25,6 +25,9 @@ type
     procedure AsyncCoreUsesNothingOfOurs;
     { No library uses a library below it. }
     procedure LibrariesDependOnlyUpward;
+    { The same rule, for the uses clause AFTER `implementation`. It was
+      unchecked, so an upward edge there would have passed the gate silently. }
+    procedure ImplementationUsesAlsoPointUpward;
     { Every src/ library directory is registered in the order table, and the
       table names no directory that does not exist. }
     procedure LibOrderMatchesTheDirectories;
@@ -198,6 +201,52 @@ begin
   Clause := Copy(Text, Start, I - Start);
 
   { Split on commas, trim, drop empties. }
+  Count := 0;
+  Tokens := Clause.Split([',']);
+  for I := 0 to High(Tokens) do
+  begin
+    Raw := Trim(Tokens[I]);
+    if Raw = '' then
+      Continue;
+    SetLength(Result, Count + 1);
+    Result[Count] := Raw;
+    Inc(Count);
+  end;
+  if Count > 0 then
+    SetLength(Result, Count);
+end;
+
+{ The identifiers named by the first `uses` clause AFTER `implementation`.
+
+  This existed but was unchecked: InterfaceUses bounds its search at
+  `implementation`, so an implementation-section uses clause was invisible to the
+  one-way check. Four units have one (sha1 twice, BaseUnix/Sockets/SyncObjs,
+  SysUtils). None violates the rule today - they are RTL and vendored - but an
+  implementation edge pointing UP would have passed the gate silently, which
+  defeats the point of having a gate. }
+function ImplementationUses(const APath: string): TStringArray;
+var
+  Text, Clause: string;
+  P, Q, I, Count, Start: Integer;
+  Tokens: TStringArray;
+  Raw: string;
+begin
+  Result := nil;
+  SetLength(Result, 0);
+  Text := StripCommentsAndDirectives(ReadUnitText(APath));
+
+  P := FindWord(Text, 1, 'implementation');
+  if P = 0 then
+    Exit;
+  Q := FindWord(Text, P, 'uses');
+  if Q = 0 then
+    Exit;
+  I := Q + Length('uses');
+  Start := I;
+  while (I <= Length(Text)) and (Text[I] <> ';') do
+    Inc(I);
+  Clause := Copy(Text, Start, I - Start);
+
   Count := 0;
   Tokens := Clause.Split([',']);
   for I := 0 to High(Tokens) do
@@ -466,6 +515,50 @@ begin
     end;
     AssertEquals('one-way rule violations:' + LineEnding + Violations,
       '', Violations);
+  finally
+    UnitIndex.Free;
+    Units.Free;
+  end;
+end;
+
+procedure TArchitectureTest.ImplementationUsesAlsoPointUpward;
+var
+  Units, UnitIndex: TStringList;
+  I: Integer;
+  Path: string;
+  Own, Target: Integer;
+  UsesList: TStringArray;
+  U: string;
+  Violations: string;
+begin
+  { THE SAME RULE, for the clause after `implementation`. InterfaceUses bounds
+    its search at `implementation`, so an edge there was invisible: four units
+    have one (sha1 twice, BaseUnix/Sockets/SyncObjs, SysUtils) and none violates
+    the rule - but an upward edge would have passed the gate silently. }
+  Units := AllUnits;
+  UnitIndex := BuildUnitIndex;
+  try
+    Violations := '';
+    for I := 0 to Units.Count - 1 do
+    begin
+      Path := Units.Names[I];
+      Own := StrToIntDef(Units.ValueFromIndex[I], -1);
+      if Own < 0 then
+        Continue;
+      UsesList := ImplementationUses(Path);
+      for U in UsesList do
+      begin
+        Target := IndexLookup(UnitIndex, U);
+        if Target < 0 then
+          Continue;                { RTL/FCL: always allowed }
+        if Target > Own then
+          Violations := Violations + Format(
+            '%s (index %d) uses %s (index %d) in its IMPLEMENTATION section%s',
+            [Path, Own, U, Target, LineEnding]);
+      end;
+    end;
+    AssertEquals('implementation-section one-way violations:' + LineEnding
+      + Violations, '', Violations);
   finally
     UnitIndex.Free;
     Units.Free;
