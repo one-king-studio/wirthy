@@ -302,6 +302,11 @@ begin
       begin
         Bus := TWorkerBus.Create(FBusWorkerEnd[FWorkerIndex]);
         Bus.SendHello;
+        { WATCH IT. Without this the worker holds a bus fd nobody reads: events
+          for this process would sit in the socket buffer, the supervisor's
+          outbox would fill, and every event for this worker would be dropped
+          while the process looked healthy. }
+        Reactor.AttachBus(Bus);
       end;
     end;
 

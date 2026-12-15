@@ -29,7 +29,7 @@ uses
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
   ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetOutbound, NetListen,
-  NetTlsCert, NetReactorCore, LogCore, LogFacade;
+  NetTlsCert, NetReactorCore, LogCore, LogFacade, EventBus, EventIpc;
 
 const
   ConnectionCount = 10000;
@@ -334,6 +334,12 @@ type
     FWorkPool: TWorkPool;
     { The core-assigned index for the work pool's wake fd. -1 when unused. }
     FWorkExtIndex: Integer;
+    { THE BUS, in a worker process. The cluster hands one in and the reactor
+      watches its fd, so a delivered event is dispatched by readiness rather than
+      polled. Nil when this reactor has no bus - which is the single-process
+      case, and every test. }
+    FBus: TWorkerBus;
+    FBusExtIndex: Integer;
     { The scheduler the reactor drives. Work posted from any thread lands on the
       reactor thread at the start of each loop turn. Exposed to handlers via
       AsyncScheduler so futures can resolve onto the loop. }
@@ -525,6 +531,15 @@ type
     function AdoptListener(AFd: Integer): Boolean;
     procedure Run;
     procedure Stop;
+    { Attach the worker's bus. Its fd becomes an external the reactor watches, so
+      a delivered event is dispatched by READINESS rather than polled, and its
+      deferred queue is pumped once per turn.
+
+      Optional: nil (the default, and the single-process case) costs one
+      Assigned test per turn. The reactor does NOT take ownership - the caller
+      owns the bus and must free it after Run returns. }
+    procedure AttachBus(ABus: TWorkerBus);
+    property Bus: TWorkerBus read FBus;
     property ConnCount: Integer read FConnCount;
     { The port actually bound. Differs from the requested port when 0 was given,
       in which case the kernel chose one - which is how tests avoid a fixed port. }
@@ -1982,6 +1997,13 @@ begin
     reactor without a container pays one nil test. }
   TLog.Drain(64);
 
+  { THEN THE BUS. OnReadable only decoded events into the bus's deferred queue;
+    this is where the listeners actually run, once per turn and bounded, so a
+    burst of events cannot extend one turn without limit - the same rule the log
+    drain follows, for the same reason. }
+  if FBus <> nil then
+    FBus.Pump(64);
+
   { SHUTDOWN FIRST, so no new work is taken on once Stop has been called.
     DrainStep returns True only when it is safe to leave; breaking any earlier is
     what used to truncate in-flight responses. }
@@ -2033,7 +2055,14 @@ end;
 procedure TReactor.CoreOnExternal(AIndex: Integer);
 begin
   if AIndex = FWorkExtIndex then
-    DrainWork;
+    DrainWork
+  else if (AIndex = FBusExtIndex) and (FBus <> nil) then
+  begin
+    { Events arrived from the supervisor. Read them into the bus's deferred
+      queue; the listeners run on Pump, so a listener never runs inside the
+      readiness handler - the same rule as the log drain. }
+    FBus.OnReadable;
+  end;
 end;
 
 { An outbound call finished. The core cannot answer - a 502 is HTTP - so the
@@ -3076,6 +3105,20 @@ begin
   { Still draining. Return False so the loop turns again and the stragglers get
     another chance to finish. }
   Result := False;
+end;
+
+procedure TReactor.AttachBus(ABus: TWorkerBus);
+begin
+  FBus := ABus;
+  FBusExtIndex := -1;
+  if (ABus = nil) or (ABus.Fd < 0) then
+    Exit;
+  { Registered with the CORE, so a delivered event is a readiness event on this
+    thread rather than something polled. The index is remembered because the
+    core dispatches externals by index, not by fd. }
+  FBusExtIndex := FCore.AddExternal(ABus.Fd);
+  if FBusExtIndex < 0 then
+    TLog.Error('bus: no external slot; events will not be received');
 end;
 
 procedure TReactor.Run;
