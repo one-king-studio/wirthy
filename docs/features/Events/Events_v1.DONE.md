@@ -131,8 +131,13 @@ cluster, no processes.
       recipe line so the backgrounded cluster and the driving `curl` share one
       shell.
 
-      **Still open:** `DeadWorkerDoesNotStallTheSurvivor` — it needs a kill
-      mid-run, which the example does not do.
+      **The dying-worker criterion is now covered** — `DeadWorkerLinkIsRetiredOnEof`
+      in `TestEventIpc`, and it found a real bug. `OnReadable` treated `N <= 0`
+      as one event, but EOF (`N = 0`) and EAGAIN (`N < 0`) are different: an EOF
+      fd stays READABLE for ever, so a dead worker's link would be dispatched on
+      every loop turn and the supervisor would spin while writing into a pipe
+      nobody reads. Now `N = 0` retires the link and the survivor is untouched.
+      The test was verified to FAIL without the fix (expected -1, got 3).
 
       **A real bug this phase's test found:** there was NO supervisor-side close
       at all. The supervisor kept every worker end forever — meaning it held both
