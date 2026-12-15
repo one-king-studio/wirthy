@@ -58,6 +58,17 @@ else
   CURLFLAGS=-s
 fi
 
+# BENCH_WORKERS=N runs the whole table against a cluster of N workers instead of
+# a single process. The table had only ever been measured at one worker, so the
+# per-endpoint cost of SCALING was unknown - and the three things most likely to
+# behave differently are the ones with per-process state: the /json codec (a
+# per-request arena), /big (per-connection buffers) and the memory columns, which
+# are summed across the worker tree because the supervisor holds no connection
+# state at all.
+WORKERS=${BENCH_WORKERS:-1}
+WORKERSFLAG=
+[ "$WORKERS" -gt 1 ] 2>/dev/null && WORKERSFLAG="--workers $WORKERS"
+
 # --- client selection -------------------------------------------------------
 if command -v wrk >/dev/null 2>&1; then
   CLIENT=wrk
@@ -98,10 +109,26 @@ trap cleanup EXIT INT TERM
 fuser -k "$PORT/tcp" 2>/dev/null || true
 sleep 0.5
 
+# THE ROOT OF THE TREE, not just any wirthy-server. `pgrep -x wirthy-server |
+# tail -1` returns A WORKER in cluster mode, so pgrep -P finds no children and
+# the memory columns measure one worker instead of the whole tree - silently
+# understating RSS exactly when workers > 1. The root is the one whose parent is
+# not itself a wirthy-server.
+server_root_pid() {
+  for P in $(pgrep -x wirthy-server 2>/dev/null); do
+    PP=$(awk '{print $4}' "/proc/$P/stat" 2>/dev/null)
+    if ! pgrep -x wirthy-server 2>/dev/null | grep -qx "$PP"; then
+      echo "$P"
+      return 0
+    fi
+  done
+  return 1
+}
+
 setsid nohup "$SERVER" --port "$PORT" --file "build/bench/static-1048576.bin" \
-  $TLSFLAG >/tmp/wirthy-bench.log 2>&1 </dev/null &
+  $TLSFLAG $WORKERSFLAG >/tmp/wirthy-bench.log 2>&1 </dev/null &
 sleep 1.5
-SPID=$(pgrep -x wirthy-server | tail -1)
+SPID=$(server_root_pid)
 [ -n "$SPID" ] || { echo "server did not start; see /tmp/wirthy-bench.log" >&2; exit 1; }
 
 if ! curl $CURLFLAGS -m 5 "$SCHEME://127.0.0.1:$PORT/health" >/dev/null; then
@@ -275,8 +302,8 @@ for SZ in $SIZES; do
   for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done
   sleep 0.5
   setsid nohup "$SERVER" --port "$PORT" --file "build/bench/static-$SZ.bin" \
-    $TLSFLAG >/tmp/wirthy-bench.log 2>&1 </dev/null &
-  SPID=$(pgrep -x wirthy-server | tail -1)
+    $TLSFLAG $WORKERSFLAG >/tmp/wirthy-bench.log 2>&1 </dev/null &
+  SPID=$(server_root_pid)
   [ -n "$SPID" ] || { echo "restart failed for $SZ" >&2; continue; }
 
   # POLL FOR READINESS, do not sleep a guessed interval. A fixed 1.2 s measured a

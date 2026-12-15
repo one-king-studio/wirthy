@@ -88,6 +88,21 @@ echo "           read 246k an hour later, because a leftover server was running.
 phase "throughput and file serving (bench.sh)" \
   sh scripts/bench.sh "$PORT" "$DUR"
 
+# --- 1b. the SAME table at 2 and 4 workers ----------------------------------
+# Phase 1 measured everything at one worker. Scaling was only ever priced as a
+# single /health number, so the per-endpoint cost of a cluster was unknown - and
+# the three rows most likely to differ are the ones with per-process state: the
+# /json codec (a per-request arena), /big (per-connection buffers) and the memory
+# columns, which sum the worker tree because the supervisor holds no connection
+# state.
+workers_table() {
+  W=$1
+  BENCH_WORKERS=$W sh scripts/bench.sh "$PORT" "$DUR"
+}
+for W in 2 4; do
+  phase "throughput and file serving at ${W} workers (bench.sh)" workers_table "$W"
+done
+
 # --- 2. TLS vs plain --------------------------------------------------------
 # This table had NO driver: the documented figure (56,889 vs 101,312 rps) was
 # produced by hand with ab, which cannot speak TLS. wrk can, so it is a row now:
