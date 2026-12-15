@@ -32,7 +32,7 @@ figure, not a red flag.
 
 Note this is the **steady-state** cost with a warm keep-alive connection. The
 handshake cost is separate and much larger per connection — see
-`benchmark-2026-12.md`, where RSA-2048 is 3.02 ms of CPU per connection.
+`benchmarks.md`, where RSA-2048 is 3.02 ms of CPU per connection.
 
 ## wss:// works — TLS and WebSocket together
 

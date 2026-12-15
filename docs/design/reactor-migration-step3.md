@@ -109,7 +109,7 @@ Each numbered step ends with `make test SUITE=THttpReactorTest` (or `make test`)
 3. `make check` — all gates.
 4. Release build, then: `/health` 200, unknown 404, chunked `/stream` **40,960 B**,
    `--tls-self-signed` gives 200 and 40,960 B, `--proxy` works, `wss://` echoes.
-5. **Then** the benchmark in `docs/research/reactor-core-benchmark.md`, on the
+5. **Then** the benchmark in `docs/research/benchmarks.md`, on the
    migrated loop rather than the spike. Note the doc's method: release build,
    `ab -k`, nothing else running, and check `ps -o pcpu` is saturated or you are
    measuring the client.

@@ -50,7 +50,7 @@ connections per worker**:
 ```
 
 That number is not arbitrary. A worker admits roughly **240 handshakes/s** (the
-service rate measured in `benchmark-2026-12.md`), and the handshake deadline is
+service rate measured in `benchmarks.md`), and the handshake deadline is
 **10,000 ms**:
 
 ```
@@ -93,7 +93,7 @@ signal that the deadline is set to the right order of magnitude.
 "10,000 established, 0 failed" tells you nothing about whether you are 5% or 95%
 from the cliff. The p99 against the deadline is the figure to size on.
 
-This confirms the pre-migration finding in `benchmark-2026-12.md` — the same
+This confirms the pre-migration finding in `benchmarks.md` — the same
 shape, and it survives the reactor migration.
 
 ## Ramp rate vs latency is not linear
@@ -131,7 +131,7 @@ they contend for the same 6 physical cores — which is exactly what
 `benchmark-worker-scaling.md` already measured.
 
 Plus the client: one `tlsload.py` process saturates a core under a 10k burst. The
-historical note in `benchmark-2026-12.md` recommends four parallel clients for
+historical note in `benchmarks.md` recommends four parallel clients for
 this reason; these runs used one, so the instant-burst latency figures may be
 **worse than the server alone would produce**. That biases the conclusion in the
 direction of pessimism, which is the safe direction, but it is not a clean
