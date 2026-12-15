@@ -19,7 +19,7 @@ program realdoc_bench;
 
 uses
   cthreads, SysUtils, fpjson, jsonparser,
-  SupportSlice, SupportArena, SupportValue, SupportJson;
+  Slice, Arena, Serializable, Json;
 
 type
   TStat = record
@@ -53,7 +53,7 @@ end;
 function BenchOurs(const AText: AnsiString; AIters: Integer): TStat;
 var
   A: TArena;
-  V: TValue;
+  V: TSerializable;
   C: PtrUInt;
   E: TJsonError;
   R: TJsonResult;

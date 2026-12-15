@@ -5,16 +5,16 @@
 
 ## Overview
 
-Task breakdown for `TValue` and the RESP3/JSON codecs. Tasks are checkboxes;
+Task breakdown for `TSerializable` and the RESP3/JSON codecs. Tasks are checkboxes;
 update them in real time. Each implementation task starts with a failing test.
 
 Units, in `src/support` (index 1 — may use `async` and itself, nothing else):
 
 | Unit | Holds |
 | --- | --- |
-| `SupportValue.pas` | `TValue`, kinds, construction, aggregate traversal |
-| `SupportResp.pas` | RESP3 decode/encode, RESP2 emission |
-| `SupportJson.pas` | JSON decode/encode |
+| `Serializable.pas` | `TSerializable`, kinds, construction, aggregate traversal |
+| `Resp.pas` | RESP3 decode/encode, RESP2 emission |
+| `Json.pas` | JSON decode/encode |
 
 ## Phases
 
@@ -26,10 +26,10 @@ Units, in `src/support` (index 1 — may use `async` and itself, nothing else):
 
 Each item is a failing test first, then the minimum that passes.
 
-- [ ] Add `TestSupportValue` to `tests/WirthyTests.pas` uses clause
+- [ ] Add `TestSerializable` to `tests/WirthyTests.pas` uses clause
 - [ ] **Test** `SizeOfIsTwentyFour` — pins the POD size; a managed field would
       change it and this fails loudly
-- [ ] **Implement** `TValueKind`, `TValue`, `TValueChunk` in `SupportValue.pas`
+- [ ] **Implement** `TSerializableKind`, `TSerializable`, `TSerializableChunk` in `Serializable.pas`
 - [ ] **Test** `FillCharLeavesAReusableValue` — the `fpc-gotchas.md` rule, checked
       rather than assumed
 - [ ] **Implement** constructors: `ValueNull`, `ValueBool`, `ValueInt64`,
@@ -46,7 +46,7 @@ Each item is a failing test first, then the minimum that passes.
 
 Ordered simplest-first so each step is a green increment.
 
-- [ ] Add `TestSupportResp` to the runner
+- [ ] Add `TestResp` to the runner
 - [ ] **Test + Implement** scalar types: `_`, `#t/#f`, `:n`, `,d` (incl. `inf`,
       `-inf`), `(` bignum, `+simple`, `-err`, `!bloberr`, `$` blob, `=` verbatim
 - [ ] **Test** `EmptyBulkAndNullAreDistinct`
@@ -75,13 +75,13 @@ Ordered simplest-first so each step is a green increment.
 
 ## Phase 4: JSON
 
-- [ ] Add `TestSupportJson` to the runner
+- [ ] Add `TestJson` to the runner
 - [ ] **Test + Implement** encode/decode scalars, arrays, objects
 - [ ] **Test** escaping: `"`, `\`, `\b\f\n\r\t`, `\u00XX`, surrogate pairs, lone
       surrogate rejected
 - [ ] **Test** `NonUtf8BytesUseTheBase64Form` and round-trip
 - [ ] **Test + Implement** the `$err`, `$b64`, `$entries`, `$push` markers
-- [ ] **Test** `JsonMappingIsTotal` — every `TValueKind` has a rendering
+- [ ] **Test** `JsonMappingIsTotal` — every `TSerializableKind` has a rendering
 
 ## Phase 5: Cross-codec and adversarial
 
@@ -106,7 +106,7 @@ Ordered simplest-first so each step is a green increment.
   insertion order) and attribute attachment (proposal: side-channel out-param)
   need a decision before the aggregate and attribute tests are written, because
   the test *is* the decision written down.
-- **Do not add a `string` field to `TValue`.** It would make the record managed
+- **Do not add a `string` field to `TSerializable`.** It would make the record managed
   and break every `FillChar` and `Move` in the reactor. Phase 1's size test is
   what catches it.
 - Aggregate random access is O(n) by design; if a caller needs indexing, they

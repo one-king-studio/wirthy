@@ -1,4 +1,4 @@
-unit TestSupportArena;
+unit TestArena;
 { Tests for TArena (docs/features/Arena_Allocator/).
 
   Each test maps to a requirement in Arena_Allocator_v1.SPEC.md. The arena is
@@ -12,7 +12,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportArena;
+  Arena;
 
 type
   TArenaTest = class(TTestCase)

@@ -18,7 +18,7 @@ unit TestNetProtocol;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, SupportSlice, NetProtocol;
+  Classes, SysUtils, fpcunit, testregistry, Slice, NetProtocol;
 
 type
   { Records what it was asked and replays scripted actions. }

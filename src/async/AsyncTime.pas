@@ -31,7 +31,7 @@ type
   { --- Scheduled actions (concrete, no closures) -------------------------- }
 
 { Forwards one value when it runs. }
-TValueEmit<T> = class
+TSerializableEmit<T> = class
 public
   FDown: IObserver<T>;
   FValue: T;
@@ -394,16 +394,16 @@ public
 end;
 
 implementation
-{ TValueEmit<T> }
+{ TSerializableEmit<T> }
 
-constructor TValueEmit<T>.Create(const ADown: IObserver<T>; const AValue: T);
+constructor TSerializableEmit<T>.Create(const ADown: IObserver<T>; const AValue: T);
 begin
   inherited Create;
   FDown := ADown;
   FValue := AValue;
 end;
 
-procedure TValueEmit<T>.Run;
+procedure TSerializableEmit<T>.Run;
 begin
   FDown.OnNext(FValue);
   { A one-shot scheduled action: free it after it runs. Nothing touches Self
@@ -438,7 +438,7 @@ end;
 
 procedure TDelayObserver<T>.OnNext(const AValue: T);
 begin
-  FScheduler.Schedule(TValueEmit<T>.Create(FDown, AValue).Run, FDelayMs);
+  FScheduler.Schedule(TSerializableEmit<T>.Create(FDown, AValue).Run, FDelayMs);
 end;
 
 procedure TDelayObserver<T>.OnError(const AError: Exception);
@@ -1011,7 +1011,7 @@ end;
 
 procedure TDelayWhenObserver<T>.OnNext(const AValue: T);
 begin
-  FScheduler.Schedule(TValueEmit<T>.Create(FDown, AValue).Run, FSelector(AValue));
+  FScheduler.Schedule(TSerializableEmit<T>.Create(FDown, AValue).Run, FSelector(AValue));
 end;
 
 procedure TDelayWhenObserver<T>.OnError(const AError: Exception);

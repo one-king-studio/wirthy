@@ -10,7 +10,7 @@ unit HttpTypes;
 interface
 
 uses
-  SysUtils, SupportSlice;
+  SysUtils, Slice;
 
 const
   { Beyond this a route match FAILS rather than silently dropping a parameter: a

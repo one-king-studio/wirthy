@@ -21,7 +21,7 @@ interface
 
 uses
   SysUtils, fpcunit, testregistry,
-  SupportSlice, NetProtocol, NetWebSocketFrame, NetWebSocketMessage, NetWebSocket,
+  Slice, NetProtocol, NetWebSocketFrame, NetWebSocketMessage, NetWebSocket,
   HttpTypes, HttpParser, HttpResponse, HttpWebSocketUpgrade;
 
 type

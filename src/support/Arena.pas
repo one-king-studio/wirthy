@@ -1,4 +1,4 @@
-unit SupportArena;
+unit Arena;
 { TArena: a bump allocator with O(1) bulk reset.
 
   Two consumers, one mechanism:

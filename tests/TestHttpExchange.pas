@@ -18,7 +18,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  SupportSlice, HttpTypes, HttpResponse, HttpUrl, HttpExchange,
+  Slice, HttpTypes, HttpResponse, HttpUrl, HttpExchange,
   NetTcpConnect, ServerHttpReactor;
 
 type

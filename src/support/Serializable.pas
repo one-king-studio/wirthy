@@ -1,5 +1,5 @@
-unit SupportValue;
-{ TValue: a typed value that both a RESP3 codec and a JSON codec can encode and
+unit Serializable;
+{ TSerializable: a typed value that both a RESP3 codec and a JSON codec can encode and
   decode, without either knowing about the other.
 
   WHY A SHARED MODEL. Two independent parse trees would drift: a value read from a
@@ -8,14 +8,14 @@ unit SupportValue;
 
   POD BY CONSTRUCTION, NOT BY CONVENTION. Every field is a scalar, a pointer or a
   sub-range of itself; there is no string, no interface, no dynamic array. That is
-  what lets a TValue sit inside the reactor's FillChar'd and Move'd state, which
-  docs/guidelines/fpc-gotchas.md forbids for managed records. SizeOf(TValue) is
+  what lets a TSerializable sit inside the reactor's FillChar'd and Move'd state, which
+  docs/guidelines/fpc-gotchas.md forbids for managed records. SizeOf(TSerializable) is
   pinned by a test so a future managed field fails loudly instead of silently
   corrupting connection state.
 
   ARENA-OWNED. Everything a value points at is allocated from a caller-supplied
   TArena. There is no refcount, so there are no cycles to break and no hidden
-  lifetime: Reset on the arena frees the whole graph in O(1). A TValue does NOT
+  lifetime: Reset on the arena frees the whole graph in O(1). A TSerializable does NOT
   remember its arena, so a value must not outlive it - the one rule a POD value
   cannot enforce.
 
@@ -24,7 +24,7 @@ unit SupportValue;
   geometrically (4, 8, 16, ...). Sequential traversal is O(1) per item; random
   access is O(n) and deliberately absent.
 
-  Measured: SizeOf(TValue) = 24, every arm 8-byte aligned, chunk header 40 bytes.
+  Measured: SizeOf(TSerializable) = 24, every arm 8-byte aligned, chunk header 40 bytes.
   See docs/features/Serialization/Serialization_v1.SPEC.md ("Measured layout"),
   including why fixed 8-item chunks were rejected - 208 bytes for a one-item
   aggregate, which is the common case for an event. }
@@ -34,7 +34,7 @@ unit SupportValue;
 interface
 
 uses
-  SysUtils, SupportArena;
+  SysUtils, Arena;
 
 const
   { First chunk holds 4 items; each subsequent chunk doubles. Chosen by
@@ -43,7 +43,7 @@ const
   ValueFirstCapacity = 4;
 
 type
-  TValueKind = (
+  TSerializableKind = (
     vkNull,
     vkBool,
     vkInt64,
@@ -61,12 +61,12 @@ type
     vkMap,            { % and %? : even Total, key at even index }
     vkPush);          { > : array-shaped, out of band }
 
-  PValueChunk = ^TValueChunk;
-  PValue = ^TValue;
+  PSerializableChunk = ^TSerializableChunk;
+  PSerializable = ^TSerializable;
 
-  TValue = record
-    Kind: TValueKind;
-    case TValueKind of
+  TSerializable = record
+    Kind: TSerializableKind;
+    case TSerializableKind of
       vkNull:    ();
       vkBool:    (BoolVal: Boolean);
       vkInt64:   (Int64Val: Int64);
@@ -78,17 +78,17 @@ type
                  (Data: PByte; DataLen: PtrUInt);
       { Likewise one arm for the four aggregate kinds. }
       vkArray, vkSet, vkMap, vkPush:
-                 (Head: PValueChunk; Total: Integer);
+                 (Head: PSerializableChunk; Total: Integer);
   end;
 
   { A block of values. Cap grows geometrically across the chain. Items is
     declared with one element and Cap entries actually follow inline, so
-    SizeOf(TValueChunk) is the header plus Items[0]. }
-  TValueChunk = record
+    SizeOf(TSerializableChunk) is the header plus Items[0]. }
+  TSerializableChunk = record
     Count: Integer;                  { items used in this chunk }
     Cap: Integer;                    { entries this chunk can hold; 4, 8, 16, ... }
-    Next: PValueChunk;               { nil when last }
-    Items: array[0..0] of TValue;    { Cap entries follow }
+    Next: PSerializableChunk;               { nil when last }
+    Items: array[0..0] of TSerializable;    { Cap entries follow }
   end;
 
   { Raised when an operation that needs an aggregate is handed a scalar. }
@@ -105,32 +105,32 @@ type
     under the test build. Pointer arithmetic past the first element is the
     standard idiom for a variable-length record tail, and routing every access
     through here means the trick appears once. }
-  function ChunkItem(AChunk: PValueChunk; AIndex: Integer): PValue;
+  function ChunkItem(AChunk: PSerializableChunk; AIndex: Integer): PSerializable;
 
   { How many bytes ACap values occupy, for a caller sizing an arena. }
   function ValueChainBytes(ACap: Integer): PtrUInt;
 
   { ---- construction. Every one allocates from AArena. ---- }
-  function ValueNull: TValue;
-  function ValueBool(AB: Boolean): TValue;
-  function ValueInt64(AI: Int64): TValue;
-  function ValueDouble(AD: Double): TValue;
+  function ValueNull: TSerializable;
+  function ValueBool(AB: Boolean): TSerializable;
+  function ValueInt64(AI: Int64): TSerializable;
+  function ValueDouble(AD: Double): TSerializable;
   { Copies AData into the arena: the source may be freed or reused afterwards. }
-  function ValueBytes(AArena: PArena; AData: PByte; ALen: PtrUInt): TValue;
-  function ValueBytesOf(AArena: PArena; const AText: AnsiString): TValue;
+  function ValueBytes(AArena: PArena; AData: PByte; ALen: PtrUInt): TSerializable;
+  function ValueBytesOf(AArena: PArena; const AText: AnsiString): TSerializable;
   { A plain `string` is UTF-8 in this build, so this is a byte copy. }
-  function ValueString(AArena: PArena; const AText: string): TValue;
+  function ValueString(AArena: PArena; const AText: string): TSerializable;
   { ACopy is NOT optional in spirit: ALen bytes are copied from AData. }
-  function ValueKindOf(AArena: PArena; AKind: TValueKind;
-    AData: PByte; ALen: PtrUInt): TValue;
+  function ValueKindOf(AArena: PArena; AKind: TSerializableKind;
+    AData: PByte; ALen: PtrUInt): TSerializable;
   { A verbatim string: three format bytes then ':', then the data. Stored as-is
     so the encoder round-trips it byte for byte. }
   function ValueVerbatim(AArena: PArena; const AFmt: AnsiString;
-    AData: PByte; ALen: PtrUInt): TValue;
-  function ValueBignum(AArena: PArena; const ADigits: AnsiString): TValue;
+    AData: PByte; ALen: PtrUInt): TSerializable;
+  function ValueBignum(AArena: PArena; const ADigits: AnsiString): TSerializable;
 
   { An empty aggregate of the given kind. Only array/set/map/push are valid. }
-  function ValueAggregate(AKind: TValueKind): TValue;
+  function ValueAggregate(AKind: TSerializableKind): TSerializable;
 
   { Pre-size a COUNTED aggregate so its items land in ONE chunk.
 
@@ -143,29 +143,29 @@ type
     Appending MORE than ACount still works - it just grows geometrically as
     before - so this is an optimisation, not a contract. ACount of 0 or less is a
     no-op. }
-  procedure ValueReserve(AArena: PArena; var AList: TValue; ACount: Integer);
+  procedure ValueReserve(AArena: PArena; var AList: TSerializable; ACount: Integer);
 
   { Append one item. The item is COPIED by value, but anything it points at must
     already be arena-owned (which it is, if it came from these constructors).
     Raises EValueNotAggregate if AList is not an aggregate. }
-  procedure ValueAppend(AArena: PArena; var AList: TValue; const AItem: TValue);
+  procedure ValueAppend(AArena: PArena; var AList: TSerializable; const AItem: TSerializable);
 
   { Sequential traversal. AState is nil and AIndex 0 to start; both are in/out.
     Returns False when the list is exhausted. }
-  function ValueNext(const AList: TValue; var AState: PValueChunk;
-    var AIndex: Integer; out AItem: TValue): Boolean;
+  function ValueNext(const AList: TSerializable; var AState: PSerializableChunk;
+    var AIndex: Integer; out AItem: TSerializable): Boolean;
 
   { The item at APos, or False when out of range. O(n): the chain has no index. }
-  function ValueAt(const AList: TValue; APos: Integer; out AItem: TValue): Boolean;
+  function ValueAt(const AList: TSerializable; APos: Integer; out AItem: TSerializable): Boolean;
 
   { True for the four aggregate kinds. }
-  function ValueIsAggregate(AKind: TValueKind): Boolean;
+  function ValueIsAggregate(AKind: TSerializableKind): Boolean;
   { True for the six string-shaped kinds. }
-  function ValueIsStringKind(AKind: TValueKind): Boolean;
+  function ValueIsStringKind(AKind: TSerializableKind): Boolean;
 
   { A stable, human-readable name for a kind. Used in error Detail and in tests;
     deliberately not the wire prefix, because those differ between RESP2 and 3. }
-  function ValueKindName(AKind: TValueKind): string;
+  function ValueKindName(AKind: TSerializableKind): string;
 
 implementation
 
@@ -173,7 +173,7 @@ function ChunkBytes(ACap: Integer): PtrUInt;
 begin
   if ACap <= 0 then
     Exit(0);
-  Result := SizeOf(TValueChunk) + PtrUInt(ACap - 1) * SizeOf(TValue);
+  Result := SizeOf(TSerializableChunk) + PtrUInt(ACap - 1) * SizeOf(TSerializable);
 end;
 
 function ValueChainBytes(ACap: Integer): PtrUInt;
@@ -194,42 +194,42 @@ begin
   end;
 end;
 
-function ChunkItem(AChunk: PValueChunk; AIndex: Integer): PValue;
+function ChunkItem(AChunk: PSerializableChunk; AIndex: Integer): PSerializable;
 begin
   { Items is array[0..0], so this walks the tail by pointer arithmetic. Doing it
     in one place is why every other access stays readable. }
-  Result := PValue(PByte(@AChunk^.Items[0]) + PtrUInt(AIndex) * SizeOf(TValue));
+  Result := PSerializable(PByte(@AChunk^.Items[0]) + PtrUInt(AIndex) * SizeOf(TSerializable));
 end;
 
-function ValueNull: TValue;
+function ValueNull: TSerializable;
 begin
   FillChar(Result, SizeOf(Result), 0);
   Result.Kind := vkNull;
 end;
 
-function ValueBool(AB: Boolean): TValue;
+function ValueBool(AB: Boolean): TSerializable;
 begin
   FillChar(Result, SizeOf(Result), 0);
   Result.Kind := vkBool;
   Result.BoolVal := AB;
 end;
 
-function ValueInt64(AI: Int64): TValue;
+function ValueInt64(AI: Int64): TSerializable;
 begin
   FillChar(Result, SizeOf(Result), 0);
   Result.Kind := vkInt64;
   Result.Int64Val := AI;
 end;
 
-function ValueDouble(AD: Double): TValue;
+function ValueDouble(AD: Double): TSerializable;
 begin
   FillChar(Result, SizeOf(Result), 0);
   Result.Kind := vkDouble;
   Result.DoubleVal := AD;
 end;
 
-function ValueKindOf(AArena: PArena; AKind: TValueKind;
-  AData: PByte; ALen: PtrUInt): TValue;
+function ValueKindOf(AArena: PArena; AKind: TSerializableKind;
+  AData: PByte; ALen: PtrUInt): TSerializable;
 var
   Dst: PByte;
 begin
@@ -248,12 +248,12 @@ begin
   Result.Data := Dst;
 end;
 
-function ValueBytes(AArena: PArena; AData: PByte; ALen: PtrUInt): TValue;
+function ValueBytes(AArena: PArena; AData: PByte; ALen: PtrUInt): TSerializable;
 begin
   Result := ValueKindOf(AArena, vkBytes, AData, ALen);
 end;
 
-function ValueBytesOf(AArena: PArena; const AText: AnsiString): TValue;
+function ValueBytesOf(AArena: PArena; const AText: AnsiString): TSerializable;
 begin
   if Length(AText) = 0 then
     Result := ValueKindOf(AArena, vkBytes, nil, 0)
@@ -261,7 +261,7 @@ begin
     Result := ValueKindOf(AArena, vkBytes, PByte(@AText[1]), PtrUInt(Length(AText)));
 end;
 
-function ValueString(AArena: PArena; const AText: string): TValue;
+function ValueString(AArena: PArena; const AText: string): TSerializable;
 var
   B: AnsiString;
 begin
@@ -276,7 +276,7 @@ begin
 end;
 
 function ValueVerbatim(AArena: PArena; const AFmt: AnsiString;
-  AData: PByte; ALen: PtrUInt): TValue;
+  AData: PByte; ALen: PtrUInt): TSerializable;
 var
   FmtLen: Integer;
   Total: PtrUInt;
@@ -300,7 +300,7 @@ begin
   Result.Data := Dst;
 end;
 
-function ValueBignum(AArena: PArena; const ADigits: AnsiString): TValue;
+function ValueBignum(AArena: PArena; const ADigits: AnsiString): TSerializable;
 begin
   if Length(ADigits) = 0 then
     Result := ValueKindOf(AArena, vkBignum, nil, 0)
@@ -309,7 +309,7 @@ begin
       PByte(@ADigits[1]), PtrUInt(Length(ADigits)));
 end;
 
-function ValueAggregate(AKind: TValueKind): TValue;
+function ValueAggregate(AKind: TSerializableKind): TSerializable;
 begin
   if not ValueIsAggregate(AKind) then
     raise EValueNotAggregate.CreateFmt(
@@ -320,24 +320,24 @@ begin
   Result.Total := 0;
 end;
 
-procedure ValueReserve(AArena: PArena; var AList: TValue; ACount: Integer);
+procedure ValueReserve(AArena: PArena; var AList: TSerializable; ACount: Integer);
 var
-  Fresh: PValueChunk;
+  Fresh: PSerializableChunk;
 begin
   if (ACount <= 0) or (not ValueIsAggregate(AList.Kind)) then
     Exit;
   if AList.Head <> nil then
     Exit;   { already started; growth stays geometric }
-  Fresh := PValueChunk(AArena^.AllocZeroed(ChunkBytes(ACount)));
+  Fresh := PSerializableChunk(AArena^.AllocZeroed(ChunkBytes(ACount)));
   Fresh^.Cap := ACount;
   Fresh^.Count := 0;
   Fresh^.Next := nil;
   AList.Head := Fresh;
 end;
 
-procedure ValueAppend(AArena: PArena; var AList: TValue; const AItem: TValue);
+procedure ValueAppend(AArena: PArena; var AList: TSerializable; const AItem: TSerializable);
 var
-  Cur, Fresh: PValueChunk;
+  Cur, Fresh: PSerializableChunk;
   Bytes: PtrUInt;
 begin
   if not ValueIsAggregate(AList.Kind) then
@@ -347,7 +347,7 @@ begin
   if AList.Head = nil then
   begin
     Bytes := ChunkBytes(ValueFirstCapacity);
-    Fresh := PValueChunk(AArena^.AllocZeroed(Bytes));
+    Fresh := PSerializableChunk(AArena^.AllocZeroed(Bytes));
     Fresh^.Cap := ValueFirstCapacity;
     Fresh^.Count := 0;
     Fresh^.Next := nil;
@@ -361,7 +361,7 @@ begin
   if Cur^.Count >= Cur^.Cap then
   begin
     Bytes := ChunkBytes(Cur^.Cap * 2);
-    Fresh := PValueChunk(AArena^.AllocZeroed(Bytes));
+    Fresh := PSerializableChunk(AArena^.AllocZeroed(Bytes));
     Fresh^.Cap := Cur^.Cap * 2;
     Fresh^.Count := 0;
     Fresh^.Next := nil;
@@ -374,8 +374,8 @@ begin
   Inc(AList.Total);
 end;
 
-function ValueNext(const AList: TValue; var AState: PValueChunk;
-  var AIndex: Integer; out AItem: TValue): Boolean;
+function ValueNext(const AList: TSerializable; var AState: PSerializableChunk;
+  var AIndex: Integer; out AItem: TSerializable): Boolean;
 begin
   Result := False;
   FillChar(AItem, SizeOf(AItem), 0);
@@ -408,11 +408,11 @@ begin
   Result := True;
 end;
 
-function ValueAt(const AList: TValue; APos: Integer; out AItem: TValue): Boolean;
+function ValueAt(const AList: TSerializable; APos: Integer; out AItem: TSerializable): Boolean;
 var
-  State: PValueChunk;
+  State: PSerializableChunk;
   Idx, Seen: Integer;
-  V: TValue;
+  V: TSerializable;
 begin
   FillChar(AItem, SizeOf(AItem), 0);
   Result := False;
@@ -432,18 +432,18 @@ begin
   end;
 end;
 
-function ValueIsAggregate(AKind: TValueKind): Boolean;
+function ValueIsAggregate(AKind: TSerializableKind): Boolean;
 begin
   Result := AKind in [vkArray, vkSet, vkMap, vkPush];
 end;
 
-function ValueIsStringKind(AKind: TValueKind): Boolean;
+function ValueIsStringKind(AKind: TSerializableKind): Boolean;
 begin
   Result := AKind in [vkBytes, vkSimpleString, vkSimpleError, vkBlobError,
     vkVerbatim, vkBignum];
 end;
 
-function ValueKindName(AKind: TValueKind): string;
+function ValueKindName(AKind: TSerializableKind): string;
 begin
   { `case` in Pascal is a STATEMENT, not an expression: each arm must assign. }
   case AKind of

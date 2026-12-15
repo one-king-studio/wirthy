@@ -1,7 +1,7 @@
-unit SupportResp;
-{ RESP3 encode and decode over TValue, with RESP2 emission.
+unit Resp;
+{ RESP3 encode and decode over TSerializable, with RESP2 emission.
 
-  PURE BY DESIGN. Bytes in, TValue out. No socket, no connection state, no
+  PURE BY DESIGN. Bytes in, TSerializable out. No socket, no connection state, no
   command dispatch - those belong to the cache's protocol driver. That separation
   is what lets the event bus use this codec without importing cache semantics, and
   it makes every test here a byte-array test with no loop and no thread.
@@ -25,7 +25,7 @@ unit SupportResp;
 interface
 
 uses
-  SysUtils, SupportSlice, SupportArena, SupportValue;
+  SysUtils, Slice, Arena, Serializable;
 
 const
   { Depth 32 is far more than any real payload nests and keeps the recursive
@@ -89,18 +89,18 @@ function CodecError(kind: TCodecErrorKind; AOffset: PtrUInt; const ADetail: stri
   AAttributes, when supplied, receives an '|' attribute block that preceded the
   value (as a vkMap), or vkNull when there was none. Passing nil discards them. }
 function DecodeResp3(const AInput: TSlice; AArena: PArena;
-  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  const ALimits: TDecodeLimits; out AValue: TSerializable; out AConsumed: PtrUInt;
   out AErr: TCodecError): TDecodeResult; overload;
 function DecodeResp3(const AInput: TSlice; AArena: PArena;
-  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
-  out AErr: TCodecError; out AAttributes: TValue): TDecodeResult; overload;
+  const ALimits: TDecodeLimits; out AValue: TSerializable; out AConsumed: PtrUInt;
+  out AErr: TCodecError; out AAttributes: TSerializable): TDecodeResult; overload;
 
 { A push may arrive interleaved with a reply. It is decoded like an array but
   keeps Kind = vkPush so a caller can tell them apart. }
 
 { Encode into ABuf. Returns False with ABuf untouched when ACap is too small, so
   a caller can grow and retry. }
-function RespEncode(const AValue: TValue; const AOpts: TEncodeOptions;
+function RespEncode(const AValue: TSerializable; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
   out AErr: TCodecError): Boolean;
 
@@ -266,13 +266,13 @@ begin
   Result := True;
 end;
 
-function ParseValue(var P: TParser; ADepth: Integer; out AValue: TValue): TDecodeResult; forward;
+function ParseValue(var P: TParser; ADepth: Integer; out AValue: TSerializable): TDecodeResult; forward;
 
-function ParseAggregate(var P: TParser; AKind: TValueKind; ACount: Int64;
-  ADepth: Integer; out AValue: TValue): TDecodeResult;
+function ParseAggregate(var P: TParser; AKind: TSerializableKind; ACount: Int64;
+  ADepth: Integer; out AValue: TSerializable): TDecodeResult;
 var
   I: Int64;
-  Item: TValue;
+  Item: TSerializable;
   R: TDecodeResult;
   Reserve: Integer;
 begin
@@ -299,7 +299,7 @@ begin
   { RESERVE BY WHAT COULD ACTUALLY BE PRESENT, not by the declared count.
 
     ValueReserve sizes a chunk for every declared element, so `*1000000` in ten
-    bytes of input reserved ~24 MB (MaxItems x SizeOf(TValue)) before a single
+    bytes of input reserved ~24 MB (MaxItems x SizeOf(TSerializable)) before a single
     element was parsed - a 2.4-million-fold allocation amplification, and a free
     DoS. Each element costs at least one byte on the wire, so the remaining input
     length is an upper bound on the count that can really arrive; reserve
@@ -321,7 +321,7 @@ begin
 end;
 
 { $?<CRLF> ;N<CRLF> bytes <CRLF> ... ;0<CRLF> }
-function ParseStreamedString(var P: TParser; out AValue: TValue): TDecodeResult;
+function ParseStreamedString(var P: TParser; out AValue: TSerializable): TDecodeResult;
 var
   Line: PByte;
   LineLen: PtrUInt;
@@ -344,7 +344,7 @@ begin
     need another structure. Instead: two passes are impossible (input may not all
     be here), so copy into one block sized by a first scan of the CHUNK HEADERS
     that are visible NOW. Simpler and bounded: accumulate into the arena by
-    allocating each chunk and linking -- but TValue stores one contiguous block.
+    allocating each chunk and linking -- but TSerializable stores one contiguous block.
 
     Practical approach for v1: collect chunk slices, sum, then copy once. }
   Total := 0;
@@ -412,10 +412,10 @@ begin
   Result := drComplete;
 end;
 
-function ParseStreamedAggregate(var P: TParser; AKind: TValueKind;
-  ADepth: Integer; out AValue: TValue): TDecodeResult;
+function ParseStreamedAggregate(var P: TParser; AKind: TSerializableKind;
+  ADepth: Integer; out AValue: TSerializable): TDecodeResult;
 var
-  Item: TValue;
+  Item: TSerializable;
   R: TDecodeResult;
   Line: PByte;
   LineLen: PtrUInt;
@@ -454,7 +454,7 @@ begin
   Result := drComplete;
 end;
 
-function ParseValue(var P: TParser; ADepth: Integer; out AValue: TValue): TDecodeResult;
+function ParseValue(var P: TParser; ADepth: Integer; out AValue: TSerializable): TDecodeResult;
 var
   Prefix: Byte;
   Line: PByte;
@@ -623,21 +623,21 @@ begin
 end;
 
 function DecodeResp3(const AInput: TSlice; AArena: PArena;
-  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  const ALimits: TDecodeLimits; out AValue: TSerializable; out AConsumed: PtrUInt;
   out AErr: TCodecError): TDecodeResult;
 var
-  Dummy: TValue;
+  Dummy: TSerializable;
 begin
   Result := DecodeResp3(AInput, AArena, ALimits, AValue, AConsumed, AErr, Dummy);
 end;
 
 function DecodeResp3(const AInput: TSlice; AArena: PArena;
-  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
-  out AErr: TCodecError; out AAttributes: TValue): TDecodeResult;
+  const ALimits: TDecodeLimits; out AValue: TSerializable; out AConsumed: PtrUInt;
+  out AErr: TCodecError; out AAttributes: TSerializable): TDecodeResult;
 var
   P: TParser;
   R: TDecodeResult;
-  Attrs: TValue;
+  Attrs: TSerializable;
   Save: PtrUInt;
   Line: PByte;
   LineLen: PtrUInt;
@@ -762,20 +762,20 @@ begin
   end;
 end;
 
-function EncodeValue(const AValue: TValue; const AOpts: TEncodeOptions;
+function EncodeValue(const AValue: TSerializable; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean; forward;
 function EncodeHeader(ABuf: PByte; ACap, AAt: PtrUInt;
   APrefix: AnsiString; ANum: Int64): Boolean; forward;
 { Forward because EncodeAggregate needs it and the body sits later. }
 function DigitCount(AValue: Int64): Integer; forward;
 
-function EncodeAggregate(const AValue: TValue; const AOpts: TEncodeOptions;
+function EncodeAggregate(const AValue: TSerializable; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean;
 var
   Total: Integer;
-  State: PValueChunk;
+  State: PSerializableChunk;
   Idx: Integer;
-  Item: TValue;
+  Item: TSerializable;
   At: PtrUInt;
   Prefix: AnsiString;
 begin
@@ -864,7 +864,7 @@ begin
   Result := PutText(ABuf, ACap, At, #13#10);
 end;
 
-function EncodeValue(const AValue: TValue; const AOpts: TEncodeOptions;
+function EncodeValue(const AValue: TSerializable; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap, AAt: PtrUInt; out AWritten: PtrUInt): Boolean;
 var
   Head: AnsiString;
@@ -1028,7 +1028,7 @@ begin
   end;
 end;
 
-function RespEncode(const AValue: TValue; const AOpts: TEncodeOptions;
+function RespEncode(const AValue: TSerializable; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
   out AErr: TCodecError): Boolean;
 begin

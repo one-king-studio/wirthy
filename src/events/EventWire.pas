@@ -15,7 +15,7 @@ unit EventWire;
 
   PURE BY DESIGN. Bytes in, a frame out. No socket, no connection state, no
   allocation policy - so every test here is a byte-array test with no loop and no
-  thread, which is the same separation SupportResp uses and for the same reason.
+  thread, which is the same separation Resp uses and for the same reason.
 
   NEED-MORE IS NOT AN ERROR. A truncated buffer returns False with AConsumed = 0,
   so a caller appends and retries from the same offset. A corrupt length is an

@@ -21,7 +21,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, SyncObjs, BaseUnix, Sockets,
-  SupportSlice, NetWebSocketAccept, HttpTypes, HttpParser, HttpResponse,
+  Slice, NetWebSocketAccept, HttpTypes, HttpParser, HttpResponse,
   HttpWebSocketUpgrade,
   NetWebSocketFrame, HttpProtocol, NetProtocol, ServerHttpReactor;
 

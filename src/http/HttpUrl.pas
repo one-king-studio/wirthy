@@ -20,7 +20,7 @@ unit HttpUrl;
 interface
 
 uses
-  SysUtils, SupportSlice;
+  SysUtils, Slice;
 
 const
   { 2 KiB is RFC 9110's recommendation for a request target, plus room for the

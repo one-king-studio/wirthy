@@ -26,7 +26,7 @@ interface
 uses
   { NetWebSocketFrame for TWsRole: a unit does NOT re-export the identifiers of
     the units it uses, so wrServer has to come in explicitly. }
-  SysUtils, SupportSlice, SupportArena, NetProtocol, NetWebSocketFrame,
+  SysUtils, Slice, Arena, NetProtocol, NetWebSocketFrame,
   NetWebSocket, HttpTypes, HttpParser, HttpResponse, HttpWebSocketUpgrade;
 
 type

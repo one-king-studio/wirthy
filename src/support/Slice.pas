@@ -1,4 +1,4 @@
-unit SupportSlice;
+unit Slice;
 { TSlice: a byte view over storage owned by someone else.
 
   Lives in src/support (leaf) because validation, routing and session all need a

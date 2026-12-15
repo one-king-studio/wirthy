@@ -241,7 +241,7 @@ about the deployment.
 - [x] `ponytail:` on the console sink, naming the blocking ceiling and the
       ring-buffer upgrade path (a thread started after fork)
 - [x] `ponytail:` on the flat field model, naming the nesting ceiling and the
-      `TValue` overload as the upgrade path
+      `TSerializable` overload as the upgrade path
 - [x] `ROADMAP.md`'s `Io_Reactor` row corrected — it listed `log` as a dependency
       the reactor cannot have
 - [x] `make check` green four times through the phases; final: **798 tests, 0

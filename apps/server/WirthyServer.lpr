@@ -14,13 +14,13 @@ program WirthyServer;
 
 uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
-  SysUtils, Classes, SupportVersion, SupportSlice, HttpTypes, HttpParser,
+  SysUtils, Classes, Version, Slice, HttpTypes, HttpParser,
   NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
   HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls,
   HttpProtocol, HttpOutboundExchange, NetOutbound, NetProtocol,
   NetWebSocket, NetWebSocketFrame,
   HttpWebSocketUpgrade, ServerSettings, ConfigStore, LogCore, LogFacade,
-  SupportValue, SupportJson, SupportArena;
+  Serializable, Json, Arena;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -108,7 +108,7 @@ type
     function ActCtx(const ARequest: TRequest; var AResponse: TResponse;
       const ACtx: TRequestContext): Boolean;
     { A REST-shaped endpoint: POST a JSON body, get JSON back, decoded and
-      encoded by OUR serialization library (SupportJson over SupportValue) - no
+      encoded by OUR serialization library (Json over Serializable) - no
       third-party parser anywhere in the path. }
     function ActJson(const ARequest: TRequest; var AResponse: TResponse;
       const ACtx: TRequestContext): Boolean;
@@ -628,7 +628,7 @@ function TDemoApp.ActJson(const ARequest: TRequest; var AResponse: TResponse;
   const ACtx: TRequestContext): Boolean;
 var
   Arena: TArena;
-  Val, Reply: TValue;
+  Val, Reply: TSerializable;
   Consumed: PtrUInt;
   Err: TJsonError;
   Buf: array[0..1023] of Byte;
@@ -636,7 +636,7 @@ var
   Body: string;
 begin
   { REST shape: POST a JSON body, get JSON back. BOTH directions go through our
-    own serialization library - JsonDecode into TValue, JsonEncode out of it -
+    own serialization library - JsonDecode into TSerializable, JsonEncode out of it -
     so no third-party parser sits anywhere in this path.
 
     A PER-REQUEST ARENA, local and freed here: the decode owns everything it

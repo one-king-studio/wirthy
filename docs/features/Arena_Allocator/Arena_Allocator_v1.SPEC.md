@@ -81,7 +81,7 @@ rounded up, so `Used` may exceed the sum of requested sizes.
   ~2.3 MiB at 10k versus 2.7 MiB for individual allocations. This unit is the
   mechanism behind that number.
 - **Nothing else in the tree**: `src/support` currently holds only
-  `SupportVersion`.
+  `Version`.
 - **Rejected**: `TMemoryStream` (copies on grow, not a bump allocator);
   `TList<T>` (per-item capacity growth, not bulk-free).
 

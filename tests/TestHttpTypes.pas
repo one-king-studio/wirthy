@@ -13,7 +13,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportSlice, HttpTypes;
+  Slice, HttpTypes;
 
 type
   THttpTypesTest = class(TTestCase)

@@ -91,10 +91,10 @@ layer with global state.
 - [ ] A user-supplied `ILogSink` needs no change to `src/log`. Demonstrated by a
       test that implements one and receives records.
 - [ ] Structured fields are carried on the record as **POD key/value `TSlice`
-      pairs**, not `TValue`. Renegotiated in the SPEC with the reason: `TValue`
+      pairs**, not `TSerializable`. Renegotiated in the SPEC with the reason: `TSerializable`
       is arena-owned, so a field-bearing log call would need an arena and an
       allocation per field, which is how loggers stop being called. The stated
-      ceiling is no nested structures in a field, with a `TValue` overload as
+      ceiling is no nested structures in a field, with a `TSerializable` overload as
       the upgrade path once a caller needs depth.
 - [ ] The **logging service** is a `TService` registered as a **singleton**, so
       it is built once at `Boot` and disposed at `Shutdown`.
@@ -173,7 +173,7 @@ None.
 
 | Depends on | Why |
 | --- | --- |
-| `src/support` | `TValue` + `SupportJson` for structured fields; `TSlice` |
+| `src/support` | `TSerializable` + `Json` for structured fields; `TSlice` |
 | `src/container` | the singleton registration and the facade's resolution |
 | `src/config` | level and sink selection at boot |
 
@@ -244,7 +244,7 @@ Impact is 7 rather than higher because a framework that serves requests fine
 without logging does not fail for lack of it — but every *diagnosis* is worse, and
 `fpc-gotchas.md` records one case where the empty log was the only available tell.
 Confidence is high because the mechanism is small and the seams already exist
-(`TValue`, JSON, the container, the lifecycle stages for request scoping — note
+(`TSerializable`, JSON, the container, the lifecycle stages for request scoping — note
 `StageName`'s own comment states it exists "for logging").
 Ease is 6: the pure half is straightforward, and the facade's prerequisite in
 `src/container` is the only genuinely new surface.

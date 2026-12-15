@@ -20,7 +20,7 @@ interface
 
 uses
   SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  SupportSlice, NetProtocol, NetWebSocketFrame, NetWebSocketMessage, NetWebSocket;
+  Slice, NetProtocol, NetWebSocketFrame, NetWebSocketMessage, NetWebSocket;
 
 type
   TMessageSink = class

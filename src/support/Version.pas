@@ -1,4 +1,4 @@
-unit SupportVersion;
+unit Version;
 { The project identity: the one place a version string lives.
 
   The server's `--version`, the startup banner and the tests all read it from

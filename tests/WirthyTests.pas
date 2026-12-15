@@ -3,7 +3,7 @@ program WirthyTests;
 
   Run all:        ./wirthy-tests --all --format=plain
   List tests:     ./wirthy-tests --list
-  Run one suite:  ./wirthy-tests --suite=TSupportVersionTest --format=plain
+  Run one suite:  ./wirthy-tests --suite=TVersionTest --format=plain
   JUnit for CI:   ./wirthy-tests --all --format=xml --file=results.xml
 
   Every tests/test_<unit>.pas must be added to the `uses` clause below: FPC
@@ -16,8 +16,8 @@ uses
     cwstring immediately after it for non-ASCII text. See fpc-gotchas.md. }
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, fpcunit, testregistry, consoletestrunner,
-  TestSupportVersion, TestSupportArena, TestSupportSlice, TestSupportValue,
-  TestSupportResp, TestSupportJson,
+  TestVersion, TestArena, TestSlice, TestSerializable,
+  TestResp, TestJson,
   TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
   TestNetBufferPool, TestHttpReactor, TestNetAsyncBridge, TestHttpResponse,
   TestHttpLifecycle, TestHttpRouter, TestContainerRegistry, TestNetTls,

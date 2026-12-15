@@ -17,7 +17,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportSlice, HttpTypes, HttpParser;
+  Slice, HttpTypes, HttpParser;
 
 type
   THttpParserAdversarialTest = class(TTestCase)

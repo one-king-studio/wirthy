@@ -56,7 +56,7 @@ no reason to build.
    — run on the same foundation. A framework has no supervisor.
 
 3. **Serialization below HTTP** (`docs/features/Serialization/`).
-   `TValue`, RESP3 and JSON live in `src/support` (index 1), not in `src/http`.
+   `TSerializable`, RESP3 and JSON live in `src/support` (index 1), not in `src/http`.
    They were put there because the **event bus and the cache** both need
    length-prefixed binary framing, and `src/events` (6) cannot reach `src/cache`
    (7). That ordering constraint is a runtime-structural decision; under a

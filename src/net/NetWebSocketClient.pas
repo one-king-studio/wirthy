@@ -29,7 +29,7 @@ uses
     6455 work at index 2, and reaching up to src/http for it would violate the
     one-way rule - which the architecture test caught when it was written the
     other way round. The handshake VALIDATION still lives in src/http. }
-  SysUtils, Classes, BaseUnix, Sockets, SupportSlice, NetTcpConnect, NetProtocol,
+  SysUtils, Classes, BaseUnix, Sockets, Slice, NetTcpConnect, NetProtocol,
   NetWebSocketFrame, NetWebSocketAccept, NetWebSocket;
 
 type

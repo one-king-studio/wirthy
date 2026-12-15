@@ -27,7 +27,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, ctypes, BaseUnix,
-  SupportSlice, HttpTypes, HttpResponse, ServerHttpReactor;
+  Slice, HttpTypes, HttpResponse, ServerHttpReactor;
 
 type
   TInteropRunner = class(TThread)

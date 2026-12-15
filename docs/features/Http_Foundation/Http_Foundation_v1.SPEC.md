@@ -30,7 +30,7 @@ the parser consumes a buffer the reactor fills.
 
 ### The slice primitive
 
-Lives in `src/support/SupportSlice.pas`, because `validation`, `routing` and
+Lives in `src/support/Slice.pas`, because `validation`, `routing` and
 `session` all need a text view and none of them may depend on `src/http` (the
 one-way rule).
 
@@ -220,7 +220,7 @@ const
 - **`fcl-web`'s `fphttpserver`** — rejected as a server: measured thread-per-
   request (idle 1 → 10 concurrent → 11 threads). See the FEATURE.
 - **`fphttpstatus`** — not used; the constants are retyped and owned.
-- **`SupportArena`** — the request arena; already built and measured.
+- **`Arena`** — the request arena; already built and measured.
 - **`AsyncQueue`** — for handing a parsed request to a worker (later feature).
 
 ### Component Boundaries

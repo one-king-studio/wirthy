@@ -124,7 +124,7 @@ and the earlier version of this document said the opposite.
 ## Why this does not change the design decision
 
 RESP3 was chosen for **binary safety** and a **type model that maps onto
-`TValue`** — JSON cannot carry non-UTF-8 bytes without base64, which is a
+`TSerializable`** — JSON cannot carry non-UTF-8 bytes without base64, which is a
 correctness property. The measurement leaves that reasoning intact.
 
 What it does change is the *justification anyone should use*:
@@ -142,11 +142,11 @@ operation. `GetTickCount64` millisecond resolution amortised over the iteration
 count (~1% error at 100 KB).
 
 **fcl-json's encode number includes building the `TJSONData` tree from our
-`TValue`**, because that is what using it actually requires — there is no path from
-a `TValue` to text in fcl without a tree. Recorded rather than hidden; it makes
+`TSerializable`**, because that is what using it actually requires — there is no path from
+a `TSerializable` to text in fcl without a tree. Recorded rather than hidden; it makes
 fcl look worse on encode than a pure serialiser would.
 
-**The JSON codec compared here is `SupportJson.pas`, written in this session.** It
+**The JSON codec compared here is `Json.pas`, written in this session.** It
 is not tuned. A tuned JSON parser would close much of the 3.4× implementation gap
 and some of the format gap on scalars — but cannot close the string gap, because
 that one is structural: scanning versus not scanning.

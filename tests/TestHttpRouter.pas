@@ -16,7 +16,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportSlice, HttpTypes, HttpResponse, HttpContext, HttpRouter;
+  Slice, HttpTypes, HttpResponse, HttpContext, HttpRouter;
 
 type
   { Records what it was asked to serve, so a test can prove the RIGHT action ran

@@ -25,9 +25,9 @@ unit ServerHttpReactor;
 interface
 
 uses
-  SysUtils, BaseUnix, Sockets, SupportSlice, HttpTypes, HttpParser, NetMultiplexer,
+  SysUtils, BaseUnix, Sockets, Slice, HttpTypes, HttpParser, NetMultiplexer,
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
-  SupportArena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
+  Arena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
   ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetOutbound, NetListen,
   NetTlsCert, NetReactorCore, LogCore, LogFacade, EventBus, EventIpc;
 

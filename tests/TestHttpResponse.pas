@@ -15,7 +15,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportSlice, SupportArena, HttpTypes, HttpResponse;
+  Slice, Arena, HttpTypes, HttpResponse;
 
 type
   { A TBodyLength implementation: a method pointer is required, so it needs an

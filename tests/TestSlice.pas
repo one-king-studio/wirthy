@@ -1,4 +1,4 @@
-unit TestSupportSlice;
+unit TestSlice;
 { Tests for TSlice (docs/features/Http_Foundation/).
 
   Slices are the primitive the whole zero-copy design rests on: every request
@@ -11,10 +11,10 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportSlice;
+  Slice;
 
 type
-  TSupportSliceTest = class(TTestCase)
+  TSliceTest = class(TTestCase)
   published
     procedure SliceEqMatchesExactBytes;
     procedure SliceEqRejectsDifferentLength;
@@ -43,12 +43,12 @@ begin
   Result.Len := PtrUInt(Length(S));
 end;
 
-procedure TSupportSliceTest.SliceEqMatchesExactBytes;
+procedure TSliceTest.SliceEqMatchesExactBytes;
 begin
   AssertTrue(SliceEq(ViewOf('hello'), 'hello'));
 end;
 
-procedure TSupportSliceTest.SliceEqRejectsDifferentLength;
+procedure TSliceTest.SliceEqRejectsDifferentLength;
 begin
   { The short-circuit that matters: a prefix must not match. }
   AssertFalse('prefix must not match', SliceEq(ViewOf('hell'), 'hello'));
@@ -56,12 +56,12 @@ begin
   AssertFalse('empty must not match non-empty', SliceEq(SliceEmpty, 'hello'));
 end;
 
-procedure TSupportSliceTest.SliceEqRejectsDifferentBytes;
+procedure TSliceTest.SliceEqRejectsDifferentBytes;
 begin
   AssertFalse(SliceEq(ViewOf('Hello'), 'hello'));
 end;
 
-procedure TSupportSliceTest.SliceEqNoCaseIgnoresAsciiCase;
+procedure TSliceTest.SliceEqNoCaseIgnoresAsciiCase;
 begin
   AssertTrue(SliceEqNoCase(ViewOf('HOST'), 'host'));
   AssertTrue(SliceEqNoCase(ViewOf('host'), 'HOST'));
@@ -69,7 +69,7 @@ begin
   AssertFalse('different letters still differ', SliceEqNoCase(ViewOf('hostx'), 'host'));
 end;
 
-procedure TSupportSliceTest.SliceSameComparesTwoSlices;
+procedure TSliceTest.SliceSameComparesTwoSlices;
 begin
   AssertTrue(SliceSame(ViewOf('abc'), ViewOf('abc')));
   AssertFalse(SliceSame(ViewOf('abc'), ViewOf('abd')));
@@ -77,23 +77,23 @@ begin
   AssertTrue('two empty slices are the same', SliceSame(SliceEmpty, SliceEmpty));
 end;
 
-procedure TSupportSliceTest.SliceSameNoCaseIgnoresCase;
+procedure TSliceTest.SliceSameNoCaseIgnoresCase;
 begin
   AssertTrue(SliceSameNoCase(ViewOf('Content-Length'), ViewOf('content-length')));
   AssertFalse(SliceSameNoCase(ViewOf('abc'), ViewOf('abd')));
 end;
 
-procedure TSupportSliceTest.EmptySliceIsEmpty;
+procedure TSliceTest.EmptySliceIsEmpty;
 begin
   AssertTrue(SliceIsEmpty(SliceEmpty));
 end;
 
-procedure TSupportSliceTest.NonEmptySliceIsNotEmpty;
+procedure TSliceTest.NonEmptySliceIsNotEmpty;
 begin
   AssertFalse(SliceIsEmpty(ViewOf('x')));
 end;
 
-procedure TSupportSliceTest.SliceTextCopiesTheBytes;
+procedure TSliceTest.SliceTextCopiesTheBytes;
 var
   S: AnsiString;
   V: TSlice;
@@ -105,23 +105,23 @@ begin
   AssertEquals('copied', SliceText(V));
 end;
 
-procedure TSupportSliceTest.SliceHasCRLFDetectsCR;
+procedure TSliceTest.SliceHasCRLFDetectsCR;
 begin
   AssertTrue(SliceHasCRLF(ViewOf('a'#13'b')));
 end;
 
-procedure TSupportSliceTest.SliceHasCRLFDetectsLF;
+procedure TSliceTest.SliceHasCRLFDetectsLF;
 begin
   AssertTrue(SliceHasCRLF(ViewOf('a'#10'b')));
 end;
 
-procedure TSupportSliceTest.SliceHasCRLFAcceptsCleanText;
+procedure TSliceTest.SliceHasCRLFAcceptsCleanText;
 begin
   AssertFalse(SliceHasCRLF(ViewOf('text/plain; charset=utf-8')));
   AssertFalse('empty has no CRLF', SliceHasCRLF(SliceEmpty));
 end;
 
-procedure TSupportSliceTest.SliceEqMatchesTheWholeSliceOnly;
+procedure TSliceTest.SliceEqMatchesTheWholeSliceOnly;
 var
   Buf: AnsiString;
   V: TSlice;
@@ -135,6 +135,6 @@ begin
 end;
 
 initialization
-  RegisterTest(TSupportSliceTest);
+  RegisterTest(TSliceTest);
 
 end.

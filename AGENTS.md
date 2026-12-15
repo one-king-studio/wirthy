@@ -87,7 +87,7 @@ Full pattern: `docs/guidelines/ponytail.md`.
 ## Project Structure
 
 - `src/` — the library units, one subdirectory per library, PascalCase files
-  (`SupportVersion.pas`) in `SupportVersion`-style names. The subdirectories are
+  (`Version.pas`) in `Version`-style names. The subdirectories are
   listed, in dependency order, in `docs/guidelines/architecture.md`.
 - `src/async/` — the vendored Async Core (see `docs/features/Async_Core/`).
   Vendored, pinned, and extractable: nothing here may `uses` a wirthy unit.

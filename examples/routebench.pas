@@ -12,7 +12,7 @@ program routebench;
 
 uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
-  SysUtils, SupportSlice, HttpTypes, HttpResponse, HttpRouter;
+  SysUtils, Slice, HttpTypes, HttpResponse, HttpRouter;
 
 type
   TNoop = class

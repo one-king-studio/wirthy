@@ -40,8 +40,8 @@ const
     would need an allocation per level on a path that must stay cheap, and the
     record must remain copyable into a bounded queue. The ceiling is a field
     whose value is itself structured - an array of ids, say - which has to be
-    formatted by the caller. The upgrade path is a TValue overload alongside
-    these, once a caller genuinely needs depth; TValue is arena-owned, so that
+    formatted by the caller. The upgrade path is a TSerializable overload alongside
+    these, once a caller genuinely needs depth; TSerializable is arena-owned, so that
     overload will need an arena passed in, which is exactly the plumbing this
     flat shape avoids. }
   LogMaxFields = 8;

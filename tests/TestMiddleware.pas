@@ -11,7 +11,7 @@ unit TestMiddleware;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, SupportSlice, SupportArena,
+  Classes, SysUtils, fpcunit, testregistry, Slice, Arena,
   HttpTypes, HttpResponse, HttpContext, HttpMiddleware;
 
 type

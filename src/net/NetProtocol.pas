@@ -26,7 +26,7 @@ unit NetProtocol;
 interface
 
 uses
-  SysUtils, SupportSlice;
+  SysUtils, Slice;
 
 type
   { What a protocol wants the reactor to do next. The reactor is a dumb executor

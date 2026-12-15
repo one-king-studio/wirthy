@@ -5,12 +5,12 @@ program float_format_bench;
   Ryu exists to replace the dtoa/FloatToStrF path. Before porting it (a real
   algorithm: 128-bit multiply, precomputed tables, shortest-round-trip proof),
   measure whether the cost justifies it. }
-uses SysUtils, SupportSlice, SupportArena, SupportValue, SupportJson;
+uses SysUtils, Slice, Arena, Serializable, Json;
 var
-  A: TArena; V: TValue; I, K, N, R: Integer; T0, T1: Int64;
+  A: TArena; V: TSerializable; I, K, N, R: Integer; T0, T1: Int64;
   Buf: array[0..8*1024*1024-1] of Byte; W: PtrUInt; E: TJsonError;
   S: AnsiString; D: Double; Us: Double;
-  Doc: TValue; Rec: TValue;
+  Doc: TSerializable; Rec: TSerializable;
 begin
   { (a) FloatToStrF alone, 1,000,000 conversions. }
   R := 1000000;

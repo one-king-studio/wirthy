@@ -15,7 +15,7 @@ unit TestHttpUrl;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, SupportSlice, HttpUrl;
+  Classes, SysUtils, fpcunit, testregistry, Slice, HttpUrl;
 
 type
   THttpUrlTest = class(TTestCase)

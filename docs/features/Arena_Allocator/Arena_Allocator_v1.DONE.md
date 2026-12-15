@@ -13,7 +13,7 @@ first.
 
 - [x] **Add the test unit** to `uses` in `tests/WirthyTests.pas`
 - [x] **Define the type** `TArena` (a plain POD record with methods) and
-      `EArenaExhausted` in `src/support/SupportArena.pas`
+      `EArenaExhausted` in `src/support/Arena.pas`
 
 ## Phase 2: Core Implementation
 
@@ -52,9 +52,9 @@ first.
 ## Files
 
 ```
-src/support/SupportArena.pas        the unit
-tests/TestSupportArena.pas          the suite
-tests/WirthyTests.pas               (add TestSupportArena to uses)
+src/support/Arena.pas        the unit
+tests/TestArena.pas          the suite
+tests/WirthyTests.pas               (add TestArena to uses)
 ```
 
 ## Deviations from the specification

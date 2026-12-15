@@ -18,7 +18,7 @@ unit TestServerSettings;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, SupportSlice, HttpTypes,
+  Classes, SysUtils, fpcunit, testregistry, Slice, HttpTypes,
   HttpResponse, HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry,
   NetTls, ServerHttpReactor, ServerSettings, ServerCluster, ConfigStore;
 

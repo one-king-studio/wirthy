@@ -92,7 +92,7 @@ type
 
   { POD. Both slices and the message slice point at storage owned by the CALLER
     and are valid ONLY for the duration of the sink call - the same contract
-    TValue has, and for the same reason: no allocation on the log path. A sink
+    TSerializable has, and for the same reason: no allocation on the log path. A sink
     that retains a record (TCaptureLogSink) must copy it into its own storage. }
   TLogField = record
     Key: TSlice;
@@ -275,9 +275,9 @@ Climbed before designing:
 | One line? | No. |
 
 **Changed from the FEATURE, deliberately.** The FEATURE said structured fields
-are carried as `TValue`. They are **slices**, not `TValue`. Reasons, in order:
+are carried as `TSerializable`. They are **slices**, not `TSerializable`. Reasons, in order:
 
-1. `TValue` is **arena-owned**, so every structured log call would need a caller
+1. `TSerializable` is **arena-owned**, so every structured log call would need a caller
    arena and an allocation per field. `TLog.Info('x', ['id', 42])` would become
    plumbing instead of a line of code, which is how loggers stop being used.
 2. A POD key/value slice pair is allocation-free, and needs no arena to be
@@ -286,7 +286,7 @@ are carried as `TValue`. They are **slices**, not `TValue`. Reasons, in order:
    because the values are text either way.
 
 The ceiling is stated: no nested structures in a field. `ponytail:` in the code
-should name it, with "a `TValue` overload once a caller needs depth" as the
+should name it, with "a `TSerializable` overload once a caller needs depth" as the
 upgrade path. The FEATURE's bullet is corrected to match.
 
 ### Component Boundaries
@@ -533,6 +533,6 @@ path must be amortised over millions of calls or it measures zero.
 - A bounded ring-buffer sink with off-loop draining, once a blocking console sink
   is measured to matter. That is the stated ceiling of the synchronous sink.
 - An event-bus sink, once `Events` lands: a record is a natural event.
-- A `TValue` field overload, once a caller needs a nested structure.
+- A `TSerializable` field overload, once a caller needs a nested structure.
 - Request-scoped correlation, once `TLifecycle` supplies a request id: a field on
   the record, never an ambient global.

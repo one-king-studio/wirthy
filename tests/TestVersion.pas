@@ -1,5 +1,5 @@
-unit TestSupportVersion;
-{ Tests for SupportVersion: the identity contract every other gate leans on. }
+unit TestVersion;
+{ Tests for Version: the identity contract every other gate leans on. }
 
 {$mode delphi}{$H+}
 
@@ -7,10 +7,10 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportVersion;
+  Version;
 
 type
-  TSupportVersionTest = class(TTestCase)
+  TVersionTest = class(TTestCase)
   published
     procedure BannerCarriesTheNameAndTheVersion;
     procedure VersionIsSemantic;
@@ -19,12 +19,12 @@ type
 
 implementation
 
-procedure TSupportVersionTest.BannerCarriesTheNameAndTheVersion;
+procedure TVersionTest.BannerCarriesTheNameAndTheVersion;
 begin
   AssertEquals('banner', 'wirthy ' + WirthyVersion, VersionBanner);
 end;
 
-procedure TSupportVersionTest.VersionIsSemantic;
+procedure TVersionTest.VersionIsSemantic;
 var
   Parts: TStringArray;
   I, N: Integer;
@@ -42,12 +42,12 @@ begin
   end;
 end;
 
-procedure TSupportVersionTest.NameIsLowercase;
+procedure TVersionTest.NameIsLowercase;
 begin
   AssertEquals('name', LowerCase(WirthyName), WirthyName);
 end;
 
 initialization
-  RegisterTest(TSupportVersionTest);
+  RegisterTest(TVersionTest);
 
 end.

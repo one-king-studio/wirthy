@@ -1,10 +1,10 @@
-unit SupportJson;
-{ JSON encode and decode over TValue.
+unit Json;
+{ JSON encode and decode over TSerializable.
 
   THE MAPPING IS TOTAL BY DESIGN. JSON has no native form for several RESP3 types,
   so each is given a marker rather than refused - otherwise the cross-codec
   round-trip (a value read from RESP must write as JSON) would be conditional and
-  the single TValue model would not be worth having.
+  the single TSerializable model would not be worth having.
 
     vkNull                     null
     vkBool                     true / false
@@ -42,7 +42,7 @@ unit SupportJson;
 interface
 
 uses
-  SysUtils, SupportSlice, SupportArena, SupportValue;
+  SysUtils, Slice, Arena, Serializable;
 
 type
   TJsonResult = (jrComplete, jrNeedMore, jrError);
@@ -85,10 +85,10 @@ function JsonErrorOf(AKind: TJsonErrorKind; AOffset: PtrUInt;
   const ADetail: string): TJsonError;
 
 function JsonDecode(const AInput: TSlice; AArena: PArena;
-  const ALimits: TJsonLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  const ALimits: TJsonLimits; out AValue: TSerializable; out AConsumed: PtrUInt;
   out AErr: TJsonError): TJsonResult;
 
-function JsonEncode(const AValue: TValue; const AOpts: TJsonOptions;
+function JsonEncode(const AValue: TSerializable; const AOpts: TJsonOptions;
   ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
   out AErr: TJsonError): Boolean;
 
@@ -151,7 +151,7 @@ begin
     end;
 end;
 
-function ParseJValue(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult; forward;
+function ParseJValue(var P: TJParser; ADepth: Integer; out V: TSerializable): TJsonResult; forward;
 
 { Grow an output buffer, doubling, with a WRAP-PROOF ceiling.
 
@@ -226,7 +226,7 @@ begin
 end;
 
 { Parse a JSON string body (after the opening quote) into an arena buffer. }
-function ParseJString(var P: TJParser; out V: TValue): TJsonResult;
+function ParseJString(var P: TJParser; out V: TSerializable): TJsonResult;
 var
   Buf: PByte;
   Len, Cap: Integer;
@@ -396,7 +396,7 @@ begin
   Result := jrComplete;
 end;
 
-function ParseJNumber(var P: TJParser; out V: TValue): TJsonResult;
+function ParseJNumber(var P: TJParser; out V: TSerializable): TJsonResult;
 var
   Start: PtrUInt;
   IsInt: Boolean;
@@ -495,10 +495,10 @@ begin
   Result := jrComplete;
 end;
 
-function ParseJArray(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult;
+function ParseJArray(var P: TJParser; ADepth: Integer; out V: TSerializable): TJsonResult;
 var
   R: TJsonResult;
-  Item: TValue;
+  Item: TSerializable;
 begin
   V := ValueAggregate(vkArray);
   SkipWs(P);
@@ -527,10 +527,10 @@ begin
   end;
 end;
 
-function ParseJObject(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult;
+function ParseJObject(var P: TJParser; ADepth: Integer; out V: TSerializable): TJsonResult;
 var
   R: TJsonResult;
-  Key, Item: TValue;
+  Key, Item: TSerializable;
 begin
   V := ValueAggregate(vkMap);
   SkipWs(P);
@@ -578,7 +578,7 @@ begin
   end;
 end;
 
-function ParseJValue(var P: TJParser; ADepth: Integer; out V: TValue): TJsonResult;
+function ParseJValue(var P: TJParser; ADepth: Integer; out V: TSerializable): TJsonResult;
 var
   R: TJsonResult;
 begin
@@ -636,7 +636,7 @@ begin
 end;
 
 function JsonDecode(const AInput: TSlice; AArena: PArena;
-  const ALimits: TJsonLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  const ALimits: TJsonLimits; out AValue: TSerializable; out AConsumed: PtrUInt;
   out AErr: TJsonError): TJsonResult;
 var
   P: TJParser;
@@ -881,15 +881,15 @@ begin
   end;
 end;
 
-function EncodeJValue(const V: TValue; const AOpts: TJsonOptions;
+function EncodeJValue(const V: TSerializable; const AOpts: TJsonOptions;
   var O: TOut; ADepth: Integer): Boolean; forward;
 
-function EncodeJAggregate(const V: TValue; const AOpts: TJsonOptions;
+function EncodeJAggregate(const V: TSerializable; const AOpts: TJsonOptions;
   var O: TOut; ADepth: Integer): Boolean;
 var
-  State: PValueChunk;
+  State: PSerializableChunk;
   Idx: Integer;
-  Item: TValue;
+  Item: TSerializable;
   First: Boolean;
   IsObject: Boolean;
 begin
@@ -935,7 +935,7 @@ begin
   Result := O.Ok;
 end;
 
-function EncodeJValue(const V: TValue; const AOpts: TJsonOptions;
+function EncodeJValue(const V: TSerializable; const AOpts: TJsonOptions;
   var O: TOut; ADepth: Integer): Boolean;
 var
   S: AnsiString;
@@ -1013,7 +1013,7 @@ begin
   Result := O.Ok;
 end;
 
-function JsonEncode(const AValue: TValue; const AOpts: TJsonOptions;
+function JsonEncode(const AValue: TSerializable; const AOpts: TJsonOptions;
   ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
   out AErr: TJsonError): Boolean;
 var

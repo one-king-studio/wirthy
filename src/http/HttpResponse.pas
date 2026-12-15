@@ -31,7 +31,7 @@ unit HttpResponse;
 interface
 
 uses
-  SysUtils, SupportSlice, SupportArena, HttpTypes;
+  SysUtils, Slice, Arena, HttpTypes;
 
 const
   { A header name or value containing CR/LF is a response-splitting attack. }

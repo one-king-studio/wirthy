@@ -13,7 +13,7 @@ interface
 
 uses
   SysUtils, fpcunit, testregistry,
-  SupportSlice, SupportArena, NetWebSocketAccept, HttpTypes, HttpParser,
+  Slice, Arena, NetWebSocketAccept, HttpTypes, HttpParser,
   HttpResponse, HttpWebSocketUpgrade;
 
 type

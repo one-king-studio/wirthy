@@ -27,7 +27,7 @@ unit HttpRouter;
 interface
 
 uses
-  SysUtils, SupportSlice, HttpTypes, HttpResponse, HttpContext;
+  SysUtils, Slice, HttpTypes, HttpResponse, HttpContext;
 
 type
   { The set of verbs a path accepts. Declared here rather than in HttpTypes

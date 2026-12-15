@@ -153,7 +153,7 @@ None. This is infrastructure, ordered first because other features depend on it.
 **Ordering note — RESOLVED.** RESP and the event bus both need length-prefixed,
 binary-safe framing. `src/events` (6) cannot reach `src/cache` (7), so a framer
 living in the cache would have to be duplicated. The `Serialization` feature
-settles this: the **`TValue` primitive and the RESP3/JSON codecs live in
+settles this: the **`TSerializable` primitive and the RESP3/JSON codecs live in
 `src/support` (index 1)**, which every consumer can reach, and the RESP *protocol
 driver* stays in `src/cache`. The bus depends on the codec, not on the cache.
 Serialization ships first, because it is smaller and unblocks both.

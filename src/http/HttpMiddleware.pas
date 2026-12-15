@@ -27,7 +27,7 @@ unit HttpMiddleware;
 interface
 
 uses
-  SysUtils, SupportSlice, HttpTypes, HttpResponse, HttpContext;
+  SysUtils, Slice, HttpTypes, HttpResponse, HttpContext;
 
 type
   { The next link. Calling it runs the rest of the chain and eventually the

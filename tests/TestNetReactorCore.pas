@@ -17,7 +17,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  SupportSlice, NetProtocol, NetReactorCore;
+  Slice, NetProtocol, NetReactorCore;
 
 type
   { Echoes whatever arrives, prefixed so a test can tell the fixture answered. }

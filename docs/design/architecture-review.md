@@ -25,7 +25,7 @@ interface clauses it reads*:
   real, not aspirational.
 - **No HTTP types leak downward.** `HttpTypes` is used by 11 files in `src/http`
   and 3 in `src/server`, and by nothing below them.
-- **`SupportSlice` is the true leaf.** 18 files depend on it — the one type the
+- **`Slice` is the true leaf.** 18 files depend on it — the one type the
   whole zero-copy design rests on.
 - **The vendored core stays vendored.** `src/async` (9,102 lines) uses nothing
   of ours, and `make async-isolation` compiles it alone.
@@ -43,7 +43,7 @@ units have implementation-section `uses` clauses that are therefore unchecked:**
 | `src/http/HttpWebSocketUpgrade.pas` | `sha1` |
 | `src/net/NetTls.pas` | `BaseUnix`, `Sockets`, `SyncObjs` |
 | `src/net/NetWebSocketAccept.pas` | `sha1` |
-| `src/support/SupportVersion.pas` | `SysUtils` |
+| `src/support/Version.pas` | `SysUtils` |
 
 **None violates the rule today** — they are RTL or vendored units. But an
 implementation-section edge to a *higher* library would pass the gate silently,

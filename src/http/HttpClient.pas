@@ -24,7 +24,7 @@ unit HttpClient;
 interface
 
 uses
-  SysUtils, BaseUnix, Sockets, SupportSlice, SupportArena, HttpTypes,
+  SysUtils, BaseUnix, Sockets, Slice, Arena, HttpTypes,
   HttpParser, HttpResponse, HttpUrl, NetMultiplexer, NetTcpConnect, NetTls,
   NetTlsClient;
 

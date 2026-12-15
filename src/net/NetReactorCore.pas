@@ -31,7 +31,7 @@ unit NetReactorCore;
 interface
 
 uses
-  SysUtils, BaseUnix, Sockets, SupportSlice, NetMultiplexer, NetListen,
+  SysUtils, BaseUnix, Sockets, Slice, NetMultiplexer, NetListen,
   NetProtocol, NetOutbound, NetBufferPool;
 
 const

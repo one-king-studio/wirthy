@@ -6,13 +6,13 @@
 
 Two things, and the first is the point:
 
-1. **`TValue`** — a POD, arena-owned representation of a typed value covering the
+1. **`TSerializable`** — a POD, arena-owned representation of a typed value covering the
    **full RESP3 type set**: null, boolean, int64, bignum, double, bytes,
    simple-string, simple-error, blob-error, verbatim, list, map, set, and
    attribute-attached values. The shape everything serializes *to* and *from*.
 2. **Codecs** for it — **RESP3** (all of it, including streamed forms; with RESP2
    compatibility on the wire) and **JSON**, both producing and consuming
-   `TValue`.
+   `TSerializable`.
 
 It is the serialization substrate the rest of the runtime shares. It is not a
 protocol; it knows nothing about sockets, HTTP or Redis.
@@ -37,10 +37,10 @@ since the events design — the codec lives in `src/support` (index 1), so `even
 
 ## Why RESP3 as the primary format
 
-Its type set maps onto `TValue` — and with **full RESP3 support** (see below), onto
+Its type set maps onto `TSerializable` — and with **full RESP3 support** (see below), onto
 a deliberately wider one:
 
-| RESP3 | Prefix | `TValue` |
+| RESP3 | Prefix | `TSerializable` |
 | --- | --- | --- |
 | Blob string | `$` | bytes |
 | Streamed string | `$?` + `;chunks` | bytes (assembled) |
@@ -117,7 +117,7 @@ than mis-pair.
 
 Streamed strings and streamed aggregates mean the decoder **cannot be a pure
 "parse one value from a complete buffer" function**. It needs an incremental state
-machine that can suspend mid-value. That affects `TValue`'s construction (a list
+machine that can suspend mid-value. That affects `TSerializable`'s construction (a list
 built up in chunks is not a single allocation) and it is why the incremental
 contract in the acceptance criteria is not optional.
 
@@ -156,18 +156,18 @@ a dangling pointer**. Three further defects in the same unit:
 > a record that implements management operators is a **MANAGED** type. Do not put
 > one in a flat array, `FillChar` it, `Move` it, or store it in a buffer pool.
 
-**Therefore: `TValue` is POD and arena-owned.** Every node is allocated from a
+**Therefore: `TSerializable` is POD and arena-owned.** Every node is allocated from a
 caller-supplied `TArena`; the arena is reset to free everything in O(1); nothing
 is reference-counted, so there are no cycles to break and no hidden lifecycle.
 This is also why an explicit `Count` + pointer pair replaces the array header —
 nothing depends on a refcount surviving a `Move`.
 
-That property is what lets a `TValue` be built, encoded, and dropped inside a
+That property is what lets a `TSerializable` be built, encoded, and dropped inside a
 request without a single heap allocation in the steady state.
 
 ## Goals
 
-- One `TValue` that both codecs share, so a value read from RESP can be written
+- One `TSerializable` that both codecs share, so a value read from RESP can be written
   as JSON and vice versa.
 - **POD**: `FillChar`-safe, `Move`-safe, no managed fields, no refcounting.
 - **Complete RESP3**: every type, including streamed strings, streamed
@@ -175,8 +175,8 @@ request without a single heap allocation in the steady state.
 - **RESP2 compatibility** both ways, with RESP3-only types degraded explicitly
   rather than emitted as invalid RESP2.
 - JSON in and out, good enough for HTTP bodies today, with a **total** mapping
-  from `TValue` — including the types JSON has no native form for.
-- Pure: bytes in, `TValue` out. No sockets, no threads, no protocol state.
+  from `TSerializable` — including the types JSON has no native form for.
+- Pure: bytes in, `TSerializable` out. No sockets, no threads, no protocol state.
 - **Incremental**: the decoder is a resumable state machine, because streamed
   forms cannot be parsed from a single complete buffer.
 - Bounded: every parse is limited by caller-supplied caps and depth, so hostile
@@ -197,7 +197,7 @@ request without a single heap allocation in the steady state.
 
 ### Functional Requirements
 
-- [ ] `TValue` supports every RESP3 type: null, bool, int64, bignum, double,
+- [ ] `TSerializable` supports every RESP3 type: null, bool, int64, bignum, double,
       bytes, simple-string, simple-error, blob-error, verbatim (with format tag),
       list, map, **set**, and attribute-attached values.
 - [ ] Constructors/destructors are arena-scoped: `Done`/`Reset` on the arena
@@ -226,7 +226,7 @@ request without a single heap allocation in the steady state.
       (`"`, `\`, control chars) and UTF-8 passthrough.
 - [ ] JSON decode for every supported type, with correct escape handling and
       surrogate pairs.
-- [ ] **JSON mapping is total**: every `TValue` type has a defined JSON rendering
+- [ ] **JSON mapping is total**: every `TSerializable` type has a defined JSON rendering
       (bignum → string, bytes → base64 with a marker, verbatim → string, errors →
       `{error: ...}`), and the mapping is documented, because JSON has no
       equivalent for several RESP3 types. Unmappable is not an option — it would
@@ -241,7 +241,7 @@ request without a single heap allocation in the steady state.
 
 ### Non-Functional Requirements
 
-- [ ] **POD verified by construction**: a test asserts `TValue` contains no
+- [ ] **POD verified by construction**: a test asserts `TSerializable` contains no
       managed field (compile-time `SizeOf` check plus a `FillChar` round-trip
       test), because the reactor's connection state depends on this discipline.
 - [ ] **Bounded**: max depth and max total bytes are caller-supplied; exceeding
@@ -267,7 +267,7 @@ request without a single heap allocation in the steady state.
 ### Qualitative
 
 - A reader can tell from the unit which format is canonical (RESP3) and why.
-- Adding a third codec later touches no `TValue` code.
+- Adding a third codec later touches no `TSerializable` code.
 
 ## Constraints
 
@@ -277,9 +277,9 @@ request without a single heap allocation in the steady state.
 - `src/support` is index 1: it may use `src/async` and itself, and **nothing
   else**. No dependency on `net`, `http` or `cache` — that is what makes it
   shareable by all of them.
-- `TValue` must be safe to `FillChar` and `Move`, because callers will do both.
-- Existing support units are the precedent for API shape: `SupportSlice.pas`
-  (POD slice helpers) and `SupportArena.pas` (`Alloc`/`AllocZeroed`/`Reset`/`Done`).
+- `TSerializable` must be safe to `FillChar` and `Move`, because callers will do both.
+- Existing support units are the precedent for API shape: `Slice.pas`
+  (POD slice helpers) and `Arena.pas` (`Alloc`/`AllocZeroed`/`Reset`/`Done`).
 
 ### Business / Time
 
@@ -307,10 +307,10 @@ the feature.
 | Risk | Mitigation |
 | --- | --- |
 | **Lifetime bugs, exactly as in the earlier attempt** — borrowed pointers to temporary arrays | Arena ownership; no refcounted pointers; a round-trip test plus the leak gate |
-| **`TValue` accidentally becomes managed** — someone adds a `string` field | A compile-time size/shape assertion plus a `FillChar` test; documented in the spec |
+| **`TSerializable` accidentally becomes managed** — someone adds a `string` field | A compile-time size/shape assertion plus a `FillChar` test; documented in the spec |
 | **Deep or large hostile input** — stack overflow or OOM | Caller-supplied depth and byte caps; adversarial tests mirroring the HTTP parser suite |
 | **RESP2/RESP3 divergence** — a value round-trips in one and not the other | Cross-codec and cross-version round-trip matrix in the test plan |
-| **Two codecs drift** — JSON grows behaviour RESP lacks | Both encode the same `TValue`; the cross-codec test is the guard |
+| **Two codecs drift** — JSON grows behaviour RESP lacks | Both encode the same `TSerializable`; the cross-codec test is the guard |
 | **Scope creep into a protocol** — someone adds socket handling here | Stated in "What it is not": this is a codec, `src/cache` owns the protocol |
 | **Incremental decode is harder than it looks** — a resumable state machine, not a function | Explicitly designed as a state machine from the start; "need more bytes" is an acceptance criterion, not a refactor later |
 | **Streamed forms break a naive parser** — `$?`/`*?`/`%?` are not parseable from one buffer | Chunk assembly and `.`-terminator tests are acceptance criteria; an odd `%?` element count must error rather than mis-pair |
@@ -322,7 +322,7 @@ the feature.
 
 - **The RESP protocol driver** (connection state, `HELLO`, command dispatch) —
   that is the cache feature. This is the codec.
-- **Schema/type mapping** from Pascal records to `TValue` — reflection over
+- **Schema/type mapping** from Pascal records to `TSerializable` — reflection over
   published properties is a much larger feature. Typed events use explicit
   encode/decode written by the caller; see Notes.
 - **Compression** and any transport concerns.
@@ -339,7 +339,7 @@ Those must be explicitly mapped or refused rather than emitted as invalid RESP2.
 
 ## Future Considerations
 
-- A **typed-event ergonomics layer**: now that `TValue` exists, a `TEvent` base
+- A **typed-event ergonomics layer**: now that `TSerializable` exists, a `TEvent` base
   with `Encode`/`Decode` gives typed events without reflection. That is the
   events feature's design space, not this one's.
 - **Set and streamed types** if RESP3 push or integer-set use cases appear.
@@ -364,13 +364,13 @@ The scope was widened deliberately. A decoder that rejects `$?` or `*?` is not
 RESP3, and real clients send them, so a partial implementation would have been a
 claim the code could not back.
 
-**Typed events, given a `TValue`, mean this:**
+**Typed events, given a `TSerializable`, mean this:**
 
 ```pascal
 TCacheInvalidated = class(TEvent)
   Key: string;
-  procedure Encode(A: TValue; AArena: TArena); override;
-  procedure Decode(const V: TValue); override;
+  procedure Encode(A: TSerializable; AArena: TArena); override;
+  procedure Decode(const V: TSerializable); override;
 end;
 ```
 
@@ -378,9 +378,9 @@ Explicit `Encode`/`Decode`, not reflection. Verbose, but it keeps the serializer
 free of RTTI, keeps the wire format deterministic, and means the cost of an event
 is visible in its own source rather than hidden in a marshaller. The alternative —
 published-property reflection — is a bigger feature and a slower one; it can be
-added on top of this without changing `TValue`.
+added on top of this without changing `TSerializable`.
 
 **Cross-codec round-trip is an acceptance criterion, not a nicety.** The whole
-reason for one `TValue` rather than two independent parse trees is that a value
+reason for one `TSerializable` rather than two independent parse trees is that a value
 read from a RESP client can be written as JSON, and vice versa. If that property
 is not tested, the two codecs will drift and the abstraction was not worth buying.

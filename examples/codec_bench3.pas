@@ -19,13 +19,13 @@ program codec_bench3;
   much less interesting one.
 
   FAIRNESS NOTE ON ENCODE. fcl-json's natural encode is TJSONData -> text, but if
-  you are starting from our TValue you must first BUILD a TJSONData tree. Its
+  you are starting from our TSerializable you must first BUILD a TJSONData tree. Its
   number therefore includes tree construction, because that is what using it
   looks like. Recorded rather than hidden. }
 
 uses
   cthreads, SysUtils, fpjson, jsonparser,
-  SupportSlice, SupportArena, SupportValue, SupportResp, SupportJson;
+  Slice, Arena, Serializable, Resp, Json;
 
 const
   Iters1K = 20000;
@@ -49,10 +49,10 @@ begin
   Result := Int64(GetTickCount64) * 1000;
 end;
 
-function BuildDoc(A: PArena; AFanout, AStrLen: Integer): TValue;
+function BuildDoc(A: PArena; AFanout, AStrLen: Integer): TSerializable;
 var
   I, J: Integer;
-  Item, Rec, Inner: TValue;
+  Item, Rec, Inner: TSerializable;
   Payload: AnsiString;
 begin
   SetLength(Payload, AStrLen);
@@ -80,14 +80,14 @@ begin
 end;
 
 { --- our RESP --- }
-function BenchResp(const V: TValue; N: Integer; out S: TStats): Boolean;
+function BenchResp(const V: TSerializable; N: Integer; out S: TStats): Boolean;
 var
   I: Integer;
   W: PtrUInt;
   E: TCodecError;
   T0, T1: Int64;
   A2: TArena;
-  OutV: TValue;
+  OutV: TSerializable;
   Consumed: PtrUInt;
   R: TDecodeResult;
 begin
@@ -120,14 +120,14 @@ begin
 end;
 
 { --- our JSON --- }
-function BenchJsonOurs(const V: TValue; N: Integer; out S: TStats): Boolean;
+function BenchJsonOurs(const V: TSerializable; N: Integer; out S: TStats): Boolean;
 var
   I: Integer;
   W: PtrUInt;
   E: TJsonError;
   T0, T1: Int64;
   A2: TArena;
-  OutV: TValue;
+  OutV: TSerializable;
   Consumed: PtrUInt;
   R: TJsonResult;
 begin
@@ -159,14 +159,14 @@ begin
   Result := True;
 end;
 
-{ Build a TJSONData tree from our TValue, so fcl-json has something to encode. }
-function ToFcl(const V: TValue): TJSONData;
+{ Build a TJSONData tree from our TSerializable, so fcl-json has something to encode. }
+function ToFcl(const V: TSerializable): TJSONData;
 var
   Arr: TJSONArray;
   Obj: TJSONObject;
-  State: PValueChunk;
+  State: PSerializableChunk;
   Idx: Integer;
-  Item, Val: TValue;
+  Item, Val: TSerializable;
   Key: AnsiString;
   J: TJSONData;
 begin
@@ -211,7 +211,7 @@ begin
 end;
 
 { --- fcl-json --- }
-function BenchFcl(const V: TValue; N: Integer; out S: TStats): Boolean;
+function BenchFcl(const V: TSerializable; N: Integer; out S: TStats): Boolean;
 var
   I: Integer;
   T0, T1: Int64;
@@ -269,7 +269,7 @@ end;
 procedure RunCase(const ALabel: string; AFanout, AStrLen, N: Integer);
 var
   A: TArena;
-  Doc: TValue;
+  Doc: TSerializable;
   SR, SJ, SF: TStats;
 begin
   A.Init(128 * 1024 * 1024, True);

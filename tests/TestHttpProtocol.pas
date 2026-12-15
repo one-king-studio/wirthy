@@ -15,7 +15,7 @@ unit TestHttpProtocol;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, SupportSlice, NetProtocol,
+  Classes, SysUtils, fpcunit, testregistry, Slice, NetProtocol,
   HttpTypes, HttpParser, HttpResponse, HttpProtocol;
 
 type

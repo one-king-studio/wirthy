@@ -20,7 +20,7 @@ interface
 uses
   { NetWebSocketAccept carries base64 and the accept key: computing those is RFC
     6455 work, and the client in src/net needs them too, so they live at index 2. }
-  SysUtils, SupportSlice, NetWebSocketAccept, HttpTypes, HttpResponse;
+  SysUtils, Slice, NetWebSocketAccept, HttpTypes, HttpResponse;
 
 const
   { The version we speak. A client asking for another version is told so with 426,

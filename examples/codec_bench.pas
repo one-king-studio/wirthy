@@ -6,7 +6,7 @@ program codec_bench;
   size.
 
   THE HONESTY PROBLEM, stated before the numbers. The JSON codec is
-  SupportJson.pas - a straightforward recursive-descent parser written in one
+  Json.pas - a straightforward recursive-descent parser written in one
   session. The RESP codec is the same vintage but genuinely simpler to parse,
   because length prefixes remove the scanning. So this comparison is fair in
   ORIGIN but not in TUNING: neither is optimised, but JSON has far more to
@@ -24,7 +24,7 @@ program codec_bench;
 
 uses
   cthreads, SysUtils, DateUtils, BaseUnix,
-  SupportSlice, SupportArena, SupportValue, SupportResp, SupportJson;
+  Slice, Arena, Serializable, Resp, Json;
 
 const
   Iters1K = 20000;
@@ -51,10 +51,10 @@ end;
 { A nested structure: an object/array of records, each with mixed scalars and a
   string, which is what "nested objects" in the claims means. ADepth controls
   how large it gets. }
-function BuildDoc(A: PArena; AFanout, AStrLen: Integer): TValue;
+function BuildDoc(A: PArena; AFanout, AStrLen: Integer): TSerializable;
 var
   I, J: Integer;
-  Item, Rec, Inner: TValue;
+  Item, Rec, Inner: TSerializable;
   Payload: AnsiString;
 begin
   SetLength(Payload, AStrLen);
@@ -83,14 +83,14 @@ begin
   end;
 end;
 
-function BenchResp(const V: TValue; AIterations: Integer; out S: TCodecStats): Boolean;
+function BenchResp(const V: TSerializable; AIterations: Integer; out S: TCodecStats): Boolean;
 var
   I: Integer;
   N: PtrUInt;
   E: TCodecError;
   T0, T1: Int64;
   A2: TArena;
-  Out: TValue;
+  Out: TSerializable;
   Consumed: PtrUInt;
   R: TDecodeResult;
 begin
@@ -135,14 +135,14 @@ begin
   Result := True;
 end;
 
-function BenchJson(const V: TValue; AIterations: Integer; out S: TCodecStats): Boolean;
+function BenchJson(const V: TSerializable; AIterations: Integer; out S: TCodecStats): Boolean;
 var
   I: Integer;
   N: PtrUInt;
   E: TJsonError;
   T0, T1: Int64;
   A2: TArena;
-  Out: TValue;
+  Out: TSerializable;
   Consumed: PtrUInt;
   R: TJsonResult;
   Opts: TJsonOptions;
@@ -191,7 +191,7 @@ end;
 procedure RunCase(const ALabel: string; AFanout, AStrLen, AIterations: Integer);
 var
   A: TArena;
-  Doc: TValue;
+  Doc: TSerializable;
   SR, SJ: TCodecStats;
 begin
   A.Init(64 * 1024 * 1024, True);

@@ -113,12 +113,12 @@ The reason this feature is one unit but two test phases.
 ## Files
 
 ```
-src/support/SupportSlice.pas          the slice primitive
+src/support/Slice.pas          the slice primitive
 src/http/HttpStatus.pas               the owned status table
 src/http/HttpTypes.pas                POD request/response/limits
 src/http/HttpParser.pas               the zero-copy parser
 src/http/HttpResponse.pas             header set + serialize
-tests/TestSupportSlice.pas
+tests/TestSlice.pas
 tests/TestHttpTypes.pas
 tests/TestHttpParser.pas
 tests/TestHttpParserAdversarial.pas

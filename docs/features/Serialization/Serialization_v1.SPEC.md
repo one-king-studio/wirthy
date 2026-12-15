@@ -1,24 +1,24 @@
-# Component Specification: Serialization (TValue + RESP3 + JSON)
+# Component Specification: Serialization (TSerializable + RESP3 + JSON)
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
 
 ## Purpose
 
-Define a single POD value model — `TValue` — and two codecs over it: **RESP3**
+Define a single POD value model — `TSerializable` — and two codecs over it: **RESP3**
 (complete, including streamed forms, with RESP2 emission) and **JSON**.
 
-The codec is pure: bytes in, `TValue` out. It owns no socket, no connection
+The codec is pure: bytes in, `TSerializable` out. It owns no socket, no connection
 state, and no protocol semantics. The RESP *protocol driver* is the cache's job.
 
 ## Requirements
 
 ### Functional
 
-- [ ] `TValue` represents every RESP3 type, is POD, and allocates only from a
+- [ ] `TSerializable` represents every RESP3 type, is POD, and allocates only from a
       caller-supplied arena.
 - [ ] RESP3 encode and decode for all types, including `$?`, `*?`, `~?`, `%?`.
 - [ ] RESP2 emission mode, degrading RESP3-only types explicitly.
-- [ ] JSON encode and decode with a **total** mapping from `TValue`.
+- [ ] JSON encode and decode with a **total** mapping from `TSerializable`.
 - [ ] Decoding is resumable: a truncated buffer reports "need more bytes" and
       consumes nothing, so the caller can append and retry.
 
@@ -35,7 +35,7 @@ state, and no protocol semantics. The RESP *protocol driver* is the cache's job.
 
 ```pascal
 type
-  TValueKind = (
+  TSerializableKind = (
     vkNull,
     vkBool,
     vkInt64,
@@ -59,21 +59,21 @@ type
     one-item aggregate - 8.67x a flat array - and a one-item aggregate is the
     COMMON case for an event (a small map). Geometric costs 40 bytes there (1.67x)
     and is still 1.03x at 100 items. }
-  TValueChunk = record
+  TSerializableChunk = record
     Count: Integer;          { items used in this chunk }
     Cap: Integer;            { entries this chunk can hold; 4, 8, 16, ... }
-    Next: PValueChunk;       { nil when last }
-    Items: array[0..0] of TValue;   { Cap entries actually follow inline }
+    Next: PSerializableChunk;       { nil when last }
+    Items: array[0..0] of TSerializable;   { Cap entries actually follow inline }
   end;
-  PValueChunk = ^TValueChunk;
+  PSerializableChunk = ^TSerializableChunk;
 
   { Arena bytes for one chunk of ACap items: the header plus ACap-1 extra items,
-    since Items[0] is inside SizeOf(TValueChunk). }
+    since Items[0] is inside SizeOf(TSerializableChunk). }
   function ChunkBytes(ACap: Integer): PtrUInt;
 
-  TValue = record
-    Kind: TValueKind;
-    case TValueKind of
+  TSerializable = record
+    Kind: TSerializableKind;
+    case TSerializableKind of
       vkNull:    ();
       vkBool:    (BoolVal: Boolean);
       vkInt64:   (Int64Val: Int64);
@@ -85,7 +85,7 @@ type
                  (Data: PByte; DataLen: PtrUInt);
       { Likewise one arm for the four aggregate kinds. }
       vkArray, vkSet, vkMap, vkPush:
-                 (Head: PValueChunk; Total: Integer);
+                 (Head: PSerializableChunk; Total: Integer);
   end;
 ```
 
@@ -108,22 +108,22 @@ their own array. This is stated because a naive reader expects array semantics.
 ### Construction and Traversal
 
 ```pascal
-{ All of these allocate from AArena. A TValue is never allocated individually. }
-function ValueNull: TValue;
-function ValueBool(AB: Boolean): TValue;
-function ValueInt64(AI: Int64): TValue;
-function ValueDouble(AD: Double): TValue;
-function ValueBytes(AData: PByte; ALen: PtrUInt): TValue;   { copies into arena }
-function ValueString(const AText: string): TValue;
-function ValueVerbatim(const AFmt: array of Byte; AData: PByte; ALen: PtrUInt): TValue;
+{ All of these allocate from AArena. A TSerializable is never allocated individually. }
+function ValueNull: TSerializable;
+function ValueBool(AB: Boolean): TSerializable;
+function ValueInt64(AI: Int64): TSerializable;
+function ValueDouble(AD: Double): TSerializable;
+function ValueBytes(AData: PByte; ALen: PtrUInt): TSerializable;   { copies into arena }
+function ValueString(const AText: string): TSerializable;
+function ValueVerbatim(const AFmt: array of Byte; AData: PByte; ALen: PtrUInt): TSerializable;
 
 { Append one item to an aggregate under construction. Allocates the first chunk
   lazily and the next chunk when the current one fills. }
-procedure ValueAppend(AArena: PArena; var AList: TValue; const AItem: TValue);
+procedure ValueAppend(AArena: PArena; var AList: TSerializable; const AItem: TSerializable);
 
 { Sequential iteration. AState is nil to start. Returns False at the end. }
-function ValueNext(const AList: TValue; var AState: PValueChunk;
-  var AIndex: Integer; out AItem: TValue): Boolean;
+function ValueNext(const AList: TSerializable; var AState: PSerializableChunk;
+  var AIndex: Integer; out AItem: TSerializable): Boolean;
 ```
 
 ### Decoding
@@ -158,17 +158,17 @@ type
 
 function DefaultDecodeLimits: TDecodeLimits;
 
-{ RESP3 in, TValue out. AConsumed is the bytes this value occupied; the caller
+{ RESP3 in, TSerializable out. AConsumed is the bytes this value occupied; the caller
   advances by it. On drNeedMore, AConsumed is 0 and no arena memory is retained.
 
   STATELESS and RESUMABLE BY RETRY: the caller appends bytes and calls again
   from the same offset. Simple and matches ParseRequest's existing contract. }
 function DecodeResp3(const AInput: TSlice; AArena: PArena;
-  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  const ALimits: TDecodeLimits; out AValue: TSerializable; out AConsumed: PtrUInt;
   out AErr: TCodecError): TDecodeResult;
 
 function DecodeJson(const AInput: TSlice; AArena: PArena;
-  const ALimits: TDecodeLimits; out AValue: TValue; out AConsumed: PtrUInt;
+  const ALimits: TDecodeLimits; out AValue: TSerializable; out AConsumed: PtrUInt;
   out AErr: TCodecError): TDecodeResult;
 ```
 
@@ -194,18 +194,18 @@ function DefaultEncodeOptions: TEncodeOptions;
 
 { Append the encoding to ABuf. Returns False only when the buffer is too small;
   ABuf is untouched in that case, so the caller can grow and retry. }
-function EncodeResp3(const AValue: TValue; const AOpts: TEncodeOptions;
+function EncodeResp3(const AValue: TSerializable; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
   out AErr: TCodecError): Boolean;
 
-function EncodeJson(const AValue: TValue; const AOpts: TEncodeOptions;
+function EncodeJson(const AValue: TSerializable; const AOpts: TEncodeOptions;
   ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
   out AErr: TCodecError): Boolean;
 ```
 
 ### RESP2 Degradation (explicit, not silent)
 
-| `TValue` kind | RESP2 output |
+| `TSerializable` kind | RESP2 output |
 | --- | --- |
 | `vkNull` | `$-1\r\n` |
 | `vkBool` | `:1` / `:0` |
@@ -223,7 +223,7 @@ array would interleave into the reply stream and desynchronise a RESP2 client.
 
 ### JSON Mapping (total)
 
-| `TValue` kind | JSON |
+| `TSerializable` kind | JSON |
 | --- | --- |
 | `vkNull` | `null` |
 | `vkBool` | `true` / `false` |
@@ -240,7 +240,7 @@ array would interleave into the reply stream and desynchronise a RESP2 client.
 Markers use a `$` prefix because it cannot collide with an ordinary key a caller
 would choose deliberately. **Totality is an acceptance criterion**: if a kind had
 no rendering, the cross-codec round-trip would be conditional and the single
-`TValue` would not be worth having.
+`TSerializable` would not be worth having.
 
 ## Architecture
 
@@ -248,8 +248,8 @@ no rendering, the cross-codec round-trip would be conditional and the single
 
 | Need | Already exists | Gap |
 | --- | --- | --- |
-| arena allocation | `SupportArena.TArena` (`Alloc`, `AllocZeroed`, `Reset`, `Done`) | none — used directly |
-| byte views | `SupportSlice.TSlice` + `SliceOf` | none |
+| arena allocation | `Arena.TArena` (`Alloc`, `AllocZeroed`, `Reset`, `Done`) | none — used directly |
+| byte views | `Slice.TSlice` + `SliceOf` | none |
 | resumable parse contract | `HttpParser.ParseRequest` (`Consumed` + status) | mirrored, not shared |
 | buffered output | `TResponse` writes into a caller buffer | same shape, separate code |
 
@@ -259,7 +259,7 @@ arrived.
 
 ### Component Boundaries
 
-- **Owns:** the `TValue` model, both codecs, and the decode limits.
+- **Owns:** the `TSerializable` model, both codecs, and the decode limits.
 - **Needs:** `TArena` for allocation; `TSlice` for input views.
 - **Never:** sockets, threads, connections, commands, or `HELLO`. The cache owns
   those; this unit would not know Redis existed.
@@ -269,14 +269,14 @@ arrived.
 1. **Validate limits** — depth, bytes, items — before allocating anything.
 2. **Parse** one value, tracking `Consumed`. On exhaustion of input: `drNeedMore`
    with no arena retained, so a retry is idempotent.
-3. **Assemble** streamed forms into the same `TValue` shape a length-prefixed
+3. **Assemble** streamed forms into the same `TSerializable` shape a length-prefixed
    form produces — the caller cannot tell them apart afterwards.
 4. **Encode** into a caller buffer; on insufficient capacity, write nothing.
 
 ### Integration Patterns
 
 - Synchronous, single-threaded, no callbacks.
-- The arena is the caller's; the codec never owns memory. `TValue` holds no
+- The arena is the caller's; the codec never owns memory. `TSerializable` holds no
   reference to the arena, so a value must not outlive it — stated because it is
   the one lifetime rule a POD value cannot enforce.
 - No shared state, so no guards.
@@ -313,7 +313,7 @@ be a credential, and the config store already established that rule.
 Each becomes a named `Tfpcunit` `TTestCase` method.
 
 **Value model**
-- `TValue` is POD: `SizeOf` assertion, and a `FillChar` + reuse round-trip.
+- `TSerializable` is POD: `SizeOf` assertion, and a `FillChar` + reuse round-trip.
 - Aggregate chaining: append past the initial capacity of 4, then 8, 16, and
   verify order and `Cap` growth across a chain.
 - `ValueAppend` into all four aggregate kinds.
@@ -344,14 +344,14 @@ Each becomes a named `Tfpcunit` `TTestCase` method.
 - `vkPush` under `rv2` returns an error rather than an array.
 
 **JSON**
-- Every kind encodes; every encoding decodes back to an equal `TValue`.
+- Every kind encodes; every encoding decodes back to an equal `TSerializable`.
 - Escapes: `"`, `\`, `\b\f\n\r\t`, `\u00XX`, surrogate pairs, lone surrogate.
 - Invalid UTF-8 in `vkBytes` becomes the `$b64` form and round-trips.
 - Deep nesting hits `MaxDepth` cleanly.
 
 **Cross-codec**
-- RESP3 → `TValue` → JSON → `TValue` equals the original set of test vectors.
-- JSON → `TValue` → RESP3 → `TValue` likewise.
+- RESP3 → `TSerializable` → JSON → `TSerializable` equals the original set of test vectors.
+- JSON → `TSerializable` → RESP3 → `TSerializable` likewise.
 - The string-typed kinds keep their `Kind` across a JSON round-trip via the
   markers.
 
@@ -381,7 +381,7 @@ be written until it is settled.
    assumption is the natural one and would be silently wrong.
 
 2. ~~**Attribute attachment.**~~ **DECIDED: side-channel out-parameter.** The
-   decoder takes an optional `out AAttributes: TValue` (a map). The value stays
+   decoder takes an optional `out AAttributes: TSerializable` (a map). The value stays
    clean, a caller that ignores attributes loses nothing, and nobody has to model
    "a value that is also annotated". An attribute-only reply leaves the value as
    `vkNull` with attributes populated, which is the honest reading.
@@ -399,9 +399,9 @@ corrected a false claim.
 
 | Quantity | Measured |
 | --- | --- |
-| `SizeOf(TValueKind)` | 1 byte |
-| `SizeOf(TValue)` | **24 bytes** |
-| `SizeOf(TValueChunk)` (header, before items) | 40 bytes |
+| `SizeOf(TSerializableKind)` | 1 byte |
+| `SizeOf(TSerializable)` | **24 bytes** |
+| `SizeOf(TSerializableChunk)` (header, before items) | 40 bytes |
 | `SizeOf(TFixedChunk)` — the rejected 8-item form | 208 bytes |
 
 **Every arm is correctly aligned**, with `Kind` at offset 0 and the union at
@@ -415,7 +415,7 @@ Double ofs 8  need 8  aligned      Total    ofs 16  need 4  aligned
 ```
 
 An **arena-allocated** chunk is also safe: `ArenaAlignment` is 16, so
-`Items[1].Int64Val` lands on `mod 8 = 0`. Because `SizeOf(TValue) = 24` is a
+`Items[1].Int64Val` lands on `mod 8 = 0`. Because `SizeOf(TSerializable) = 24` is a
 multiple of its 8-byte alignment, **item order inside a chunk cannot misalign
 anything** — a `Count`-first layout would have aligned equally well. The first
 draft of this section claimed otherwise; the measurement disproved it and the

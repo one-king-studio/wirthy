@@ -17,7 +17,7 @@ unit HttpParser;
 interface
 
 uses
-  SysUtils, SupportSlice, HttpTypes, HttpResponse;
+  SysUtils, Slice, HttpTypes, HttpResponse;
 
 { Parse one request from ABuf.
 

@@ -1,4 +1,4 @@
-unit TestSupportResp;
+unit TestResp;
 { Tests for the RESP3 codec (docs/features/Serialization/).
 
   Every test is a byte-array test: no socket, no loop, no thread. That is the
@@ -19,16 +19,16 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportSlice, SupportArena, SupportValue, SupportResp;
+  Slice, Arena, Serializable, Resp;
 
 type
-  TSupportRespTest = class(TTestCase)
+  TRespTest = class(TTestCase)
   private
     FArena: TArena;
-    function Dec(const S: AnsiString; out V: TValue; out R: TDecodeResult;
+    function Dec(const S: AnsiString; out V: TSerializable; out R: TDecodeResult;
       out C: PtrUInt): Boolean;
-    function DecOk(const S: AnsiString; out V: TValue): Boolean;
-    function Enc(const V: TValue; AVersion: TRespVersion = rv3): AnsiString;
+    function DecOk(const S: AnsiString; out V: TSerializable): Boolean;
+    function Enc(const V: TSerializable; AVersion: TRespVersion = rv3): AnsiString;
     function RoundTrip(const S: AnsiString): AnsiString;
   protected
     procedure SetUp; override;
@@ -99,17 +99,17 @@ begin
   Result := SliceOf(@S[1], PtrUInt(Length(S)));
 end;
 
-procedure TSupportRespTest.SetUp;
+procedure TRespTest.SetUp;
 begin
   FArena.Init(1 shl 22, False);
 end;
 
-procedure TSupportRespTest.TearDown;
+procedure TRespTest.TearDown;
 begin
   FArena.Done;
 end;
 
-function TSupportRespTest.Dec(const S: AnsiString; out V: TValue;
+function TRespTest.Dec(const S: AnsiString; out V: TSerializable;
   out R: TDecodeResult; out C: PtrUInt): Boolean;
 var
   E: TCodecError;
@@ -118,7 +118,7 @@ begin
   Result := R = drComplete;
 end;
 
-function TSupportRespTest.DecOk(const S: AnsiString; out V: TValue): Boolean;
+function TRespTest.DecOk(const S: AnsiString; out V: TSerializable): Boolean;
 var
   R: TDecodeResult;
   C: PtrUInt;
@@ -128,7 +128,7 @@ begin
     Fail('expected a complete decode of ' + string(S));
 end;
 
-function TSupportRespTest.Enc(const V: TValue; AVersion: TRespVersion): AnsiString;
+function TRespTest.Enc(const V: TSerializable; AVersion: TRespVersion): AnsiString;
 var
   Buf: array[0..4095] of Byte;
   N: PtrUInt;
@@ -144,26 +144,26 @@ begin
     Move(Buf[0], Result[1], N);
 end;
 
-function TSupportRespTest.RoundTrip(const S: AnsiString): AnsiString;
+function TRespTest.RoundTrip(const S: AnsiString): AnsiString;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   if not DecOk(S, V) then
     Exit('');
   Result := Enc(V);
 end;
 
-procedure TSupportRespTest.DecodesNull;
+procedure TRespTest.DecodesNull;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('decodes', DecOk('_'#13#10, V));
   AssertEquals('kind', Ord(vkNull), Ord(V.Kind));
 end;
 
-procedure TSupportRespTest.DecodesBooleanTrueAndFalse;
+procedure TRespTest.DecodesBooleanTrueAndFalse;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('true', DecOk('#t'#13#10, V));
   AssertTrue('value', V.BoolVal);
@@ -171,9 +171,9 @@ begin
   AssertFalse('value', V.BoolVal);
 end;
 
-procedure TSupportRespTest.DecodesIntegerExtremes;
+procedure TRespTest.DecodesIntegerExtremes;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('zero', DecOk(':0'#13#10, V));
   AssertEquals('zero value', 0, V.Int64Val);
@@ -185,9 +185,9 @@ begin
   AssertEquals('min value', Low(Int64), V.Int64Val);
 end;
 
-procedure TSupportRespTest.DecodesDoubleAndInfinity;
+procedure TRespTest.DecodesDoubleAndInfinity;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('simple', DecOk(',1.5'#13#10, V));
   AssertTrue('value', V.DoubleVal = 1.5);
@@ -199,9 +199,9 @@ begin
   AssertTrue('negative infinity', V.DoubleVal < -1.0e308);
 end;
 
-procedure TSupportRespTest.DecodesBignumAsText;
+procedure TRespTest.DecodesBignumAsText;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   { Larger than Int64, so it must stay text or precision is lost. }
   AssertTrue('decodes', DecOk('(3492890328409238509324850943850943825024385'#13#10, V));
@@ -210,9 +210,9 @@ begin
   AssertEquals('first digit', Ord('3'), V.Data[0]);
 end;
 
-procedure TSupportRespTest.DecodesSimpleStringAndError;
+procedure TRespTest.DecodesSimpleStringAndError;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('simple', DecOk('+OK'#13#10, V));
   AssertEquals('kind', Ord(vkSimpleString), Ord(V.Kind));
@@ -222,9 +222,9 @@ begin
   AssertEquals('error byte', Ord('E'), V.Data[0]);
 end;
 
-procedure TSupportRespTest.DecodesBlobString;
+procedure TRespTest.DecodesBlobString;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('decodes', DecOk('$5'#13#10'hello'#13#10, V));
   AssertEquals('kind', Ord(vkBytes), Ord(V.Kind));
@@ -232,9 +232,9 @@ begin
   AssertEquals('first', Ord('h'), V.Data[0]);
 end;
 
-procedure TSupportRespTest.DecodesEmptyBlob;
+procedure TRespTest.DecodesEmptyBlob;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   { Zero is a valid length: an empty string is not null. }
   AssertTrue('decodes', DecOk('$0'#13#10#13#10, V));
@@ -242,9 +242,9 @@ begin
   AssertEquals('length', PtrUInt(0), V.DataLen);
 end;
 
-procedure TSupportRespTest.BlobPreservesEmbeddedCRLFAndNUL;
+procedure TRespTest.BlobPreservesEmbeddedCRLFAndNUL;
 var
-  V: TValue;
+  V: TSerializable;
   Wire: AnsiString;
 begin
   { Length-prefixed means the payload may contain anything, including CRLF and
@@ -256,9 +256,9 @@ begin
   AssertEquals('CR kept', 13, V.Data[3]);
 end;
 
-procedure TSupportRespTest.DecodesVerbatimWithFormatTag;
+procedure TRespTest.DecodesVerbatimWithFormatTag;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('decodes', DecOk('=15'#13#10'txt:Some string'#13#10, V));
   AssertEquals('kind', Ord(vkVerbatim), Ord(V.Kind));
@@ -268,9 +268,9 @@ begin
   AssertEquals('colon', Ord(':'), V.Data[3]);
 end;
 
-procedure TSupportRespTest.EmptyBlobAndNullAreDistinct;
+procedure TRespTest.EmptyBlobAndNullAreDistinct;
 var
-  A, B: TValue;
+  A, B: TSerializable;
 begin
   AssertTrue('empty', DecOk('$0'#13#10#13#10, A));
   AssertTrue('null', DecOk('_'#13#10, B));
@@ -279,9 +279,9 @@ begin
   AssertTrue('and they differ', Ord(A.Kind) <> Ord(B.Kind));
 end;
 
-procedure TSupportRespTest.DecodesArray;
+procedure TRespTest.DecodesArray;
 var
-  V, Item: TValue;
+  V, Item: TSerializable;
 begin
   AssertTrue('decodes', DecOk('*3'#13#10':1'#13#10':2'#13#10':3'#13#10, V));
   AssertEquals('kind', Ord(vkArray), Ord(V.Kind));
@@ -292,18 +292,18 @@ begin
   AssertEquals('third value', 3, Item.Int64Val);
 end;
 
-procedure TSupportRespTest.DecodesSet;
+procedure TRespTest.DecodesSet;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('decodes', DecOk('~2'#13#10'+a'#13#10'+b'#13#10, V));
   AssertEquals('kind is set, not array', Ord(vkSet), Ord(V.Kind));
   AssertEquals('total', 2, V.Total);
 end;
 
-procedure TSupportRespTest.DecodesMap;
+procedure TRespTest.DecodesMap;
 var
-  V, Item: TValue;
+  V, Item: TSerializable;
 begin
   AssertTrue('decodes', DecOk('%2'#13#10'+a'#13#10':1'#13#10'+b'#13#10':2'#13#10, V));
   AssertEquals('kind', Ord(vkMap), Ord(V.Kind));
@@ -315,9 +315,9 @@ begin
   AssertEquals('value 0', 1, Item.Int64Val);
 end;
 
-procedure TSupportRespTest.OddMapCountIsAnError;
+procedure TRespTest.OddMapCountIsAnError;
 var
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
 begin
@@ -333,18 +333,18 @@ begin
   AssertEquals('error kind', Ord(drError), Ord(R));
 end;
 
-procedure TSupportRespTest.NegativeArrayLengthIsNull;
+procedure TRespTest.NegativeArrayLengthIsNull;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   { RESP2 spells a null array as *-1. Not an error; it is null. }
   AssertTrue('decodes', DecOk('*-1'#13#10, V));
   AssertEquals('kind', Ord(vkNull), Ord(V.Kind));
 end;
 
-procedure TSupportRespTest.DecodesStreamedStringFromSpecExample;
+procedure TRespTest.DecodesStreamedStringFromSpecExample;
 var
-  V: TValue;
+  V: TSerializable;
   Wire: AnsiString;
 begin
   { The spec's own example, verbatim. Note the PROSE says "Hello world" (11) but
@@ -359,27 +359,27 @@ begin
   AssertEquals('d last', Ord('d'), V.Data[9]);
 end;
 
-procedure TSupportRespTest.DecodesStreamedStringSingleChunk;
+procedure TRespTest.DecodesStreamedStringSingleChunk;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('decodes', DecOk('$?'#13#10';3'#13#10'abc'#13#10';0'#13#10, V));
   AssertEquals('length', PtrUInt(3), V.DataLen);
   AssertEquals('a', Ord('a'), V.Data[0]);
 end;
 
-procedure TSupportRespTest.DecodesStreamedStringEmpty;
+procedure TRespTest.DecodesStreamedStringEmpty;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   AssertTrue('decodes', DecOk('$?'#13#10';0'#13#10, V));
   AssertEquals('kind', Ord(vkBytes), Ord(V.Kind));
   AssertEquals('length', PtrUInt(0), V.DataLen);
 end;
 
-procedure TSupportRespTest.DecodesStreamedArray;
+procedure TRespTest.DecodesStreamedArray;
 var
-  V, Item: TValue;
+  V, Item: TSerializable;
 begin
   AssertTrue('decodes', DecOk('*?'#13#10':1'#13#10':2'#13#10':3'#13#10'.'#13#10, V));
   AssertEquals('kind', Ord(vkArray), Ord(V.Kind));
@@ -388,9 +388,9 @@ begin
   AssertEquals('third value', 3, Item.Int64Val);
 end;
 
-procedure TSupportRespTest.DecodesStreamedMap;
+procedure TRespTest.DecodesStreamedMap;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   { The spec's streamed-map example. }
   AssertTrue('decodes',
@@ -399,9 +399,9 @@ begin
   AssertEquals('four elements', 4, V.Total);
 end;
 
-procedure TSupportRespTest.StreamedAndPlainProduceTheSameTotal;
+procedure TRespTest.StreamedAndPlainProduceTheSameTotal;
 var
-  A, B: TValue;
+  A, B: TSerializable;
 begin
   { The caller must not be able to tell how a string arrived except by Kind. }
   AssertTrue('plain', DecOk('$3'#13#10'abc'#13#10, A));
@@ -411,9 +411,9 @@ begin
   AssertEquals('same byte', A.Data[0], B.Data[0]);
 end;
 
-procedure TSupportRespTest.DecodesPushDistinctFromArray;
+procedure TRespTest.DecodesPushDistinctFromArray;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   { A push may arrive interleaved with a reply, so a caller MUST be able to tell
     it from an ordinary array. Kind is the only thing that distinguishes them. }
@@ -422,9 +422,9 @@ begin
   AssertEquals('total', 2, V.Total);
 end;
 
-procedure TSupportRespTest.AttributesAreSideChannel;
+procedure TRespTest.AttributesAreSideChannel;
 var
-  V, Attrs: TValue;
+  V, Attrs: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
   E: TCodecError;
@@ -443,10 +443,10 @@ begin
   AssertEquals('attribute elements', 2, Attrs.Total);
 end;
 
-procedure TSupportRespTest.ValueIsCleanWhenAttributesPresent;
+procedure TRespTest.ValueIsCleanWhenAttributesPresent;
 var
-  V, Attrs: TValue;
-  Plain: TValue;
+  V, Attrs: TSerializable;
+  Plain: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
   E: TCodecError;
@@ -463,11 +463,11 @@ begin
   AssertEquals('same value', Plain.Int64Val, V.Int64Val);
 end;
 
-procedure TSupportRespTest.TruncationAtEveryOffsetNeedsMore;
+procedure TRespTest.TruncationAtEveryOffsetNeedsMore;
 var
   Full: AnsiString;
   I: Integer;
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
 begin
@@ -484,9 +484,9 @@ begin
   end;
 end;
 
-procedure TSupportRespTest.BadPrefixIsAnError;
+procedure TRespTest.BadPrefixIsAnError;
 var
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
 begin
@@ -494,11 +494,11 @@ begin
   AssertEquals('error', Ord(drError), Ord(R));
 end;
 
-procedure TSupportRespTest.DeepNestingFailsCleanly;
+procedure TRespTest.DeepNestingFailsCleanly;
 var
   Deep: AnsiString;
   I: Integer;
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
   Limits: TDecodeLimits;
@@ -516,9 +516,9 @@ begin
   AssertEquals('depth error', Ord(cekDepthExceeded), Ord(E.Kind));
 end;
 
-procedure TSupportRespTest.UnterminatedStreamedStringIsNeedMore;
+procedure TRespTest.UnterminatedStreamedStringIsNeedMore;
 var
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
 begin
@@ -528,9 +528,9 @@ begin
   AssertEquals('needs more', Ord(drNeedMore), Ord(R));
 end;
 
-procedure TSupportRespTest.HugeBlobLengthIsNeedMoreNotACrash;
+procedure TRespTest.HugeBlobLengthIsNeedMoreNotACrash;
 var
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
 begin
@@ -539,7 +539,7 @@ begin
   AssertEquals('needs more', Ord(drNeedMore), Ord(R));
 end;
 
-procedure TSupportRespTest.EncodesScalarsExactly;
+procedure TRespTest.EncodesScalarsExactly;
 var
   Buf: AnsiString;
   B: array[0..63] of Byte;
@@ -567,7 +567,7 @@ begin
   AssertEquals('wrote nothing', PtrUInt(0), N);
 end;
 
-procedure TSupportRespTest.RoundTripScalars;
+procedure TRespTest.RoundTripScalars;
 begin
   AssertEquals('null', '_'#13#10, RoundTrip('_'#13#10));
   AssertEquals('true', '#t'#13#10, RoundTrip('#t'#13#10));
@@ -577,7 +577,7 @@ begin
   AssertEquals('bignum', '(123'#13#10, RoundTrip('(123'#13#10));
 end;
 
-procedure TSupportRespTest.RoundTripAggregate;
+procedure TRespTest.RoundTripAggregate;
 begin
   AssertEquals('array', '*2'#13#10':1'#13#10':2'#13#10,
     RoundTrip('*2'#13#10':1'#13#10':2'#13#10));
@@ -589,7 +589,7 @@ begin
     RoundTrip('>2'#13#10'+a'#13#10'+b'#13#10));
 end;
 
-procedure TSupportRespTest.Resp2DegradesNullAndBool;
+procedure TRespTest.Resp2DegradesNullAndBool;
 begin
   { RESP2 has no null type and no boolean: null becomes $-1, bool becomes :1/:0.
     Silent degradation would be wrong; this asserts the documented mapping. }
@@ -598,13 +598,13 @@ begin
   AssertEquals('false as :0', ':0'#13#10, Enc(ValueBool(False), rv2));
 end;
 
-procedure TSupportRespTest.Resp2RefusesPush;
+procedure TRespTest.Resp2RefusesPush;
 var
   B: array[0..63] of Byte;
   N: PtrUInt;
   E: TCodecError;
   Opts: TEncodeOptions;
-  V: TValue;
+  V: TSerializable;
 begin
   { RESP2 has no out-of-band channel. Emitting a push as an ordinary array would
     interleave into the reply stream and desynchronise the client, so refusing is
@@ -618,7 +618,7 @@ begin
   AssertTrue('with a reason', Pos('RESP2', string(E.Detail)) > 0);
 end;
 
-procedure TSupportRespTest.EncodeRespectsCapacity;
+procedure TRespTest.EncodeRespectsCapacity;
 var
   B: array[0..3] of Byte;
   N: PtrUInt;
@@ -632,14 +632,14 @@ end;
 
 { ---- adversarial length handling ---- }
 
-procedure TSupportRespTest.HugeDeclaredCountDoesNotReserveMemory;
+procedure TRespTest.HugeDeclaredCountDoesNotReserveMemory;
 var
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
   Before, After: PtrUInt;
 begin
-  { `*1000000` in ten bytes used to reserve MaxItems x SizeOf(TValue) = ~24 MB
+  { `*1000000` in ten bytes used to reserve MaxItems x SizeOf(TSerializable) = ~24 MB
     before parsing a single element. The reservation must be bounded by what
     could actually arrive, which for an incomplete frame is nothing useful. }
   Before := FArena.Used;
@@ -651,9 +651,9 @@ begin
     (After - Before) < 4096);
 end;
 
-procedure TSupportRespTest.MapPairCountOverflowIsRejected;
+procedure TRespTest.MapPairCountOverflowIsRejected;
 var
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
 begin
@@ -664,9 +664,9 @@ begin
   AssertEquals('error, not a silent desync', Ord(drError), Ord(R));
 end;
 
-procedure TSupportRespTest.HugeStreamedChunkIsRejected;
+procedure TRespTest.HugeStreamedChunkIsRejected;
 var
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
 begin
@@ -676,9 +676,9 @@ begin
   AssertTrue('is not a crash', (R = drError) or (R = drNeedMore));
 end;
 
-procedure TSupportRespTest.BlobLengthNearInt64MaxIsNeedMore;
+procedure TRespTest.BlobLengthNearInt64MaxIsNeedMore;
 var
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
 begin
@@ -688,9 +688,9 @@ begin
   AssertTrue('is an error or needs more', (R = drError) or (R = drNeedMore));
 end;
 
-procedure TSupportRespTest.DeclaredCountBeyondInputDoesNotAllocateByPeerNumber;
+procedure TRespTest.DeclaredCountBeyondInputDoesNotAllocateByPeerNumber;
 var
-  V: TValue;
+  V: TSerializable;
   R: TDecodeResult;
   C: PtrUInt;
   Before, After: PtrUInt;
@@ -706,5 +706,5 @@ begin
 end;
 
 initialization
-  RegisterTest(TSupportRespTest);
+  RegisterTest(TRespTest);
 end.

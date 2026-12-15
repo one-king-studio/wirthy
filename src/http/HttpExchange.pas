@@ -27,7 +27,7 @@ unit HttpExchange;
 interface
 
 uses
-  SysUtils, BaseUnix, Sockets, SupportSlice, SupportArena, HttpTypes,
+  SysUtils, BaseUnix, Sockets, Slice, Arena, HttpTypes,
   HttpParser, HttpResponse, HttpUrl, HttpClient, NetTcpConnect, NetTls, NetTlsClient;
 
 type

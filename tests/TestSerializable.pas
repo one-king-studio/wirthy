@@ -1,7 +1,7 @@
-unit TestSupportValue;
-{ Tests for TValue (docs/features/Serialization/).
+unit TestSerializable;
+{ Tests for TSerializable (docs/features/Serialization/).
 
-  THE SIZE TEST IS THE IMPORTANT ONE. TValue is used inside the reactor's
+  THE SIZE TEST IS THE IMPORTANT ONE. TSerializable is used inside the reactor's
   FillChar'd and Move'd connection state, and docs/guidelines/fpc-gotchas.md
   forbids a managed record anywhere near that. Adding a `string` field would make
   the record managed and silently corrupt connection state, so its size is pinned
@@ -14,10 +14,10 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  SupportArena, SupportValue;
+  Arena, Serializable;
 
 type
-  TSupportValueTest = class(TTestCase)
+  TSerializableTest = class(TTestCase)
   private
     FArena: TArena;
   protected
@@ -60,27 +60,27 @@ type
 
 implementation
 
-procedure TSupportValueTest.SetUp;
+procedure TSerializableTest.SetUp;
 begin
   FArena.Init(1 shl 20, False);
 end;
 
-procedure TSupportValueTest.TearDown;
+procedure TSerializableTest.TearDown;
 begin
   FArena.Done;
 end;
 
-procedure TSupportValueTest.SizeOfIsTwentyFour;
+procedure TSerializableTest.SizeOfIsTwentyFour;
 begin
   { Pinned deliberately. A managed field changes this, and the change is what we
     want to fail rather than the corruption it would cause downstream. }
-  AssertEquals('TValue is 24 bytes', 24, SizeOf(TValue));
-  AssertEquals('kind is one byte', 1, SizeOf(TValueKind));
+  AssertEquals('TSerializable is 24 bytes', 24, SizeOf(TSerializable));
+  AssertEquals('kind is one byte', 1, SizeOf(TSerializableKind));
 end;
 
-procedure TSupportValueTest.FillCharLeavesAReusableValue;
+procedure TSerializableTest.FillCharLeavesAReusableValue;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   { FillChar must be safe: this is what the reactor does to connection state. }
   V := ValueInt64(42);
@@ -94,23 +94,23 @@ begin
   AssertEquals('kind after', Ord(vkInt64), Ord(V.Kind));
 end;
 
-procedure TSupportValueTest.KindSurvivesAFillCharReset;
+procedure TSerializableTest.KindSurvivesAFillCharReset;
 var
-  A, B: TValue;
+  A, B: TSerializable;
 begin
   A := ValueBool(True);
   B := A;
   FillChar(A, SizeOf(A), 0);
   { B is unaffected: an unmanaged record copies by value with no aliasing. If
-    TValue ever gained a managed field, B would share and this would double-free
+    TSerializable ever gained a managed field, B would share and this would double-free
     or read freed memory. }
   AssertTrue('the copy still holds its value', B.BoolVal);
   AssertEquals('and its kind', Ord(vkBool), Ord(B.Kind));
 end;
 
-procedure TSupportValueTest.Int64RoundTrips;
+procedure TSerializableTest.Int64RoundTrips;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   V := ValueInt64(0);
   AssertEquals('zero', 0, V.Int64Val);
@@ -122,9 +122,9 @@ begin
   AssertEquals('maximum', High(Int64), V.Int64Val);
 end;
 
-procedure TSupportValueTest.DoubleRoundTrips;
+procedure TSerializableTest.DoubleRoundTrips;
 var
-  V: TValue;
+  V: TSerializable;
   D: Double;
 begin
   V := ValueDouble(1.5);
@@ -139,9 +139,9 @@ begin
   AssertTrue('large', V.DoubleVal = D);
 end;
 
-procedure TSupportValueTest.BoolRoundTrips;
+procedure TSerializableTest.BoolRoundTrips;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   V := ValueBool(True);
   AssertTrue('true', V.BoolVal);
@@ -149,7 +149,7 @@ begin
   AssertFalse('false', V.BoolVal);
 end;
 
-procedure TSupportValueTest.NullIsNotNullableByAccident;
+procedure TSerializableTest.NullIsNotNullableByAccident;
 begin
   { Null is its own kind, not a nil-data string. The distinction matters on the
     wire: RESP3 `_` is not `$0`. }
@@ -158,9 +158,9 @@ begin
     Ord(ValueKindOf(@FArena, vkBytes, nil, 0).Kind));
 end;
 
-procedure TSupportValueTest.DoubleNegativesAreAligned;
+procedure TSerializableTest.DoubleNegativesAreAligned;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   { The union arm must sit on an 8-byte boundary or a Double/Int64 access is a
     split load. Measured in the SPEC; re-checked here so a layout change trips a
@@ -171,10 +171,10 @@ begin
   AssertEquals('Data aligned', 0, PtrUInt(@V.Data) mod 8);
 end;
 
-procedure TSupportValueTest.BytesAreCopiedIntoTheArena;
+procedure TSerializableTest.BytesAreCopiedIntoTheArena;
 var
   Src: array[0..3] of Byte = (1, 2, 3, 4);
-  V: TValue;
+  V: TSerializable;
 begin
   V := ValueBytes(@FArena, @Src[0], 4);
   Src[0] := 99;
@@ -185,9 +185,9 @@ begin
   AssertEquals('byte 1 copied', 2, V.Data[1]);
 end;
 
-procedure TSupportValueTest.EmptyStringIsNotNil;
+procedure TSerializableTest.EmptyStringIsNotNil;
 var
-  V: TValue;
+  V: TSerializable;
 begin
   { No allocation for zero bytes, but the KIND still says what it is. }
   V := ValueKindOf(@FArena, vkBytes, nil, 0);
@@ -195,10 +195,10 @@ begin
   AssertEquals('kind preserved', Ord(vkBytes), Ord(V.Kind));
 end;
 
-procedure TSupportValueTest.EmbeddedNULSurvives;
+procedure TSerializableTest.EmbeddedNULSurvives;
 var
   Src: array[0..4] of Byte = (Ord('a'), 0, Ord('b'), 13, 10);
-  V: TValue;
+  V: TSerializable;
 begin
   { A blob string is binary safe. RESP3 lengths make this possible where a
     C-string would truncate at the NUL. }
@@ -209,10 +209,10 @@ begin
   AssertEquals('LF kept', 10, V.Data[4]);
 end;
 
-procedure TSupportValueTest.VerbatimKeepsItsFormatTag;
+procedure TSerializableTest.VerbatimKeepsItsFormatTag;
 var
   Data: AnsiString;
-  V: TValue;
+  V: TSerializable;
 begin
   Data := 'hello';
   V := ValueVerbatim(@FArena, 'txt', PByte(@Data[1]), Length(Data));
@@ -223,7 +223,7 @@ begin
   AssertEquals('first data byte', Ord('h'), V.Data[4]);
 end;
 
-procedure TSupportValueTest.VerbatimRejectsAWrongLengthTag;
+procedure TSerializableTest.VerbatimRejectsAWrongLengthTag;
 var
   Raised: Boolean;
 begin
@@ -237,10 +237,10 @@ begin
   AssertTrue('a 2-byte format tag must be refused', Raised);
 end;
 
-procedure TSupportValueTest.BignumKeepsItsDigits;
+procedure TSerializableTest.BignumKeepsItsDigits;
 var
   Digits: AnsiString;
-  V: TValue;
+  V: TSerializable;
 begin
   { Text, not a numeric type: a bignum is larger than Int64 and JSON numbers lose
     precision, so the digits are preserved verbatim. }
@@ -250,12 +250,12 @@ begin
   AssertEquals('first digit', Ord('3'), V.Data[0]);
 end;
 
-procedure TSupportValueTest.AppendGrowsGeometrically;
+procedure TSerializableTest.AppendGrowsGeometrically;
 var
-  L: TValue;
+  L: TSerializable;
   I: Integer;
   Caps: array of Integer;
-  C: PValueChunk;
+  C: PSerializableChunk;
   Expected: array[0..3] of Integer = (4, 8, 16, 32);
 begin
   L := ValueAggregate(vkArray);
@@ -292,12 +292,12 @@ begin
   end;
 end;
 
-procedure TSupportValueTest.TraversalYieldsItemsInOrder;
+procedure TSerializableTest.TraversalYieldsItemsInOrder;
 var
-  L: TValue;
+  L: TSerializable;
   I, Idx, Seen: Integer;
-  State: PValueChunk;
-  V: TValue;
+  State: PSerializableChunk;
+  V: TSerializable;
 begin
   L := ValueAggregate(vkArray);
   for I := 0 to 3 do
@@ -314,12 +314,12 @@ begin
   AssertEquals('all four seen', 4, Seen);
 end;
 
-procedure TSupportValueTest.TraversalCrossesChunkBoundaries;
+procedure TSerializableTest.TraversalCrossesChunkBoundaries;
 var
-  L: TValue;
+  L: TSerializable;
   I, Idx, Seen: Integer;
-  State: PValueChunk;
-  V: TValue;
+  State: PSerializableChunk;
+  V: TSerializable;
 begin
   { 21 items forces several chunks of 4, 8, 16. Order must hold across them. }
   L := ValueAggregate(vkArray);
@@ -337,12 +337,12 @@ begin
   AssertEquals('all twenty-one seen', 21, Seen);
 end;
 
-procedure TSupportValueTest.EmptyAggregateYieldsNothing;
+procedure TSerializableTest.EmptyAggregateYieldsNothing;
 var
-  L: TValue;
+  L: TSerializable;
   Idx: Integer;
-  State: PValueChunk;
-  V: TValue;
+  State: PSerializableChunk;
+  V: TSerializable;
 begin
   L := ValueAggregate(vkMap);
   AssertEquals('total', 0, L.Total);
@@ -352,11 +352,11 @@ begin
   AssertFalse('yields nothing', ValueNext(L, State, Idx, V));
 end;
 
-procedure TSupportValueTest.ValueAtIsCorrectAcrossChunks;
+procedure TSerializableTest.ValueAtIsCorrectAcrossChunks;
 var
-  L: TValue;
+  L: TSerializable;
   I: Integer;
-  V: TValue;
+  V: TSerializable;
 begin
   L := ValueAggregate(vkArray);
   for I := 0 to 20 do
@@ -370,10 +370,10 @@ begin
   end;
 end;
 
-procedure TSupportValueTest.ValueAtOutOfRangeIsFalse;
+procedure TSerializableTest.ValueAtOutOfRangeIsFalse;
 var
-  L: TValue;
-  V: TValue;
+  L: TSerializable;
+  V: TSerializable;
 begin
   L := ValueAggregate(vkArray);
   ValueAppend(@FArena, L, ValueInt64(1));
@@ -381,9 +381,9 @@ begin
   AssertFalse('negative position', ValueAt(L, -1, V));
 end;
 
-procedure TSupportValueTest.AppendToAScalarRaises;
+procedure TSerializableTest.AppendToAScalarRaises;
 var
-  V: TValue;
+  V: TSerializable;
   Raised: Boolean;
 begin
   V := ValueInt64(1);
@@ -397,17 +397,17 @@ begin
   AssertTrue('appending to a scalar must raise', Raised);
 end;
 
-procedure TSupportValueTest.ChunkBytesAccountsForTheInlineFirstItem;
+procedure TSerializableTest.ChunkBytesAccountsForTheInlineFirstItem;
 begin
-  { Items[0] lives inside SizeOf(TValueChunk), so a chunk of N items costs the
+  { Items[0] lives inside SizeOf(TSerializableChunk), so a chunk of N items costs the
     header plus (N-1) values. Getting this wrong under-allocates by one value,
     which is a heap overrun rather than a visible error. }
-  AssertEquals('cap 1', PtrUInt(SizeOf(TValueChunk)), ChunkBytes(1));
-  AssertEquals('cap 4', PtrUInt(SizeOf(TValueChunk) + 3 * SizeOf(TValue)), ChunkBytes(4));
+  AssertEquals('cap 1', PtrUInt(SizeOf(TSerializableChunk)), ChunkBytes(1));
+  AssertEquals('cap 4', PtrUInt(SizeOf(TSerializableChunk) + 3 * SizeOf(TSerializable)), ChunkBytes(4));
   AssertEquals('cap 0', PtrUInt(0), ChunkBytes(0));
 end;
 
-procedure TSupportValueTest.ValueChainBytesMatchesGeometricGrowth;
+procedure TSerializableTest.ValueChainBytesMatchesGeometricGrowth;
 begin
   { The published accounting: 1 item = one 4-cap chunk; 5 items = 4 then 1. }
   AssertEquals('1 item', ChunkBytes(4), ValueChainBytes(1));
@@ -421,5 +421,5 @@ begin
 end;
 
 initialization
-  RegisterTest(TSupportValueTest);
+  RegisterTest(TSerializableTest);
 end.

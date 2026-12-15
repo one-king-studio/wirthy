@@ -250,7 +250,7 @@ feasibility H.**
 
 Dependency-driven, riskiest-and-foundational first:
 
-1. **`SupportSlice`** — unblocks the codec and `src/net` (already Phase 0).
+1. **`Slice`** — unblocks the codec and `src/net` (already Phase 0).
 2. **`Http_Message`** (grown `Http_Foundation`) — all four codec directions, the
    framing resolver, `TUrl`. Pure, no I/O, fully fuzzable.
 3. **`Benchmark_Harness`** — before the server, so every later claim is a number.

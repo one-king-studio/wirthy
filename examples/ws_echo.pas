@@ -16,7 +16,7 @@ program ws_echo;
 
 uses
   cthreads, SysUtils, Classes, BaseUnix,
-  SupportSlice, HttpTypes, HttpParser, HttpResponse, HttpProtocol,
+  Slice, HttpTypes, HttpParser, HttpResponse, HttpProtocol,
   NetProtocol, NetWebSocketFrame, NetWebSocket, HttpWebSocketUpgrade,
   ServerHttpReactor;
 

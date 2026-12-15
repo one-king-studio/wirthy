@@ -22,7 +22,7 @@ unit NetWebSocket;
 interface
 
 uses
-  SysUtils, SupportSlice, NetProtocol, NetWebSocketFrame, NetWebSocketMessage;
+  SysUtils, Slice, NetProtocol, NetWebSocketFrame, NetWebSocketMessage;
 
 type
   { What the application is told. Returning False asks the protocol to close the

@@ -183,7 +183,7 @@ begin
   if P = 0 then
     Exit;
   { Bound the search at `implementation`, or an implementation-section uses
-    clause would be read as if it were the interface's. SupportVersion has no
+    clause would be read as if it were the interface's. Version has no
     interface uses at all, and must report 0. }
   Impl := FindWord(Text, P, 'implementation');
   if Impl > 0 then
@@ -365,11 +365,11 @@ var
   Found: Boolean;
   U: string;
 begin
-  { SupportVersion declares `uses SysUtils` only in the implementation, so its
+  { Version declares `uses SysUtils` only in the implementation, so its
     interface clause is empty - that is the honest expected answer, and it
     proves the parser is not matching the implementation clause. }
-  UsesList := InterfaceUses('src/support/SupportVersion.pas');
-  AssertEquals('SupportVersion has no interface uses', 0, Length(UsesList));
+  UsesList := InterfaceUses('src/support/Version.pas');
+  AssertEquals('Version has no interface uses', 0, Length(UsesList));
 
   { AsyncTimers really does use AsyncBase, AsyncContext and AsyncScheduler, so
     it proves the parser found a clause and split it. }

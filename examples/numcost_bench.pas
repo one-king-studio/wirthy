@@ -1,8 +1,8 @@
 program numcost_bench;
 {$mode delphi}{$H+}
-uses SysUtils, SupportSlice, SupportArena, SupportValue, SupportJson;
+uses SysUtils, Slice, Arena, Serializable, Json;
 var
-  A: TArena; D: array[0..3] of AnsiString; V: TValue; C: PtrUInt;
+  A: TArena; D: array[0..3] of AnsiString; V: TSerializable; C: PtrUInt;
   E: TJsonError; R: TJsonResult; I, J, K: Integer; T0, T1: Int64; US: array[0..3] of Double;
 begin
   A.Init(256*1024*1024, True);

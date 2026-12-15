@@ -33,8 +33,8 @@ The gate is `make check`. Nothing is done until it passes.
 
 ## Conventions
 
-- One `tests/Test<Unit>.pas` per source unit. Naming: `TestSupportArena.pas` for
-  `src/support/SupportArena.pas`.
+- One `tests/Test<Unit>.pas` per source unit. Naming: `TestArena.pas` for
+  `src/support/Arena.pas`.
 - **Every test unit must be added to the `uses` clause of
   `tests/WirthyTests.pas`.** FPC does not auto-link test units; a suite that is
   not listed silently does not run.

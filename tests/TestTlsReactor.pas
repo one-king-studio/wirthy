@@ -21,7 +21,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets, ctypes,
-  SupportSlice, HttpTypes, HttpParser, HttpResponse, NetTls, ServerHttpReactor;
+  Slice, HttpTypes, HttpParser, HttpResponse, NetTls, ServerHttpReactor;
 
 { system(3): FPC's BaseUnix does not export it. Test-time only. }
 function system(command: PAnsiChar): cint; cdecl; external 'c' name 'system';
