@@ -334,11 +334,13 @@ type
     FWorkPool: TWorkPool;
     { The core-assigned index for the work pool's wake fd. -1 when unused. }
     FWorkExtIndex: Integer;
-    { THE BUS, in a worker process. The cluster hands one in and the reactor
-      watches its fd, so a delivered event is dispatched by readiness rather than
-      polled. Nil when this reactor has no bus - which is the single-process
-      case, and every test. }
-    FBus: TWorkerBus;
+    { THE BUS. IBus, not TWorkerBus, because single-worker mode gets a LOCAL bus
+      with no fd at all - and the FEATURE requires the same application code to
+      work at `--workers 1` and `--workers N`. Nil in a plain test.
+      FBusWorker is the same object when it IS a worker bus: only that kind has
+      an fd to watch and an OnReadable to call. }
+    FBus: IBus;
+    FBusWorker: TWorkerBus;
     FBusExtIndex: Integer;
     { The scheduler the reactor drives. Work posted from any thread lands on the
       reactor thread at the start of each loop turn. Exposed to handlers via
@@ -539,7 +541,11 @@ type
       Assigned test per turn. The reactor does NOT take ownership - the caller
       owns the bus and must free it after Run returns. }
     procedure AttachBus(ABus: TWorkerBus);
-    property Bus: TWorkerBus read FBus;
+    { Attach a LOCAL bus (single-worker mode): no fd, no readiness, just a deferred
+      queue pumped once per turn. The same application code then works at
+      --workers 1 and --workers N, which the FEATURE requires. }
+    procedure AttachLocalBus(ABus: IBus);
+    property Bus: IBus read FBus;
     property ConnCount: Integer read FConnCount;
     { The port actually bound. Differs from the requested port when 0 was given,
       in which case the kernel chose one - which is how tests avoid a fixed port. }
@@ -2056,12 +2062,15 @@ procedure TReactor.CoreOnExternal(AIndex: Integer);
 begin
   if AIndex = FWorkExtIndex then
     DrainWork
-  else if (AIndex = FBusExtIndex) and (FBus <> nil) then
+  else if (AIndex = FBusExtIndex) and (FBusWorker <> nil) then
   begin
     { Events arrived from the supervisor. Read them into the bus's deferred
       queue; the listeners run on Pump, so a listener never runs inside the
-      readiness handler - the same rule as the log drain. }
-    FBus.OnReadable;
+      readiness handler - the same rule as the log drain.
+
+      FBusWorker, not FBus: OnReadable exists only on the IPC transport. A local
+      bus has no fd and is never dispatched here. }
+    FBusWorker.OnReadable;
   end;
 end;
 
@@ -3110,6 +3119,7 @@ end;
 procedure TReactor.AttachBus(ABus: TWorkerBus);
 begin
   FBus := ABus;
+  FBusWorker := ABus;
   FBusExtIndex := -1;
   if (ABus = nil) or (ABus.Fd < 0) then
     Exit;
@@ -3119,6 +3129,17 @@ begin
   FBusExtIndex := FCore.AddExternal(ABus.Fd);
   if FBusExtIndex < 0 then
     TLog.Error('bus: no external slot; events will not be received');
+end;
+
+procedure TReactor.AttachLocalBus(ABus: IBus);
+begin
+  { NO FD, so no external to register and no readiness to dispatch: a local bus
+    delivers to its own deferred queue and Pump runs the listeners once a turn.
+    This is what makes `--workers 1` work with the same application code as
+    `--workers N`. }
+  FBus := ABus;
+  FBusWorker := nil;
+  FBusExtIndex := -1;
 end;
 
 procedure TReactor.Run;

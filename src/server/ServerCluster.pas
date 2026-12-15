@@ -62,7 +62,11 @@ type
     app could not subscribe to anything from there. Without this hook a worker
     has no way to listen on the bus at all, which is why nothing had ever driven
     an event through a real fork. }
-  TBusConfigure = procedure(ABus: TWorkerBus);
+  { IBus, not TWorkerBus: at `--workers 1` the worker gets a LOCAL bus with no
+    fd and no supervisor, and the FEATURE requires the same application code to
+    work at both. Subscribe and Publish are on IBus; SendHello is not (a local
+    bus has nobody to announce to). }
+  TBusConfigure = procedure(ABus: IBus);
 
   { Chosen per platform; not user-selectable. }
   TClusterStrategy = (csReusePort, csSharedFd);
@@ -310,6 +314,8 @@ procedure TCluster.RunWorker;
 var
   Reactor: TReactor;
   Bus: TWorkerBus;
+  LocalBus: TLocalBus;
+  Configured: IBus;
 begin
   { In the child. A fresh reactor: after fork, this process has its own copy of
     everything, and no thread is shared. }
@@ -319,6 +325,8 @@ begin
       bound: the supervisor must see the hello before it can route anything
       here, and the fd has to be watched before the loop starts. }
     Bus := nil;
+    LocalBus := nil;
+    Configured := nil;
     if FBusEnabled then
     begin
       { Close every end this child does not own - the supervisor's end of its own
@@ -334,14 +342,29 @@ begin
           outbox would fill, and every event for this worker would be dropped
           while the process looked healthy. }
         Reactor.AttachBus(Bus);
-        { THE APP'S CHANCE TO SUBSCRIBE. FConfigure has already fired (inside
-          BuildWorkerReactor, before the bus existed), so this is the only point
-          at which a worker can register a listener. Without it nothing had ever
-          driven an event through a real fork. }
-        if Assigned(FBusConfigure) then
-          FBusConfigure(Bus);
+        Configured := Bus;
       end;
+    end
+    else
+    begin
+      { SINGLE-PROCESS MODE: no supervisor, no fork, no fd - a LOCAL bus. The
+        FEATURE requires the same application code to work at `--workers 1` and
+        `--workers N`, and without this the single-worker path had NO bus at
+        all: FBusEnabled is false because MakeBusPairs never ran, so the whole
+        block above was skipped and BusConfigure never fired.
+
+        Deferred by default, so a listener does not run on the publisher's
+        stack; the reactor pumps it once per turn. }
+      LocalBus := TLocalBus.Create(bmDeferred, BusDefaultCapacity);
+      Reactor.AttachLocalBus(LocalBus);
+      Configured := LocalBus;
     end;
+
+    { THE APP'S CHANCE TO SUBSCRIBE, in BOTH modes. FConfigure has already fired
+      (inside BuildWorkerReactor, before the bus existed), so this is the only
+      point at which a worker can register a listener. }
+    if Assigned(FBusConfigure) and (Configured <> nil) then
+      FBusConfigure(Configured);
 
     try
       if FStrategy = csSharedFd then
@@ -356,7 +379,11 @@ begin
       end;
       Reactor.Run;
     finally
-      Bus.Free;
+      { NO .Free HERE, and that is the fix for a double-free: FBus is now an
+        IBus, so attaching the bus takes a reference, and calling Free on the
+        object while a reference still exists destroys it twice -
+        EInvalidPointer on exit, which the boot-smoke gate caught. The reactor
+        releases its interface field when it is freed below. }
     end;
   finally
     Reactor.Free;
