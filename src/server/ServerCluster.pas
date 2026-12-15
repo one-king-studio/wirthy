@@ -55,6 +55,15 @@ type
     so an app can apply settings the cluster does not model. }
   TReactorConfigure = procedure(AReactor: TReactor);
 
+  { Called on a worker's BUS, after it exists and before the reactor runs.
+
+    SEPARATE FROM TReactorConfigure, and that is the point: the reactor hook
+    fires inside BuildWorkerReactor, which runs BEFORE the bus is created - so an
+    app could not subscribe to anything from there. Without this hook a worker
+    has no way to listen on the bus at all, which is why nothing had ever driven
+    an event through a real fork. }
+  TBusConfigure = procedure(ABus: TWorkerBus);
+
   { Chosen per platform; not user-selectable. }
   TClusterStrategy = (csReusePort, csSharedFd);
 
@@ -75,6 +84,9 @@ type
     { App-supplied hook, called on every worker reactor AFTER the settings are
       applied, so an app can override anything the record does not model. }
     FConfigure: TReactorConfigure;
+    { Fires on the worker's bus, after it exists. See TBusConfigure for why this
+      is not part of FConfigure. }
+    FBusConfigure: TBusConfigure;
     FStrategy: TClusterStrategy;
     FSharedFd: Integer;
     FChildren: array of TPid;
@@ -161,6 +173,10 @@ type
       Use for anything not modelled above; it cannot be forgotten because it is
       invoked unconditionally. }
     property Configure: TReactorConfigure read FConfigure write FConfigure;
+    { Fires on the worker's bus after it exists and before the reactor runs. This
+      is where an app subscribes: FConfigure fires too early (inside
+      BuildWorkerReactor, before the bus is created). }
+    property BusConfigure: TBusConfigure read FBusConfigure write FBusConfigure;
   end;
 
 { The strategy this platform should use. Called by the constructor; exposed so a
@@ -257,6 +273,7 @@ begin
   FRestarts := 0;
   FStopping := False;
   FConfigure := nil;
+  FBusConfigure := nil;
 end;
 
 destructor TCluster.Destroy;
@@ -317,6 +334,12 @@ begin
           outbox would fill, and every event for this worker would be dropped
           while the process looked healthy. }
         Reactor.AttachBus(Bus);
+        { THE APP'S CHANCE TO SUBSCRIBE. FConfigure has already fired (inside
+          BuildWorkerReactor, before the bus existed), so this is the only point
+          at which a worker can register a listener. Without it nothing had ever
+          driven an event through a real fork. }
+        if Assigned(FBusConfigure) then
+          FBusConfigure(Bus);
       end;
     end;
 
