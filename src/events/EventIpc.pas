@@ -131,6 +131,12 @@ type
     FRx: PByte;
     FRxLen: Integer;
     FSubscribed: TStringList;
+    { True once SendHello has gone out. After that, a NEW subscription must
+      re-announce, because the hello was already sent - and at creation time
+      nothing has subscribed yet. Without this the supervisor's routing index is
+      permanently empty for this worker and every event for it is dropped with
+      NoRoute while the worker looks healthy. }
+    FHelloSent: Boolean;
     FCapacity: Integer;
     FQueue: array of TBusEvent;   { simple ring for deferred delivery }
     FHead, FTail, FCount: Integer;
@@ -673,6 +679,7 @@ begin
   FRx := nil;
   FRxLen := 0;
   FSubscribed := TStringList.Create;
+  FHelloSent := False;
   FCapacity := ACapacity;
   if FCapacity <= 0 then
     FCapacity := BusDefaultCapacity;
@@ -696,7 +703,15 @@ procedure TWorkerBus.Subscribe(const AName: string; AListener: TBusListener);
 begin
   FIndex.Add(AName, AListener);
   if FSubscribed.IndexOf(AName) < 0 then
+  begin
     FSubscribed.Add(AName);
+    { RE-ANNOUNCE. The hello goes out when the bus is created, before an app has
+      subscribed to anything - so without this the supervisor's routing index is
+      permanently empty for this worker, and every event for it is dropped as
+      NoRoute while the process looks healthy. }
+    if FHelloSent then
+      SendHello;
+  end;
 end;
 
 procedure TWorkerBus.Unsubscribe(const AName: string; AListener: TBusListener);
@@ -768,6 +783,10 @@ function TWorkerBus.SendHello: Boolean;
 begin
   { One name per line. The supervisor turns it into a lookup set. }
   Result := SendFrame(fkHello, '', FSubscribed.Text);
+  { Only record it as sent when it actually went: a failed hello must be retried
+    by the next Subscribe rather than silently leaving routing empty. }
+  if Result then
+    FHelloSent := True;
 end;
 
 function TWorkerBus.Publish(const AName, APayload: string): Boolean;

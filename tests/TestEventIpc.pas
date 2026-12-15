@@ -49,6 +49,8 @@ type
     procedure PartialWriteIsRetainedAndCompleted;
     procedure OutboxEvictsWholeFrames;
     procedure CorruptFrameRetiresOnlyThatWorker;
+    { A subscription made AFTER the hello must still reach the supervisor. }
+    procedure SubscribeAfterHelloReAnnounces;
   end;
 
 implementation
@@ -367,6 +369,46 @@ begin
     { The supervisor must still serve a healthy publisher on the SAME link set. }
     FSuper.Publish('healthy', 'ok');
     AssertEquals('the supervisor still delivers', 1, R.Count);
+  finally
+    R.Free;
+  end;
+end;
+
+procedure TEventIpcTest.SubscribeAfterHelloReAnnounces;
+var
+  R: TRecorder;
+  I: Integer;
+begin
+  { THE ORDERING BUG THIS GUARDS. The cluster creates the bus and sends the hello
+    at startup, BEFORE any application code has subscribed - so a subscription
+    made later must re-announce, or the supervisor's routing index stays
+    permanently empty for this worker and every event for it is dropped as
+    NoRoute while the process looks perfectly healthy.
+
+    Every other test subscribes BEFORE SendHello, which is the order that
+    silently passes. This one is the opposite order, on purpose. }
+  R := TRecorder.Create;
+  try
+    { Hello first, with an EMPTY subscription set - exactly what RunWorker does. }
+    FWorker.SendHello;
+    for I := 1 to 4 do
+      FSuper.OnReadable(0);
+
+    { Only now does the app subscribe. }
+    FWorker.Subscribe('late.event', R.OnEvent);
+    { Subscribe must have re-announced, so drain the supervisor again. }
+    for I := 1 to 4 do
+      FSuper.OnReadable(0);
+
+    { The supervisor publishes: it must now consider this worker interested. }
+    FSuper.Publish('late.event', 'p');
+    FSuper.PumpOutboxes;
+    for I := 1 to 4 do
+      FWorker.OnReadable;
+    FWorker.Pump;
+
+    AssertEquals('the late subscriber received the event', 1, R.Count);
+    AssertEquals('name', 'late.event', R.Names[0]);
   finally
     R.Free;
   end;
