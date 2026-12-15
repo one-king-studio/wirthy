@@ -112,6 +112,11 @@ ARGS   ?=
 # Benchmark knobs: the port to listen on, and seconds per measurement.
 PORT ?= 18080
 DUR  ?= 5
+# Multiplies every per-measurement duration in scripts/bench_all.sh. 1 is about
+# three minutes; SCALE=0.2 is a quick pass. bench_all.sh scales the request
+# COUNT for poc.sh too, with a floor of 10,000 - a smaller count would measure
+# connection setup rather than the server.
+SCALE ?= 1
 TESTARGS := --format=plain
 ifneq ($(SUITE),)
 TESTARGS += --suite=$(SUITE)
@@ -193,14 +198,22 @@ poc: server $(DEBUG_BIN)/loadgen
 > @chmod +x scripts/poc.sh
 > @scripts/poc.sh $(PORT)
 
-# Comprehensive throughput benchmark: request rate plus buffered-vs-sendfile
-# static file serving. Uses wrk when installed, ab otherwise, and says which.
-# Measure the RELEASE binary. It used to depend on `server` (debug), so every
-# published figure came from an -O- build with -Crtio runtime checks on - a
-# systematic understatement, not a warm-up artefact.
+# THE benchmark: every measurement the project quotes, one run. bench_all.sh
+# owns the order and the per-phase durations, and reports a summary that
+# distinguishes a phase that PASSED from one that was SKIPPED for a missing tool
+# - because "skipped" must not read as "passed".
+#
+# It normalises what used to be six scripts plus three make targets with no
+# entry point that covered more than one of them: throughput and file serving,
+# TLS vs plain, 10k connections on one thread, TLS at 10k, worker scaling, and
+# what logging costs the request path.
+#
+# SCALE multiplies the per-measurement duration. 1 is about three minutes;
+# `make bench SCALE=0.2` is a quick pass.
 bench: release
-> @chmod +x scripts/bench.sh
-> @scripts/bench.sh $(PORT) $(DUR)
+> @chmod +x scripts/bench_all.sh scripts/bench.sh scripts/poc.sh \
+>     scripts/scale_workers.sh scripts/logcost.sh
+> @scripts/bench_all.sh $(SCALE)
 
 
 $(DEBUG_BIN)/wirthy-server: $(APPS)/server/WirthyServer.lpr $(LIB_SRCS)

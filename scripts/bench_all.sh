@@ -1,0 +1,192 @@
+#!/bin/sh
+# bench_all.sh — THE benchmark. Every measurement the project quotes, one run.
+#
+# The problem this fixes: the numbers live in six scripts plus three make
+# targets, each with its own port, its own duration and its own prerequisites,
+# and none of them says what the others are. So "what does the server do" was
+# answered by whichever script someone remembered - and rows were added to one
+# place while the record said they were in another (the TLS-vs-plain table had no
+# driver at all).
+#
+# Normalised here:
+#   - ONE entry point: `make bench` runs this.
+#   - ONE phase per question, in a fixed order, so two runs are comparable.
+#   - EVERY phase reports its own result and the run ends with a summary of what
+#     ran and what was skipped (with the reason).
+#   - PER-PHASE DURATION comes from one variable, so a fast pass exists.
+#
+# Usage: scripts/bench_all.sh [scale]
+#   scale  multiplies the per-phase duration. 1 = the default (about 3 minutes),
+#          0.2 = a quick smoke pass.
+#
+# Order is deliberate: cheapest and most stable first, so a failure early does
+# not waste a long run, and the phases that start their own servers are separated
+# by a hard kill so a leaked process cannot pollute the next measurement.
+
+set -u
+
+SCALE=${1:-1}
+PORT=${BENCH_PORT:-18080}
+case "$SCALE" in
+  ''|*[!0-9.]*) echo "bench-all: scale must be a number" >&2; exit 2 ;;
+esac
+
+BIN=${BENCH_BIN:-build/release/bin}
+SERVER=$BIN/wirthy-server
+[ -x "$SERVER" ] || { echo "bench-all: $SERVER is missing - run 'make release' first" >&2; exit 1; }
+
+# scale a duration in whole seconds, never below 1
+scaled() {
+  awk -v d="$1" -v s="$SCALE" 'BEGIN { n = int(d * s + 0.5); if (n < 1) n = 1; printf "%d", n }'
+}
+
+DUR=$(scaled 5)        # per-measurement duration for the throughput phases
+HOLD=$(scaled 2)       # how long to hold connections open in the concurrency phases
+
+kill_strays() {
+  for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done
+  sleep 0.6
+}
+trap kill_strays EXIT INT TERM
+
+# Per-phase outcome, reported at the end. This is the part that makes the run
+# HONEST: a phase that was skipped because a tool is missing must not look like
+# a phase that passed.
+RESULTS=$(mktemp)
+cleanup_results() { rm -f "$RESULTS"; }
+
+phase() {
+  NAME=$1
+  shift
+  printf '\n=== %s\n' "$NAME"
+  kill_strays
+  if "$@"; then
+    echo "PASS  $NAME" >> "$RESULTS"
+  else
+    echo "FAIL  $NAME" >> "$RESULTS"
+  fi
+}
+
+skip() {
+  NAME=$1
+  REASON=$2
+  printf '\n=== %s\n' "$NAME"
+  echo "SKIPPED: $REASON"
+  echo "SKIP  $NAME ($REASON)" >> "$RESULTS"
+}
+
+echo "wirthy benchmark - complete set"
+echo "  binary   $SERVER"
+echo "  scale    $SCALE  (per-measurement duration ${DUR}s)"
+echo "  client   $(command -v wrk >/dev/null 2>&1 && echo wrk || echo ab)"
+echo "  NOTE     run nothing else: a sweep once read 378k where the same config"
+echo "           read 246k an hour later, because a leftover server was running."
+
+# --- 1. throughput, file serving, and the /json codec row -------------------
+# bench.sh owns the request-rate table, the buffered-vs-sendfile comparison and
+# the three memory columns. It starts and stops its own servers.
+phase "throughput and file serving (bench.sh)" \
+  sh scripts/bench.sh "$PORT" "$DUR"
+
+# --- 2. TLS vs plain --------------------------------------------------------
+# This table had NO driver: the documented figure (56,889 vs 101,312 rps) was
+# produced by hand with ab, which cannot speak TLS. wrk can, so it is a row now:
+# same route, same client, one flag apart.
+tls_vs_plain() {
+  TMPORT=18199
+  kill_strays
+  setsid nohup "$SERVER" --port "$PORT" --once-ms 45000 \
+    >build/bench/tls-plain.log 2>&1 </dev/null &
+  i=0; while [ $i -lt 100 ]; do
+    curl -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+    i=$((i + 1)); sleep 0.05 2>/dev/null || sleep 1
+  done
+  PLAIN=$(wrk -t2 -c50 -d"${DUR}s" "http://127.0.0.1:$PORT/health" 2>/dev/null \
+    | awk '/Requests\/sec:/{printf "%.0f", $2}')
+  kill_strays
+
+  setsid nohup "$SERVER" --port "$TMPORT" --tls-self-signed --once-ms 45000 \
+    >build/bench/tls-tls.log 2>&1 </dev/null &
+  i=0; while [ $i -lt 100 ]; do
+    # -k is not optional: the certificate is ephemeral and self-signed.
+    curl -sk -m 1 -o /dev/null "https://127.0.0.1:$TMPORT/health" 2>/dev/null && break
+    i=$((i + 1)); sleep 0.1 2>/dev/null || sleep 1
+  done
+  TLS=$(wrk -t2 -c50 -d"${DUR}s" "https://127.0.0.1:$TMPORT/health" 2>/dev/null \
+    | awk '/Requests\/sec:/{printf "%.0f", $2}')
+  kill_strays
+
+  printf '%-22s %10s req/s\n' "plain" "${PLAIN:-0}"
+  printf '%-22s %10s req/s\n' "tls-self-signed" "${TLS:-0}"
+  [ "${PLAIN:-0}" -gt 0 ] && [ "${TLS:-0}" -gt 0 ] || return 1
+  awk -v p="$PLAIN" -v t="$TLS" 'BEGIN {
+    printf "%-22s %9.1f%%\n", "tls cost", (t - p) * 100.0 / p
+  }'
+  return 0
+}
+if command -v wrk >/dev/null 2>&1; then
+  phase "TLS vs plain throughput" tls_vs_plain
+else
+  skip "TLS vs plain throughput" "wrk is required (ab cannot speak TLS)"
+fi
+
+# --- 3. connections per thread: the 10k claim -------------------------------
+# poc.sh measures ONE thread holding 10,000 open connections with traffic - the
+# architecture's central claim. It needs ab, which is the independent client.
+if command -v ab >/dev/null 2>&1; then
+  # Scale the request COUNT too, and never below 10,000 - poc.sh's own comment
+  # warns that a small count measures connection setup rather than the server.
+  POC_REQS=$(awk -v s="$SCALE" 'BEGIN { n = int(100000 * s + 0.5); if (n < 10000) n = 10000; printf "%d", n }')
+  phase "10k connections on one thread (poc.sh)" \
+    sh scripts/poc.sh "$PORT" "$POC_REQS"
+else
+  skip "10k connections on one thread" "ab (apache2-utils) is required"
+fi
+
+# --- 4. TLS at 10k connections ---------------------------------------------
+# The claim that needed a client sharing no code with the server: python's
+# asyncio + OpenSSL. Held idle and ramped, because an unramped burst is bounded
+# by handshake CPU rather than by capacity (see tls-instant-vs-ramped.md).
+if command -v python3 >/dev/null 2>&1; then
+  tls_10k() {
+    kill_strays
+    setsid nohup "$SERVER" --port "$PORT" --tls-self-signed --once-ms 60000 \
+      >build/bench/tls10k.log 2>&1 </dev/null &
+    i=0; while [ $i -lt 100 ]; do
+      curl -sk -m 1 -o /dev/null "https://127.0.0.1:$PORT/health" 2>/dev/null && break
+      i=$((i + 1)); sleep 0.1 2>/dev/null || sleep 1
+    done
+    python3 scripts/tlsload.py "$PORT" 10000 --ramp 10 --hold "$HOLD" --proc wirthy-server
+  }
+  phase "TLS at 10k connections (tlsload.py)" tls_10k
+else
+  skip "TLS at 10k connections" "python3 is required"
+fi
+
+# --- 5. worker scaling ------------------------------------------------------
+# Does throughput scale with processes? Needs wrk: ab saturates first.
+if command -v wrk >/dev/null 2>&1; then
+  phase "worker scaling (scale_workers.sh)" \
+    sh scripts/scale_workers.sh 18200 "$DUR" 8
+else
+  skip "worker scaling" "wrk is required (ab saturates first)"
+fi
+
+# --- 6. what logging costs the request path ---------------------------------
+phase "logging cost to the request path (logcost.sh)" \
+  sh scripts/logcost.sh 18430 "$DUR"
+
+# --- summary ----------------------------------------------------------------
+echo
+echo "=== summary"
+FAILED=0
+while IFS= read -r line; do
+  printf '  %s\n' "$line"
+  # Capture the verdict BEFORE the file is removed - the first version cleaned
+  # up first and then grepped a deleted file, so a failing phase exited 0.
+  case "$line" in
+    FAIL*) FAILED=1 ;;
+  esac
+done < "$RESULTS"
+cleanup_results
+exit "$FAILED"
