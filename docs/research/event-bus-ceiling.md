@@ -124,3 +124,43 @@ make bus-bench        # builds examples/bus_bench.pas and sweeps 1/2/4/8 pairs
 The probe lives in `examples/bus_bench.pas` with a `make bus-bench` target,
 because this measurement is load-bearing for the events feature rather than a
 one-off. The second argument is seconds.
+
+## The full path, measured (publish → route → deliver)
+
+The ceiling above is the supervisor's **read side only** — the probe parses and
+counts frames. It does not include the frame encode, the write, the
+supervisor's reassembly, the route lookup, the fan-out decision, the second
+encode, the write back, the worker's decode, or the deferred pump.
+
+`examples/buspath_bench.pas` (`make buspath-bench`) covers that whole path. One
+socketpair, one worker, one supervisor, one listener — the smallest
+configuration that exercises every step. Release build, 200,000 iterations,
+publish and drain interleaved one-for-one:
+
+| Metric | Value |
+| --- | --- |
+| events/s | **165,563** |
+| ns/event | **~6,040** |
+| dropped / NoRoute | 0 / 0 |
+| supervisor listener fired | 200,000 |
+| worker listener fired | 200,000 |
+
+**6,040 ns is ~11× the 574 ns read-side floor**, and that ratio is the useful
+number: the framing and the syscalls are a small part of the cost. One
+request/response pair of unix-datagram syscalls costs about 1.2 µs before any
+of the bus logic runs, and a publish-plus-deliver round trip is at least two
+writes and two reads.
+
+Read it as the **round-trip cost of a publish that is also delivered to the
+publisher**, which is what the benchmark does (fan-out to self is deliberate).
+A one-way publish to a *different* worker is cheaper, and a publish with no
+listener is cheaper still — it is dropped at the routing decision with no write.
+
+The correctness counters matter as much as the timing: every event reached both
+listeners and nothing was dropped, so the figure is a real path rather than a
+path that quietly no-ops.
+
+**So the honest statement is:** ~165k events/s through the full path in one
+process pair, ~1.4M/s for the supervisor's read ceiling in isolation, and 675 ns
+as the floor the design was budgeted against. The gap between them is the price
+of doing the work rather than measuring the easiest slice of it.

@@ -149,6 +149,17 @@ bus-bench:
 >     -o$(DEBUG_BIN)/bus-bench $(EXAMPLES)/bus_bench.pas
 > @for n in 1 2 4 8; do echo "--- $$n pairs"; $(DEBUG_BIN)/bus-bench $$n 4; done
 
+# The FULL bus path: publish -> frame -> route -> fan out -> decode -> pump.
+# bus-bench measures the supervisor's READ side only (and says so in its own
+# header); this covers everything between a worker's Publish and a listener
+# running, so a regression in any step shows up as a number.
+buspath-bench:
+> @mkdir -p $(DEBUG_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support -Fu$(SRC)/net \
+>     -Fu$(SRC)/events -FU$(RELUNITS) -FE$(DEBUG_BIN) \
+>     -o$(DEBUG_BIN)/buspath-bench $(EXAMPLES)/buspath_bench.pas
+> @$(DEBUG_BIN)/buspath-bench
+
 # What logging costs, and whether the fire-and-forget path holds up. Reports the
 # REJECTED call (what an idle-level server pays per request), the accepted
 # enqueue (a copy and a push, no I/O), the drain, and the sink cost that is
