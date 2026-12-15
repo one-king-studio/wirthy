@@ -87,9 +87,9 @@ const
 
 type
 
-  { Where a connection is in its TLS life. tsPlain is the default and costs one
-    comparison, so an unconfigured server allocates no session at all. }
-  TTlsConnState = (tlsPlain, tlsHandshake, tlsReady, tlsFailed);
+  { TTlsConnState and TConnHttpState now live in HttpTypes: they describe HTTP's
+    view of a connection, not the connection, and the reactor's own per-slot
+    record is the core's protocol-agnostic TCoreConnection. }
 
   { Shutdown is a PHASE, not a boolean. The old Stop set FRunning := False and
     Destroy then closed every descriptor - including ones with a response
@@ -174,43 +174,7 @@ type
     FProtocols, FStreamModes, FStreamProducers, FRequestScopes, FConnScopes.
 
     POD ONLY, for the same reason: no interface, no string, nothing managed. }
-  TConnHttpState = record
-    { TLS state. Plain enum; the session itself lives in FTlsSessions. }
-    TlsState: TTlsConnState;
-    { Zero-copy file streaming. When FileFd >= 0 the headers have been built into
-      the write buffer and the BODY comes straight from this descriptor via
-      sendfile, so a large static file never enters process memory.
-
-      MUST be initialised to -1 on accept and on release: FillChar leaves 0, and
-      fd 0 is STDIN. A default of 0 here would quietly stream from the process's
-      standard input, which is the kind of bug that looks like a hang. }
-    FileFd: Integer;
-    FileOffset: Int64;
-    FileRemaining: Int64;
-    { A streamed body: the producer is pulled by OnWritable, one bounded chunk at
-      a time. StreamDone flips when it reports bsDone so the terminator is sent
-      exactly once. }
-    StreamBody: Boolean;
-    StreamDone: Boolean;
-    RequestsServed: Integer;
-    { True when the pending response said Connection: close. }
-    CloseAfterWrite: Boolean;
-    { When the current request's first byte arrived, or 0 between requests. This
-      is the slowloris guard: a request that does not COMPLETE within
-      HeaderTimeoutMs is dropped, however few bytes per second it trickles. }
-    RequestStartMs: Int64;
-    { When this connection last did anything - the keep-alive idle reaper's
-      input. }
-    LastActiveMs: Int64;
-    { When the CONNECTION was accepted, and 0 when TLS is not in use.
-
-      Deliberately separate from LastActiveMs, which DriveTls refreshes on every
-      handshake step: a client sending one byte per interval would keep resetting
-      a shared clock and never time out. This one is written once, at accept, and
-      never refreshed - so it measures the handshake's total duration. }
-    HandshakeDeadlineMs: Int64;
-  end;
-  PConnHttp = ^TConnHttpState;
+  { TConnHttpState and PConnHttp now live in HttpTypes. See the note there. }
 
   { The connection record is the CORE's. This alias is what keeps the ~250
     P^.Fd / P^.ReadBuf / P^.State / P^.WriteLen sites compiling unchanged: those
