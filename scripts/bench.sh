@@ -117,6 +117,10 @@ run_one() {
   LABEL=$1
   URL=$2
   CONNS=${3:-50}
+  # Optional wrk Lua script. wrk only does GET by default, and ab cannot POST a
+  # body cleanly, so a POST row needs this - and a row measured by a different
+  # client would not be comparable with the rest.
+  SCRIPT=${4:-}
 
   : >/tmp/wirthy-samples.txt
   (
@@ -130,8 +134,12 @@ run_one() {
 
   if [ "$CLIENT" = wrk ]; then
     # -t2: two client threads (ab is single-threaded and caps out early).
+    # A POST row passes a Lua script; empty expands to nothing, so the GET rows
+    # are unchanged.
+    SCRIPT_ARG=
+    [ -n "$SCRIPT" ] && SCRIPT_ARG="-s $SCRIPT"
     timeout -s KILL $((DUR + 30)) \
-      wrk -t2 -c"$CONNS" -d"${DUR}s" --latency "$URL" >/tmp/wirthy-client.log 2>&1 || true
+      wrk -t2 -c"$CONNS" -d"${DUR}s" --latency $SCRIPT_ARG "$URL" >/tmp/wirthy-client.log 2>&1 || true
   else
     # ab wants a request COUNT, not a duration, and this used to pass
     # CONNS*DUR*20 = 5,000 requests at c=50. At 110k rps that is 45 MILLISECONDS
@@ -222,6 +230,12 @@ printf '%-26s %10s %12s %10s %8s %12s %12s %12s\n' \
 # --- 1. request rate --------------------------------------------------------
 run_one "/health (constant)"    "http://127.0.0.1:$PORT/health" 50
 run_one "/probe (echo)"         "http://127.0.0.1:$PORT/probe"  50
+
+# --- 1b. the REST endpoint: POST JSON, decode, re-encode, reply JSON ---------
+# Both directions go through OUR serialization library (SupportJson over
+# SupportValue), so this row prices the codec AND the request-body path - not
+# just the router. wrk only does GET, hence the Lua script.
+run_one "/json (POST, codec)" "http://127.0.0.1:$PORT/json" 50 scripts/post_json.lua
 
 # --- 2. file serving: buffered vs zero-copy, matched sizes ------------------
 # /big builds the body into the write buffer. /static sendfile()s it.
