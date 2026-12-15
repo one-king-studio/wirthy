@@ -239,12 +239,12 @@ async-isolation: $(ASYNC_SRCS) $(EXAMPLES)/async_standalone.pas
 # up. Both wiring bugs of the logging and bus work lived there and passed a green
 # check. This boots the release binary the way an operator does, sends two real
 # requests, and fails if that does not work.
-# WORKERS=1 ONLY, and that is not laziness: --once-ms is honoured on the
-# single-worker path but NOT the cluster path, so `boot_smoke.sh 2` waits for a
-# server that never stops on its own. That is a real gap (a bounded run is what
-# makes the cluster testable) and it is recorded rather than papered over.
+# BOTH PATHS: single worker AND a 2-worker cluster. The cluster path used to be
+# excluded because --once-ms was not honoured there, so a run never stopped -
+# that is fixed (TCluster.DeadlineMs), and the exclusion is gone with it.
 boot-smoke: $(RELEASE_BIN)/wirthy-server
 > @scripts/boot_smoke.sh 1
+> @scripts/boot_smoke.sh 2
 
 # The gate. Nothing is done until this passes.
 check: test test-leak async-isolation boot-smoke
