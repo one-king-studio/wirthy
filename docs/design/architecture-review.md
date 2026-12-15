@@ -65,6 +65,11 @@ That matters because 34 interface dependencies make it the integration point
 every change passes through, and it is where nearly all of this session's
 compile cycles were spent.
 
+**The detailed inventory is in
+[`server-http-reactor-decomposition.md`](server-http-reactor-decomposition.md)** —
+the six jobs still inside the unit, the eight per-slot parallel arrays, the dead
+`SetDeadline` mechanism, and what "done" would look like.
+
 ## Finding 3 — the boot seam is the least tested code in the project
 
 `apps/server/WirthyServer.lpr` is 1,468 lines and **no test crosses it**.

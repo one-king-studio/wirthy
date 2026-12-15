@@ -1,6 +1,9 @@
 # The reactor core as the framework foundation
 
-**Status:** design accepted, extraction in progress.
+**Status:** step 1 is done (`TReactorCore` exists and is HTTP-free); the HTTP half
+has not moved. The detailed inventory of what is still inside
+`ServerHttpReactor` — six jobs, eight per-slot arrays, a dead deadline mechanism —
+is in [`server-http-reactor-decomposition.md`](server-http-reactor-decomposition.md).
 
 ## The goal this serves
 
