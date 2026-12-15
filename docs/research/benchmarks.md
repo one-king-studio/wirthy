@@ -105,6 +105,33 @@ under TLS** (the kernel moves those bytes without userspace involvement). The
 TLS file path reads through a 16 KiB bounce buffer instead, so it is a different
 code path with its own costs.
 
+### TLS by worker count
+
+`BENCH_TLS=1` and `BENCH_WORKERS=N` compose, so the table runs on a cluster too.
+1 s per measurement, c=50, `wrk -t2`:
+
+| Measurement | 1 worker | 2 workers | 4 workers | 4-worker multiple |
+| --- | ---: | ---: | ---: | ---: |
+| `/probe` | 61,725 | 121,336 | 136,509 | 2.21× |
+| `/json` | 51,458 | 107,810 | 144,709 | **2.81×** |
+| `/big` 1 KiB | 47,355 | 92,726 | 140,208 | 2.96× |
+| `/big` 64 KiB | 3,191 | 6,116 | 13,422 | **4.21×** |
+| `/static` 1 KiB | 26,875 | 59,287 | 88,922 | 3.31× |
+| `/static` 64 KiB | 2,727 | 6,524 | 12,583 | **4.61×** |
+| `/static` 1 MiB | 190 | 451 | 871 | **4.58×** |
+| `/health` p95 | 91.02 ms | 33.49 ms | **18.08 ms** | — |
+
+**TLS scales with workers where plaintext does not.** Under TLS, `/static` 1 MiB
+goes 190 → 451 → 871 req/s (**4.58×**), where the plaintext row is flat
+(5,181 → 4,968 → 4,915). The reason is in the code: plaintext `/static` uses
+sendfile, which is bandwidth-bound and scales with nothing, while TLS cannot use
+sendfile and copies through a 16 KiB bounce buffer — that copy is **CPU work, and
+CPU is what workers add**. So the TLS path scales while the zero-copy path does
+not, which is the opposite of what the absolute numbers suggest.
+
+Note `/health` p95 falls 91 ms → 18 ms — the single-threaded handshake and
+encrypt cost is what dominated at one worker.
+
 **A real bug was found by that table**: a file served over TLS was silently
 truncated (Content-Length 65536, body 65532). The TLS loop advanced `FileOffset`
 by bytes *sent* — so a would-block or partial send lost bytes and the next read
