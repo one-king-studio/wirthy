@@ -1,0 +1,233 @@
+# Wirthy
+
+**An AI-native runtime and framework for Free Pascal.**
+
+One binary. No package manager, no installer, no runtime dependency. A non-blocking
+reactor that holds 10,000 concurrent connections on a single thread, clusters
+across processes natively, and ships with a harness that lets your AI live inside
+your application instead of observing it from the outside.
+
+A framework for **any non-blocking Pascal application** — a web server, a cache,
+a database, an event bus. Anything that speaks a protocol gets the same runtime
+underneath, and batteries to match.
+
+---
+
+## The bet
+
+Node proved in 2009 that one event loop could hold more connections than a room
+full of threads — and every language since has added cooperative concurrency in
+response. That model is now the default for anything that waits.
+
+Wirthy takes it natively compiled, and makes it **protocol-blind**: nothing in
+`TReactorCore` knows what HTTP is. A web server, a RESP cache, a database, an
+event bus all sit on the same loop.
+
+And it rides on Pascal — a language built to be *understood*. When more code is
+written by machines, the scarce resource is a human able to read it.
+
+Three consequences:
+
+- **The reactor is the product.** Accept, slot table, multiplexer, protocol
+  dispatch — and zero references to requests or headers.
+- **Infrastructure is the feature.** Clustering is not a process manager bolted
+  on: the supervisor is itself a reactor. One thread does 10,000 connections, so
+  scaling is adding processes.
+- **A runtime you can drive while it runs.** A harness that hooks the runtime's
+  seams and takes commands from outside, so an AI can live inside a live process.
+
+---
+
+## The numbers
+
+**From the HTTP web-server example.**
+
+| | |
+| --- | ---: |
+| 10,000 connections, **one thread** | 0 failures, 27.9 MB (~2.8 KB/conn) |
+| Requests/sec, constant route | ~101,000 (`/health`, release build) |
+| Requests/sec, 6 workers | ~328,000 |
+| TLS at 10,000 connections | 0 failures, ~44.8 KB/conn, one thread |
+| Zero-copy 1 MiB file | 5.43 GB/s, flat 5.5 MB RSS |
+| Release binary | ~1.6 MB (demo app) |
+
+Every figure has a `make bench` phase that reproduces it — see
+[`docs/research/benchmarks.md`](docs/research/benchmarks.md).
+
+---
+
+## What works today
+
+| | |
+| --- | --- |
+| **Reactor core** — accept, slots, epoll/poll, protocol seam | ✔ |
+| **HTTP** — parser, router (104 ns/match, flat to 10k routes), middleware, lifecycle | ✔ |
+| **TLS** — mbedTLS, non-blocking handshake, no sendfile under TLS (by design) | ✔ |
+| **WebSocket** — RFC 6455, Autobahn-clean | ✔ |
+| **Clustering** — `SO_REUSEPORT`, supervisor-as-reactor, worker restarts | ✔ |
+| **Serialization** — `TValue` with RESP3 and JSON codecs | ✔ |
+| **Event bus** — cross-process, supervisor-routed, at-most-once | ✔ |
+| **Logging** — fire-and-forget, bounded queue, per-turn drain | ✔ |
+| **DI container / config** — scopes, boot-time resolution | ✔ |
+| **Database, auth, cache, queue, sessions, storage, views, validation** | next |
+| **The harness** | next — see below |
+
+---
+
+## The road to parity
+
+- **Already ahead:** the concurrency model and clustering. Neither Laravel nor a
+  thread-per-request server gives you 10,000 connections on one thread.
+- **Parity planned:** database access, auth, cache, queues, sessions, storage,
+  views, validation. See [`ROADMAP.md`](ROADMAP.md).
+- **Ahead on a new layer:** the harness. Nothing comparable exists in either
+  ecosystem.
+
+---
+
+## One binary, the whole stack
+
+Most systems stitch infrastructure together from outside: a Redis for the cache, a
+broker for the queue, a Postgres for the data. That is a lot of moving parts — and
+most applications need none of it.
+
+The same loop that serves HTTP can carry a RESP cache, an event bus and a queue.
+The supervisor already is a reactor; the log drain already runs on the loop. Own
+all of it, and the pieces stop being services and become **libraries in the same
+binary**.
+
+The end state is a **single deployable**: the server, the cache, the queue, the
+bus, the logger — and, once SQLite is embedded, the database. That covers **80%+
+of the applications that exist** with no external service to install.
+
+This is the Cloudflare move — dogfood your own platform — applied to a single
+binary.
+
+*SQLite is not vendored yet.*
+
+---
+
+## What we are not building
+
+**No ORM. No query builder. No models.**
+
+An ORM existed to save a human from typing SQL. That trade made sense when SQL
+was a separate skill; it does not now. An agent writes the query you need — and it
+writes the *good* query: the right index, the covering index, the `EXPLAIN` plan.
+No ORM has ever been optimised to the level a hand-written query can be, and a
+framework that hides the query behind a fluent API is hiding what costs money.
+
+Where an abstraction removed a *human* limitation, we keep it. Where it existed
+only to save typing, we do not. For the ORM-shaped world, **mORMot2** is excellent
+and years ahead on it.
+
+---
+
+## Getting started
+
+```sh
+make release
+./build/release/bin/wirthy-server --port 8080
+
+make bench    # the complete benchmark set
+make check    # tests, leak gate, isolation gate, boot smoke
+```
+
+A route is one line:
+
+```pascal
+FRouter.Post('/json', ActJson);
+
+function TDemoApp.ActJson(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+begin
+  AResponse.SetHeader('Content-Type', 'application/json');
+  AResponse.SetBodyText('{"ok":true}');
+  Result := True;
+end;
+```
+
+Streamed bodies, `sendfile` for static files and an offload hook for work that
+must not block the loop are in [`docs/features/`](docs/features/).
+
+---
+
+## The architecture in one rule
+
+> A library may use the libraries **above it** in a list, and nothing below it.
+
+Seventeen libraries, one direction, enforced by a test that parses every `uses`
+clause. The payoff: `src/http` lifts out with no server, `src/events` runs with no
+HTTP, and the vendored async core is compiled alone to prove it depends on nothing
+of ours.
+
+---
+
+## The harness
+
+*Planned — not built yet.*
+
+A **pluggable harness inside the runtime**: hooks into connections, the event
+bus, the cluster and the lifecycle, plus a control channel. Not middleware — a
+control surface over the whole runtime, so an AI can live *inside* your
+application rather than watch it from a distance.
+
+It is **not HTTP-shaped**. The harness exists for any non-blocking Pascal
+application: a cache, a database, an event bus, a web server. The seams it hooks
+are the ones the runtime already has, and HTTP is one tenant among them.
+
+The shape, to be settled in a specification first:
+
+- **A harness registry** — modules register as services in the container, not as
+  a special case.
+- **Hooks on seams that already exist** — the event bus is the general one:
+  subscribe to what happened, publish what matters. For an HTTP application, the
+  lifecycle stages come too (`TSubject<TRequestStage>` fires `received → matched
+  → handling → responded → followup → completed` exactly once per request).
+- **A control channel** — a unix socket or a route, so an agent can attach,
+  subscribe and issue commands.
+- **Pluggable, not privileged** — a minimal runtime does not pay for it.
+
+---
+
+## Where to read next
+
+| You want to… | Read |
+| --- | --- |
+| Understand where this is heading | [`docs/design/vision.md`](docs/design/vision.md) |
+| See why it is a runtime, not a framework | [`docs/design/runtime-not-framework.md`](docs/design/runtime-not-framework.md) |
+| See what exists, is specified, or is planned | [`docs/features/FEATURES.md`](docs/features/FEATURES.md) |
+| Know the dependency rule | [`docs/guidelines/architecture.md`](docs/guidelines/architecture.md) |
+| Check a performance claim | [`docs/research/benchmarks.md`](docs/research/benchmarks.md) |
+| Know what is planned and in what order | [`ROADMAP.md`](ROADMAP.md) |
+| Work on the code | [`AGENTS.md`](AGENTS.md) |
+
+---
+
+## Why Pascal, and the name
+
+**Reviewability is the bottleneck now.** AI writes more code than anyone can read;
+a language designed for comprehension is worth more than one designed for
+cleverness. Pascal is explicit, readable, has no pointer-arithmetic surprises, and
+compiles to one native binary. C++ and Rust are excellent — neither is optimised
+for a non-author reading AI-written code at speed.
+
+**Named after Niklaus Wirth** — Pascal's designer. His 1995 essay *A Plea for Lean
+Software* reads like a manifesto for this project:
+
+> "Software is getting slower more rapidly than hardware becomes faster." —
+> Wirth's Law (he attributed it to Martin Reiser)
+
+> "The art in engineering is not so much to make something very complicated. The
+> art is to make a complicated problem simpler."
+
+> **Power through simplicity, simplicity through generality.**
+
+That is the standard this project is held to, and it is measurable here: a
+~1.6 MB binary serving 10,000 connections on a thread, a dependency order enforced
+by a test rather than a convention, no ORM and no scaffolding — abstractions that
+save typing rather than remove a limitation.
+
+The same essay noted the industry prefers "20% design, 80% debugging" because it
+ships sooner. This project is spec-first for that reason: nothing is built until
+its `FEATURE.md` exists, and nothing is done until the gate passes.
