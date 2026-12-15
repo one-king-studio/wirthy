@@ -1429,6 +1429,11 @@ begin
       try
         WriteLn('wirthy-server ', WirthyVersion, ' listening on port ', Port);
         WriteLn('  ', ResolveWorkerCount(Workers), ' worker processes, 1 thread each');
+        { FLUSH. When stdout is redirected - a log file, a process supervisor, a
+          smoke test - Pascal buffers it, so the line an operator waits for
+          would not appear until the process exited. Found by writing
+          scripts/boot_smoke.sh, which waits for exactly this line. }
+        Flush(Output);
         ExitCode := Cluster.Run;
       finally
         Cluster.Free;
@@ -1449,6 +1454,9 @@ begin
       end;
       WriteLn('wirthy-server ', WirthyVersion, ' listening on port ', Port);
       WriteLn('  single-threaded reactor; connection cap ', ConnectionCount);
+      { FLUSH: see the cluster path above. Without this, anything waiting on the
+        listening line - a supervisor, a smoke test - waits for the exit. }
+      Flush(Output);
 
       Started := Int64(GetTickCount64);
       if OnceMs > 0 then

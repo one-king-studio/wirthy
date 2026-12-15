@@ -223,8 +223,20 @@ async-isolation: $(ASYNC_SRCS) $(EXAMPLES)/async_standalone.pas
 >     -o$(DEBUG_BIN)/async-standalone $(EXAMPLES)/async_standalone.pas
 > $(DEBUG_BIN)/async-standalone
 
+# THE BOOT SMOKE GATE. Every other test builds its own container, reactor and
+# cluster, so it proves the UNITS work; nothing proved the APPLICATION is wired
+# up. Both wiring bugs of the logging and bus work lived there and passed a green
+# check. This boots the release binary the way an operator does, sends two real
+# requests, and fails if that does not work.
+# WORKERS=1 ONLY, and that is not laziness: --once-ms is honoured on the
+# single-worker path but NOT the cluster path, so `boot_smoke.sh 2` waits for a
+# server that never stops on its own. That is a real gap (a bounded run is what
+# makes the cluster testable) and it is recorded rather than papered over.
+boot-smoke: $(RELEASE_BIN)/wirthy-server
+> @scripts/boot_smoke.sh 1
+
 # The gate. Nothing is done until this passes.
-check: test test-leak async-isolation
+check: test test-leak async-isolation boot-smoke
 > @echo "check: all gates passed"
 
 watch:

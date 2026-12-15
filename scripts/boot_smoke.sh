@@ -1,0 +1,124 @@
+#!/bin/sh
+# boot_smoke.sh — does the ASSEMBLED server actually work?
+#
+# Why this exists. Every other test in this repo builds its own container, its
+# own reactor and its own cluster, so it proves the UNITS work. Nothing proved
+# the APPLICATION was wired up. Both wiring bugs found in the logging and event
+# bus work lived exactly there and both passed a green `make check`:
+#
+#   - the logging service was never registered, so thirteen diagnostics became
+#     silence while every test still passed;
+#   - the worker's bus fd was never watched, so events were dropped while the
+#     process looked healthy.
+#
+# So this boots the real release binary the way an operator does, sends a real
+# request, and fails if that does not work. It is deliberately end-to-end: no
+# test doubles, no injected container, no fakes.
+#
+# Usage: scripts/boot_smoke.sh [workers]
+set -eu
+
+WORKERS=${1:-1}
+PORT=${SMOKE_PORT:-18081}
+BIN=${SMOKE_BIN:-build/release/bin}
+SERVER=$BIN/wirthy-server
+
+if [ ! -x "$SERVER" ]; then
+  echo "boot-smoke: $SERVER is missing - run 'make release' first" >&2
+  exit 1
+fi
+
+LOG=$(mktemp)
+OUT=$(mktemp)
+cleanup() {
+  [ -n "${PID:-}" ] && kill "$PID" 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true
+  rm -f "$LOG" "$OUT"
+}
+trap cleanup EXIT
+
+# --once-ms bounds the run so the server stops on its own; the kill in cleanup is
+# the backstop for a server that fails to start and never gets there. 2s is
+# comfortably longer than the two requests below need, and comfortably SHORTER
+# than the 6s wait bound further down - the first version used 8000 here and
+# bounded at 6s, so the script gave up before the server had stopped.
+"$SERVER" --port "$PORT" --workers "$WORKERS" --once-ms 2000 >"$OUT" 2>"$LOG" &
+PID=$!
+
+# Wait for the listening line rather than sleeping a fixed amount: a fixed sleep
+# is either too short (a flaky failure on a slow machine) or wasted time.
+i=0
+while [ $i -lt 100 ]; do
+  if grep -q "listening on port" "$OUT" 2>/dev/null; then
+    break
+  fi
+  # A server that exited without listening has already failed.
+  if ! kill -0 "$PID" 2>/dev/null; then
+    echo "boot-smoke: server exited without listening" >&2
+    cat "$OUT" "$LOG" >&2
+    exit 1
+  fi
+  i=$((i + 1))
+  sleep 0.05 2>/dev/null || sleep 1
+done
+
+if ! grep -q "listening on port" "$OUT" 2>/dev/null; then
+  echo "boot-smoke: server never reported listening" >&2
+  cat "$OUT" "$LOG" >&2
+  exit 1
+fi
+
+# THE REAL ASSERTION: a request is served. /health is the constant route, so a
+# 200 proves the whole path - accept, parse, route, respond - is wired.
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" \
+  --max-time 5 || echo 000)
+
+if [ "$CODE" != "200" ]; then
+  echo "boot-smoke: /health returned $CODE, expected 200" >&2
+  cat "$OUT" "$LOG" >&2
+  exit 1
+fi
+
+# A SECOND ONE. One request could pass through a path that happens to work;
+# two in a row exercises connection reuse and the free list.
+CODE2=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health" \
+  --max-time 5 || echo 000)
+if [ "$CODE2" != "200" ]; then
+  echo "boot-smoke: the second /health returned $CODE2" >&2
+  exit 1
+fi
+
+# The server must also still be alive after serving: a crash on the way out is
+# the failure mode that looks like success if only the response is checked.
+if ! kill -0 "$PID" 2>/dev/null; then
+  echo "boot-smoke: server died after serving" >&2
+  cat "$OUT" "$LOG" >&2
+  exit 1
+fi
+
+# Let it stop on its own (--once-ms) and report. BOUNDED: this runs inside
+# `make check`, and a wait that can hang is a gate that can hang - which is
+# exactly what happened the first time this script ran with --workers 2.
+i=0
+while kill -0 "$PID" 2>/dev/null; do
+  if [ $i -ge 120 ]; then
+    echo "boot-smoke: server did not exit within 6s of --once-ms" >&2
+    cat "$OUT" "$LOG" >&2
+    exit 1
+  fi
+  i=$((i + 1))
+  sleep 0.05 2>/dev/null || sleep 1
+done
+wait "$PID" || { echo "boot-smoke: server exited non-zero" >&2; cat "$LOG" >&2; exit 1; }
+PID=
+
+echo "boot-smoke ok (workers=$WORKERS, /health 200 twice, clean exit)"
+
+# STDERR MUST BE CLEAN OF CRASH SIGNATURES. A stack trace or an unhandled
+# exception on the way out is exactly the regression this catches (the logging
+# boot path used to raise an unhandled exception on a bad --log-level).
+if grep -qiE "unhandled exception|stack trace|Runtime error" "$LOG" 2>/dev/null; then
+  echo "boot-smoke: a crash signature appeared on stderr" >&2
+  cat "$LOG" >&2
+  exit 1
+fi
