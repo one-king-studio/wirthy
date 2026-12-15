@@ -354,6 +354,26 @@ begin
     Pos(FormatDateTime('hh:', NowUTC), Got) > 0);
 end;
 
+function CountOf(const ANeedle, AHaystack: string): Integer;
+var
+  At: Integer;
+begin
+  { Counts EVERY occurrence. Pos finds only the first, which is why the original
+    assertion was unsound: it searched for 'Date: ' + the day name and matched
+    the APP's own header whenever the hardcoded date and today shared a weekday.
+    It passed six days in seven and failed on Tuesdays. }
+  Result := 0;
+  At := Pos(ANeedle, AHaystack);
+  while At > 0 do
+  begin
+    Inc(Result);
+    At := Pos(ANeedle, Copy(AHaystack, At + Length(ANeedle),
+      Length(AHaystack)));
+    if At > 0 then
+      At := At + Length(ANeedle) - 1 + 1;   { advance past the previous match }
+  end;
+end;
+
 procedure THttpResponseTest.AnExplicitDateIsNotDuplicated;
 var
   Got: AnsiString;
@@ -365,10 +385,12 @@ begin
   { Two Date headers is worse than none: a receiver may pick either. The app's
     value must survive and no second one may be added. }
   AssertTrue('the app set a Date', Pos('Tue, 01 Jan 2030', Got) > 0);
-  { Pos returns an Integer, not a Boolean - asserting on `> 0` would compare
-    Boolean to TClass and fail to compile. Count occurrences directly. }
-  AssertEquals('the generated Date is absent, so exactly one remains',
-    0, Pos('Date: ' + FormatDateTime('ddd', NowUTC), Got));
+  { COUNT the headers rather than searching for a day name. The previous version
+    compared against FormatDateTime('ddd', NowUTC) and so matched the app's own
+    header on any day whose name it shared with the hardcoded date - a
+    six-days-a-week test. Counting is day-independent. }
+  AssertEquals('exactly one Date header is emitted',
+    1, CountOf('Date: ', Got));
 end;
 
 function SplitRefused(const AName, AValue: string): Boolean;
