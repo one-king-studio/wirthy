@@ -19,7 +19,8 @@ uses
   HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls,
   HttpProtocol, HttpOutboundExchange, NetOutbound, NetProtocol,
   NetWebSocket, NetWebSocketFrame,
-  HttpWebSocketUpgrade, ServerSettings, ConfigStore, LogCore, LogFacade;
+  HttpWebSocketUpgrade, ServerSettings, ConfigStore, LogCore, LogFacade,
+  SupportValue, SupportJson, SupportArena;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -105,7 +106,13 @@ type
     { A request-scoped counter service, to prove the scope is real on a
       benchmarked route rather than only in tests. }
     function ActCtx(const ARequest: TRequest; var AResponse: TResponse;
-      const ACtx: TRequestContext): Boolean;    procedure OnStage(const AStage: TRequestStage);
+      const ACtx: TRequestContext): Boolean;
+    { A REST-shaped endpoint: POST a JSON body, get JSON back, decoded and
+      encoded by OUR serialization library (SupportJson over SupportValue) - no
+      third-party parser anywhere in the path. }
+    function ActJson(const ARequest: TRequest; var AResponse: TResponse;
+      const ACtx: TRequestContext): Boolean;
+    procedure OnStage(const AStage: TRequestStage);
     function HandleStreamFile(const ARequest: TRequest;
       var AResponse: TResponse): Boolean;
     { Route actions. One method per route is the point of routing: the table
@@ -336,6 +343,10 @@ begin
     could only run on an unrouted path, which made the router and the container
     mutually exclusive in practice. }
   FRouter.Get('/ctx', ActCtx);
+  { POST a JSON body, get JSON back - both directions through our own codec.
+    POST because a REST endpoint that takes a document is not a GET, and the
+    router already distinguishes the methods. }
+  FRouter.Post('/json', ActJson);
   { Registered unconditionally but only reachable when --ws turned the seam on:
     without ProtocolFactory the reactor never asks THttpProtocol anything, so a
     101 here would be answered as an ordinary response and the connection would
@@ -610,6 +621,73 @@ begin
   AResponse.Status := 200;
   AResponse.SetHeader('Content-Type', 'text/plain');
   AResponse.SetBodyText('name=' + N.Name + #10);
+  Result := True;
+end;
+
+function TDemoApp.ActJson(const ARequest: TRequest; var AResponse: TResponse;
+  const ACtx: TRequestContext): Boolean;
+var
+  Arena: TArena;
+  Val, Reply: TValue;
+  Consumed: PtrUInt;
+  Err: TJsonError;
+  Buf: array[0..1023] of Byte;
+  Written: PtrUInt;
+  Body: string;
+begin
+  { REST shape: POST a JSON body, get JSON back. BOTH directions go through our
+    own serialization library - JsonDecode into TValue, JsonEncode out of it -
+    so no third-party parser sits anywhere in this path.
+
+    A PER-REQUEST ARENA, local and freed here: the decode owns everything it
+    allocates, so one arena per request is the whole lifetime story. SetBodyText
+    COPIES the encoded bytes into the response's own arena, so freeing this one
+    on the way out is safe - the ordering matters and is the reason the body is
+    built before the finally. }
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'application/json');
+
+  if ARequest.Body.Len = 0 then
+  begin
+    AResponse.Status := 400;
+    AResponse.SetBodyText('{"error":"empty body"}');
+    Exit(True);
+  end;
+
+  Arena.Init(64 * 1024);
+  try
+    if JsonDecode(ARequest.Body, @Arena, DefaultJsonLimits, Val, Consumed, Err)
+      <> jrComplete then
+    begin
+      AResponse.Status := 400;
+      AResponse.SetBodyText('{"error":"invalid json"}');
+      Exit(True);
+    end;
+
+    { ECHO BACK AN OBJECT - a real map with two keys, 'ok' and 'bytes', not a
+      canned string, so the encode path is genuinely exercised. The shape is
+      described in words rather than written here: a brace inside a brace-comment
+      opens a nested level and kills the unit. }
+    Reply := ValueAggregate(vkMap);
+    ValueAppend(@Arena, Reply, ValueString(@Arena, 'ok'));
+    ValueAppend(@Arena, Reply, ValueBool(True));
+    ValueAppend(@Arena, Reply, ValueString(@Arena, 'bytes'));
+    ValueAppend(@Arena, Reply, ValueInt64(Integer(ARequest.Body.Len)));
+
+    if not JsonEncode(Reply, DefaultJsonOptions, @Buf[0], SizeOf(Buf),
+      Written, Err) then
+    begin
+      AResponse.Status := 500;
+      AResponse.SetBodyText('{"error":"encode failed"}');
+      Exit(True);
+    end;
+
+    SetLength(Body, Written);
+    Move(Buf[0], Body[1], Written);
+    AResponse.SetBodyText(Body);
+  finally
+    Arena.Done;
+  end;
   Result := True;
 end;
 
