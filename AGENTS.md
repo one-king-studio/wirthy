@@ -1,9 +1,10 @@
 # Wirthy
 
-A **runtime for Free Pascal** — a non-blocking reactor with a server application
-framework built on top of it. Not "Laravel for Pascal": the reactor is the
-product, HTTP is its first application, and the batteries exist because there is
-no package manager to supply them.
+An **AI-native runtime and framework for Free Pascal** — a non-blocking reactor
+with a framework built on top of it for any non-blocking application: a web
+server, a cache, a database, an event bus. Not "Laravel for Pascal": the reactor
+is the product, HTTP is its first application, and the batteries exist because
+there is no package manager to supply them.
 
 That distinction is load-bearing and has already cost real time. Two framings
 have been coexisting in this repo, and the structural one is the true one:

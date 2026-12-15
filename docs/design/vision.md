@@ -67,7 +67,7 @@ designed for cleverness.
   particular makes review slow for anyone who is not fluent in it. Both languages
   are excellent; neither is optimised for a non-author reading AI-written code at
   speed.
-- **A single native binary, no runtime.** FPC 3.3.1 produces a 1.49 MB stripped
+- **A single native binary, no runtime.** FPC 3.3.1 produces a 1.61 MB stripped
   release server with no interpreter, no VM, no package manager.
 - **A Delphi heritage.** A long line of production Win32 application work — and a
   language that still feels like writing software rather than fighting a compiler.

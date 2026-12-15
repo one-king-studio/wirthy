@@ -139,7 +139,7 @@ layer with global state.
 
 - Rejected-level log call: **≤ 5 ns**, zero allocations (measured, not asserted).
 - Accepted console record: measured and recorded, so a regression is visible.
-- Binary size delta for the shipped sinks: measured against the 1.49 MB release
+- Binary size delta for the shipped sinks: measured against the 1.61 MB release
   baseline.
 
 ### Qualitative

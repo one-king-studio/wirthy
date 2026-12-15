@@ -10,9 +10,13 @@ elimination, stripped).
 | Baseline (`cthreads` + `SysUtils`) | **129 KB** | an empty Pascal program |
 | + mbedTLS (`NetTls`) | **299 KB** | baseline + TLS linking |
 | **Minimal reactor server** | **1.04 MB** | HTTP + reactor, one handler, no TLS |
-| **`wirthy-server` (the demo)** | **1.49 MB** | full app: routing, DI, config, middleware, TLS, cluster |
+| **`wirthy-server` (the demo)** | **1.61 MB** | full app: routing, DI, config, middleware, TLS, cluster |
 | **`ws_echo` (the WS echo)** | **1.46 MB** | HTTP + reactor + TLS + **WebSocket** |
-| `wirthy-server` **debug** | 6.3 MB | `-O- -Crtio -Sa -gl`, unstripped |
+| `wirthy-server` **debug** | 6.8 MB | `-O- -Crtio -Sa -gl`, unstripped |
+
+The demo figure was **1.49 MB** when this doc was first written; it is **1.61 MB**
+now, after the serialization codecs, the log service, the event bus and the
+JSON endpoint landed. Re-measured on the current tree.
 
 ## Where it goes
 
@@ -20,9 +24,9 @@ Release `wirthy-server`, by ELF section:
 
 | Section | Size |
 | --- | --- |
-| `.text` | 1,071 KB |
-| `.rodata` | 302 KB |
-| `.eh_frame` | 80 KB |
+| `.text` | 1,177 KB |
+| `.rodata` | 327 KB |
+| `.eh_frame` | 79 KB |
 | `.data` | 56 KB |
 | `.bss` | 62 KB |
 

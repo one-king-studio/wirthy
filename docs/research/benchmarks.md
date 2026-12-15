@@ -50,7 +50,7 @@ cluster; `BENCH_BIN` overrides the binary.
 | A per-request log line | **−17.7% to −23.5%** of throughput | `logcost.sh` |
 | Supervisor bus read ceiling | **1.4–1.7M events/s, 574 ns/event** | `make bus-bench` |
 | Bus, full path | **165,563 events/s, ~6,040 ns round trip** | `make buspath-bench` |
-| Binary size, release | **1.49 MB** (demo app) | `docs/research/binary-size.md` |
+| Binary size, release | **1.61 MB** (demo app) | `docs/research/binary-size.md` |
 
 ## The endpoint table (1 worker, `SCALE=0.2` pass)
 
@@ -237,7 +237,7 @@ the limit. See `websocket-throughput.md`.
 ## Binary size
 
 Release, `-O2 -CX -XX -Xs`: baseline 129 KB, + mbedTLS 299 KB, minimal reactor
-server 1.04 MB, `wirthy-server` demo **1.49 MB**, debug 6.3 MB. See
+server 1.04 MB, `wirthy-server` demo **1.61 MB**, debug 6.8 MB. See
 `binary-size.md`.
 
 ## Caveats — read these before quoting anything

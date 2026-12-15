@@ -85,7 +85,7 @@ Ordered by what a real application needs first, not by what is interesting.
 | # | Feature | Notes |
 | --- | --- | --- |
 | 7 | `Validation` | request validation rules |
-| 8 | `Database` | connection, query builder, migrations |
+| 8 | `Database` | connection, migrations, **raw SQL** — no ORM, no query builder |
 | 9 | `Sessions` | cookie + store; needs http and storage |
 | 10 | `Auth` | guards, providers, password hashing |
 | 11 | `Views` | template rendering, layouts, escaping |
@@ -94,6 +94,13 @@ Ordered by what a real application needs first, not by what is interesting.
 | 14 | `Caching` | store contract, memory + file drivers |
 | 15 | `Queues` | jobs, workers, retries, delayed dispatch |
 | 16 | `Storage` | local filesystem service |
+
+**No ORM, and no query builder.** An ORM existed to save a human from typing SQL;
+that trade does not survive an agent writing the code, and a hand-written query is
+the one that gets the right index and the `EXPLAIN` plan. The database battery is
+a connection, migrations and SQL. The same test applies across this list: an
+abstraction stays if it removes a *human* limitation, and not if it only saved
+typing. See the README's "What we are not building".
 
 ## Tier 3 — Re-read, not a parity list
 
@@ -115,7 +122,7 @@ a runtime answers it rather than the way a framework would. See
 | File uploads | mostly `Http_Foundation` (multipart parsing); no new library. |
 | Localization | a battery, framework-shaped. |
 | Testing helpers (`assertSee`) | application-library sugar over the suites that already exist. |
-| A CLI console | **a CLI over the runtime**, not a generator for framework scaffolding — there is no package manager for scaffolding to serve. |
+| A CLI console | **a CLI over the runtime**: command dispatch and lifecycle, not a code generator. One exception — a `new` command that scaffolds a starter project carrying the agent-facing material (see `docs/design/project-template.md`); that is a *starting point*, not generated framework internals. |
 | An `Artisan` equivalent | the same answer: the useful part is command dispatch and lifecycle, not code generation. |
 
 Two entries are deliberately **not** planned as framework counterparts:
