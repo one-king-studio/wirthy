@@ -109,10 +109,30 @@ cluster, no processes.
       - `ChildClosesEverySiblingPair`, `ChildClosesTheSupervisorEndOfItsOwnPair`,
         `CloseIsIdempotent`, `PairsAreDistinct`, `PairsAreCreatedForEveryWorker`
 
-      **Still open, and it needs a real harness rather than a unit test:**
-      `TwoWorkersExchangeAnEvent`, `DeadWorkerDoesNotStallTheSurvivor`. Those
-      require spawning a real cluster and is better done as an example binary
-      than inside the fpcunit runner.
+      **The fork test exists as an example: `examples/bus_cluster.pas`
+      (`make bus-cluster`).** Two real workers, a real request to `/publish`
+      makes whichever worker serves it publish, and each listener appends
+      `<pid> <name> <payload>` to a file:
+
+      ```
+      lines: 2
+        1906953 probe hello
+        1906954 probe hello
+      distinct pids: 2
+      bus-cluster: OK - an event crossed a process boundary
+      ```
+
+      Two distinct pids is the proof; two lines total is fan-out to self.
+
+      **Three things had to exist first, none of which did:**
+      `TBusConfigure` (a worker could not subscribe at all — `TReactorConfigure`
+      fires before the bus is created), `TCluster.DeadlineMs` (`--once-ms` never
+      bounded a cluster run, and that hung `make check` once), and a joined
+      recipe line so the backgrounded cluster and the driving `curl` share one
+      shell.
+
+      **Still open:** `DeadWorkerDoesNotStallTheSurvivor` — it needs a kill
+      mid-run, which the example does not do.
 
       **A real bug this phase's test found:** there was NO supervisor-side close
       at all. The supervisor kept every worker end forever — meaning it held both
@@ -125,21 +145,40 @@ cluster, no processes.
 
 - [x] **Verify** `make bus-bench` still ≥ 1.0M events/s after the
       `CoreMaxExternal` change — measured 1.40–1.73M across 2/4/8 pairs
-- [ ] **Add** a full-path benchmark: publish → route → deliver, which the
-      existing `bus_bench.pas` does **not** cover (it measures the read side
-      only, and says so)
-- [ ] **Record** the figures in `docs/research/event-bus-ceiling.md` as the
-      practical number, keeping 675 ns as the floor it is
+- [x] **Add** a full-path benchmark: `examples/buspath_bench.pas`
+      (`make buspath-bench`) — publish → frame → route → fan out → decode →
+      pump, which `bus_bench.pas` explicitly does **not** cover
+- [x] **Record** the figures in `docs/research/event-bus-ceiling.md`
+
+      **Measured, release, 200,000 iterations:** 165,563 events/s, **~6,040 ns
+      per round trip**, 0 dropped, 0 NoRoute, both listeners fired 200,000 times.
+      The correctness counters matter as much as the timing — every event reached
+      both listeners, so the figure is a real path rather than one that quietly
+      no-ops. 6,040 ns is ~11× the 574 ns read-side floor, and that ratio is the
+      useful number: a round trip is at least two writes and two reads.
 
 ### Phase 6: Docs and gates
 
-- [ ] Update `docs/design/supervisor-as-reactor.md`: the per-worker outbox bound
-      and drop policy were left undecided there; record what this implements
-- [ ] Update `FEATURES.md` status
+- [x] Update `docs/design/supervisor-as-reactor.md`: the per-worker outbox bound
+      (`BusOutboxLimit`, 64 KiB), the drop policy (whole frames, counted), the
+      direct use of `TReactorCore`, and why SIGCHLD is still on a timer — all
+      recorded as RESOLVED there
+- [x] Update `FEATURES.md` status
 - [x] **Run**: `make test SUITE=TestEventWire`, `TestEventBus`, `TestEventIpc`,
       `TestBusCluster` — 11, 14, 8, 7 tests
-- [x] **Run**: `make check` — 838 tests, 0 failures, leak and isolation clean
+- [x] **Run**: `make check` — 840 tests, 0 failures, leak and isolation clean
 - [x] Renamed this file to `Events_v1.DONE.md`
+
+### What is still open, stated rather than implied
+
+**One acceptance criterion has no test: "A worker that dies while holding a bus
+fd does not stall delivery to the others."** The example does not kill a worker
+mid-run. Everything else in the FEATURE is exercised — routing, fan-out to self,
+at-most-once, the bound, the outbox, the fork, the pair bookkeeping.
+
+**SIGCHLD is still reaped on a timer**, not through the self-pipe
+`supervisor-as-reactor.md` describes. Recorded there with a `ponytail:` and an
+upgrade path; reaping is not on the hot path.
 
 ## Dependencies & Ordering
 
