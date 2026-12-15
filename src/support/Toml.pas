@@ -85,6 +85,9 @@ const
 
 implementation
 
+const
+  HexDigits: array[0..15] of AnsiChar = '0123456789abcdef';
+
 type
   TTomlParser = record
     Data: PByte;
@@ -708,18 +711,27 @@ end;
 
 function MapSlot(const AMap: TSerializable; const AKey: string): PSerializable;
 var
-  State: PSerializableChunk;
-  Idx: Integer;
-  Item: TSerializable;
+  Cur: PSerializableChunk;
+  I, Seen: Integer;
 begin
+  { WALKED BY HAND, not with ValueNext. ValueNext's AIndex is PER-CHUNK - it
+    resets to 0 at each chunk boundary - so `Idx mod 2` and `Idx + 1` are wrong
+    as soon as a map outgrows its first chunk (4 items = 2 pairs). That bug
+    showed up as EValueNotAggregate: ValueAppend: bytes is not an aggregate
+    kind, because a pointer landed on a key where a value was expected. }
   Result := nil;
-  State := nil;
-  Idx := 0;
-  while ValueNext(AMap, State, Idx, Item) do
+  Cur := AMap.Head;
+  Seen := 0;
+  while Cur <> nil do
   begin
-    { a pair: key at an even index, its value at the next one }
-    if ((Idx mod 2) = 0) and KeyMatches(Item, AKey) then
-      Exit(SlotAt(AMap, Idx + 1));
+    for I := 0 to Cur^.Count - 1 do
+    begin
+      { even Seen = a key; its value is the very next slot }
+      if ((Seen mod 2) = 0) and KeyMatches(ChunkItem(Cur, I)^, AKey) then
+        Exit(SlotAt(AMap, Seen + 1));
+      Inc(Seen);
+    end;
+    Cur := Cur^.Next;
   end;
 end;
 
@@ -899,16 +911,284 @@ end;
 
 { ---- encode ---- }
 
+type
+  { A byte sink with a bound. Writing past ACap sets Ok := False rather than
+    overrunning, so one check at the end reports the overflow. }
+  TOut = record
+    Buf: PByte;
+    Cap: PtrUInt;
+    Len: PtrUInt;
+    Ok: Boolean;
+  end;
+
+procedure PutByte(var O: TOut; B: Byte); inline;
+begin
+  if O.Len >= O.Cap then
+  begin
+    O.Ok := False;
+    Exit;
+  end;
+  O.Buf[O.Len] := B;
+  Inc(O.Len);
+end;
+
+procedure PutText(var O: TOut; const S: AnsiString);
+var
+  I: Integer;
+begin
+  for I := 1 to Length(S) do
+    PutByte(O, Byte(S[I]));
+end;
+
+{ A key: bare when it is bare-key-safe, quoted otherwise. }
+function IsBare(const S: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := Length(S) > 0;
+  if not Result then
+    Exit;
+  for I := 1 to Length(S) do
+    if not IsBareKeyChar(Byte(S[I])) then
+      Exit(False);
+end;
+
+procedure PutQuoted(var O: TOut; const S: string);
+var
+  I: Integer;
+  B: Byte;
+begin
+  PutByte(O, Ord('"'));
+  for I := 1 to Length(S) do
+  begin
+    B := Byte(S[I]);
+    case B of
+      8:  PutText(O, '\b');
+      9:  PutText(O, '\t');
+      10: PutText(O, '\n');
+      12: PutText(O, '\f');
+      13: PutText(O, '\r');
+      Ord('"'): PutText(O, '\"');
+      Ord('\'): PutText(O, '\\');
+    else
+      if (B < 32) or (B = 127) then
+      begin
+        { a control byte has no literal form in a basic string }
+        PutText(O, '\u00');
+        PutByte(O, Byte(HexDigits[B shr 4]));
+        PutByte(O, Byte(HexDigits[B and 15]));
+      end
+      else
+        PutByte(O, B);
+    end;
+  end;
+  PutByte(O, Ord('"'));
+end;
+
+procedure PutKey(var O: TOut; const S: string);
+begin
+  if IsBare(S) then
+    PutText(O, AnsiString(S))
+  else
+    PutQuoted(O, S);
+end;
+
+function KeySlice(const AItem: TSerializable): string;
+var
+  I: Integer;
+begin
+  SetLength(Result, AItem.DataLen);
+  for I := 0 to Integer(AItem.DataLen) - 1 do
+    Result[I + 1] := AnsiChar(AItem.Data[I]);
+end;
+
+function IsScalarKind(K: TSerializableKind): Boolean;
+begin
+  Result := not (K in [vkArray, vkSet, vkMap]);
+end;
+
+{ A scalar as TOML text. Returns False for a kind TOML cannot represent. }
+function PutScalar(var O: TOut; const V: TSerializable): Boolean;
+var
+  S: AnsiString;
+  I: Integer;
+begin
+  Result := True;
+  case V.Kind of
+    vkNull:
+      { TOML HAS NO NULL. Refused rather than omitted: dropping the key would
+        silently change what the document says. }
+      Result := False;
+    vkBool:
+      if V.BoolVal then PutText(O, 'true') else PutText(O, 'false');
+    vkInt64:
+      begin
+        S := AnsiString(IntToStr(V.Int64Val));
+        PutText(O, S);
+      end;
+    vkDouble:
+      begin
+        { A TOML float MUST have a decimal point or an exponent. Pascal's
+          FloatToStr drops it for 1.0 - so append .0 when the text has neither. }
+        S := AnsiString(FloatToStr(V.DoubleVal));
+        if Pos('.', string(S)) = 0 then
+          S := S + '.0';
+        PutText(O, S);
+      end;
+    vkBytes, vkSimpleString, vkVerbatim:
+      begin
+        S := '';
+        for I := 0 to Integer(V.DataLen) - 1 do
+          S := S + AnsiChar(V.Data[I]);
+        PutQuoted(O, string(S));
+      end;
+  else
+    Result := False;      { error kinds, bignum, push: no TOML form }
+  end;
+end;
+
+function PutValue(var O: TOut; const V: TSerializable; ADepth: Integer): Boolean; forward;
+
+function PutArray(var O: TOut; const V: TSerializable; ADepth: Integer): Boolean;
+var
+  State: PSerializableChunk;
+  Idx: Integer;
+  Item: TSerializable;
+  First: Boolean;
+begin
+  Result := True;
+  PutByte(O, Ord('['));
+  State := nil;
+  Idx := 0;
+  First := True;
+  while ValueNext(V, State, Idx, Item) do
+  begin
+    if not First then
+      PutText(O, ', ');
+    First := False;
+    if not PutValue(O, Item, ADepth + 1) then
+      Exit(False);
+  end;
+  PutByte(O, Ord(']'));
+end;
+
+function PutInlineTable(var O: TOut; const V: TSerializable;
+  ADepth: Integer): Boolean;
+var
+  State: PSerializableChunk;
+  Idx, Seen: Integer;
+  Item, Val: TSerializable;
+  First: Boolean;
+begin
+  Result := True;
+  PutByte(O, Ord('{'));
+  State := nil;
+  Idx := 0;
+  Seen := 0;
+  First := True;
+  while ValueNext(V, State, Idx, Item) do
+  begin
+    { PAIRS BY A GLOBAL Seen COUNTER, and the value found by POINTER (SlotAt).
+      ValueNext's Idx is PER-CHUNK - it resets at each chunk boundary - so
+      `ValueAt(V, Idx + 1, ...)` reads the wrong slot once a map outgrows its
+      first chunk. That produced 'server = "wirthy"' where the sub-table
+      should have been: a silent wrong-value in the encoded document. }
+    if (Seen mod 2) = 0 then
+    begin
+      Val := SlotAt(V, Seen + 1)^;
+      if not First then
+        PutText(O, ', ');
+      First := False;
+      PutKey(O, KeySlice(Item));
+      PutText(O, ' = ');
+      if not PutValue(O, Val, ADepth + 1) then
+        Exit(False);
+    end;
+    Inc(Seen);
+  end;
+  PutByte(O, Ord('}'));
+end;
+
+function PutValue(var O: TOut; const V: TSerializable; ADepth: Integer): Boolean;
+begin
+  Result := True;
+  if ADepth > TomlDefaultMaxDepth then
+    Exit(False);
+  case V.Kind of
+    vkArray, vkSet: Result := PutArray(O, V, ADepth);
+    vkMap:          Result := PutInlineTable(O, V, ADepth);
+  else
+    Result := PutScalar(O, V);
+  end;
+end;
+
 function TomlEncode(const AValue: TSerializable;
   ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
   out AErr: TTomlError): Boolean;
+var
+  O: TOut;
+  State: PSerializableChunk;
+  Idx, Seen: Integer;
+  Item, Val: TSerializable;
 begin
-  { Filled in below. }
   AWritten := 0;
   AErr.Kind := teNone;
   AErr.Line := 0;
   AErr.Detail := '';
-  Result := False;
+  O.Buf := ABuf;
+  O.Cap := ACap;
+  O.Len := 0;
+  O.Ok := True;
+
+  { A TOML document IS a table, so the root must be one. }
+  if AValue.Kind <> vkMap then
+  begin
+    AErr.Kind := teBadTable;
+    AErr.Detail := 'the root value must be a map';
+    Exit(False);
+  end;
+
+  State := nil;
+  Idx := 0;
+  Seen := 0;
+  while ValueNext(AValue, State, Idx, Item) do
+  begin
+    { global Seen, and the value by POINTER - see PutInlineTable for why. }
+    if (Seen mod 2) = 0 then
+    begin
+      Val := SlotAt(AValue, Seen + 1)^;
+      PutKey(O, KeySlice(Item));
+      PutText(O, ' = ');
+      if not PutValue(O, Val, 1) then
+      begin
+        if Val.Kind = vkNull then
+          AErr.Kind := teNullNotRepresentable
+        else
+          AErr.Kind := teUnexpectedChar;
+        AErr.Detail := 'the value has no TOML form (' +
+          ValueKindName(Val.Kind) + ')';
+        Exit(False);
+      end;
+      { a line ending, except after the last pair }
+      PutByte(O, 10);
+      if not O.Ok then
+      begin
+        AErr.Kind := teSizeExceeded;
+        AErr.Detail := 'the encoded document exceeds the buffer';
+        Exit(False);
+      end;
+    end;
+    Inc(Seen);
+  end;
+
+  if not O.Ok then
+  begin
+    AErr.Kind := teSizeExceeded;
+    AErr.Detail := 'the encoded document exceeds the buffer';
+    Exit(False);
+  end;
+  AWritten := O.Len;
+  Result := True;
 end;
 
 end.
