@@ -171,6 +171,17 @@ log-bench:
 >     -o$(DEBUG_BIN)/log-bench $(EXAMPLES)/logbench.pas
 > @$(DEBUG_BIN)/log-bench
 
+# TWO REAL PROCESSES EXCHANGING AN EVENT. The last unverified claim in Events,
+# and an example rather than a test because a forked fpcunit test hangs the
+# runner. Needs the mbedTLS flags because it links the server (the reactor), not
+# just the bus.
+bus-cluster: $(EXAMPLES)/bus_cluster.pas
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) $(TLS_LDFLAGS) $(FU) -FU$(RELUNITS) \
+>     -FE$(RELEASE_BIN) -o$(RELEASE_BIN)/bus-cluster $(EXAMPLES)/bus_cluster.pas
+> @$(RELEASE_BIN)/bus-cluster 18200 /tmp/bus_cluster.txt 2 3000 & \
+>    sleep 1; curl -s -o /dev/null http://127.0.0.1:18200/publish || true; wait
+
 # The POC measurement: N concurrent connections on ONE thread. Builds the two
 # binaries, then runs the sweep. Needs `ab` as the reference client - see
 # scripts/poc.sh for why our own load generator is not trusted for this.
