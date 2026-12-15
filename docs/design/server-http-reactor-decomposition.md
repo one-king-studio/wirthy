@@ -113,23 +113,29 @@ inherits the previous one's state.
 
 ## Two things genuinely missing, not just unsplit
 
-### A. Two deadline mechanisms, one of them dead
+### A. Two deadline mechanisms, one of them unused
 
-`TReactorCore.SetDeadline` exists and has **zero callers** — verified by grep
-across `src/`. Meanwhile `SweepTimeouts` here walks the whole slot table for
-three policies.
+`TReactorCore.SetDeadline` exists and — verified by grep across `src/` — has **no
+production caller**: the only call is in `tests/TestNetReactorCore.pas`.
+Meanwhile `SweepTimeouts` here walks the whole slot table for three policies.
 
-So there are two deadline systems: the core's generic one (unused) and the
-reactor's own (used). Board #47 already flagged this: *"the core sweeps 10,000
-slots every second for deadlines nothing ever sets … two sweep owners is exactly
-the smell that doc warned about."*
+So there are still two deadline systems: the core's generic one (only a test
+drives it) and the reactor's own three-policy sweep (used).
 
-`reactor-layers.md` says the intent is the opposite: *"the HTTP adapter registers
-its header deadline; TLS registers its handshake deadline. Both register through
-one core API."* That registration never happened.
+**Corrected from the first version of this note.** It said the core "sweeps
+10,000 slots every second for deadlines nothing ever sets". That was true when
+board #47 was written and is **no longer**: `Sweep` now early-exits on
+`FDeadlineCount <= 0`, so with no deadlines set it does not walk the table at
+all. The *duplication* remains; the *idle cost* does not.
+
+`reactor-layers.md` says the intent: *"the HTTP adapter registers its header
+deadline; TLS registers its handshake deadline. Both register through one core
+API."* That registration never happened.
 
 Either `SetDeadline` gains callers or it should be deleted. Leaving both is the
-outcome that misleads a reader.
+outcome that misleads a reader — and the `OnDeadlineExpired` hook has no
+registrar either, so the core's whole deadline path is reachable only from its
+own test.
 
 ### B. No seam between the reactor and the HTTP application
 
