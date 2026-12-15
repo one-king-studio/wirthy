@@ -2929,6 +2929,36 @@ begin
         N := SizeOf(FTlsFileBuf)
       else
         N := Integer(HttpFor(P)^.FileRemaining);
+
+      { SEEK TO FileOffset BEFORE EVERY READ. Without this a file served over TLS
+        is silently CORRUPTED two different ways, both of which lose bytes:
+
+          - a would-block (Sent < 0) returns after the read has already advanced
+            the file, but FileOffset did not move - so the next iteration reads
+            PAST those bytes and they are gone;
+          - a PARTIAL send advances FileOffset by Sent only, and the unsent
+            remainder of this buffer is discarded.
+
+        Both make the body short of its Content-Length, which is what a client
+        sees as a broken response: measured with BENCH_TLS=1, /static 64 KiB and
+        1 MiB returned 0 req/s with 121 read errors, and curl reported 65532 of
+        65536 bytes.
+
+        The buffer is also per-REACTOR, not per-connection, so a connection
+        parked on would-block has its bytes overwritten by any other connection.
+        Re-seeking and re-reading is what makes the shared buffer safe. }
+      { fpLSeek RETURNS THE NEW OFFSET, not 0 on success. The first version of
+        this check was borrowed from the lseek-to-0 call in ServeFromFile, where
+        "result <> 0" happens to be right because the target is 0 - here the
+        target is FileOffset, so the second iteration got 16384 back, treated it
+        as an error, and closed the connection. Measured: /static 64 KiB over TLS
+        returned 16383 of 65536 bytes. Check for a NEGATIVE result. }
+      if fpLSeek(HttpFor(P)^.FileFd, HttpFor(P)^.FileOffset, SEEK_SET) < 0 then
+      begin
+        CloseConnection(ASlot);
+        Exit;
+      end;
+
       N := fpRead(HttpFor(P)^.FileFd, FTlsFileBuf[0], N);
       if N <= 0 then
       begin

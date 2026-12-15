@@ -39,6 +39,25 @@ fi
 STATIC_DIR=${TMPDIR:-/tmp}/wirthy-bench
 SIZES="1024 65536 1048576"
 
+# --- TLS ----------------------------------------------------------------------
+# BENCH_TLS=1 runs the WHOLE endpoint table over TLS instead of plaintext. This
+# is not a nice-to-have: without it TLS had only ever been measured on /health,
+# so the per-endpoint cost was unknown - and /static is the row that matters
+# most, because sendfile CANNOT work under TLS. The kernel moves those bytes
+# without userspace involvement, so they cannot be encrypted; the honest
+# expectation is that /static collapses toward the /big (buffered) path.
+if [ "${BENCH_TLS:-0}" = 1 ]; then
+  SCHEME=https
+  TLSFLAG=--tls-self-signed
+  # A self-signed ephemeral certificate cannot be verified in advance, so curl
+  # needs -k (otherwise the readiness check fails and the run never starts).
+  CURLFLAGS=-sk
+else
+  SCHEME=http
+  TLSFLAG=
+  CURLFLAGS=-s
+fi
+
 # --- client selection -------------------------------------------------------
 if command -v wrk >/dev/null 2>&1; then
   CLIENT=wrk
@@ -46,6 +65,13 @@ elif command -v ab >/dev/null 2>&1; then
   CLIENT=ab
 else
   echo "no client: install wrk (better) or ab (apache2-utils)" >&2
+  exit 1
+fi
+
+# ab cannot speak TLS at all. Refusing loudly beats a run of plaintext numbers
+# filed under a TLS heading.
+if [ "${BENCH_TLS:-0}" = 1 ] && [ "$CLIENT" != wrk ]; then
+  echo "bench: BENCH_TLS=1 needs wrk - ab cannot speak TLS" >&2
   exit 1
 fi
 
@@ -73,12 +99,12 @@ fuser -k "$PORT/tcp" 2>/dev/null || true
 sleep 0.5
 
 setsid nohup "$SERVER" --port "$PORT" --file "build/bench/static-1048576.bin" \
-  >/tmp/wirthy-bench.log 2>&1 </dev/null &
+  $TLSFLAG >/tmp/wirthy-bench.log 2>&1 </dev/null &
 sleep 1.5
 SPID=$(pgrep -x wirthy-server | tail -1)
 [ -n "$SPID" ] || { echo "server did not start; see /tmp/wirthy-bench.log" >&2; exit 1; }
 
-if ! curl -s -m 5 "http://127.0.0.1:$PORT/health" >/dev/null; then
+if ! curl $CURLFLAGS -m 5 "$SCHEME://127.0.0.1:$PORT/health" >/dev/null; then
   echo "server not answering on $PORT" >&2
   exit 1
 fi
@@ -139,7 +165,7 @@ run_one() {
     SCRIPT_ARG=
     [ -n "$SCRIPT" ] && SCRIPT_ARG="-s $SCRIPT"
     timeout -s KILL $((DUR + 30)) \
-      wrk -t2 -c"$CONNS" -d"${DUR}s" --latency $SCRIPT_ARG "$URL" >/tmp/wirthy-client.log 2>&1 || true
+      wrk -t2 -c"$CONNS" -d"${DUR}s" --latency $SCRIPT_ARG "$URL" >build/bench/wirthy-client.log 2>&1 || true
   else
     # ab wants a request COUNT, not a duration, and this used to pass
     # CONNS*DUR*20 = 5,000 requests at c=50. At 110k rps that is 45 MILLISECONDS
@@ -159,7 +185,7 @@ run_one() {
     [ "$AB_N" -lt 20000 ] && AB_N=20000
     [ "$AB_N" -gt 3000000 ] && AB_N=3000000
     timeout -s KILL $((DUR + 120)) \
-      ab -k -q -n "$AB_N" -c "$CONNS" "$URL" >/tmp/wirthy-client.log 2>&1 || true
+      ab -k -q -n "$AB_N" -c "$CONNS" "$URL" >build/bench/wirthy-client.log 2>&1 || true
   fi
 
   kill "$SAMPLER" 2>/dev/null || true
@@ -178,7 +204,7 @@ run_one() {
 
   if [ "$CLIENT" = wrk ]; then
     # wrk: "Requests/sec:  12345.67" ; "Transfer/sec:  1.23MB" ; "  95%   12.34ms"
-    RESULT_RPS=$(awk '/Requests\/sec:/{printf "%.0f", $2}' /tmp/wirthy-client.log)
+    RESULT_RPS=$(awk '/Requests\/sec:/{printf "%.0f", $2}' build/bench/wirthy-client.log)
     # wrk reports a human string (1.23MB / 456.78KB), so normalise the unit.
     RESULT_BPS=$(awk '/Transfer\/sec:/{
         v=$2; u=v;
@@ -187,26 +213,26 @@ run_one() {
         if (u=="GB") n=n*1073741824; else if (u=="MB") n=n*1048576;
         else if (u=="KB") n=n*1024;
         printf "%.0f", n
-      }' /tmp/wirthy-client.log)
+      }' build/bench/wirthy-client.log)
     # wrk prints 50/75/90/99% and NO 95% line, so a /95%/ match always came back
     # empty and the column rendered "?" - a silently missing measurement. Fall
     # back to 99%, which is the nearest wrk actually reports, and the header says
     # which one it is.
-    RESULT_P95=$(awk '/^ *95%/{print $2}' /tmp/wirthy-client.log)
-    [ -n "$RESULT_P95" ] || RESULT_P95=$(awk '/^ *99%/{print $2}' /tmp/wirthy-client.log)
+    RESULT_P95=$(awk '/^ *95%/{print $2}' build/bench/wirthy-client.log)
+    [ -n "$RESULT_P95" ] || RESULT_P95=$(awk '/^ *99%/{print $2}' build/bench/wirthy-client.log)
     # wrk prints the Non-2xx line ONLY when there are non-2xx responses, so an
     # empty match means zero - not "unmeasured". Defaulting to 0 rather than "?"
     # is what makes a clean run distinguishable from a broken parse.
-    RESULT_FAIL=$(awk '/Non-2xx/{printf "%.0f", $NF}' /tmp/wirthy-client.log)
+    RESULT_FAIL=$(awk '/Non-2xx/{printf "%.0f", $NF}' build/bench/wirthy-client.log)
     [ -n "$RESULT_FAIL" ] || RESULT_FAIL=0
   else
-    RESULT_RPS=$(awk '/Requests per second/{printf "%.0f", $4}' /tmp/wirthy-client.log)
+    RESULT_RPS=$(awk '/Requests per second/{printf "%.0f", $4}' build/bench/wirthy-client.log)
     # ab prints "Transfer rate:  2894965.06 [Kbytes/sec] received" - the value is
     # field 3 AND it is Kbytes, so multiply. Getting either wrong yields a
     # confident zero, which is worse than an obvious failure.
-    RESULT_BPS=$(awk '/Transfer rate/{printf "%.0f", $3 * 1024}' /tmp/wirthy-client.log)
-    RESULT_P95=$(awk '/^ *95%/{print $2}' /tmp/wirthy-client.log)
-    RESULT_FAIL=$(awk '/Failed requests/{print $3}' /tmp/wirthy-client.log)
+    RESULT_BPS=$(awk '/Transfer rate/{printf "%.0f", $3 * 1024}' build/bench/wirthy-client.log)
+    RESULT_P95=$(awk '/^ *95%/{print $2}' build/bench/wirthy-client.log)
+    RESULT_FAIL=$(awk '/Failed requests/{print $3}' build/bench/wirthy-client.log)
   fi
 
   RESULT_RPS=${RESULT_RPS:-0}
@@ -228,20 +254,20 @@ printf '%-26s %10s %12s %10s %8s %12s %12s %12s\n' \
   MEASUREMENT REQ/s BYTES/s p95 FAILURES PEAK_KB HWM_KB SETTLED_KB
 
 # --- 1. request rate --------------------------------------------------------
-run_one "/health (constant)"    "http://127.0.0.1:$PORT/health" 50
-run_one "/probe (echo)"         "http://127.0.0.1:$PORT/probe"  50
+run_one "/health (constant)"    "$SCHEME://127.0.0.1:$PORT/health" 50
+run_one "/probe (echo)"         "$SCHEME://127.0.0.1:$PORT/probe"  50
 
 # --- 1b. the REST endpoint: POST JSON, decode, re-encode, reply JSON ---------
 # Both directions go through OUR serialization library (SupportJson over
 # SupportValue), so this row prices the codec AND the request-body path - not
 # just the router. wrk only does GET, hence the Lua script.
-run_one "/json (POST, codec)" "http://127.0.0.1:$PORT/json" 50 scripts/post_json.lua
+run_one "/json (POST, codec)" "$SCHEME://127.0.0.1:$PORT/json" 50 scripts/post_json.lua
 
 # --- 2. file serving: buffered vs zero-copy, matched sizes ------------------
 # /big builds the body into the write buffer. /static sendfile()s it.
 # At 1 KiB the difference is noise; at 1 MiB it is the whole point.
 for SZ in $SIZES; do
-  run_one "/big   ${SZ}B buffered" "http://127.0.0.1:$PORT/big?n=$SZ" 50
+  run_one "/big   ${SZ}B buffered" "$SCHEME://127.0.0.1:$PORT/big?n=$SZ" 50
 done
 
 # One server, one configured file: restart per size so --file matches.
@@ -249,7 +275,7 @@ for SZ in $SIZES; do
   for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done
   sleep 0.5
   setsid nohup "$SERVER" --port "$PORT" --file "build/bench/static-$SZ.bin" \
-    >/tmp/wirthy-bench.log 2>&1 </dev/null &
+    $TLSFLAG >/tmp/wirthy-bench.log 2>&1 </dev/null &
   SPID=$(pgrep -x wirthy-server | tail -1)
   [ -n "$SPID" ] || { echo "restart failed for $SZ" >&2; continue; }
 
@@ -259,7 +285,7 @@ for SZ in $SIZES; do
   # thing under test is ready.
   READY=0
   for _ in $(seq 1 60); do
-    if curl -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; then
+    if curl $CURLFLAGS -m 1 -o /dev/null "$SCHEME://127.0.0.1:$PORT/health" 2>/dev/null; then
       READY=1
       break
     fi
@@ -267,7 +293,7 @@ for SZ in $SIZES; do
   done
   [ "$READY" = 1 ] || { echo "/static ${SZ}B: server never became ready" >&2; continue; }
 
-  run_one "/static ${SZ}B sendfile" "http://127.0.0.1:$PORT/static" 50
+  run_one "/static ${SZ}B sendfile" "$SCHEME://127.0.0.1:$PORT/static" 50
 done
 
 echo
