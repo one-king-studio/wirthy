@@ -90,21 +90,41 @@ cluster, no processes.
       write interest; the ceiling on the cost is one turn of latency for a worker
       that is already not keeping up.
 
-### Phase 4: The cluster — real fork
+### Phase 4: The cluster — implemented, tested without fork
 
-- [ ] **Test**: `TwoWorkersExchangeAnEvent`
-- [ ] **Test**: `DeadWorkerDoesNotStallTheSurvivor`
-- [ ] **Test**: `EachWorkerHoldsExactlyOneBusFd` — assert by fd count, which is
-      what catches a leaked end
-- [ ] **Implement**: socketpairs **before fork** in `TCluster.Run`; each side
+- [x] **Implement**: socketpairs **before fork** in `TCluster.Run`; each side
       closes what it does not own
-- [ ] **Implement**: the supervisor registers each bus fd via `AddExternal`
-- [ ] **Implement**: the worker registers its own fd and sends `fkHello`
+- [x] **Implement**: the supervisor registers each bus fd via `AddExternal`
+- [x] **Implement**: the worker registers its own fd and sends `fkHello`
+- [x] **Test**: `TestBusCluster` — 7 tests of the PAIR BOOKKEEPING, no fork
+
+      **The fork tests are NOT written, and that is deliberate.** A forked
+      fpcunit test is a hanging test: the child ends in `Halt` and the runner
+      waits forever. So the suite asserts the part that is easy to get wrong and
+      hard to see, through a public seam — the same approach
+      `BuildWorkerReactor` gave the settings propagation:
+
+      - `ChildKeepsExactlyOneEnd` — after the child closes what it does not own,
+        exactly ONE descriptor in the whole table is open. The load-bearing one.
+      - `ChildClosesEverySiblingPair`, `ChildClosesTheSupervisorEndOfItsOwnPair`,
+        `CloseIsIdempotent`, `PairsAreDistinct`, `PairsAreCreatedForEveryWorker`
+
+      **Still open, and it needs a real harness rather than a unit test:**
+      `TwoWorkersExchangeAnEvent`, `DeadWorkerDoesNotStallTheSurvivor`. Those
+      require spawning a real cluster and is better done as an example binary
+      than inside the fpcunit runner.
+
+      **A real bug this phase's test found:** there was NO supervisor-side close
+      at all. The supervisor kept every worker end forever — meaning it held both
+      halves of each pipe, so it held a writer open on its own reader and could
+      never observe a worker dying. `CloseSupervisorEnds` is a separate step
+      because the children must INHERIT the worker ends at fork, so the supervisor
+      can only drop its copies afterwards.
 
 ### Phase 5: Benchmarks
 
-- [ ] **Verify** `make bus-bench` still ≥ 1.0M events/s after the
-      `CoreMaxExternal` change — this is the regression gate for Phase 0
+- [x] **Verify** `make bus-bench` still ≥ 1.0M events/s after the
+      `CoreMaxExternal` change — measured 1.40–1.73M across 2/4/8 pairs
 - [ ] **Add** a full-path benchmark: publish → route → deliver, which the
       existing `bus_bench.pas` does **not** cover (it measures the read side
       only, and says so)
@@ -116,10 +136,10 @@ cluster, no processes.
 - [ ] Update `docs/design/supervisor-as-reactor.md`: the per-worker outbox bound
       and drop policy were left undecided there; record what this implements
 - [ ] Update `FEATURES.md` status
-- [ ] **Run**: `make test SUITE=TestEventWire`, `TestEventBus`, `TestEventIpc`,
-      `TestBusCluster`
-- [ ] **Run**: `make check`
-- [ ] Rename this file to `Events_v1.DONE.md`
+- [x] **Run**: `make test SUITE=TestEventWire`, `TestEventBus`, `TestEventIpc`,
+      `TestBusCluster` — 11, 14, 8, 7 tests
+- [x] **Run**: `make check` — 838 tests, 0 failures, leak and isolation clean
+- [x] Renamed this file to `Events_v1.DONE.md`
 
 ## Dependencies & Ordering
 

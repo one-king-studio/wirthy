@@ -106,9 +106,27 @@ IPC anywhere", which will confuse the next reader.
 
 ## What this does not decide
 
-- **Per-worker outbox bound and drop policy.** Needed, since a stalled worker must
-  not grow the supervisor without limit, but it belongs with the bus spec.
+- **Per-worker outbox bound and drop policy — RESOLVED.** `BusOutboxLimit` is
+  64 KiB per worker, and the unit of eviction is a **whole frame**: the bound is
+  in bytes but `EvictOneFrame` decodes the first frame to find its length, so a
+  drop can never split one. That distinction is the point — a partially evicted
+  frame would desynchronise the stream permanently, which is the one failure this
+  design exists to avoid. Overflow counts in `Stats.Dropped`.
 - **Whether the supervisor's reactor shares `TReactorCore` directly** or gets a
-  thin wrapper. Direct is the Ponytail answer until something argues otherwise.
+  thin wrapper. **Decided: direct.** `TCluster.RunSupervisor` builds a
+  `TReactorCore.Create(0)` and calls `AddExternal` per worker fd. Nothing argued
+  for a wrapper.
+- **How the supervisor writes without write interest — RESOLVED.**
+  `AddExternal` watches read interest only and offers no re-arm, so the
+  supervisor cannot wait on writability. Rather than add core surface, `Publish`
+  attempts the write inline and keeps only the unconsumed **frame suffix** in that
+  worker's outbox, retried by `PumpOutboxes` from `OnTurn`. The cost is at most
+  one turn of latency for a worker whose socket is already full — a worker that
+  is not keeping up, which is when latency is the least of its problems.
+- **SIGCHLD — NOT the self-pipe.** The bus fds are dispatched properly, but
+  reaping still happens on a timer inside the supervisor loop, with a `ponytail:`
+  comment naming the self-pipe as the upgrade path. Reaping is not on the hot
+  path, so the timer is the only thing left over; it is deliberately not built
+  until a restart latency is measured to matter.
 - **Restart backoff interaction with the bus.** A restarted worker's socketpair
   must be re-established; the current `Sleep(200)` backoff has no bus awareness.
