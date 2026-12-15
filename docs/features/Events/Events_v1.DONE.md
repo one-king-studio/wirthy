@@ -176,14 +176,12 @@ cluster, no processes.
 
 ### What is still open, stated rather than implied
 
-**One acceptance criterion has no test: "A worker that dies while holding a bus
-fd does not stall delivery to the others."** The example does not kill a worker
-mid-run. Everything else in the FEATURE is exercised — routing, fan-out to self,
-at-most-once, the bound, the outbox, the fork, the pair bookkeeping.
-
 **SIGCHLD is still reaped on a timer**, not through the self-pipe
 `supervisor-as-reactor.md` describes. Recorded there with a `ponytail:` and an
 upgrade path; reaping is not on the hot path.
+
+Every acceptance criterion in the FEATURE is now covered, including the
+dying-worker one (`DeadWorkerLinkIsRetiredOnEof`).
 
 ## Dependencies & Ordering
 
