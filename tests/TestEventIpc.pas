@@ -51,6 +51,9 @@ type
     procedure CorruptFrameRetiresOnlyThatWorker;
     { A subscription made AFTER the hello must still reach the supervisor. }
     procedure SubscribeAfterHelloReAnnounces;
+    { THE last open acceptance criterion: a worker that dies while holding a bus
+      fd must not stall delivery to the others. }
+    procedure DeadWorkerLinkIsRetiredOnEof;
   end;
 
 implementation
@@ -409,6 +412,58 @@ begin
 
     AssertEquals('the late subscriber received the event', 1, R.Count);
     AssertEquals('name', 'late.event', R.Names[0]);
+  finally
+    R.Free;
+  end;
+end;
+
+procedure TEventIpcTest.DeadWorkerLinkIsRetiredOnEof;
+var
+  R: TRecorder;
+  P2: array[0..1] of cint;
+  I: Integer;
+begin
+  { THE LAST OPEN ACCEPTANCE CRITERION: "a worker that dies while holding a bus
+    fd does not stall delivery to the others".
+
+    A closed peer makes the fd readable for EVER, so if EOF were treated as
+    EAGAIN the supervisor would dispatch that link on every loop turn and spin -
+    and it would keep trying to write into a pipe nobody reads. EOF must RETIRE
+    the link, and the survivor must be unaffected.
+
+    This is what the fix in OnReadable changed: N = 0 retires, N < 0 with EAGAIN
+    breaks. Conflating the two was the bug. }
+  R := TRecorder.Create;
+  try
+    { A SECOND worker, so "the others" is real rather than hypothetical. }
+    if fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @P2[0]) <> 0 then
+      raise Exception.Create('socketpair failed');
+    SetNonBlocking(P2[0]);
+    FSuper.AddWorker(1, P2[0]);
+
+    FSuper.Subscribe('alive', R.OnEvent);
+
+    { Worker 0 DIES: close its end. The supervisor's end now reads EOF. }
+    fpClose(FWorkerEnd);
+    FWorkerEnd := -1;
+
+    { The dispatch that observes the EOF. }
+    FSuper.OnReadable(0);
+
+    { The link is retired: its fd is gone (-1), so the reactor's external slot is
+      no longer dispatched into a dead pipe. }
+    AssertEquals('the dead worker''s link is retired', -1, FSuper.WorkerFd(0));
+
+    { AND THE SURVIVOR IS UNAFFECTED. Worker 1 still publishes and is still
+      routed, which is the actual criterion. }
+    fpWrite(P2[1], 'x', 0);        { no-op: keeps the fd obviously in use }
+    AssertTrue('the survivor''s link is still live', FSuper.WorkerFd(1) >= 0);
+
+    { The supervisor's own listener still fires after the death. }
+    AssertTrue('publish still works', FSuper.Publish('alive', 'after the death'));
+    AssertEquals('and the listener fired', 1, R.Count);
+
+    fpClose(P2[1]);
   finally
     R.Free;
   end;

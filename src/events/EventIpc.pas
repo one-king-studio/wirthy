@@ -487,8 +487,29 @@ begin
       Exit;
     end;
     N := fpRead(L^.Fd, (L^.RxBuf + L^.RxLen)^, BusReassemb - L^.RxLen);
-    if N <= 0 then
-      Break;
+    if N = 0 then
+    begin
+      { EOF: THE WORKER IS GONE. Retire the link, do NOT treat this as EAGAIN.
+
+        The two are not the same and conflating them is the bug this comment
+        exists to prevent: on EOF the fd stays READABLE for ever, so a dead
+        worker's link would be dispatched on every loop turn and the supervisor
+        would spin. Retiring closes the fd and stops watching it, and the
+        surviving workers are untouched - which is the acceptance criterion "a
+        worker that dies while holding a bus fd does not stall delivery to the
+        others". }
+      Retire(AIndex);
+      Exit;
+    end;
+    if N < 0 then
+    begin
+      { EAGAIN: no more bytes this turn. The common case. }
+      if (fpgeterrno = ESysEAGAIN) or (fpgeterrno = ESysEWOULDBLOCK) then
+        Break;
+      { Any other read error is as fatal as EOF: the stream cannot be resumed. }
+      Retire(AIndex);
+      Exit;
+    end;
     Inc(L^.RxLen, Integer(N));
 
     Off := 0;
