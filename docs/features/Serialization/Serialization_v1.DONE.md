@@ -80,8 +80,9 @@ Ordered simplest-first so each step is a green increment.
 - [x] **Test** escaping: `"`, `\`, `\b\f\n\r\t`, `\u00XX`, surrogate pairs, lone
       surrogate rejected
 - [x] **Test** `NonUtf8BytesUseTheBase64Form` and round-trip
-- [x] **Test + Implement** the `$err`, `$b64`, `$entries`, `$push` markers
-- [x] **Test** `JsonMappingIsTotal` — every `TSerializableKind` has a rendering
+- [x] **Refused** the kinds JSON cannot represent, with a test per kind
+- [x] **Test** `RepresentableAgreesWithTheEncoder` — `IsRepresentable` matches
+      the encoder for every `TSerializableKind`
 
 ## Phase 5: Cross-codec and adversarial
 
@@ -104,29 +105,47 @@ Ordered simplest-first so each step is a green increment.
 
 **Every phase is ticked and the code exists**: `Serializable.pas` (the POD
 value model), `Resp.pas` (RESP3 with RESP2 emission), `Json.pas`, and — added
-after the original plan — `Toml.pas` (decode + encode, 18 tests). Six test
-suites: `TestSerializable`, `TestResp`, `TestJson`, `TestToml`, plus the
-cross-codec and adversarial cases.
+after the original plan — `Toml.pas` (decode + encode). Six test suites:
+`TestSerializable`, `TestResp`, `TestJson` (33 tests), `TestToml` (24 tests),
+plus the cross-codec and adversarial cases.
 
-**TWO REAL GAPS REMAIN, found by writing the cross-codec round-trip test (which
-had never existed — no unit imported both codecs):**
+**THE TWO GAPS ARE CLOSED — BY REMOVING THE FEATURE RATHER THAN FIXING IT.**
 
-1. **The `$b64` / `$err` / `$push` markers are EMITTED but never DECODED.**
-   `ParseJObject` decodes any object as a `vkMap`, and there is no marker
-   handling on the decode side. So a blob with invalid UTF-8 encodes to the
-   `$b64` form and comes back as a **map**, not a `vkBytes`. The SPEC's line
-   "Invalid UTF-8 in `vkBytes` becomes the `$b64` form and round-trips" is half
-   true: it becomes the form, it does not round-trip.
-2. **A `vkSimpleString` cannot keep its `Kind` across JSON** — a plain JSON
-   string decodes to `vkBytes`, and there is no `$str`-style marker. The SPEC's
-   own mapping table grants this (`vkSimpleString` → string), so the "string
-   kinds keep their `Kind` via the markers" criterion only holds for the MARKED
-   kinds. Content still round-trips.
+Writing the cross-codec round-trip test (which had never existed — no unit
+imported both codecs) found that the JSON markers were write-only: the encoder
+emitted `$b64`/`$err`/`$push` and `ParseJObject` decoded every object as a
+`vkMap`, so a binary blob came back as a map. The decision was **not** to add a
+decoder. The markers were a second format wearing JSON's coat, and totality was
+the constraint that forced them.
 
-Both are pinned by assertions in `TestJson` against current behaviour, so the
-gap is visible rather than hidden. **Decide: fix the decoder, or record them as
-accepted limits.** Until then this row is `done` for the code that exists and
-carries these two known limits.
+**So the constraint was dropped.** JSON and TOML now refuse any kind they cannot
+represent (`jeNotRepresentable` / `teNotRepresentable`) instead of translating
+it. Per format:
+
+- JSON refuses `vkSet` (was an array), `vkSimpleError`/`vkBlobError` (was
+  `$err`), `vkVerbatim` (was a plain string), `vkBignum` (was a quoted string),
+  `vkPush` (was `$push`), non-UTF-8 `vkBytes` (was `$b64`), a non-finite
+  `vkDouble` (was a string), and a map key that is not a string (was the
+  literal `"?"` — a silent change to the document).
+- TOML refuses `vkSet` (was an array), `vkVerbatim`, errors, bignums, pushes,
+  `vkNull`, and **a TOML datetime** — which used to decode to `vkBytes` and
+  re-encode as a quoted string, the same silent translation.
+
+**Each format owns its rules.** `TJsonValue` and `TTomlValue` are view records
+with an explicit cast: `if TJsonValue(V).IsRepresentable then
+TJsonValue(V).Serialize(...)`. `TSerializable` stays format-blind, and a new
+format is a new unit rather than an edit to the core model. `TJsonOptions`
+(`StrictUtf8`, an unimplemented `Pretty`) went with the markers.
+
+**A `vkSimpleString` still comes back as `vkBytes` from JSON** — JSON has one
+string type. That is not a gap: the mapping table grants it, and the format
+decides the type.
+
+**Still open, not gaps in this version:** no date/datetime kind and no decimal
+kind exist in `TSerializable`, so a TOML datetime cannot be carried at all, and
+money has to go through `vkDouble`. Adding a kind costs one `case` arm per codec
+(the compiler finds them all under `-Sew`) and is deferred until a caller needs
+it.
 
 **ALSO ADDED BEYOND THE ORIGINAL PLAN**: the `Support` prefix was dropped from
 every unit in `src/support` (`Serializable.pas`, `Slice.pas`, `Arena.pas`,

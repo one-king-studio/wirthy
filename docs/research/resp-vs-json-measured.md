@@ -124,7 +124,8 @@ and the earlier version of this document said the opposite.
 ## Why this does not change the design decision
 
 RESP3 was chosen for **binary safety** and a **type model that maps onto
-`TSerializable`** — JSON cannot carry non-UTF-8 bytes without base64, which is a
+`TSerializable`** — JSON cannot carry non-UTF-8 bytes at all (they are refused
+now; an earlier version base64-encoded them behind a marker), which is a
 correctness property. The measurement leaves that reasoning intact.
 
 What it does change is the *justification anyone should use*:

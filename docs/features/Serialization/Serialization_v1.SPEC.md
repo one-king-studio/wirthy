@@ -18,7 +18,7 @@ state, and no protocol semantics. The RESP *protocol driver* is the cache's job.
       caller-supplied arena.
 - [ ] RESP3 encode and decode for all types, including `$?`, `*?`, `~?`, `%?`.
 - [ ] RESP2 emission mode, degrading RESP3-only types explicitly.
-- [ ] JSON encode and decode with a **total** mapping from `TSerializable`.
+- [ ] JSON encode and decode, refusing every value JSON cannot represent.
 - [ ] Decoding is resumable: a truncated buffer reports "need more bytes" and
       consumes nothing, so the caller can append and retry.
 
@@ -187,7 +187,6 @@ type
   TEncodeOptions = record
     Version: TRespVersion;    { rv2 degrades RESP3-only kinds explicitly }
     Verbose: Boolean;         { emit '=' for verbatim, '!' for blob error }
-    StrictUtf8: Boolean;      { JSON only: refuse invalid UTF-8 rather than pass through }
   end;
 
 function DefaultEncodeOptions: TEncodeOptions;
@@ -221,26 +220,61 @@ function EncodeJson(const AValue: TSerializable; const AOpts: TEncodeOptions;
 `vkPush` is the only refusal, and it is deliberate: emitting a push as an ordinary
 array would interleave into the reply stream and desynchronise a RESP2 client.
 
-### JSON Mapping (total)
+### JSON Mapping (JSON's own value space, or refused)
+
+JSON has null, boolean, number, string, array and object. That is the entire
+mapping, and **everything else is refused with `jeNotRepresentable` rather than
+translated**. An earlier version emitted `$b64`/`$err`/`$push`/`$entries` marker
+objects to force a total mapping, and they were write-only for a while. Markers
+are gone: a value goes out as JSON and comes back as the same value, or it does
+not go out. A format that needs what JSON does not offer is a different format,
+in its own unit.
 
 | `TSerializable` kind | JSON |
 | --- | --- |
 | `vkNull` | `null` |
 | `vkBool` | `true` / `false` |
 | `vkInt64` | number |
-| `vkDouble` | number; `inf`/`-inf`/`nan` as strings (JSON has no such literal) |
-| `vkBytes` | string if valid UTF-8, else `{"$b64":"..."}` |
-| `vkSimpleString`, `vkVerbatim` | string |
-| `vkSimpleError`, `vkBlobError` | `{"$err":"CODE message"}` |
-| `vkBignum` | string of digits (JSON numbers lose precision) |
-| `vkArray`, `vkSet` | array |
-| `vkMap` | object when every key is a UTF-8 string, else `{"$entries":[[k,v],...]}` |
-| `vkPush` | `{"$push":[...]}` |
+| `vkDouble` | number; non-finite is refused |
+| `vkBytes`, `vkSimpleString` | string (UTF-8 only; invalid bytes are refused) |
+| `vkArray` | array |
+| `vkMap` | object whose keys are all strings |
+| `vkSet` | **refused** — JSON has no set type |
+| `vkSimpleError`, `vkBlobError` | **refused** — no error type |
+| `vkVerbatim` | **refused** — the format tag has no JSON form |
+| `vkBignum` | **refused** — a number loses precision, a string changes the type |
+| `vkPush` | **refused** — nothing out of band |
 
-Markers use a `$` prefix because it cannot collide with an ordinary key a caller
-would choose deliberately. **Totality is an acceptance criterion**: if a kind had
-no rendering, the cross-codec round-trip would be conditional and the single
-`TSerializable` would not be worth having.
+### TOML Mapping (same rule)
+
+| TOML | `TSerializable` |
+| --- | --- |
+| table | `vkMap` |
+| array | `vkArray` |
+| string | `vkBytes` |
+| integer | `vkInt64` |
+| float | `vkDouble` |
+| boolean | `vkBool` |
+| datetime | **refused** (`teNotRepresentable`) — no date kind exists yet |
+
+`vkNull`, `vkSet`, `vkVerbatim`, errors, bignums and pushes are refused on
+encode. The refusal is the decoder's too: a TOML datetime used to decode to
+`vkBytes` and re-encode as a quoted string, a silent change of type.
+
+### Format Views
+
+Each format owns its own rules through a view record and an explicit cast, so
+`TSerializable` stays format-blind and a new format is a new unit:
+
+```pascal
+if TJsonValue(V).IsRepresentable then
+  TJsonValue(V).Serialize(Buf, Cap, Written, Err);
+```
+
+`TJsonValue` and `TTomlValue` each carry `Value: TSerializable`, a
+`class operator Explicit(const A: TSerializable)`, `IsRepresentable` and
+`Serialize`. `IsRepresentable` is the query that says whether the cast's promise
+holds; a test walks every kind and checks it against the encoder.
 
 ## Architecture
 
@@ -344,16 +378,25 @@ Each becomes a named `Tfpcunit` `TTestCase` method.
 - `vkPush` under `rv2` returns an error rather than an array.
 
 **JSON**
-- Every kind encodes; every encoding decodes back to an equal `TSerializable`.
+- Every representable kind encodes; every encoding decodes back to an equal
+  `TSerializable`; every other kind is refused with `jeNotRepresentable`.
+- `IsRepresentable` agrees with the encoder for every `TSerializableKind`.
 - Escapes: `"`, `\`, `\b\f\n\r\t`, `\u00XX`, surrogate pairs, lone surrogate.
-- Invalid UTF-8 in `vkBytes` becomes the `$b64` form and round-trips.
+- Invalid UTF-8 in `vkBytes` is refused with `jeNotRepresentable`.
 - Deep nesting hits `MaxDepth` cleanly.
+
+**TOML**
+- Every representable kind encodes and decodes back; every other kind is refused
+  with `teNotRepresentable`.
+- A TOML datetime is refused rather than carried as `vkBytes`.
+- `IsRepresentable` agrees with the encoder for every `TSerializableKind`.
 
 **Cross-codec**
 - RESP3 → `TSerializable` → JSON → `TSerializable` equals the original set of test vectors.
 - JSON → `TSerializable` → RESP3 → `TSerializable` likewise.
-- The string-typed kinds keep their `Kind` across a JSON round-trip via the
-  markers.
+- A value that crosses codecs either keeps its kind or is refused; the format
+  decides the type. A JSON string decodes to `vkBytes`, so a `vkSimpleString`
+  becomes `vkBytes` — granted by the mapping table, not worked around.
 
 **Adversarial** (mirroring `TestHttpParserAdversarial`)
 - Truncated input at every byte offset of a fixed sample returns `drNeedMore`,

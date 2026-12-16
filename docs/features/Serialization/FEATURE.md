@@ -226,11 +226,12 @@ request without a single heap allocation in the steady state.
       (`"`, `\`, control chars) and UTF-8 passthrough.
 - [ ] JSON decode for every supported type, with correct escape handling and
       surrogate pairs.
-- [ ] **JSON mapping is total**: every `TSerializable` type has a defined JSON rendering
-      (bignum → string, bytes → base64 with a marker, verbatim → string, errors →
-      `{error: ...}`), and the mapping is documented, because JSON has no
-      equivalent for several RESP3 types. Unmappable is not an option — it would
-      make the cross-codec property conditional.
+- [ ] **JSON refuses what JSON cannot hold**: every kind either encodes natively
+      or is refused with `jeNotRepresentable` — never translated into a
+      look-alike. `vkSet`, errors, verbatim, bignums, pushes, non-UTF-8 bytes,
+      non-finite doubles and non-string map keys are refused. The same rule
+      applies to TOML, and each format owns its mapping through its own view
+      record (`TJsonValue`, `TTomlValue`) with an explicit cast.
 - [ ] Round-trip is exact for: null, bool, int64 (including min/max), double
       (including inf/-inf/nan policy), empty bytes, embedded NUL in bytes, empty
       list, empty map, empty set, nested structures to the depth limit.
@@ -316,7 +317,7 @@ the feature.
 | **Streamed forms break a naive parser** — `$?`/`*?`/`%?` are not parseable from one buffer | Chunk assembly and `.`-terminator tests are acceptance criteria; an odd `%?` element count must error rather than mis-pair |
 | **Push interleaved with a reply** — a caller receives a push where it expected its reply | Push is surfaced out-of-band and separately tested; the decoder must never substitute one for the other |
 | **Unbounded streamed input** — a `$?` with no `;0` is an infinite stream | The same caller-supplied byte cap applies to assembled streamed values, so an unterminated stream fails cleanly |
-| **JSON cannot represent bignum/set/push natively** | The mapping is documented and **total** (bignum → string, bytes → base64 with marker, etc.); "unmappable" is not permitted, or the cross-codec property becomes conditional |
+| **JSON cannot represent bignum/set/push natively** | Each format **refuses** what it cannot represent (`jeNotRepresentable` / `teNotRepresentable`) instead of translating it; the cross-codec test asserts the refusal and the mapping tables are the contract |
 
 ## Out of Scope
 
