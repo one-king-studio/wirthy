@@ -53,9 +53,15 @@ type
     procedure BadSyntaxIsAnError;
     procedure UnterminatedStringIsAnError;
 
-    { The two mapping decisions }
+    { TOML's value space: representable, or refused }
     procedure NullCannotBeEncoded;
-    procedure DatetimeIsKeptAsText;
+    procedure DatetimeIsRefusedNotCarriedAsText;
+    procedure SetIsRefused;
+    procedure VerbatimIsRefused;
+    procedure ErrorsAreRefused;
+    procedure BignumIsRefused;
+    procedure PushIsRefused;
+    procedure RepresentableAgreesWithTheEncoder;
 
     { Round trip }
     procedure RoundTripsASimpleDocument;
@@ -103,7 +109,7 @@ var
   N: PtrUInt;
   E: TTomlError;
 begin
-  if not TomlEncode(V, @Buf[0], SizeOf(Buf), N, E) then
+  if not TomlEncode(TTomlValue(V), @Buf[0], SizeOf(Buf), N, E) then
     Fail('encode failed: ' + E.Detail);
   SetLength(Result, N);
   if N > 0 then
@@ -329,22 +335,147 @@ begin
   ValueAppend(@FArena, M, ValueBytesOf(@FArena, 'n'));
   ValueAppend(@FArena, M, ValueNull);
   AssertFalse('encoding vkNull is refused',
-    TomlEncode(M, @Buf[0], SizeOf(Buf), N, E));
-  AssertEquals('with the nullable error kind',
-    Ord(teNullNotRepresentable), Ord(E.Kind));
+    TomlEncode(TTomlValue(M), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('with the not-representable error kind',
+    Ord(teNotRepresentable), Ord(E.Kind));
 end;
 
-procedure TTomlTest.DatetimeIsKeptAsText;
+procedure TTomlTest.DatetimeIsRefusedNotCarriedAsText;
 var
-  V, F: TSerializable;
+  V: TSerializable;
+  E: TTomlError;
 begin
-  { TOML has datetimes; TSerializable has no date kind. The date is kept as the
-    original text - it round-trips byte-for-byte but is not a typed value. }
-  AssertTrue('decodes',
-    DecOk('when = 1979-05-27T07:32:00Z' + #10, V));
-  AssertTrue('has when', Field(V, 'when', F));
-  AssertEquals('kept as a string kind', True, ValueIsStringKind(F.Kind));
-  AssertEquals('text length', PtrUInt(20), F.DataLen);
+  { TOML HAS datetimes; TSerializable has no date kind. It used to decode to
+    vkBytes, which turned a date into a string - a silent change of type. It is
+    refused instead, on both sides. }
+  AssertFalse('a datetime is refused on decode',
+    Dec('when = 1979-05-27T07:32:00Z' + #10, V, E));
+  AssertEquals('with the not-representable kind',
+    Ord(teNotRepresentable), Ord(E.Kind));
+end;
+
+procedure TTomlTest.SetIsRefused;
+var
+  M, S: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TTomlError;
+begin
+  { A vkSet used to encode as a TOML array - a set is not an array. }
+  S := ValueAggregate(vkSet);
+  ValueAppend(@FArena, S, ValueInt64(1));
+  M := ValueAggregate(vkMap);
+  ValueAppend(@FArena, M, ValueBytesOf(@FArena, 's'));
+  ValueAppend(@FArena, M, S);
+  AssertFalse('a set has no TOML form',
+    TomlEncode(TTomlValue(M), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused', Ord(teNotRepresentable), Ord(E.Kind));
+  AssertFalse('the predicate agrees', TTomlValue(M).IsRepresentable);
+end;
+
+procedure TTomlTest.VerbatimIsRefused;
+var
+  M, W: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TTomlError;
+begin
+  W := ValueVerbatim(@FArena, 'txt', PByte(PAnsiChar('hi')), 2);
+  M := ValueAggregate(vkMap);
+  ValueAppend(@FArena, M, ValueBytesOf(@FArena, 'w'));
+  ValueAppend(@FArena, M, W);
+  AssertFalse('a verbatim has no TOML form',
+    TomlEncode(TTomlValue(M), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused', Ord(teNotRepresentable), Ord(E.Kind));
+end;
+
+procedure TTomlTest.ErrorsAreRefused;
+var
+  M, X: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TTomlError;
+begin
+  X := ValueKindOf(@FArena, vkSimpleError, PByte(PAnsiChar('ERR x')), 5);
+  M := ValueAggregate(vkMap);
+  ValueAppend(@FArena, M, ValueBytesOf(@FArena, 'e'));
+  ValueAppend(@FArena, M, X);
+  AssertFalse('an error has no TOML form',
+    TomlEncode(TTomlValue(M), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused', Ord(teNotRepresentable), Ord(E.Kind));
+end;
+
+procedure TTomlTest.BignumIsRefused;
+var
+  M, B: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TTomlError;
+begin
+  B := ValueBignum(@FArena, '123456789012345678901234567890');
+  M := ValueAggregate(vkMap);
+  ValueAppend(@FArena, M, ValueBytesOf(@FArena, 'b'));
+  ValueAppend(@FArena, M, B);
+  AssertFalse('a bignum has no TOML form',
+    TomlEncode(TTomlValue(M), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused', Ord(teNotRepresentable), Ord(E.Kind));
+end;
+
+procedure TTomlTest.PushIsRefused;
+var
+  M, P: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TTomlError;
+begin
+  P := ValueAggregate(vkPush);
+  ValueAppend(@FArena, P, ValueInt64(1));
+  M := ValueAggregate(vkMap);
+  ValueAppend(@FArena, M, ValueBytesOf(@FArena, 'p'));
+  ValueAppend(@FArena, M, P);
+  AssertFalse('a push has no TOML form',
+    TomlEncode(TTomlValue(M), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused', Ord(teNotRepresentable), Ord(E.Kind));
+end;
+
+procedure TTomlTest.RepresentableAgreesWithTheEncoder;
+var
+  K: TSerializableKind;
+  V, M: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TTomlError;
+  Encoded: Boolean;
+begin
+  { The predicate and the encoder are two implementations of one rule. The root
+    must be a map, so each kind is wrapped in one. }
+  for K := Low(TSerializableKind) to High(TSerializableKind) do
+  begin
+    case K of
+      vkNull: V := ValueNull;
+      vkBool: V := ValueBool(True);
+      vkInt64: V := ValueInt64(1);
+      vkDouble: V := ValueDouble(1.5);
+      vkBytes: V := ValueBytesOf(@FArena, 'bytes');
+      vkSimpleString: V := ValueString(@FArena, 'text');
+      vkSimpleError: V := ValueKindOf(@FArena, vkSimpleError,
+        PByte(PAnsiChar('ERR x')), 5);
+      vkBlobError: V := ValueKindOf(@FArena, vkBlobError,
+        PByte(PAnsiChar('ERR x')), 5);
+      vkVerbatim: V := ValueVerbatim(@FArena, 'txt', PByte(PAnsiChar('hi')), 2);
+      vkBignum: V := ValueBignum(@FArena, '12345');
+      vkArray: V := ValueAggregate(vkArray);
+      vkSet: V := ValueAggregate(vkSet);
+      vkMap: V := ValueAggregate(vkMap);
+      vkPush: V := ValueAggregate(vkPush);
+    end;
+    M := ValueAggregate(vkMap);
+    ValueAppend(@FArena, M, ValueBytesOf(@FArena, 'k'));
+    ValueAppend(@FArena, M, V);
+    Encoded := TomlEncode(TTomlValue(M), @Buf[0], SizeOf(Buf), N, E);
+    AssertEquals(ValueKindName(K) + ': predicate and encoder agree',
+      TTomlValue(M).IsRepresentable, Encoded);
+  end;
 end;
 
 procedure TTomlTest.RoundTripsASimpleDocument;

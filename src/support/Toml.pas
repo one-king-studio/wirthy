@@ -1,30 +1,36 @@
 unit Toml;
-{ TOML encode and decode over TSerializable.
+{ TOML encode and decode over TSerializable - SPEC TOML AND NOTHING ELSE.
 
   THE BATTERY. A TOML file is something an operator writes; without this unit
   reading one would mean writing a parser. It ships with the framework for that
   reason, not because a caller exists today.
 
-  THE MAPPING, and the two places TOML does NOT match the model:
+  WHAT TOML CAN HOLD, and what the model can therefore carry:
 
     table          vkMap
     array          vkArray
-    string         vkBytes   (same convention as JSON: a string decodes to vkBytes)
+    string         vkBytes   (a string decodes to vkBytes, as in JSON)
     integer        vkInt64
     float          vkDouble  (inf / -inf / nan included)
     boolean        vkBool
-    datetime       vkBytes   -- TOML HAS dates, TSerializable has no date kind.
-                             Kept as the original text, so it round-trips
-                             byte-for-byte but is not a typed value. Decision
-                             recorded here because it is a policy choice, not an
-                             oversight.
-    null           NOTHING   -- TOML HAS NO NULL. Encoding vkNull is an ERROR
-                             rather than an omission: silently dropping a key
-                             would change the document's meaning. Decoding can
-                             never produce one.
+
+    REFUSED with teNotRepresentable: vkNull (TOML HAS NO NULL), vkSet (no set
+    type), vkVerbatim (no format tag), vkSimpleError and vkBlobError (no error
+    type), vkBignum (a TOML integer is 64-bit; the digits would lose their
+    type), vkPush (nothing out of band), and a TOML DATETIME, because
+    TSerializable has no date kind - carrying it as a string would silently
+    change what the document says. A date kind is the fix, when a caller needs
+    one; until then a document with a datetime in it is refused rather than
+    quietly mistyped.
+
+  THE REFUSAL IS THE DECODER'S TOO. A datetime used to decode to vkBytes and
+  then re-encode as a quoted string - the same silent translation the JSON
+  codec had. Both sides refuse now, so a value that goes through this unit is
+  either the same type at both ends or it does not go through.
 
   HONEST STATUS: a straightforward recursive-descent implementation, like the
   JSON codec, and for the same reason. It is not tuned. }
+
 
 {$mode delphi}{$H+}
 
@@ -50,7 +56,7 @@ type
     teDuplicateKey,
     teDepthExceeded,
     teSizeExceeded,
-    teNullNotRepresentable);
+    teNotRepresentable);   { no TOML form; see TTomlValue }
 
   TTomlError = record
     Kind: TTomlErrorKind;
@@ -72,9 +78,24 @@ function TomlDecode(const AInput: TSlice; AArena: PArena;
   const ALimits: TTomlLimits; out AValue: TSerializable;
   out AErr: TTomlError): TTomlResult;
 
-{ Encode a value. The root MUST be a vkMap (a TOML document is a table).
-  vkNull anywhere is an error: TOML cannot represent it. }
-function TomlEncode(const AValue: TSerializable;
+type
+  { A TSerializable cast into TOML's value space - the same shape as
+    TJsonValue, for the same reason: the format owns its rules, the core value
+    model stays format-blind.
+
+        if TTomlValue(V).IsRepresentable then
+          TTomlValue(V).Serialize(Buf, Cap, Written, Err); }
+  TTomlValue = record
+    Value: TSerializable;
+    class operator Explicit(const A: TSerializable): TTomlValue;
+    function IsRepresentable: Boolean;
+    function Serialize(ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
+      out AErr: TTomlError): Boolean;
+  end;
+
+{ Encode a value. The root MUST be a vkMap (a TOML document is a table), and
+  every value must have a TOML form - see TTomlValue. }
+function TomlEncode(const AValue: TTomlValue;
   ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
   out AErr: TTomlError): Boolean;
 
@@ -504,13 +525,11 @@ begin
     Exit(ttComplete);
   end;
 
-  { datetime: contains '-' or ':' in a date/time position. Kept as TEXT - see
-    the unit header: TSerializable has no date kind. }
+  { A datetime has no TSerializable kind. Refused rather than carried as text:
+    a string that came back down the other side would be a string, not a date. }
   if (Pos(':', Raw) > 0) or ((Length(Raw) >= 10) and (Raw[5] = '-')) then
-  begin
-    V := ValueBytesOf(P.Arena, Raw);
-    Exit(ttComplete);
-  end;
+    Exit(TErr(P, teNotRepresentable,
+      'a TOML datetime has no TSerializable kind'));
 
   { inf / nan, with an optional sign }
   S := StringReplace(Raw, '_', '', [rfReplaceAll]);
@@ -1002,11 +1021,6 @@ begin
     Result[I + 1] := AnsiChar(AItem.Data[I]);
 end;
 
-function IsScalarKind(K: TSerializableKind): Boolean;
-begin
-  Result := not (K in [vkArray, vkSet, vkMap]);
-end;
-
 { A scalar as TOML text. Returns False for a kind TOML cannot represent. }
 function PutScalar(var O: TOut; const V: TSerializable): Boolean;
 var
@@ -1035,7 +1049,7 @@ begin
           S := S + '.0';
         PutText(O, S);
       end;
-    vkBytes, vkSimpleString, vkVerbatim:
+    vkBytes, vkSimpleString:
       begin
         S := '';
         for I := 0 to Integer(V.DataLen) - 1 do
@@ -1115,14 +1129,16 @@ begin
   if ADepth > TomlDefaultMaxDepth then
     Exit(False);
   case V.Kind of
-    vkArray, vkSet: Result := PutArray(O, V, ADepth);
-    vkMap:          Result := PutInlineTable(O, V, ADepth);
+    vkArray: Result := PutArray(O, V, ADepth);
+    vkMap:   Result := PutInlineTable(O, V, ADepth);
   else
+    { A vkSet used to be encoded as an array - a silent change of type. It is
+      now refused by PutScalar's else arm, like every other kind TOML lacks. }
     Result := PutScalar(O, V);
   end;
 end;
 
-function TomlEncode(const AValue: TSerializable;
+function TomlEncodeValue(const AValue: TSerializable;
   ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
   out AErr: TTomlError): Boolean;
 var
@@ -1161,10 +1177,7 @@ begin
       PutText(O, ' = ');
       if not PutValue(O, Val, 1) then
       begin
-        if Val.Kind = vkNull then
-          AErr.Kind := teNullNotRepresentable
-        else
-          AErr.Kind := teUnexpectedChar;
+        AErr.Kind := teNotRepresentable;
         AErr.Detail := 'the value has no TOML form (' +
           ValueKindName(Val.Kind) + ')';
         Exit(False);
@@ -1189,6 +1202,65 @@ begin
   end;
   AWritten := O.Len;
   Result := True;
+end;
+
+function TomlRepresentable(const V: TSerializable): Boolean;
+var
+  State: PSerializableChunk;
+  Idx, Seen: Integer;
+  Item: TSerializable;
+begin
+  { Agrees with PutValue arm for arm; TestToml walks every kind and compares. }
+  case V.Kind of
+    vkBool, vkInt64, vkDouble, vkBytes, vkSimpleString: Result := True;
+    vkNull, vkSimpleError, vkBlobError, vkVerbatim, vkBignum, vkSet, vkPush:
+      Result := False;
+    vkArray:
+      begin
+        Result := True;
+        State := nil;
+        Idx := 0;
+        while ValueNext(V, State, Idx, Item) do
+          if not TomlRepresentable(Item) then
+            Exit(False);
+      end;
+    vkMap:
+      begin
+        Result := True;
+        State := nil;
+        Idx := 0;
+        Seen := 0;
+        while ValueNext(V, State, Idx, Item) do
+        begin
+          if (Seen mod 2) = 1 then
+            if not TomlRepresentable(Item) then
+              Exit(False);
+          Inc(Seen);
+        end;
+      end;
+  end;
+end;
+
+class operator TTomlValue.Explicit(const A: TSerializable): TTomlValue;
+begin
+  Result.Value := A;
+end;
+
+function TTomlValue.IsRepresentable: Boolean;
+begin
+  Result := TomlRepresentable(Value);
+end;
+
+function TomlEncode(const AValue: TTomlValue; ABuf: PByte; ACap: PtrUInt;
+  out AWritten: PtrUInt; out AErr: TTomlError): Boolean;
+begin
+  Result := TomlEncodeValue(AValue.Value, ABuf, ACap, AWritten, AErr);
+end;
+
+function TTomlValue.Serialize(ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
+  out AErr: TTomlError): Boolean;
+begin
+  Result := TomlEncode(Self, ABuf, ACap, AWritten, AErr);
 end;
 
 end.
