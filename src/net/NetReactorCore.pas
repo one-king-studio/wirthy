@@ -821,7 +821,7 @@ begin
     supplies its own IProtocolHost. A protocol created here that returns paPark
     has asked for something nobody can deliver - it will sit parked, which is
     the honest outcome for a factory the app wired without a host. }
-  Proto := FProtocolFactory(nil);
+  Proto := FProtocolFactory(nil, ASlot);
   if Proto = nil then
     Exit;
   FProtocols[ASlot] := Proto;

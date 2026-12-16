@@ -153,8 +153,13 @@ type
 
     AHost is the loop's own surface (see IProtocolHost). It may be nil: a
     protocol that is never asked to park does not need one, and a test that
-    drives a protocol directly passes nil. }
-  TProtocolFactory = function(AHost: IProtocolHost): IConnectionProtocol of object;
+    drives a protocol directly passes nil.
+
+    ASlot is the connection's slot. The loop's per-connection arrays are
+    slot-indexed, so a protocol that parks must be able to name its own slot
+    back to the host - which is why the factory receives it, rather than the
+    protocol guessing. }
+  TProtocolFactory = function(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol of object;
 
 { A protocol implementation that does nothing, for tests and for a connection
   that must exist before its protocol is chosen.

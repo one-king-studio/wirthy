@@ -1687,7 +1687,7 @@ begin
       Host.Reactor := Self;
       FHost := Host;
     end;
-    FProtocols[Slot] := FProtocolFactory(FHost);
+    FProtocols[Slot] := FProtocolFactory(FHost, Slot);
   end;
 
   { TLS FIRST, before any byte is read. StartTls may close the connection

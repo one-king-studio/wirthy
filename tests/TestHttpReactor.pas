@@ -179,7 +179,7 @@ type
   TProtocolMaker = class
   public
     Made: Integer;
-    function MakeOne(AHost: IProtocolHost): IConnectionProtocol;
+    function MakeOne(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
   end;
 
   { Produces the upgrading protocol. A separate maker because the factory's
@@ -187,7 +187,7 @@ type
     one a connection gets, which is the point. }
   TUpgradingMaker = class
   public
-    function MakeOne(AHost: IProtocolHost): IConnectionProtocol;
+    function MakeOne(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
   end;
 
   THttpReactorTest = class(TTestCase)
@@ -455,13 +455,13 @@ begin
   Result := True;
 end;
 
-function TProtocolMaker.MakeOne(AHost: IProtocolHost): IConnectionProtocol;
+function TProtocolMaker.MakeOne(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
 begin
   Inc(Made);
   Result := TEchoProtocol.Create;
 end;
 
-function TUpgradingMaker.MakeOne(AHost: IProtocolHost): IConnectionProtocol;
+function TUpgradingMaker.MakeOne(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
 begin
   Result := TUpgradingProtocol.Create;
 end;

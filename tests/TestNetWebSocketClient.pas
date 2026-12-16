@@ -52,7 +52,7 @@ type
   TWebSocketMaker = class
   public
     Handler: TEchoHandler;
-    function MakeOne(AHost: IProtocolHost): IConnectionProtocol;
+    function MakeOne(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
   end;
 
   TNetWebSocketClientTest = class(TTestCase)
@@ -151,7 +151,7 @@ begin
   WsBuildUpgradeResponse(Check, AResponse);
 end;
 
-function TWebSocketMaker.MakeOne(AHost: IProtocolHost): IConnectionProtocol;
+function TWebSocketMaker.MakeOne(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
 var
   P: THttpProtocol;
 begin
