@@ -93,9 +93,22 @@ function remains in the reactor. What is left starts at the listed items.
 
 ## Step 5 — one deadline mechanism
 
-- [ ] Register HTTP's header and TLS's handshake deadlines through
-      `TReactorCore.SetDeadline`, or delete the core's unused path
-- [ ] Gate: `make check`; the three timeout policies still covered
+- [x] **Deleted the core's unused path** (`aa644ab`), rather than giving it a
+      registrar: `SetDeadline` had no production caller, so the whole deadline
+      mechanism left `TReactorCore` — `TDeadlineExpired`, `DeadlineMs`/
+      `DeadlineTag`, `FDeadlineCount`, `Sweep`, `SweepIntervalMs`, `FLastSweepMs`
+      and `SweepEveryMs`. The reactor's `SweepTimeouts` (idle, header/slowloris,
+      TLS handshake in one pass) is the single mechanism.
+- [x] Gate: `make check` green — 887 tests (one fewer: the deleted test), leak,
+      isolation, boot smoke. `TestTlsReactor`'s handshake-abandonment cases and
+      the slowloris tests still pass, so the three timeout policies are intact.
+
+## Remaining: step 4 — TLS behind the protocol seam
+
+Not started. `StartTls`, `DriveTls`, `CloseTls`, `FTlsSessions`, `FTlsFileBuf`
+and `FHandshakeTimeoutMs` become an `IConnectionProtocol` implementation, gated
+by `TestTlsReactor`'s 21 tests. This is the step that makes the seam cover HTTP,
+and where `ServeRequests`/`OnReadable`/`OnWritable` can finally move.
 
 ## Close out
 

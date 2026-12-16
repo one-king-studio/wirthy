@@ -1,9 +1,12 @@
 # The reactor core as the framework foundation
 
-**Status:** step 1 is done (`TReactorCore` exists and is HTTP-free); the HTTP half
-has not moved. The detailed inventory of what is still inside
-`ServerHttpReactor` — six jobs, eight per-slot arrays, a dead deadline mechanism —
-is in [`server-http-reactor-decomposition.md`](server-http-reactor-decomposition.md).
+**Status:** step 1 is done (`TReactorCore` exists and is HTTP-free) and the HTTP
+half is moving — see `docs/features/Http_Reactor_Extraction/` for the progress:
+the response serialiser, the lifecycle stage machine and the dispatch cascade
+have left the reactor, and the core's unused deadline path has been **deleted**
+(so the "register deadlines on the core" plan below was not taken — the reactor's
+three-policy sweep is the one mechanism). The detailed inventory is in
+[`server-http-reactor-decomposition.md`](server-http-reactor-decomposition.md).
 
 ## The goal this serves
 

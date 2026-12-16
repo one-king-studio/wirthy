@@ -113,7 +113,11 @@ inherits the previous one's state.
 
 ## Two things genuinely missing, not just unsplit
 
-### A. Two deadline mechanisms, one of them unused
+### A. Two deadline mechanisms, one of them unused — **RESOLVED, deleted**
+
+*(2026-12-16: `SetDeadline` never gained callers, so the core's whole deadline
+path was deleted — `aa644ab`. The HTTP reactor's three-policy sweep is the one
+mechanism; see the end of this section.)*
 
 `TReactorCore.SetDeadline` exists and — verified by grep across `src/` — has **no
 production caller**: the only call is in `tests/TestNetReactorCore.pas`.
@@ -132,10 +136,17 @@ all. The *duplication* remains; the *idle cost* does not.
 deadline; TLS registers its handshake deadline. Both register through one core
 API."* That registration never happened.
 
-Either `SetDeadline` gains callers or it should be deleted. Leaving both is the
-outcome that misleads a reader — and the `OnDeadlineExpired` hook has no
-registrar either, so the core's whole deadline path is reachable only from its
-own test.
+**Decided: deleted** (`aa644ab`). `SetDeadline`, `OnDeadlineExpired`,
+`TDeadlineExpired`, the per-connection `DeadlineMs`/`DeadlineTag`, the
+`FDeadlineCount` gate, the `Sweep` it drove and the `SweepIntervalMs` timer are
+all gone from `TReactorCore`, together with the one test that exercised them.
+The HTTP reactor's `SweepTimeouts` — idle, header/slowloris and TLS handshake in
+one pass — is the single deadline mechanism, covered by `TestTlsReactor` and the
+slowloris tests.
+
+Registering through the core instead was the other option the plan named. It was
+not taken: it would thread a `DeadlineTag` meaning through the reactor and add a
+registrar, for a mechanism whose only consumer already works.
 
 ### B. No seam between the reactor and the HTTP application
 
@@ -159,7 +170,7 @@ is interleaved with the reactor's own callbacks (`CoreOnAccept`, `CoreOnReadable
   thing — the name is part of the problem.
 - **TLS behind `IConnectionProtocol`** — it already is a state machine with a
   deadline, which is precisely the seam.
-- **One deadline mechanism.** `SetDeadline` gets callers, or it is deleted.
+- **One deadline mechanism.** **Done** — the core's unused path was deleted (`aa644ab`); the reactor's three-policy sweep is the one mechanism.
 - **Per-slot HTTP state moves out of the parallel arrays** into storage the
   protocol owns — which removes the hand-maintained "clear all eight in
   `ReleaseSlot`" invariant.
