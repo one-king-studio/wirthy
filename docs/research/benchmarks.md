@@ -9,6 +9,12 @@ Machine: 12 cores (6 physical), 15.9 GB, `ulimit -n` 524288,
 (`-O2 -CX -XX -Xs`, stripped, ~1.5 MB). Nothing else running — a leftover server
 once read 378k where the same config read 246k an hour later.
 
+**Last full re-measure: 2026-12-16**, `make bench SCALE=0.2`, after the
+serialization change (JSON and TOML now refuse what they cannot hold instead of
+translating it). All eight phases passed. `/health` reads ~6% lower than the pass
+before it, so read the endpoint table's absolute figures against that run-to-run
+spread rather than as a like-for-like comparison.
+
 ## How to run it
 
 ```sh
@@ -39,64 +45,69 @@ cluster; `BENCH_BIN` overrides the binary.
 
 | Claim | Number | Produced by |
 | --- | --- | --- |
-| Requests/sec, constant route, 1 worker | **87,641** (1 s run) / **101,312** (5 s, `ab`) | `bench.sh` |
-| Requests/sec at 2 workers | **154,352** | `BENCH_WORKERS=2 bench.sh` |
-| Requests/sec at 4 workers | **199,381** (client-limited — see caveats) | `BENCH_WORKERS=4 bench.sh` |
-| 10,000 connections, ONE thread | **10,000 established, 0 failures, 27.9 MB** | `poc.sh` |
-| TLS at 10,000 connections | **10,000 established, 0 failures, ~44.8 KB/conn** | `tlsload.py` |
-| TLS cost per request | **−29.7%** (wrk) | phase 2 |
-| Zero-copy 1 MiB | **5.43 GB/s, flat ~5.5 MB RSS** | `bench.sh` `/static` |
+| Requests/sec, constant route, 1 worker | **82,321** (1 s run) | `bench.sh` |
+| Requests/sec at 2 workers | **151,397** | `BENCH_WORKERS=2 bench.sh` |
+| Requests/sec at 4 workers | **198,505** (client-limited — see caveats) | `BENCH_WORKERS=4 bench.sh` |
+| 10,000 connections, ONE thread | **10,000 established, 0 failures, 27.95 MB** | `poc.sh` |
+| TLS at 10,000 connections | **10,000 established, 0 failures, ~43.7 KB/conn** | `tlsload.py` |
+| TLS cost per request | **−28.5%** (wrk) | phase 2 |
+| Zero-copy 1 MiB | **5.30 GB/s, flat ~5.6 MB RSS** | `bench.sh` `/static` |
 | Protocol seam (`--ws`) | **+3%, within noise** | `throughput-tls-ws` (archived) |
-| A per-request log line | **−17.7% to −23.5%** of throughput | `logcost.sh` |
+| A per-request log line | **−16.7% to −23.5%** of throughput | `logcost.sh` |
 | Supervisor bus read ceiling | **1.4–1.7M events/s, 574 ns/event** | `make bus-bench` |
 | Bus, full path | **165,563 events/s, ~6,040 ns round trip** | `make buspath-bench` |
-| Binary size, release | **1.61 MB** (demo app) | `docs/research/binary-size.md` |
+| Binary size, release | **1.62 MB** (demo app) | `docs/research/binary-size.md` |
 
 ## The endpoint table (1 worker, `SCALE=0.2` pass)
 
 | Measurement | REQ/s | BYTES/s | p95 | Fails | Peak KB | Settled KB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `/health` (constant) | 87,641 | 11.1 MB | 0.93 ms | 0 | 5,500 | 5,500 |
-| `/probe` (echo) | 85,682 | 11.2 MB | 0.91 ms | 0 | 5,500 | 5,500 |
-| `/json` (POST, codec) | 72,069 | 11.1 MB | 1.05 ms | 0 | 5,512 | 5,512 |
-| `/big` 1 KiB buffered | 74,872 | 86 MB | 0.98 ms | 0 | 5,696 | 5,696 |
-| `/big` 64 KiB buffered | 30,104 | 1.98 GB | 2.72 ms | 0 | 9,232 | 6,156 |
-| `/big` 1 MiB buffered | 656 | 688 MB | 157.93 ms | 0 | 58,436 | 6,984 |
-| `/static` 1 KiB sendfile | 42,623 | 49.7 MB | 1.75 ms | 0 | 5,460 | 5,460 |
-| `/static` 64 KiB sendfile | 34,972 | 2.30 GB | 2.34 ms | 0 | 5,520 | 5,520 |
-| `/static` 1 MiB sendfile | **5,181** | **5.43 GB/s** | 11.03 ms | 0 | 5,496 | 5,496 |
+| `/health` (constant) | 82,321 | 10.5 MB | 0.94 ms | 0 | 5,516 | 5,516 |
+| `/probe` (echo) | 79,235 | 10.4 MB | 0.94 ms | 0 | 5,516 | 5,516 |
+| `/json` (POST, codec) | 70,447 | 10.9 MB | 1.07 ms | 0 | 5,528 | 5,528 |
+| `/big` 1 KiB buffered | 79,523 | 91.6 MB | 0.99 ms | 0 | 5,712 | 5,712 |
+| `/big` 64 KiB buffered | 27,537 | 1.80 GB | 2.70 ms | 0 | 9,244 | 5,908 |
+| `/big` 1 MiB buffered | 647 | 678 MB | 143.29 ms | 0 | 59,032 | 6,864 |
+| `/static` 1 KiB sendfile | 44,433 | 51.8 MB | 1.71 ms | 0 | 5,620 | 5,620 |
+| `/static` 64 KiB sendfile | 35,324 | 2.32 GB | 2.59 ms | 0 | 5,580 | 5,580 |
+| `/static` 1 MiB sendfile | **5,059** | **5.30 GB/s** | 11.37 ms | 0 | 5,616 | 5,616 |
 
-**`/static` 1 MiB is 7.9× the throughput of `/big` at 1 MiB, with flat memory** —
-5.5 MB peak against 58 MB. That is the zero-copy path doing what it is for.
+**`/static` 1 MiB is 7.8× the throughput of `/big` at 1 MiB, with flat memory** —
+5.6 MB peak against 59 MB. That is the zero-copy path doing what it is for.
+
+**`/json` is 86% of `/health`** — the cost of decoding a request body into the
+value model and re-encoding a reply, priced by the same instrument. The refusal
+change did not move it: the row reads 70,447 against 72,069, inside the ~6% spread
+of this run, and the change was subtractive.
 
 ### By worker count
 
 | Measurement | 1 worker | 2 workers | 4 workers | 4-worker multiple |
 | --- | ---: | ---: | ---: | ---: |
-| `/health` | 87,641 | 154,352 | 199,381 | 2.28× |
-| `/probe` | 85,682 | 150,408 | 203,163 | 2.37× |
-| `/json` | 72,069 | 137,084 | 192,243 | 2.67× |
-| `/big` 1 KiB | 74,872 | 145,637 | 193,507 | 2.58× |
-| `/big` 64 KiB | 30,104 | 50,486 | 62,338 | 2.07× |
-| `/big` 1 MiB | 656 | 1,260 | 2,091 | **3.19×** |
-| `/static` 1 KiB | 42,623 | 80,572 | 127,990 | 3.00× |
-| `/static` 64 KiB | 34,972 | 58,324 | 58,048 | **1.66× — plateaus** |
-| `/static` 1 MiB | 5,181 | 4,968 | 4,915 | **0.95× — flat** |
+| `/health` | 82,321 | 151,397 | 198,505 | 2.41× |
+| `/probe` | 79,235 | 156,579 | 195,629 | 2.47× |
+| `/json` | 70,447 | 136,081 | 192,876 | 2.74× |
+| `/big` 1 KiB | 79,523 | 147,901 | 192,715 | 2.42× |
+| `/big` 64 KiB | 27,537 | 49,078 | 62,638 | 2.27× |
+| `/big` 1 MiB | 647 | 1,235 | 2,111 | **3.26×** |
+| `/static` 1 KiB | 44,433 | 81,339 | 133,843 | 3.01× |
+| `/static` 64 KiB | 35,324 | 57,269 | 61,440 | **1.74× — plateaus** |
+| `/static` 1 MiB | 5,059 | 4,997 | 4,911 | **0.97× — flat** |
 
 **Two rows do not scale, and that is the result.** Large-file `/static` is
 bandwidth-bound, not CPU-bound: 1 MiB pins at ~5.2 GB/s regardless of worker
-count. Every CPU-bound row scales — memory copy most of all (`/big` 1 MiB, 3.19×).
-Latency improves where throughput scales: `/health` p95 0.93 ms → 0.584 → 0.304.
+count. Every CPU-bound row scales — memory copy most of all (`/big` 1 MiB, 3.26×).
+Latency improves where throughput scales: `/health` p95 0.94 ms → 0.584 → 0.315.
 
-**Memory per worker falls as workers are added** (5,500 → 5,530 → **4,537** KB):
+**Memory per worker falls as workers are added** (5,516 → 5,562 → **4,467** KB):
 the supervisor is amortised across the table.
 
 ## TLS
 
 | Config | req/s | vs plain |
 | --- | ---: | ---: |
-| plain | 79,446 | — |
-| `--tls-self-signed` | 55,852 | **−29.7%** |
+| plain | 80,293 | — |
+| `--tls-self-signed` | 57,387 | **−28.5%** |
 
 `BENCH_TLS=1` runs the whole endpoint table over https — added because TLS had
 previously only ever been measured on `/health`, so the per-endpoint cost was
@@ -139,10 +150,11 @@ skipped past them. Fixed by seeking to `FileOffset` before each read. Fixed case
 verified: 65536 of 65536 bytes.
 
 **TLS at 10,000 connections** (`tlsload.py`, asyncio + OpenSSL, sharing no code
-with the server): **10,000 established, 0 failures, ~44.8 KB/conn**, one thread.
-Handshake wall time 29.5 s ramped over 10 s, p50 9,838 ms — because 10,000
-handshakes on one thread at ~300/s is ~30 s. **The ceiling is handshake CPU, not
-capacity.**
+with the server): **10,000 established, 0 failures, ~43.7 KB/conn**, one thread.
+Handshake wall time 29.75 s ramped over 10 s, p50 latency 9,920 ms, p95 19,676 ms
+— because 10,000 handshakes on one thread at ~300/s is ~30 s. **The ceiling is
+handshake CPU, not capacity.** (The previous pass read 29.5 s / 9,838 ms /
+~44.8 KB/conn; the difference is run-to-run.)
 
 That distinction is the point of `tls-instant-vs-ramped.md`: an unramped 10k burst
 fails at 10 s `HandshakeTimeoutMs`, and **ramping is what makes it succeed** (see
@@ -154,13 +166,13 @@ whether a configuration is safe — not the wall clock.
 
 | Connections | Threads | Established | Peak RSS | Requests | Failures | req/s |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 1 | 1,000 | 7,768 KB | 20,000 | 0 | 67,095 |
-| 5,000 | 1 | 5,000 | 17,144 KB | 20,000 | 0 | 38,438 |
-| **10,000** | **1** | **10,000** | **27,908 KB** | 20,000 | **0** | 15,074 |
+| 1,000 | 1 | 1,000 | 7,696 KB | 20,000 | 0 | 65,377 |
+| 5,000 | 1 | 5,000 | 17,020 KB | 20,000 | 0 | 39,590 |
+| **10,000** | **1** | **10,000** | **27,952 KB** | 20,000 | **0** | 14,777 |
 
 `Threads: 1` in `/proc/<pid>/status` sampled while all 10,000 sockets were
 established. **2.8 KB per connection.** The comparable historical figure was 96 MB
-for 10,000 connections; the pooled-buffer work made it 28.7 MB.
+for 10,000 connections; the pooled-buffer work made it ~28 MB.
 
 Multiple workers: 2 workers × 18,000 connections = **114,939 req/s**, 0 failures;
 connections distribute near-perfectly, which is what `SO_REUSEPORT` is supposed
@@ -170,14 +182,15 @@ to do.
 
 | Workers | req/s | Per-core | Client threads T | Fails |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 75,901 | 75,901 | 8 | 0 |
-| 2 | 145,517 | 72,759 | 8 | 0 |
-| 4 | 254,552 | 63,638 | 8 | 0 |
-| **6** | **328,434** | 54,739 | 6 | 0 |
-| 8 | 324,567 | 40,571 | 4 | 0 |
-| 12 | 177,433 | 14,786 | 2 | 0 |
+| 1 | 78,722 | 78,722 | 8 | 0 |
+| 2 | 145,331 | 72,666 | 8 | 0 |
+| 4 | 253,496 | 63,374 | 8 | 0 |
+| **6** | **312,960** | 52,160 | 6 | 0 |
+| 8 | 320,397 | 40,050 | 4 | 0 |
+| 12 | 178,005 | 14,834 | 2 | 0 |
 
-Scaling holds to **6 workers at 328k req/s**, then flattens. Two caveats visible
+Scaling holds to **6 workers at 313k req/s** (8 workers read 320k, within noise),
+then flattens. Two caveats visible
 in the table itself: the **T column falls** as workers rise (8 → 6 → 4 → 2), so
 the high-worker rows are partly client-limited; and per-core falls throughout,
 which is contention rather than linear scaling.
@@ -190,11 +203,12 @@ scaling numbers are in `benchmark-worker-scaling.md`.
 
 | Run | req/s |
 | --- | ---: |
-| `warn` (per-request line rejected by the level gate) | 79,123 |
-| `info` (line emitted) | 65,137 |
-| `warn` (repeated) | 80,106 |
+| `warn` (per-request line rejected by the level gate) | 80,639 |
+| `info` (line emitted) | 67,149 |
+| `warn` (repeated) | 81,277 |
 
-**−17.7%, noise floor +1.2%** (a second run measured −23.5% with a −0.9% floor).
+**−16.7%, noise floor +0.8%** (an earlier run measured −17.7% / −23.5% with a
++1.2% / −0.9% floor).
 A per-request log line costs roughly a sixth to a quarter of throughput.
 
 The component costs are much smaller (`make log-bench`): a rejected call is
@@ -237,7 +251,7 @@ the limit. See `websocket-throughput.md`.
 ## Binary size
 
 Release, `-O2 -CX -XX -Xs`: baseline 129 KB, + mbedTLS 299 KB, minimal reactor
-server 1.04 MB, `wirthy-server` demo **1.61 MB**, debug 6.8 MB. See
+server 1.04 MB, `wirthy-server` demo **1.62 MB**, debug 6.8 MB. See
 `binary-size.md`.
 
 ## Caveats — read these before quoting anything

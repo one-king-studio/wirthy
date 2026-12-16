@@ -10,13 +10,13 @@ elimination, stripped).
 | Baseline (`cthreads` + `SysUtils`) | **129 KB** | an empty Pascal program |
 | + mbedTLS (`NetTls`) | **299 KB** | baseline + TLS linking |
 | **Minimal reactor server** | **1.04 MB** | HTTP + reactor, one handler, no TLS |
-| **`wirthy-server` (the demo)** | **1.61 MB** | full app: routing, DI, config, middleware, TLS, cluster |
+| **`wirthy-server` (the demo)** | **1.62 MB** | full app: routing, DI, config, middleware, TLS, cluster, JSON+TOML |
 | **`ws_echo` (the WS echo)** | **1.46 MB** | HTTP + reactor + TLS + **WebSocket** |
 | `wirthy-server` **debug** | 6.8 MB | `-O- -Crtio -Sa -gl`, unstripped |
 
-The demo figure was **1.49 MB** when this doc was first written; it is **1.61 MB**
-now, after the serialization codecs, the log service, the event bus and the
-JSON endpoint landed. Re-measured on the current tree.
+The demo figure was **1.49 MB** when this doc was first written; it is **1.62 MB**
+now (1,699,048 bytes), after the serialization codecs, the log service, the event
+bus and the JSON + TOML endpoints landed. Re-measured on the current tree.
 
 ## Where it goes
 
@@ -24,11 +24,11 @@ Release `wirthy-server`, by ELF section:
 
 | Section | Size |
 | --- | --- |
-| `.text` | 1,177 KB |
-| `.rodata` | 327 KB |
-| `.eh_frame` | 79 KB |
+| `.text` | 1,182 KB |
+| `.rodata` | 328 KB |
+| `.eh_frame` | 80 KB |
 | `.data` | 56 KB |
-| `.bss` | 62 KB |
+| `.bss` | 63 KB |
 
 **mbedTLS is ~170 KB — about 11% of the binary.** That surprised me: the vendored
 TLS stack is *not* what makes it large. The reactor, HTTP parser and the demo's
