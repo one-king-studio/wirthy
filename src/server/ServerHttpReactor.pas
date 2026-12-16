@@ -136,6 +136,25 @@ type
     cheap. HTTP's own per-slot state is TConnHttpState, reached via HttpFor(P). }
   PConnection = PCoreConnection;
 
+  TReactor = class;
+
+  { The reactor as an IProtocolHost: the loop's own machinery, which a
+    protocol cannot reach. A SEPARATE object because TReactor is not a
+    TInterfacedObject and must not become one - it is created and freed by
+    value. The back-pointer is a PLAIN field, not an interface reference: a
+    counted cycle between the reactor and its host would leak both. }
+  TReactorHost = class(TInterfacedObject, IProtocolHost)
+  public
+    Reactor: TReactor;
+    function ParkOnWork(ASlot: Integer; const APath: string;
+      ABusyMs: Integer): Boolean;
+    function ParkOnOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
+    function ParkOnFile(ASlot: Integer; const APath: string; AStatus: Word;
+      const AContentType: string): Boolean;
+    function TakeParked(ASlot: Integer; out AStatus: Word;
+      out ABody: string): Boolean;
+  end;
+
   TReactor = class
   private
     { THE LOOP IS THE CORE'S. It owns the listener, the connection table, the
@@ -190,6 +209,10 @@ type
       and the three clocks live here. }
     FHttp: array of TConnHttpState;
     FStreamProducers: array of TBodyProduce;
+    { The reactor as an IProtocolHost, created on first use. Interface, so the
+      reference is counted - and the host's back-pointer is a plain field, so
+      there is no cycle. }
+    FHost: IProtocolHost;
     FProtocolFactory: TProtocolFactory;
     { Bounce buffer for files served over TLS: sendfile is unusable there (it
       never enters user space, so it cannot be encrypted), so the body is read
@@ -650,6 +673,9 @@ begin
   if FWorkPool <> nil then
     FWorkPool.Free;
   FBridge.Free;
+  { Dropping the interface reference frees the host. Its back-pointer to this
+    reactor is a plain field, so there is no cycle to leak. }
+  FHost := nil;
   for I := 0 to ConnectionCount - 1 do
     if Conn(I)^.State <> csFree then
     begin
@@ -1248,6 +1274,73 @@ begin
 end;
 
 
+{ ---- the protocol host ----------------------------------------------------
+
+  The loop's machinery, reached through IProtocolHost. Each method is a LIFT of
+  what ServeRequests already did inline, so the behaviour is unchanged while the
+  caller becomes a protocol instead of the built-in path. }
+
+function TReactorHost.ParkOnWork(ASlot: Integer; const APath: string;
+  ABusyMs: Integer): Boolean;
+var
+  P: PConnection;
+begin
+  Result := False;
+  if (Reactor = nil) or (Reactor.FWorkPool = nil) then
+    Exit;
+  P := Reactor.Conn(ASlot);
+  if P = nil then
+    Exit;
+  if not Reactor.FWorkPool.Submit(ASlot, APath, ABusyMs) then
+    Exit;
+  { csWaiting is what tells the sweep and OnReadable to leave this connection
+    alone until DrainWork has the outcome. }
+  P^.State := csWaiting;
+  Result := True;
+end;
+
+function TReactorHost.ParkOnOutbound(ASlot: Integer;
+  ACall: IOutboundCall): Boolean;
+var
+  P: PConnection;
+begin
+  Result := False;
+  if (Reactor = nil) or (ACall = nil) then
+    Exit;
+  P := Reactor.Conn(ASlot);
+  if P = nil then
+    Exit;
+  { The core claims an outbound slot, parks the connection, steps the call once
+    and arms its descriptor. False means the outbound table is full. }
+  if not Reactor.FCore.SubmitOutbound(ASlot, ACall) then
+  begin
+    P^.WaitingOutbound := False;
+    Exit;
+  end;
+  Result := True;
+end;
+
+function TReactorHost.ParkOnFile(ASlot: Integer; const APath: string;
+  AStatus: Word; const AContentType: string): Boolean;
+begin
+  { NOT YET - Phase 2c step 4. The file body becomes a bounded-buffer producer
+    driven through the protocol's TakeOutput, which is what removes sendfile
+    and FTlsFileBuf. Until then a protocol asking to park on a file is refused
+    and answers 503 rather than parking on something nobody drives. }
+  Result := False;
+end;
+
+function TReactorHost.TakeParked(ASlot: Integer; out AStatus: Word;
+  out ABody: string): Boolean;
+begin
+  { NOT YET - Phase 2c step 3. The work-pool and outbound outcomes are still
+    answered by DrainWork and CoreOnOutboundDone, so nothing is parked to take. }
+  AStatus := 0;
+  ABody := '';
+  Result := False;
+end;
+
+
 procedure TReactor.StartTls(ASlot: Integer);
 var
   P: PConnection;
@@ -1556,6 +1649,7 @@ end;
 procedure TReactor.CoreOnAccept(const AConn: PCoreConnection);
 var
   Slot: Integer;
+  Host: TReactorHost;
 begin
   Slot := AConn^.Slot;
 
@@ -1582,12 +1676,19 @@ begin
     FHighWater := FConnCount;
 
   { A PROTOCOL, if a factory is set. Created after the fd is known and before
-    any byte arrives. The host is nil for now: the reactor does not yet supply
-    one (Phase 2c step 2), so a protocol that returns paPark here would wait for
-    something nobody delivers. Nothing returns paPark yet, so this is
-    behaviour-neutral. }
+    any byte arrives. The HOST is the reactor's own, created on first use: it is
+    what a protocol asks for a worker, an outbound call or a file, and it is the
+    only surface the loop exposes (IProtocolHost, declared in src/net). }
   if Assigned(FProtocolFactory) then
-    FProtocols[Slot] := FProtocolFactory(nil);
+  begin
+    if FHost = nil then
+    begin
+      Host := TReactorHost.Create;
+      Host.Reactor := Self;
+      FHost := Host;
+    end;
+    FProtocols[Slot] := FProtocolFactory(FHost);
+  end;
 
   { TLS FIRST, before any byte is read. StartTls may close the connection
     itself, in which case State is already ccFree and the core will not re-arm
