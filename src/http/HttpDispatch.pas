@@ -72,6 +72,12 @@ type
       on this thread, like the reactor's own parse scratch. }
     FRespHeaders: array[0..31] of THeader;
     FRequestArena: TArena;
+    { The arena is created on FIRST DISPATCH, not in the constructor. A
+      dispatcher is now owned per connection by THttpProtocol, and a 64 KiB
+      arena per connection would be 640 MiB at 10,000 - for a connection that
+      may never send a request. One boolean per dispatcher buys the difference
+      between an idle keep-alive socket costing a pointer and costing 64 KiB. }
+    FArenaReady: Boolean;
     FResp: TResponse;
     function DispatchAsLink(const AReq: TRequest; var AResp: TResponse;
       const ACtx: TRequestContext): Boolean;
@@ -85,6 +91,9 @@ type
       AKeepAlive: Boolean): Boolean;
     procedure EmitStream(ASlot: Integer; AMode: TBodyMode;
       AProducer: TBodyProduce);
+    { Allocate the arena on first use and reset it. One call so no Reset can
+      ever run against an uninitialised arena. }
+    procedure ResetArena;
   public
     constructor Create(AHandler: TRequestHandler; ARequestState: TRequestState);
     destructor Destroy; override;
@@ -110,8 +119,11 @@ type
       write FContextHandler;
     property StreamSink: TStreamSink read FStreamSink write FStreamSink;
     { The string-shaped handler, exposed so a caller can tell whether the
-      cascade has ANY branch to run before it dispatches into a nil one. }
-    property StringHandler: TRequestHandler read FHandler;
+      cascade has ANY branch to run before it dispatches into a nil one - and
+      writable, because a protocol that owns one dispatcher per connection
+      needs to be configured after construction, when the reactor applies its
+      settings to a protocol the factory already built. }
+    property StringHandler: TRequestHandler read FHandler write FHandler;
     { The status of the last response Run (or a BuildFixed branch) produced.
       Read after Run returns: a protocol asks it whether the application
       answered 101 and therefore wants the connection upgraded. }
@@ -126,11 +138,10 @@ begin
   inherited Create;
   FHandler := AHandler;
   FRequestState := ARequestState;
-  { The request arena is FIXED, never growable: a relocating arena would
-    invalidate every header slice already stored, and the response holds slices
-    rather than copies. 64 KiB is plenty for headers and the small bodies the
-    response path serves; anything larger streams. }
-  FRequestArena.Init(64 * 1024);
+  { NO ARENA YET - see FArenaReady. The first dispatch allocates it. A
+    dispatcher per connection means an idle keep-alive socket must not pay 64
+    KiB for a request it may never send. }
+  FArenaReady := False;
 end;
 
 destructor THttpDispatcher.Destroy;
@@ -138,7 +149,8 @@ begin
   { The last response may hold a heap-backed body if its size exceeded the
     arena. Without this the process leaks exactly one body at shutdown. }
   FResp.ReleaseBody;
-  FRequestArena.Done;
+  if FArenaReady then
+    FRequestArena.Done;
   inherited;
 end;
 
@@ -147,6 +159,21 @@ procedure THttpDispatcher.EmitStream(ASlot: Integer; AMode: TBodyMode;
 begin
   if Assigned(FStreamSink) then
     FStreamSink(ASlot, AMode, AProducer);
+end;
+
+procedure THttpDispatcher.ResetArena;
+begin
+  if not FArenaReady then
+  begin
+    { The request arena is FIXED, never growable: a relocating arena would
+      invalidate every header slice already stored, and the response holds
+      slices rather than copies. 64 KiB is plenty for headers and the small
+      bodies the response path serves; anything larger streams. }
+    FRequestArena.Init(64 * 1024);
+    FArenaReady := True;
+    Exit;
+  end;
+  FRequestArena.Reset;
 end;
 
 procedure THttpDispatcher.BuildChain;
@@ -222,7 +249,7 @@ begin
     Connection header is initialised here too: the framing is the dispatcher's
     decision, and a middleware that wants to override it can, because it runs
     after. }
-  FRequestArena.Reset;
+  ResetArena;
   FResp.ReleaseBody;
   FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
   if AKeepAlive then
@@ -347,7 +374,7 @@ begin
       The response is re-initialised here as it always was — a middleware that
       ran before the terminal and set a header has that wiped in this branch.
       Preserved deliberately: it is the behaviour the middleware tests pin. }
-    FRequestArena.Reset;
+    ResetArena;
     FResp.ReleaseBody;
     FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
     if AKeepAlive then
