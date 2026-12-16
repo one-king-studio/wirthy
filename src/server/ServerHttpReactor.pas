@@ -231,10 +231,6 @@ type
       there is no cycle. }
     FHost: IProtocolHost;
     FProtocolFactory: TProtocolFactory;
-    { Bounce buffer for files served over TLS: sendfile is unusable there (it
-      never enters user space, so it cannot be encrypted), so the body is read
-      and written through here instead. 16 KiB matches the pool's large class. }
-    FTlsFileBuf: array[0..16383] of Byte;
     { Credentials are fixed at boot. Empty CertPem with FTlsEnabled means
       generate a self-signed pair once, in-process. }
     FTlsEnabled: Boolean;
@@ -295,7 +291,6 @@ type
       timeout down. }
     FLastSweepMs: Int64;
     FSweepIntervalMs: Integer;
-    FScratch: array[0..MaxHeaders - 1] of THeader;
     { ---- the hooks the core calls. HTTP's half of the loop. ---- }
     { A connection was accepted. Initialise HTTP's per-slot state, create the
       protocol, start TLS. The core has already set the fd, the slot index and
@@ -360,26 +355,14 @@ type
     procedure DrainWork;
     procedure OnReadable(ASlot: Integer);
     procedure OnWritable(ASlot: Integer);
-    function ServeRequests(ASlot: Integer): Boolean;
     { THE DEFAULT PROTOCOL: an ordinary HTTP connection when the app set no
       ProtocolFactory. Phase 3 makes every connection a protocol - there is no
       built-in byte path left - so this is what an app that never mentions
       protocols gets. }
     function MakeHttpProtocol(AHost: IProtocolHost;
       ASlot: Integer): IConnectionProtocol;
-    { Queue a file body for zero-copy streaming. Returns False when the file
-      cannot be opened or its size overflows Content-Length. }
-    function ServeFromFile(ASlot: Integer; const APath: string;
-      AStatus: Word; const AContentType: string; AKeepAlive: Boolean): Boolean;
     function BuildResponse(ASlot: Integer; AStatus: Word; const ABody: string;
       AKeepAlive: Boolean): Boolean;
-    { Serialise a TResponse. bmFixed writes head+body in one buffer (the measured
-      fast path); bmStreaming queues the head and leaves the producer to be
-      pulled by the write path. }
-    function BuildResponseFrom(ASlot: Integer; var AResponse: TResponse;
-      AKeepAlive: Boolean): Boolean;
-    { Grow the read buffer one class, or False at the ceiling. }
-    function GrowReadBuffer(P: PConnection): Boolean;
     { Create the slot's lifecycle if it has none. Per REQUEST, not per
       connection: TSubject is one-shot, so a lifecycle cannot serve two
       keep-alive requests and is freed at Finish instead of being reset. }
@@ -2185,37 +2168,6 @@ begin
     Result := PtrUInt(P^.WriteCap);
 end;
 
-function TReactor.GrowReadBuffer(P: PConnection): Boolean;
-var
-  NewBuf: Pointer;
-  NewCap: Integer;
-begin
-  Result := False;
-  { Bounded growth: one class up, never beyond the largest. At the ceiling the
-    caller answers 431 rather than allocating without limit. }
-  if P^.ReadCap = 0 then
-    NewCap := BufClassSmall
-  else if P^.ReadCap < BufClassMedium then
-    NewCap := BufClassMedium
-  else if P^.ReadCap < BufClassLarge then
-    NewCap := BufClassLarge
-  else
-    Exit(False);
-
-  NewBuf := FCore.Pool.Acquire(NewCap);
-  if NewBuf = nil then
-    Exit(False);
-
-  if (P^.ReadBuf <> nil) and (P^.ReadLen > 0) then
-    Move(P^.ReadBuf^, NewBuf^, P^.ReadLen);
-  if P^.ReadBuf <> nil then
-    FCore.Pool.Release(P^.ReadBuf, P^.ReadCap);
-
-  P^.ReadBuf := NewBuf;
-  P^.ReadCap := FCore.Pool.ClassSize(NewCap);
-  Result := True;
-end;
-
 function TReactor.BuildResponse(ASlot: Integer; AStatus: Word;
   const ABody: string; AKeepAlive: Boolean): Boolean;
 var
@@ -2287,318 +2239,6 @@ begin
   Move(AOut.P^, P^.WriteBuf^, AOut.Len);
   P^.WriteLen := Integer(AOut.Len);
   HttpFor(P)^.CloseAfterWrite := ACloseAfter;
-  Result := True;
-end;
-
-function TReactor.BuildResponseFrom(ASlot: Integer; var AResponse: TResponse;
-  AKeepAlive: Boolean): Boolean;
-var
-  P: PConnection;
-  CloseAfterWrite, StreamBody: Boolean;
-  StreamMode: TBodyMode;
-  Producer: TBodyProduce;
-begin
-  { EXTRACTION STEP 1: the serialiser is in src/http/HttpRespond.pas. This is
-    the reactor-side adapter: it resolves the slot and then writes the streaming
-    dispositions into the per-slot arrays, which stay the reactor's. }
-  P := Conn(ASlot);
-  Result := HttpRespond.BuildResponseFrom(P, HttpFor(P), FCore.Pool,
-    AResponse, AKeepAlive, CloseAfterWrite, StreamBody, StreamMode, Producer);
-  if Result and StreamBody then
-  begin
-    FStreamModes[ASlot] := StreamMode;
-    FStreamProducers[ASlot] := Producer;
-  end;
-end;
-
-function TReactor.ServeFromFile(ASlot: Integer; const APath: string;
-  AStatus: Word; const AContentType: string; AKeepAlive: Boolean): Boolean;
-var
-  Head: string;
-  Fd: cint;
-  Size: Int64;
-  P: PConnection;
-  ConnHdr: string;
-begin
-  Result := False;
-  P := Conn(ASlot);
-
-  Fd := fpOpen(APath, O_RDONLY);
-  if Fd < 0 then
-    Exit;
-
-  { Size the body. lseek to end then back: works for any file type, unlike a
-    stat() that some filesystems fill inconsistently. }
-  Size := Int64(fpLSeek(Fd, 0, SEEK_END));
-  if Size < 0 then
-  begin
-    fpClose(Fd);
-    Exit;
-  end;
-  if Int64(fpLSeek(Fd, 0, SEEK_SET)) <> 0 then
-  begin
-    fpClose(Fd);
-    Exit;
-  end;
-
-  if AKeepAlive then
-    ConnHdr := 'keep-alive'
-  else
-    ConnHdr := 'close';
-
-  { Content-Length is the FILE size, known before a single body byte is read.
-    That is the point of sendfile: no buffering, so no need to know the body up
-    front. }
-  Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
-    + 'Date: ' + HttpDateNow + #13#10
-    + 'Content-Length: ' + IntToStr(Size) + #13#10
-    + 'Content-Type: ' + AContentType + #13#10
-    + 'Connection: ' + ConnHdr + #13#10
-    + #13#10;
-
-  { Headers only in the write buffer; the body streams straight from Fd. }
-  if (P^.WriteBuf = nil) or (Length(Head) > WriteCapacity(P)) then
-  begin
-    if P^.WriteBuf <> nil then
-    begin
-      if P^.WriteCap > 0 then
-        FCore.Pool.Release(P^.WriteBuf, P^.WriteCap)
-      else
-        FreeMem(P^.WriteBuf);
-      P^.WriteBuf := nil;
-      P^.WriteCap := 0;
-    end;
-    P^.WriteBuf := FCore.Pool.Acquire(Length(Head));
-    if P^.WriteBuf = nil then
-    begin
-      fpClose(Fd);
-      Exit;
-    end;
-    P^.WriteCap := FCore.Pool.ClassSize(Length(Head));
-  end;
-
-  Move(Head[1], P^.WriteBuf^, Length(Head));
-  P^.WriteLen := Length(Head);
-  HttpFor(P)^.CloseAfterWrite := not AKeepAlive;
-
-  { Queue the body. FileFd is now a REAL descriptor, which is what makes the
-    streaming branch in OnWritable reachable. }
-  HttpFor(P)^.FileFd := Fd;
-  HttpFor(P)^.FileOffset := 0;
-  HttpFor(P)^.FileRemaining := Size;
-
-  P^.State := csWriting;
-  FCore.WantWrite(P);
-  Result := True;
-end;
-
-function TReactor.ServeRequests(ASlot: Integer): Boolean;
-var
-  P: PConnection;
-  Bytes: TSlice;
-  Res: TParseResult;
-  Req: TRequest;
-  Status: Word;
-  Body: string;
-  Start, Left: Integer;
-  KeepAlive: Boolean;
-  OffloadPath: string;
-  BusyMs: Integer;
-  FilePath: string;
-  FileType: string;
-  FileStatus: Word;
-  Ctx: TRequestContext;
-  SinkCtx: TReactorSinkCtx;
-  Ok: Boolean;
-begin
-  Result := True;
-  P := Conn(ASlot);
-  if (P^.ReadBuf = nil) or (P^.ReadLen = 0) then
-    Exit(True);
-
-  Bytes := SliceOf(P^.ReadBuf, PtrUInt(P^.ReadLen));
-  Res := ParseRequest(Bytes, DefaultParseLimits, @FScratch[0], MaxHeaders, Req);
-
-  if Res.Outcome = poIncomplete then
-    Exit(True);
-
-  if Res.Outcome = poRejected then
-  begin
-    Inc(FRejected);
-    { A rejected request still has a lifecycle: its response goes through the
-      same write path, and a request that never completes leaks its subject. }
-    EnsureLifecycle(ASlot);
-    EnsureScope(ASlot);
-    AdvanceStage(ASlot, rsReceived);
-    BuildResponse(ASlot, Res.Status, ReasonPhrase(Res.Status) + #10, False);
-    P^.State := csWriting;
-    Exit(True);
-  end;
-
-  Inc(FTotalRequests);
-  Inc(HttpFor(P)^.RequestsServed);
-  KeepAlive := Req.KeepAlive;
-  { Clear the previous response's description BEFORE this one is built. On a
-    reused connection the fields below otherwise carry over, which is the shape
-    of four separate bugs: a stream that never drains because StreamDone was
-    still set, and a producer ignored because the leftover mode was wrong. }
-  ResetResponseState(ASlot, P);
-  { Headers are parsed, so the request is real. Create the lifecycle here and
-    nowhere earlier: an incomplete request (poIncomplete) is not a request yet,
-    and giving it a lifecycle would leave one dangling on every slow trickle. }
-  EnsureLifecycle(ASlot);
-  { The scope is created alongside the lifecycle and disposed alongside it, so a
-    request-scoped service dies with the REQUEST rather than with the socket. }
-  EnsureScope(ASlot);
-  AdvanceStage(ASlot, rsReceived);
-
-  { OUTBOUND FIRST. A call the app wants to drive without blocking is claimed
-    here, before the file and offload hooks: it costs no thread at all, so it is
-    the cheapest way to answer, and a route that wants it should get it. }
-  if TryOutbound(ASlot, Req, Res) then
-  begin
-    Result := True;
-    Exit;
-  end;
-
-  { FILE NEXT. Serving a static file needs no worker at all: the body goes from
-    the page cache straight to the socket. Cheaper than offloading, so it is
-    checked before the offload hook. }
-  if Assigned(FFileHook) then
-  begin
-    FilePath := '';
-    FileStatus := 200;
-    FileType := 'application/octet-stream';
-    if FFileHook(Req, FilePath, FileStatus, FileType) then
-    begin
-      if ServeFromFile(ASlot, FilePath, FileStatus, FileType, KeepAlive) then
-      begin
-        AdvanceStage(ASlot, rsResponded);
-        { Consume the request; the response is now queued. }
-        Start := Integer(Res.Consumed);
-        Left := P^.ReadLen - Start;
-        if Left > 0 then
-          Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
-        P^.ReadLen := Left;
-        HttpFor(P)^.RequestStartMs := 0;
-        Exit(True);
-      end;
-      { The hook claimed it but the file could not be opened. Fall through to the
-        inline handler rather than closing: a 404 for a missing asset is the
-        handler's decision, not the reactor's. }
-    end;
-  end;
-
-  { OFFLOAD NEXT. If the hook claims this request, the blocking work moves to
-    the pool and this connection parks in csWaiting — so the reactor is free to
-    serve everything else while the pool blocks. This is the whole point: a
-    blocking handler must not stop the loop. }
-  if Assigned(FOffload) and Assigned(FWorkPool) then
-  begin
-    OffloadPath := '';
-    BusyMs := 0;
-    if FOffload(Req, OffloadPath, BusyMs) then
-    begin
-      if not FWorkPool.Submit(ASlot, OffloadPath, BusyMs) then
-      begin
-        { The pool is full: fail closed with 503 rather than queueing without
-          limit. A bounded queue is what stops a slow disk becoming an OOM. }
-        if not BuildResponse(ASlot, Status503ServiceUnavailable,
-          'Service Unavailable' + #10, False) then
-        begin
-          Result := False;
-          Exit;
-        end;
-        AdvanceStage(ASlot, rsResponded);
-        P^.State := csWriting;
-        Exit(True);
-      end;
-      { Consume the request now; the answer comes back via DrainWork. }
-      Start := Integer(Res.Consumed);
-      Left := P^.ReadLen - Start;
-      if Left > 0 then
-        Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
-      P^.ReadLen := Left;
-      HttpFor(P)^.RequestStartMs := 0;
-      { rsFollowup, NOT rsResponded: the work has been handed off and now
-        outlives the response. The response is published from DrainWork when the
-        answer actually exists, which is what makes this stage mean something. }
-      AdvanceStage(ASlot, rsFollowup);
-      P^.State := csWaiting;
-      Exit(True);
-    end;
-  end;
-
-  { rsHandling: the handler is about to run. Published AFTER the offload branch,
-    because offloaded work is not handled here - it publishes rsFollowup instead,
-    and claiming rsHandling for it would misdescribe where the time went. This is
-    the stage a latency observer measures "handler time" from; routing is what
-    will separate it from rsMatched. }
-  AdvanceStage(ASlot, rsHandling);
-
-  { A HANDLER'S FAILURE IS ITS OWN CONNECTION'S PROBLEM. An exception escaping
-    from here unwinds out of Run and kills the process - every other connection
-    with it. A remote client could do it deliberately: /big?n=65536 asks for a
-    body larger than the 64 KiB request arena, EArenaExhausted is raised, and the
-    whole server dies. Measured against the pre-lifecycle commit as well, so this
-    is not a lifecycle regression; it is the reactor's error boundary being
-    absent.
-
-    The response is abandoned and the connection closed, which is what the caller
-    already does for any other ServeRequests failure. Not a 500: the response
-    object may be half-built, and a partial response that lies about its
-    Content-Length is worse than a closed socket. }
-  { DISPATCH. The cascade lives in THttpDispatcher now (extraction step 3): the
-    handler shapes, the middleware chain, the response scratch and the parked
-    link fields all moved there, and it binds the scope and initialises the
-    response itself. What stays HERE is the error boundary — an exception raised
-    in a handler is its own connection's problem, and this is where the counter
-    that records it lives. }
-  { ZEROED, then the dispatcher fills it in: the dispatcher binds the scope and
-    the terminal fills the params, so what the reactor passes is an empty
-    context rather than an uninitialised stack record. }
-  Ctx := Default(TRequestContext);
-  try
-    Ok := FDispatcher.Run(ASlot, ReactorSink(SinkCtx, P, FCore.Pool),
-      HttpFor(P), Req, KeepAlive, Ctx);
-  except
-    on E: Exception do
-    begin
-      TLog.Error('dispatch failed', [LogField('reason', E.Message)]);
-      Inc(FHandlerFailures);
-      Result := False;
-      Exit;
-    end;
-  end;
-  if not Ok then
-  begin
-    Result := False;
-    Exit;
-  end;
-
-  { THE STREAMING DISPOSITION, read off the dispatcher after Run: it REPORTS a
-    producer response's mode and producer instead of pushing them through a
-    per-connection callback, because one dispatcher now serves every
-    connection. The per-slot arrays stay the reactor's - the write path reads
-    them. }
-  if FDispatcher.StreamBody then
-  begin
-    FStreamModes[ASlot] := FDispatcher.StreamMode;
-    FStreamProducers[ASlot] := FDispatcher.StreamProducer;
-  end;
-
-  Start := Integer(Res.Consumed);
-  Left := P^.ReadLen - Start;
-  if Left > 0 then
-    Move((P^.ReadBuf + Start)^, P^.ReadBuf^, Left);
-  P^.ReadLen := Left;
-  { The request completed, so the slowloris clock stops until the next one. }
-  HttpFor(P)^.RequestStartMs := 0;
-
-  { Bytes are queued, which is all rsResponded claims. It is NOT the end: the
-    flush (OnWritable), a follow-up, or a failure still lie ahead. }
-  AdvanceStage(ASlot, rsResponded);
-  P^.State := csWriting;
   Result := True;
 end;
 
