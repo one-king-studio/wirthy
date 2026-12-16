@@ -12,15 +12,25 @@ wiring and the TLS wrap, then the re-measure.
 ## Phase 0 — the artifact chain
 
 - [x] `FEATURE.md`, `SPEC.md`, this file
-- [ ] Add the row to `docs/features/FEATURES.md`
+- [x] Add the row to `docs/features/FEATURES.md`
 
-## Phase 1 — the sink (behaviour-neutral)
+## Phase 1 — the sink (behaviour-neutral)  — DONE (`30c81dd`)
 
-- [ ] `TResponseSink` in `HttpRespond.pas`: a `Ctx` + a `Write` method reference
-- [ ] `BuildResponse`/`BuildResponseFrom` take a sink instead of
-      `PCoreConnection`/`PConnHttp`/`TBufferPool`
-- [ ] The reactor's sink writes to `P^.WriteBuf` exactly as today
-- [ ] **Gate:** `make check`; `TestHttpRespond`'s exact-byte assertions unchanged
+- [x] `TResponseSink` in `HttpRespond.pas` — as shipped it is a `Context` plus
+      two PLAIN function pointers (`Reserve`, `Commit`), not a single `Write`
+      callback: the serialiser needs a pointer to write into, and two plain
+      function pointers keep the per-response path allocation-free (an
+      `of object` method reference would carry an interface reference)
+- [x] `BuildResponseTo` / `BuildResponseFromTo` take a sink; the connection-based
+      `BuildResponse` / `BuildResponseFrom` stayed as thin wrappers, so **no
+      existing caller or test changed** — `TestHttpRespond`'s exact-byte
+      assertions passed untouched, which is the behaviour-neutral proof
+- [x] `ReactorSink(var ACtx, P, APool)` writes to `P^.WriteBuf` exactly as
+      before. `ACtx` is CALLER-OWNED: a first cut did `New(Ctx)` inside and
+      leaked, since a record of plain function pointers has no destructor
+- [x] **Gate:** `make check` green, 899 tests (one new: a custom array-backed
+      sink gets the same bytes as the connection buffer, with no
+      `PCoreConnection` in sight)
 
 ## Phase 2 — the dispatcher into `THttpProtocol`
 
