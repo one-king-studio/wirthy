@@ -145,6 +145,16 @@ type
       the protocol to serialise. False when there is nothing to take. }
     function TakeParked(ASlot: Integer; out AStatus: Word;
       out ABody: string): Boolean;
+
+    { THE LOOP'S REQUEST COUNTERS. A protocol parses and dispatches, so only it
+      knows a request was accepted or rejected - but the counters an operator
+      reads (and the app prints) live in the loop. ARejected is the parser's
+      poRejected outcome; anything else is a served request. }
+    procedure CountRequest(ASlot: Integer; ARejected: Boolean);
+    { A handler raised. The protocol contains the exception (it must, or one
+      connection takes the process down); the COUNT is the loop's, because that
+      is where an operator sees it. }
+    procedure NoteHandlerFailure;
   end;
 
   { Makes a protocol for one connection. Declared HERE rather than in the server

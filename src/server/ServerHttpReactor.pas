@@ -154,6 +154,8 @@ type
       const AContentType: string): Boolean;
     function TakeParked(ASlot: Integer; out AStatus: Word;
       out ABody: string): Boolean;
+    procedure CountRequest(ASlot: Integer; ARejected: Boolean);
+    procedure NoteHandlerFailure;
   end;
 
   TReactor = class
@@ -1472,6 +1474,34 @@ begin
   ABody := Reactor.FParkedBody[ASlot];
   Reactor.FParkedBody[ASlot] := '';
   Result := True;
+end;
+
+procedure TReactorHost.CountRequest(ASlot: Integer; ARejected: Boolean);
+var
+  P: PConnection;
+begin
+  if Reactor = nil then
+    Exit;
+  if ARejected then
+  begin
+    { A rejected request is counted and NOT served: it never reached a handler,
+      so only the rejection counter moves. }
+    Inc(Reactor.FRejected);
+    Exit;
+  end;
+  Inc(Reactor.FTotalRequests);
+  P := Reactor.Conn(ASlot);
+  if P <> nil then
+    Inc(Reactor.HttpFor(P)^.RequestsServed);
+end;
+
+procedure TReactorHost.NoteHandlerFailure;
+begin
+  { The protocol already contained the exception - one connection's handler must
+    not take the process down. The COUNT is the loop's, because that is where an
+    operator (and the test suite) reads it. }
+  if Reactor <> nil then
+    Inc(Reactor.FHandlerFailures);
 end;
 
 

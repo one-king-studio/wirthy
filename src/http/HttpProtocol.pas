@@ -469,6 +469,11 @@ begin
           Exit(paClose);
         Delete(FInput, 1, Res.Consumed);
         Inc(FRequestsServed);
+        { A REJECTION IS COUNTED SEPARATELY from a served request: the loop's
+          Rejected counter is what an operator reads to see a parser under
+          attack, and a rejected request never reached a handler. }
+        if FHost <> nil then
+          FHost.CountRequest(FSlot, True);
         Exit(paClose);
       end;
     poAccepted:
@@ -623,7 +628,14 @@ begin
     Ok := FDispatcher.Run(FSlot, FSink, nil, Req, KeepAlive, Ctx);
   except
     on E: Exception do
+    begin
       Ok := False;
+      { THE COUNT IS THE LOOP'S. An operator reading HandlerFailures (and the
+        test that asserts on it) must see a protocol-path failure the same as a
+        built-in one, so the count is reported rather than kept locally. }
+      if FHost <> nil then
+        FHost.NoteHandlerFailure;
+    end;
   end;
 
   { THE STREAMING DISPOSITION, read off the dispatcher rather than pushed
@@ -675,6 +687,11 @@ begin
     request and must survive. }
   Delete(FInput, 1, Res.Consumed);
   Inc(FRequestsServed);
+  { The loop's own served-request count, which is what an operator and the app
+    print. Reported even when the handler failed: the request WAS accepted by
+    the parser, and the failure is counted separately. }
+  if FHost <> nil then
+    FHost.CountRequest(FSlot, False);
   if not Ok then
     Exit(paClose);
 
