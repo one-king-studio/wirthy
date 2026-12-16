@@ -266,3 +266,48 @@ Today (fd-driven TLS, ~63 references in `ServerHttpReactor.pas`):
   `paUpgrade` (stated in its header). That refusal is correct until the
   upgrade-over-TLS question is decided; it will make `--ws --tls-self-signed`
   fail cleanly rather than silently, which is the right first move.
+
+## CORRECTION to the step 4 wiring plan above (surveyed at `662ad1e`)
+
+**The plan above assumes the built-in HTTP path has a protocol to wrap. It does
+not — and forcing one would lose routing, middleware, DI and the hooks.**
+
+What I checked:
+
+- `TReactor` has TWO dispatch paths. The **built-in path** (no
+  `ProtocolFactory`) parses HTTP in `OnReadable` and dispatches through
+  `FDispatcher.Run` — that is where the router, middleware, the container scope,
+  `FOffload`, `FFileHook` and `FContextHandler` live (32 references).
+- The **protocol path** (`FProtocols[ASlot] <> nil`) is `THttpProtocol`, and it
+  has **none** of those — grep for `FRouter|FDispatcher|FOffload|FFileHook|
+  FContextHandler` in `HttpProtocol.pas` returns **0**. It is a bare
+  parse/serialise loop.
+- **TLS today rides the built-in path.** `TestTlsReactor` builds
+  `TReactor.Create(0, Handle)` with no `ProtocolFactory` at all;
+  `apps/server` sets one only with `--ws`. So the proposed
+  "`CoreOnAccept`: `TTlsProtocol.Create(FTlsCred, FProtocolFactory())`" is a
+  no-op for every TLS server that exists — and if TLS were made to force the
+  protocol path, TLS servers would silently stop routing.
+
+So step 4 cannot be finished by wiring alone. It needs **HTTP's default path to
+be a protocol** — i.e. the dispatcher (routing, middleware, DI, error boundary,
+offload hook, file hook) moves into `THttpProtocol` (or a successor), and then
+`TTlsProtocol` wraps it uniformly for every connection.
+
+That is the "seam covers HTTP" goal the extraction has been walking toward, and
+it is a feature, not a wiring change:
+
+- the dispatcher already exists (`src/http/HttpDispatch.pas`, `THttpDispatcher`)
+  — `THttpProtocol` would own one and call `Run` from its parse loop;
+- the hooks (`FOffload`, `FFileHook`, `FContextHandler`) are `src/server` types
+  (`TOffloadHook`, `TFileHook`, `TContextHandler`) and would have to move down to
+  `src/http` first, the same way the three handler types did in step 3a;
+- the `TRequestContext`/scope binding already lives in `src/http`.
+
+Until that exists, the honest state is: **TLS remains fd-driven on the built-in
+path** (`ConnRecv`/`ConnSend`), and `TTlsProtocol` + `ITlsMemorySession` serve
+the protocol path (`--ws`), where a protocol actually exists. Nothing is
+regressed; the decorator is ready for the day HTTP becomes a protocol.
+
+**Not to do:** do NOT make `TlsEnabled` force `ProtocolFactory` — that trades a
+working TLS server with routing for a TLS server without it.
