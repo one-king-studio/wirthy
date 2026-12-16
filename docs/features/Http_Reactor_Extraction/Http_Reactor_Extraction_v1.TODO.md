@@ -14,36 +14,49 @@ function remains in the reactor. What is left starts at the listed items.
 ## Phase 0 — the artifact chain
 
 - [x] `FEATURE.md`, `SPEC.md`, this file
-- [ ] Add the row to `docs/features/FEATURES.md`
-- [ ] Point `ROADMAP.md`'s "Live work" section at this feature
+- [x] Add the row to `docs/features/FEATURES.md`
+- [x] Point `ROADMAP.md`'s "Live work" section at this feature
 
 ## Step 0 — the pure helpers
 
 - [x] `ReasonPhrase` already in `src/http/HttpTypes.pas`
 - [x] `HttpDateNow`, `EncodeChunkWire`, `EncodeLastChunkWire` already in `src/http/HttpResponse.pas`
-- [ ] Move `WriteCapacity` (reads only `P`) to a unit-level function taking `P: PCoreConnection`
-- [ ] Gate: `make check`
+- [x] Move `WriteCapacity` (reads only `P`) to a unit-level function taking `P: PCoreConnection`
+- [x] Gate: `make check`  (`9c20c16`)
 
 ## Step 1 — the response serialiser
 
-- [ ] Move `MaxResponseBytes` to `src/http/HttpResponse.pas` (a `src/http` unit
-      cannot `uses` a `src/server` one)
-- [ ] **Test** `TestHttpRespond`: exact status line and header bytes for a fixed response
-- [ ] **Test**: `Content-Length` equals the body length; empty body is zero
-- [ ] **Test**: over `MaxResponseBytes` returns False and allocates nothing
-- [ ] **Test**: a `TResponse` with `Produces` set yields headers only and reports `StreamBody`
-- [ ] **Test**: `ResetResponseState` clears exactly its fields and leaves `FileFd` alone
-- [ ] Implement `BuildResponse`, `BuildResponseFrom`, `ResetResponseState` in
+- [x] Move `MaxResponseBytes` to `src/http/HttpResponse.pas` — as
+      `HttpMaxResponseBytes`, because `HttpExchange` already exports a
+      client-side `MaxResponseBytes` and two used units exporting one name
+      shadow silently
+- [x] **Test** `TestHttpRespond`: exact status line and header bytes for a fixed response
+- [x] **Test**: `Content-Length` equals the body length; empty body is zero
+- [x] **Test**: over `HttpMaxResponseBytes` returns False and allocates nothing
+- [x] **Test**: a `TResponse` with `Produces` set yields headers only and reports `StreamBody`
+- [x] **Test**: `ResetResponseState` clears exactly its fields and leaves `FileFd` alone
+- [x] Implement `BuildResponse`, `BuildResponseFrom`, `ResetResponseState` in
       `src/http/HttpRespond.pas`, taking `P` and returning dispositions
-- [ ] Add `TestHttpRespond` to `tests/WirthyTests.pas`
-- [ ] Rewire `TReactor`'s call sites to the extracted routines
-- [ ] Gate: `make check`; re-verify `/big` and `/stream` on the release binary
+- [x] Add `TestHttpRespond` to `tests/WirthyTests.pas`
+- [ ] Rewire `TReactor`'s call sites to the extracted routines — **the ~15 call
+      sites still go through three thin adapters** (`TReactor.BuildResponse`,
+      `BuildResponseFrom`, `ResetResponseState`). Deliberately left for step 3,
+      where the dispatcher itself moves and the adapters disappear with it.
+- [x] Gate: `make check`; re-verify `/big` (1 KiB and 64 KiB) and `/stream`
+      (40960 bytes) on the release binary — all correct, stderr clean
+      (`52171da`)
+- Found on the way: `TResponse.Init` did not reset `FBodyOwned`, so a
+  `TResponse` on uninitialised stack freed arena memory in `ReleaseBody`. Fixed.
 
 ## Step 2 — the lifecycle stage machine
 
-- [ ] `EnsureLifecycle`, `AdvanceStage`, `FinishLifecycle`, `EnsureScope`,
-      `FinishScope`, `EnsureConnScope`, `FinishConnScope` move out
-- [ ] Gate: `make check`; `TestHttpLifecycle` still proves `rsCompleted` fires once
+- [x] `EnsureLifecycle`, `AdvanceStage`, `FinishLifecycle`, `EnsureScope`,
+      `FinishScope`, `EnsureConnScope`, `FinishConnScope` move out — into
+      `src/http/HttpRequestState.pas`, with the three per-slot arrays and the two
+      config fields; the reactor delegates and forwards `OnStage`/`Container`
+- [x] Gate: `make check`; `TestHttpLifecycle` still proves `rsCompleted` fires
+      once, and `TestHttpRequestState` (7 tests) proves it with no reactor at all
+      (`c9fc36f`)
 
 ## Step 3 — the HTTP dispatch
 
