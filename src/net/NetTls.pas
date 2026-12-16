@@ -72,6 +72,18 @@ const
   { From mbedtls/ssl.h. }
   MBEDTLS_ERR_SSL_WANT_READ  = -$6900;
   MBEDTLS_ERR_SSL_WANT_WRITE = -$6880;
+  { A clean close_notify from the peer, versus the transport simply ending.
+    They are DIFFERENT and must not be conflated: a transport EOF with the peer
+    having sent no close_notify is a TRUNCATION - data may have been cut. }
+  MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY = -$7880;
+  MBEDTLS_ERR_SSL_CONN_EOF          = -$7280;
+
+  { The most ciphertext a memory-mode session will hold in either direction
+    before refusing more. Two full mbedTLS records: no legitimate exchange needs
+    more in flight, and a hostile peer must not be able to grow this without
+    bound. The fd path gets this for free from the kernel socket buffer; this is
+    the replacement. }
+  TlsCarryCap = 64 * 1024;
 
   MBEDTLS_SSL_IS_CLIENT = 0;
   MBEDTLS_SSL_IS_SERVER = 1;
@@ -167,6 +179,34 @@ type
     procedure Close;
   end;
 
+  { The same session driven by MEMORY instead of a socket, for protocols on
+    IConnectionProtocol - which is handed bytes and hands bytes back, never an
+    fd. FeedCiphertext COPIES; TakeCiphertext drains. }
+  ITlsMemorySession = interface
+    ['{7A2B5C31-4D6E-4F80-9A1B-2C3D4E5F6072}']
+    function StartMemory(const ACredentials: TTlsCredentials): TTlsStep;
+    { Copy ciphertext in. False when it would exceed TlsCarryCap - the caller
+      must drain output and retry rather than buffer without bound. }
+    function FeedCiphertext(AData: PByte; ALen: PtrUInt): Boolean;
+    { Drain ciphertext out into ABuf. False when nothing is pending. }
+    function TakeCiphertext(ABuf: PByte; ACap: PtrUInt;
+      out ACount: PtrUInt): Boolean;
+    function CiphertextPending: PtrUInt;
+    { Report that the transport has ended. Delivered to mbedTLS only after the
+      already-fed input is consumed, so no decrypted plaintext is lost. }
+    procedure SignalTransportEof;
+    { True when the peer sent a clean close_notify. False after a bare transport
+      EOF: that is a possible TRUNCATION, and a caller must not treat the two the
+      same. }
+    function PeerClosedCleanly: Boolean;
+    function Step: TTlsStep;
+    function Read(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
+    function Write(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
+    function LastError: string;
+    function BytesAvailable: PtrUInt;
+    procedure Close;
+  end;
+
 { The mbedTLS version this unit was built against, via a real call. Exported so a
   test can assert the link actually resolved - a program that merely DECLARES an
   external links cleanly and contains no mbedTLS symbols at all. }
@@ -185,6 +225,7 @@ function TlsParseCertForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;
 function TlsParseKeyForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;
 
 function NewTlsSession: ITlsSession;
+function NewTlsMemorySession: ITlsMemorySession;
 
 implementation
 
@@ -352,8 +393,26 @@ end;
   these call fpSend/fpRecv (RTL wrappers), not raw libc. The accept4/sendfile64
   lesson does not apply to these two. }
 type
+  { The transport behind the BIO. In fd mode the callbacks read and write the
+    socket; in MEMORY mode they read from InBuf and append to OutBuf, so the same
+    session can sit behind IConnectionProtocol (which never touches an fd).
+
+    The memory fields are inert in fd mode and cost nothing then. }
   TTlsBio = record
     Fd: Integer;
+    IsMemory: Boolean;
+    { Ciphertext waiting to be handed to mbedTLS. FEED COPIES INTO THIS; it never
+      keeps the caller's pointer - an IConnectionProtocol's OnData slice is valid
+      only for the call, so retaining it would be a dangling read. }
+    InBuf: PByte;
+    InLen, InCap: PtrUInt;
+    { Ciphertext mbedTLS has produced and the caller has not drained yet. }
+    OutBuf: PByte;
+    OutLen, OutCap: PtrUInt;
+    { The transport has ended. Delivered to mbedTLS as a 0-byte read ONLY once
+      InBuf is EMPTY - reporting EOF early would discard plaintext already
+      decrypted, which is a truncation attack, not a shutdown. }
+    Eof: Boolean;
   end;
   PTlsBio = ^TTlsBio;
 
@@ -379,6 +438,75 @@ begin
   if (fpgeterrno = ESysEAGAIN) or (fpgeterrno = ESysEWOULDBLOCK) then
     Exit(MBEDTLS_ERR_SSL_WANT_READ);
   Result := -1;
+end;
+
+{ ---- the memory BIO -------------------------------------------------------
+
+  Same contract as the fd pair: return the byte count, or WANT_READ/WANT_WRITE
+  when there is nothing to do yet. TWO RULES MAKE THESE SAFE:
+
+  - NO EXCEPTIONS. These are cdecl callbacks called from mbedTLS frames; a
+    Pascal range error under -Sa unwinding through C is undefined. Every access
+    is bounds-checked by hand and returns an error code.
+  - WANT_WRITE IS BACKPRESSURE. OutBuf has a hard cap: when it is full, Send
+    refuses rather than growing, so a hostile peer cannot turn a memory-mode
+    session into an unbounded allocation. }
+
+function TlsMemSend(ctx: Pointer; const buf: PByte; len: PtrUInt): cint; cdecl;
+var
+  B: PTlsBio;
+  Need: PtrUInt;
+begin
+  B := PTlsBio(ctx);
+  if (B = nil) or (len = 0) then
+    Exit(0);
+  if buf = nil then
+    Exit(-1);
+  { Bounded: refuse rather than grow past the cap. mbedTLS retries later. }
+  if (B^.OutLen >= TlsCarryCap) or (len > TlsCarryCap - B^.OutLen) then
+    Exit(MBEDTLS_ERR_SSL_WANT_WRITE);
+  Need := B^.OutLen + len;
+  if Need > B^.OutCap then
+  begin
+    if (Need < B^.OutCap * 2) and (B^.OutCap * 2 <= TlsCarryCap) then
+      Need := B^.OutCap * 2
+    else if Need < 64 then
+      Need := 64;
+    if Need > TlsCarryCap then
+      Need := TlsCarryCap;
+    ReAllocMem(B^.OutBuf, Need);
+    B^.OutCap := Need;
+  end;
+  if (B^.OutBuf = nil) or (B^.OutCap - B^.OutLen < len) then
+    Exit(MBEDTLS_ERR_SSL_WANT_WRITE);
+  Move(buf^, (B^.OutBuf + B^.OutLen)^, len);
+  Inc(B^.OutLen, len);
+  Result := cint(len);
+end;
+
+function TlsMemRecv(ctx: Pointer; buf: PByte; len: PtrUInt): cint; cdecl;
+var
+  B: PTlsBio;
+  N: PtrUInt;
+begin
+  B := PTlsBio(ctx);
+  if (B = nil) or (buf = nil) or (len = 0) then
+    Exit(0);
+  if B^.InLen > 0 then
+  begin
+    N := B^.InLen;
+    if N > len then
+      N := len;
+    Move(B^.InBuf^, buf^, N);
+    Dec(B^.InLen, N);
+    if B^.InLen > 0 then
+      Move((B^.InBuf + N)^, B^.InBuf^, B^.InLen);
+    Exit(cint(N));
+  end;
+  { ONLY NOW is an end-of-transport reportable: the buffer is drained. }
+  if B^.Eof then
+    Exit(0);
+  Result := MBEDTLS_ERR_SSL_WANT_READ;
 end;
 
 { Seed the process-wide RNG once. Raises rather than continuing with an unseeded
@@ -408,7 +536,7 @@ begin
 end;
 
 type
-  TTlsSession = class(TInterfacedObject, ITlsSession)
+  TTlsSession = class(TInterfacedObject, ITlsSession, ITlsMemorySession)
   private
     FSsl: TTlsSslContext;
     FConf: TTlsSslConfig;
@@ -426,9 +554,19 @@ type
     FStarted: Boolean;
     FClosed: Boolean;
     FErr: string;
+    FPeerClosed: Boolean;
     function StepOf(ARc: cint): TTlsStep;
+    function DoStart(const ACredentials: TTlsCredentials; AFd: Integer;
+      const AMemory: Boolean): TTlsStep;
   public
     function Start(const ACredentials: TTlsCredentials; AFd: Integer): TTlsStep;
+    function StartMemory(const ACredentials: TTlsCredentials): TTlsStep;
+    function FeedCiphertext(AData: PByte; ALen: PtrUInt): Boolean;
+    function TakeCiphertext(ABuf: PByte; ACap: PtrUInt;
+      out ACount: PtrUInt): Boolean;
+    function CiphertextPending: PtrUInt;
+    procedure SignalTransportEof;
+    function PeerClosedCleanly: Boolean;
     function Step: TTlsStep;
     function Read(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
     function Write(ABuf: Pointer; ALen: Integer; out ACount: Integer): TTlsStep;
@@ -515,6 +653,13 @@ begin
   case ARc of
     MBEDTLS_ERR_SSL_WANT_READ: Result := tsWantRead;
     MBEDTLS_ERR_SSL_WANT_WRITE: Result := tsWantWrite;
+    MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY:
+      begin
+        { A CLEAN CLOSE. Recorded so a caller can tell it from a bare transport
+          EOF, which may be a truncation. }
+        FPeerClosed := True;
+        Result := tsDone;
+      end;
     { -1 is the BIO's OWN failure code, not an mbedTLS one: TlsBioSend/TlsBioRecv
       return it when the socket itself errored or the peer went away. Reporting it
       as "mbedTLS error -1" sent readers looking for a TLS bug that was not there -
@@ -534,6 +679,17 @@ end;
 
 function TTlsSession.Start(const ACredentials: TTlsCredentials;
   AFd: Integer): TTlsStep;
+begin
+  Result := DoStart(ACredentials, AFd, False);
+end;
+
+function TTlsSession.StartMemory(const ACredentials: TTlsCredentials): TTlsStep;
+begin
+  Result := DoStart(ACredentials, -1, True);
+end;
+
+function TTlsSession.DoStart(const ACredentials: TTlsCredentials;
+  AFd: Integer; const AMemory: Boolean): TTlsStep;
 var
   Endpoint: cint;
   Rc: cint;
@@ -611,8 +767,18 @@ begin
     AFTER setup leaves the context unable to complete a handshake. With the bio
     first, openssl s_client reports depth=0 CN=localhost - the server presents
     its certificate and the handshake progresses. }
-  FBio.Fd := AFd;
-  mbedtls_ssl_set_bio(@FSsl.Data[0], @FBio, @TlsBioSend, @TlsBioRecv, nil);
+  FBio.IsMemory := AMemory;
+  if AMemory then
+  begin
+    FBio.Fd := -1;
+    FBio.Eof := False;
+    mbedtls_ssl_set_bio(@FSsl.Data[0], @FBio, @TlsMemSend, @TlsMemRecv, nil);
+  end
+  else
+  begin
+    FBio.Fd := AFd;
+    mbedtls_ssl_set_bio(@FSsl.Data[0], @FBio, @TlsBioSend, @TlsBioRecv, nil);
+  end;
 
   { THE NAME BEING VERIFIED. Without this the client verifies the chain but
     never checks that the certificate actually belongs to the host it asked for -
@@ -701,6 +867,71 @@ begin
     mbedtls_ssl_close_notify(@FSsl.Data[0]);
 end;
 
+function TTlsSession.FeedCiphertext(AData: PByte; ALen: PtrUInt): Boolean;
+var
+  Need: PtrUInt;
+begin
+  Result := False;
+  if (ALen = 0) or (AData = nil) then
+    Exit(True);
+  if (FBio.InLen >= TlsCarryCap) or (ALen > TlsCarryCap - FBio.InLen) then
+    Exit(False);
+  Need := FBio.InLen + ALen;
+  if Need > FBio.InCap then
+  begin
+    if (FBio.InCap > 0) and (FBio.InCap * 2 > Need) then
+      Need := FBio.InCap * 2
+    else if Need < 64 then
+      Need := 64;
+    if Need > TlsCarryCap then
+      Need := TlsCarryCap;
+    ReAllocMem(FBio.InBuf, Need);
+    FBio.InCap := Need;
+  end;
+  if (FBio.InBuf = nil) or (FBio.InCap - FBio.InLen < ALen) then
+    Exit(False);
+  { COPY. The caller's slice is valid only for its own call. }
+  Move(AData^, (FBio.InBuf + FBio.InLen)^, ALen);
+  Inc(FBio.InLen, ALen);
+  Result := True;
+end;
+
+function TTlsSession.TakeCiphertext(ABuf: PByte; ACap: PtrUInt;
+  out ACount: PtrUInt): Boolean;
+var
+  N: PtrUInt;
+begin
+  ACount := 0;
+  if (ABuf = nil) or (ACap = 0) or (FBio.OutLen = 0) then
+    Exit(False);
+  N := FBio.OutLen;
+  if N > ACap then
+    N := ACap;
+  Move(FBio.OutBuf^, ABuf^, N);
+  Dec(FBio.OutLen, N);
+  if FBio.OutLen > 0 then
+    Move((FBio.OutBuf + N)^, FBio.OutBuf^, FBio.OutLen);
+  ACount := N;
+  Result := True;
+end;
+
+function TTlsSession.CiphertextPending: PtrUInt;
+begin
+  Result := FBio.OutLen;
+end;
+
+procedure TTlsSession.SignalTransportEof;
+begin
+  { Recorded only. The recv callback reports it once InBuf is drained, so
+    plaintext that mbedTLS already holds is never discarded. }
+  FBio.Eof := True;
+end;
+
+function TTlsSession.PeerClosedCleanly: Boolean;
+begin
+  Result := FPeerClosed;
+end;
+
 destructor TTlsSession.Destroy;
 begin
   Close;
@@ -717,6 +948,14 @@ begin
   end;
   if FHaveCa then
     mbedtls_x509_crt_free(@FCa.Data[0]);
+  { The memory-mode buffers. The ciphertext in them is public-by-design (it is
+    wire bytes), but freeing them here is what keeps the leak gate honest. }
+  if FBio.InBuf <> nil then
+    FreeMem(FBio.InBuf);
+  if FBio.OutBuf <> nil then
+    FreeMem(FBio.OutBuf);
+  FBio.InBuf := nil;
+  FBio.OutBuf := nil;
   inherited;
 end;
 
@@ -739,6 +978,11 @@ begin
 end;
 
 function NewTlsSession: ITlsSession;
+begin
+  Result := TTlsSession.Create;
+end;
+
+function NewTlsMemorySession: ITlsMemorySession;
 begin
   Result := TTlsSession.Create;
 end;

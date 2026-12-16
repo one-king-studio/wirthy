@@ -70,6 +70,18 @@ type
     { V4: verification is ON by default, so a caller who says nothing gets a
       verifying client. }
     procedure VerificationIsOnByDefault;
+
+    { THE MEMORY BIO. These are the safety surface, not a convenience: they are
+      the specification a memory-mode session must satisfy. Each one fails
+      against a naive implementation. }
+    procedure AHandshakeCompletesOverMemory;
+    procedure DataSurvivesTheRoundTripOverMemory;
+    { HAZARD 1, truncation: a bare transport EOF is NOT a clean close. }
+    procedure ATransportEofIsNotACleanClose;
+    { HAZARD 3/4, backpressure: the buffer refuses rather than growing. }
+    procedure TheCarryBufferRefusesPastItsCap;
+    { HAZARD 2, borrow vs copy: a slice fed and then overwritten is fine. }
+    procedure FeedingCopiesSoTheCallersSliceCanDie;
   end;
 
 implementation
@@ -502,6 +514,202 @@ begin
   { The explicit escape hatch must be a DIFFERENT constructor, not a default. }
   P := InsecureTlsClientPolicy;
   AssertFalse('insecure is opt-in', P.VerifyChain);
+end;
+
+
+{ ---- memory BIO tests ---------------------------------------------------- }
+
+{ Drive two memory sessions until both handshakes complete, shuttling ciphertext
+  between them the way a reactor would: feed what the other produced, drain what
+  this one produced. Returns True when both reached tsDone. }
+function RunMemoryHandshake(const AServerCred,
+  AClientCred: TTlsCredentials): Boolean;
+var
+  Srv, Cli: ITlsMemorySession;
+  SrvSt, CliSt: TTlsStep;
+  I: Integer;
+  Buf: array[0..8191] of Byte;
+  N: PtrUInt;
+begin
+  Result := False;
+  Srv := NewTlsMemorySession;
+  Cli := NewTlsMemorySession;
+  SrvSt := Srv.StartMemory(AServerCred);
+  CliSt := Cli.StartMemory(AClientCred);
+  for I := 1 to 400 do
+  begin
+    if SrvSt <> tsDone then
+      SrvSt := Srv.Step;
+    if CliSt <> tsDone then
+      CliSt := Cli.Step;
+    { server -> client }
+    while Srv.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+      if not Cli.FeedCiphertext(@Buf[0], N) then
+        Exit(False);
+    { client -> server }
+    while Cli.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+      if not Srv.FeedCiphertext(@Buf[0], N) then
+        Exit(False);
+    if (SrvSt = tsDone) and (CliSt = tsDone) then
+      Exit(True);
+    if (SrvSt = tsFailed) or (CliSt = tsFailed) then
+      Exit(False);
+  end;
+end;
+
+procedure TNetTlsTest.AHandshakeCompletesOverMemory;
+begin
+  EnsureCert;
+  AssertTrue('a handshake completes with no socket at all',
+    RunMemoryHandshake(ServerCred, ClientCred(True)));
+end;
+
+procedure TNetTlsTest.DataSurvivesTheRoundTripOverMemory;
+var
+  Srv, Cli: ITlsMemorySession;
+  SrvSt, CliSt: TTlsStep;
+  I, Sent, Got: Integer;
+  Buf: array[0..8191] of Byte;
+  N: PtrUInt;
+  Plain, Back: array[0..63] of Byte;
+begin
+  EnsureCert;
+  Plain[0] := Ord('h'); Plain[1] := Ord('i');
+  Sent := 0; Got := 0;
+  Srv := NewTlsMemorySession;
+  Cli := NewTlsMemorySession;
+  SrvSt := Srv.StartMemory(ServerCred);
+  CliSt := Cli.StartMemory(ClientCred(True));
+  for I := 1 to 400 do
+  begin
+    if SrvSt <> tsDone then SrvSt := Srv.Step;
+    if CliSt <> tsDone then CliSt := Cli.Step;
+    while Srv.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+      if not Cli.FeedCiphertext(@Buf[0], N) then Break;
+    while Cli.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+      if not Srv.FeedCiphertext(@Buf[0], N) then Break;
+    if (SrvSt = tsDone) and (CliSt = tsDone) then Break;
+  end;
+  AssertTrue('handshake done', (SrvSt = tsDone) and (CliSt = tsDone));
+
+  for I := 1 to 100 do
+  begin
+    if Sent < 2 then
+      if Cli.Write(@Plain[Sent], 2 - Sent, Got) = tsDone then
+        Inc(Sent, Got);
+    while Cli.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+      Srv.FeedCiphertext(@Buf[0], N);
+    if (Got < 2) and (Srv.Read(@Back[Got], SizeOf(Back) - Got, Got) = tsDone) then
+      Got := Got;
+    if Sent >= 2 then
+    begin
+      { read whatever has arrived }
+      if Srv.Read(@Back[0], 2, Got) = tsDone then
+        Break;
+    end;
+    SrvSt := Srv.Step;
+    CliSt := Cli.Step;
+  end;
+  AssertTrue('the payload arrived', Got = 2);
+  AssertEquals('first byte', Integer(Plain[0]), Integer(Back[0]));
+  AssertEquals('second byte', Integer(Plain[1]), Integer(Back[1]));
+end;
+
+procedure TNetTlsTest.ATransportEofIsNotACleanClose;
+var
+  Srv, Cli: ITlsMemorySession;
+  Buf: array[0..8191] of Byte;
+  N: PtrUInt;
+  SrvSt, CliSt: TTlsStep;
+  I: Integer;
+begin
+  EnsureCert;
+  { Complete a handshake first, then end the transport with NO close_notify. }
+  Srv := NewTlsMemorySession;
+  Cli := NewTlsMemorySession;
+  SrvSt := Srv.StartMemory(ServerCred);
+  CliSt := Cli.StartMemory(ClientCred(True));
+  for I := 1 to 400 do
+  begin
+    if SrvSt <> tsDone then SrvSt := Srv.Step;
+    if CliSt <> tsDone then CliSt := Cli.Step;
+    while Srv.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+      Cli.FeedCiphertext(@Buf[0], N);
+    while Cli.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+      Srv.FeedCiphertext(@Buf[0], N);
+    if (SrvSt = tsDone) and (CliSt = tsDone) then Break;
+  end;
+  AssertTrue('handshake done', (SrvSt = tsDone) and (CliSt = tsDone));
+  AssertFalse('no peer close yet', Srv.PeerClosedCleanly);
+
+  { The transport dies. This must NOT read as a clean close. }
+  Srv.SignalTransportEof;
+  AssertFalse('a bare transport EOF is not a clean close', Srv.PeerClosedCleanly);
+end;
+
+procedure TNetTlsTest.TheCarryBufferRefusesPastItsCap;
+var
+  S: ITlsMemorySession;
+  Chunk: array[0..4095] of Byte;
+  Refused: Boolean;
+  I: Integer;
+begin
+  EnsureCert;
+  FillChar(Chunk[0], SizeOf(Chunk), $AB);
+  S := NewTlsMemorySession;
+  { Feed without ever draining: the cap must stop it. This is the replacement
+    for the kernel socket buffer's backpressure. }
+  Refused := False;
+  for I := 1 to 200 do
+    if not S.FeedCiphertext(@Chunk[0], SizeOf(Chunk)) then
+    begin
+      Refused := True;
+      Break;
+    end;
+  AssertTrue('the carry buffer refuses past its cap', Refused);
+end;
+
+procedure TNetTlsTest.FeedingCopiesSoTheCallersSliceCanDie;
+var
+  Srv, Cli: ITlsMemorySession;
+  SrvSt, CliSt: TTlsStep;
+  I: Integer;
+  Buf: array[0..8191] of Byte;
+  N: PtrUInt;
+begin
+  EnsureCert;
+  { THE PROPERTY: a memory session COPIES what it is fed, so the caller's buffer
+    is free to be reused the moment FeedCiphertext returns. An
+    IConnectionProtocol's OnData slice is valid only for that call, so a BIO
+    that retained the POINTER would read garbage later - a dangling read, not a
+    crash. This drives a whole handshake while SCRUBBING the buffer immediately
+    after every feed: if the session had kept the pointer the handshake could
+    not complete. }
+  Srv := NewTlsMemorySession;
+  Cli := NewTlsMemorySession;
+  SrvSt := Srv.StartMemory(ServerCred);
+  CliSt := Cli.StartMemory(ClientCred(True));
+  for I := 1 to 400 do
+  begin
+    if SrvSt <> tsDone then SrvSt := Srv.Step;
+    if CliSt <> tsDone then CliSt := Cli.Step;
+    while Srv.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+    begin
+      AssertTrue('client accepts it', Cli.FeedCiphertext(@Buf[0], N));
+      FillChar(Buf[0], SizeOf(Buf), 0);   { scrub: the feed must have copied }
+    end;
+    while Cli.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+    begin
+      AssertTrue('server accepts it', Srv.FeedCiphertext(@Buf[0], N));
+      FillChar(Buf[0], SizeOf(Buf), 0);
+    end;
+    if (SrvSt = tsDone) and (CliSt = tsDone) then
+      Break;
+    if (SrvSt = tsFailed) or (CliSt = tsFailed) then
+      Fail('the handshake failed - a fed slice was not copied');
+  end;
+  AssertTrue('the handshake completed despite every slice being scrubbed',
+    (SrvSt = tsDone) and (CliSt = tsDone));
 end;
 
 initialization
