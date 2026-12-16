@@ -417,15 +417,6 @@ type
       pulled by the write path. }
     function BuildResponseFrom(ASlot: Integer; var AResponse: TResponse;
       AKeepAlive: Boolean): Boolean;
-    { Usable size of a connection's write buffer, in bytes.
-
-      WriteCap stores a NEGATIVE value when the buffer was allocated directly
-      rather than taken from the pool (a response larger than every pool class).
-      Comparing that Integer against a PtrUInt byte count promotes it to a huge
-      unsigned value and, under range checking, raises ERangeError - which killed
-      the SECOND request on a connection while the first was fine, because the
-      first short-circuited on WriteBuf = nil before the comparison ran. }
-    function WriteCapacity(P: PConnection): PtrUInt;
     { Grow the read buffer one class, or False at the ceiling. }
     function GrowReadBuffer(P: PConnection): Boolean;
     { Create the slot's lifecycle if it has none. Per REQUEST, not per
@@ -608,6 +599,21 @@ type
   per turn, which the 100 ms Wait timeout bounds. }
 procedure RequestStop;
 procedure ClearStopRequest;
+
+{ Usable size of a connection's write buffer, in bytes.
+
+  UNIT-LEVEL and parameter-driven: it reads no reactor field, which is what the
+  extraction's step 0 asks for
+  (docs/design/server-http-reactor-extraction-plan.md). When the response
+  serialiser moves to src/http, this travels with it.
+
+  WriteCap stores a NEGATIVE value when the buffer was allocated directly
+  rather than taken from the pool (a response larger than every pool class).
+  Comparing that Integer against a PtrUInt byte count promotes it to a huge
+  unsigned value and, under range checking, raises ERangeError - which killed
+  the SECOND request on a connection while the first was fine, because the
+  first short-circuited on WriteBuf = nil before the comparison ran. }
+function WriteCapacity(P: PCoreConnection): PtrUInt;
 
 implementation
 
@@ -2078,7 +2084,7 @@ begin
     FCore.Close(ASlot);
 end;
 
-function TReactor.WriteCapacity(P: PConnection): PtrUInt;
+function WriteCapacity(P: PCoreConnection): PtrUInt;
 begin
   { Negative means a direct allocation sized -WriteCap; positive means a pooled
     class size. Normalise to a byte count so every comparison is unsigned and
