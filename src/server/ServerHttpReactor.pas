@@ -2605,7 +2605,6 @@ end;
 procedure TReactor.OnReadable(ASlot: Integer);
 var
   P: PConnection;
-  N, Space: Integer;
 begin
   P := Conn(ASlot);
 
@@ -2623,121 +2622,27 @@ begin
       Exit;
   end;
 
-  { PROTOCOL PATH. When a factory is set, the reactor transports bytes and does
-    not interpret them: no HTTP parse, no response framing, no routing. This is
-    the seam made live for a connection. }
-  if FProtocols[ASlot] <> nil then
-  begin
-    DriveProtocol(ASlot);
-    Exit;
-  end;
-
-  { Lazy acquisition: the first byte is what causes the first allocation. }
-  if P^.ReadBuf = nil then
-    if not GrowReadBuffer(P) then
-    begin
-      CloseConnection(ASlot);
-      Exit;
-    end;
-
-  while True do
-  begin
-    Space := P^.ReadCap - P^.ReadLen;
-    if Space <= 0 then
-    begin
-      { Buffer full and the request is still incomplete. Grow one class, or 431
-        at the ceiling. This is the bounded-growth policy from the spec. }
-      if not GrowReadBuffer(P) then
-      begin
-        BuildResponse(ASlot, Status431RequestHeaderFieldsTooLarge,
-          'Request Header Fields Too Large' + #10, False);
-        P^.State := csWriting;
-        FCore.WantWrite(P);
-        Exit;
-      end;
-      Space := P^.ReadCap - P^.ReadLen;
-    end;
-
-    N := ConnRecv(ASlot, P^.ReadBuf + P^.ReadLen, Space);
-
-    if N > 0 then
-    begin
-      Inc(P^.ReadLen, N);
-      HttpFor(P)^.LastActiveMs := Int64(GetTickCount64);
-      if HttpFor(P)^.RequestStartMs = 0 then
-        HttpFor(P)^.RequestStartMs := HttpFor(P)^.LastActiveMs;
-      if not ServeRequests(ASlot) then
-      begin
-        CloseConnection(ASlot);
-        Exit;
-      end;
-      { csWaiting means the request was handed to the offload pool: the answer
-        arrives later via DrainWork, so stop watching this connection entirely
-        rather than switching to write interest. Switching to write was the bug -
-        the socket never became writable, so the connection hung forever and
-        DrainWork found the state no longer csWaiting and dropped the result. }
-      if P^.State = csWaiting then
-      begin
-        FCore.Unwatch(P);
-        Exit;
-      end;
-      if P^.State <> csReading then
-      begin
-        FCore.WantWrite(P);
-        Exit;
-      end;
-      Continue;
-    end;
-
-    if N = 0 then
-    begin
-      CloseConnection(ASlot);
-      Exit;
-    end;
-
-    if (fpgeterrno = ESysEAGAIN) or (fpgeterrno = ESysEWOULDBLOCK) then
-      Exit;
-    CloseConnection(ASlot);
-    Exit;
-  end;
+  { EVERY CONNECTION IS A PROTOCOL. Phase 3: CoreOnAccept always creates one, so
+    there is no built-in HTTP byte path left - the parser, the pooled read
+    buffer, the 431-on-overflow arm and ServeRequests are all deleted. The
+    reactor transports bytes and interprets none of them. }
+  DriveProtocol(ASlot);
 end;
 
 procedure TReactor.OnWritable(ASlot: Integer);
 var
   P: PConnection;
-  N: Integer;
-  Sent: Integer;
-  Produced: Integer;
-  WireLen: PtrUInt;
-  Streamed: TBodyState;
-  WantClose: Boolean;
-  StreamChunk: array[0..16383] of Byte;
-  WireBuf: array[0..16415] of Byte;
 begin
   P := Conn(ASlot);
 
-  { PROTOCOL PATH, before the TLS handshake block: a protocol connection has its
-    own write/flush cycle and none of the HTTP response machinery below applies. }
-  if FProtocols[ASlot] <> nil then
-  begin
-    DriveProtocolWritable(ASlot);
-    Exit;
-  end;
-
-  { A handshake step may want to WRITE (tsWantWrite), which re-armed write
+  { A HANDSHAKE STEP MAY WANT TO WRITE (tsWantWrite), which re-armed write
     interest on the socket. Without this the reactor would try to flush an empty
-    write buffer and never advance the handshake.
+    write buffer and never advance the handshake. This block stays until Phase 4
+    puts TLS behind the protocol seam.
 
-    RETURNS after handling it. Falling through would run the response-completion
-    logic below on a connection that has not served a request yet: it would mark
-    the state csReading, finish a lifecycle that does not exist, and race the read
-    that is about to arrive. That is what reset the connection when curl - which
-    pipelines its Finished and HTTP request - connected, while openssl s_client
-    (interactive, so the two arrive separately) worked. }
-  { PLAINTEXT FALLS THROUGH. Only a non-plain, non-ready connection is parked
-    here. The earlier version exited unconditionally for anything other than
-    tlsReady, which meant a plaintext connection NEVER flushed its response -
-    the request was served and the bytes were never written. }
+    PLAINTEXT FALLS THROUGH - tlsPlain is not parked here. An earlier version
+    exited unconditionally for anything other than tlsReady, which meant a
+    plaintext connection NEVER flushed its response. }
   if (HttpFor(P)^.TlsState <> tlsReady) and (HttpFor(P)^.TlsState <> tlsPlain) then
   begin
     if not DriveTls(ASlot) then
@@ -2746,8 +2651,7 @@ begin
       decrypted application data, READ IT NOW: epoll is level-triggered on the
       socket, and mbedTLS consumed the whole segment during the handshake, so no
       further readable event will ever fire for it. curl pipelines its Finished
-      and its HTTP request into one segment, which is exactly this case - without
-      the drain the request sits in mbedTLS's buffer forever. }
+      and its HTTP request into one segment, which is exactly this case. }
     if HttpFor(P)^.TlsState = tlsReady then
     begin
       FCore.WantRead(P);
@@ -2758,220 +2662,11 @@ begin
     end;
     Exit;
   end;
-  WantClose := HttpFor(P)^.CloseAfterWrite;
 
-  while P^.WriteLen > 0 do
-  begin
-    N := ConnSend(ASlot, P^.WriteBuf, P^.WriteLen);
-    if N > 0 then
-    begin
-      if N < P^.WriteLen then
-        Move((P^.WriteBuf + N)^, P^.WriteBuf^, P^.WriteLen - N);
-      Dec(P^.WriteLen, N);
-      Continue;
-    end;
-    if N < 0 then
-    begin
-      if (fpgeterrno = ESysEAGAIN) or (fpgeterrno = ESysEWOULDBLOCK) then
-        Exit;
-      CloseConnection(ASlot);
-      Exit;
-    end;
-    CloseConnection(ASlot);
-    Exit;
-  end;
-
-  { A streamed body. Pull one bounded chunk at a time; AMax is capped by the
-    write buffer, so the producer cannot overrun it - that bound is what replaces
-    "await writer.ready" in a world without async/await. }
-  if HttpFor(P)^.StreamBody and not HttpFor(P)^.StreamDone then
-  begin
-    while True do
-    begin
-      Streamed := FStreamProducers[ASlot](@StreamChunk[0], SizeOf(StreamChunk), Produced);
-      if Streamed = bsNotReady then
-      begin
-        { Park: unwatch until something wakes us. The bridge is the wake path. }
-        FCore.Unwatch(P);
-        Exit;
-      end;
-      if Streamed = bsError then
-      begin
-        CloseConnection(ASlot);
-        Exit;
-      end;
-      if (Streamed = bsDone) and (Produced = 0) then
-      begin
-        HttpFor(P)^.StreamDone := True;
-        Break;
-      end;
-      if Produced > 0 then
-      begin
-        if FStreamModes[ASlot] = bmStreaming then
-        begin
-          WireLen := EncodeChunkWire(@WireBuf[0], SizeOf(WireBuf),
-            @StreamChunk[0], Produced);
-          if WireLen = 0 then Exit;   { cannot frame this chunk }
-          Sent := ConnSend(ASlot, @WireBuf[0], WireLen);
-          if Sent < 0 then Exit;
-        end
-        else
-        begin
-          Sent := ConnSend(ASlot, @StreamChunk[0], Produced);
-          if Sent < 0 then Exit;
-        end;
-      end;
-      if Streamed = bsDone then
-      begin
-        HttpFor(P)^.StreamDone := True;
-        Break;
-      end;
-    end;
-    if FStreamModes[ASlot] = bmStreaming then
-    begin
-      WireLen := EncodeLastChunkWire(@WireBuf[0], SizeOf(WireBuf));
-      if WireLen > 0 then
-        ConnSend(ASlot, @WireBuf[0], WireLen);
-    end;
-    HttpFor(P)^.StreamBody := False;
-  end;
-
-  { Headers are flushed. If a file is queued, stream its body straight from the
-    descriptor: the kernel moves bytes from the page cache to the socket without
-    copying them into user space, so a large static file costs no process memory.
-    sendfile advances the offset itself on a partial send, so re-entering here
-    after EAGAIN resumes exactly where it stopped. }
-  if (HttpFor(P)^.FileFd >= 0) and (HttpFor(P)^.TlsState <> tlsPlain) then
-  begin
-    { SENDFILE CANNOT BE USED UNDER TLS. sendfile(2) moves bytes kernel-to-kernel:
-      they never enter user space, so they can never be encrypted. Using it on a
-      TLS connection would put the file's PLAINTEXT on the wire after a valid
-      handshake - the worst possible failure, because everything else about the
-      connection looks secure.
-
-      The file is read through user space instead and written via ConnSend. That
-      costs the copy sendfile exists to avoid, which is the honest price of
-      encrypting: zero-copy and end-to-end encryption are mutually exclusive. }
-    while HttpFor(P)^.FileRemaining > 0 do
-    begin
-      if HttpFor(P)^.FileRemaining > SizeOf(FTlsFileBuf) then
-        N := SizeOf(FTlsFileBuf)
-      else
-        N := Integer(HttpFor(P)^.FileRemaining);
-
-      { SEEK TO FileOffset BEFORE EVERY READ. Without this a file served over TLS
-        is silently CORRUPTED two different ways, both of which lose bytes:
-
-          - a would-block (Sent < 0) returns after the read has already advanced
-            the file, but FileOffset did not move - so the next iteration reads
-            PAST those bytes and they are gone;
-          - a PARTIAL send advances FileOffset by Sent only, and the unsent
-            remainder of this buffer is discarded.
-
-        Both make the body short of its Content-Length, which is what a client
-        sees as a broken response: measured with BENCH_TLS=1, /static 64 KiB and
-        1 MiB returned 0 req/s with 121 read errors, and curl reported 65532 of
-        65536 bytes.
-
-        The buffer is also per-REACTOR, not per-connection, so a connection
-        parked on would-block has its bytes overwritten by any other connection.
-        Re-seeking and re-reading is what makes the shared buffer safe. }
-      { fpLSeek RETURNS THE NEW OFFSET, not 0 on success. The first version of
-        this check was borrowed from the lseek-to-0 call in ServeFromFile, where
-        "result <> 0" happens to be right because the target is 0 - here the
-        target is FileOffset, so the second iteration got 16384 back, treated it
-        as an error, and closed the connection. Measured: /static 64 KiB over TLS
-        returned 16383 of 65536 bytes. Check for a NEGATIVE result. }
-      if fpLSeek(HttpFor(P)^.FileFd, HttpFor(P)^.FileOffset, SEEK_SET) < 0 then
-      begin
-        CloseConnection(ASlot);
-        Exit;
-      end;
-
-      N := fpRead(HttpFor(P)^.FileFd, FTlsFileBuf[0], N);
-      if N <= 0 then
-      begin
-        { EOF before Content-Length: the file shrank. Close rather than lie. }
-        CloseConnection(ASlot);
-        Exit;
-      end;
-      Sent := ConnSend(ASlot, @FTlsFileBuf[0], N);
-      if Sent < 0 then
-        Exit;   { would-block: come back writable }
-      if Sent = 0 then
-      begin
-        CloseConnection(ASlot);
-        Exit;
-      end;
-      Inc(HttpFor(P)^.FileOffset, Sent);
-      Dec(HttpFor(P)^.FileRemaining, Sent);
-    end;
-    fpClose(HttpFor(P)^.FileFd);
-    HttpFor(P)^.FileFd := -1;
-  end
-  else if HttpFor(P)^.FileFd >= 0 then
-  begin
-    while HttpFor(P)^.FileRemaining > 0 do
-    begin
-      N := Integer(SendFileTo(P^.Fd, HttpFor(P)^.FileFd, HttpFor(P)^.FileOffset, HttpFor(P)^.FileRemaining));
-      if N > 0 then
-      begin
-        Inc(HttpFor(P)^.FileOffset, N);
-        Dec(HttpFor(P)^.FileRemaining, N);
-        Continue;
-      end;
-      if N = 0 then
-      begin
-        { EOF before the declared Content-Length: the file shrank under us. The
-          client is already promised those bytes, so the only honest move is to
-          close rather than send a short body that lies about its length. }
-        CloseConnection(ASlot);
-        Exit;
-      end;
-      { N < 0 }
-      if (SendFileCErrno = ESysEAGAIN) or (SendFileCErrno = ESysEWOULDBLOCK) then
-        Exit;   { come back on the next writable event }
-      CloseConnection(ASlot);
-      Exit;
-    end;
-    { Done: close the file. The slot release also does this defensively. }
-    fpClose(HttpFor(P)^.FileFd);
-    HttpFor(P)^.FileFd := -1;
-  end;
-
-  { Flushed. "Connection: close" ends the conversation; otherwise release the
-    write buffer back to its class so the next response can reuse it. }
-  if WantClose then
-  begin
-    CloseConnection(ASlot);
-    Exit;
-  end;
-
-  { A keep-alive request ENDS here, not at CloseConnection: the socket stays open
-    for the next request, so ReleaseSlot is not reached. Finishing at the flush
-    keeps the lifecycle per REQUEST - which is what the completion invariant
-    means - instead of per connection, where a request would sit unfinished for
-    as long as the client kept the socket alive. The next request creates its own
-    because TSubject is one-shot. }
-  FinishLifecycle(ASlot);
-  FinishScope(ASlot);
-
-  P^.State := csReading;
-  FCore.WantRead(P);
-
-  { A pipelined request may already be sitting in the read buffer. }
-  if P^.ReadLen > 0 then
-  begin
-    if not ServeRequests(ASlot) then
-    begin
-      CloseConnection(ASlot);
-      Exit;
-    end;
-    if P^.State = csWaiting then
-      FCore.Unwatch(P)
-    else if P^.State = csWriting then
-      FCore.WantWrite(P);
-  end;
+  { EVERY CONNECTION IS A PROTOCOL. Phase 3 deleted the built-in HTTP write
+    path - the response flush, the streamed body, the sendfile branch and the
+    TLS bounce buffer - so the protocol's own write cycle is the only one left. }
+  DriveProtocolWritable(ASlot);
 end;
 
 function TReactor.DrainStep: Boolean;
