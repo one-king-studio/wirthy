@@ -88,6 +88,48 @@ if [ "$CODE2" != "200" ]; then
   exit 1
 fi
 
+# THE SERIALIZATION ROUTES, end to end, through the real binary. /health proves
+# the reactor; these prove the value model and both format layers are WIRED -
+# which is the failure mode this script exists for (the logging service was
+# registered in tests and never in the app).
+#
+# /json is POST: it decodes the body into TSerializable and re-encodes a reply.
+# Asserting on the BODY, not just the status, is what catches an encoder that
+# silently writes a different shape.
+JSON_OUT=$(curl -s -m 5 -X POST -H 'Content-Type: application/json' \
+  -d '{"hello":"world","n":42}' "http://127.0.0.1:$PORT/json" || echo '')
+case "$JSON_OUT" in
+  *'"ok":true'*'"bytes":24'*) ;;
+  *)
+    echo "boot-smoke: /json returned '$JSON_OUT', expected the ok/bytes reply" >&2
+    cat "$OUT" "$LOG" >&2
+    exit 1
+    ;;
+esac
+
+# A MALFORMED BODY IS A 400, not a 500 and not a crash.
+JSON_BAD=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST -d '{bad' \
+  "http://127.0.0.1:$PORT/json" || echo 000)
+if [ "$JSON_BAD" != "400" ]; then
+  echo "boot-smoke: malformed JSON returned $JSON_BAD, expected 400" >&2
+  cat "$OUT" "$LOG" >&2
+  exit 1
+fi
+
+# /config.toml is the SECOND format over the same value model (TTomlValue). It
+# reads the settings this process actually resolved, so the port in the body is
+# the port we launched on - a real assertion, not a fixed string.
+TOML_OUT=$(curl -s -m 5 "http://127.0.0.1:$PORT/config.toml" || echo '')
+case "$TOML_OUT" in
+  *"port = $PORT"*) ;;
+  *)
+    echo "boot-smoke: /config.toml did not report port = $PORT" >&2
+    printf '%s\n' "$TOML_OUT" >&2
+    cat "$OUT" "$LOG" >&2
+    exit 1
+    ;;
+esac
+
 # The server must also still be alive after serving: a crash on the way out is
 # the failure mode that looks like success if only the response is checked.
 if ! kill -0 "$PID" 2>/dev/null; then
@@ -112,7 +154,7 @@ done
 wait "$PID" || { echo "boot-smoke: server exited non-zero" >&2; cat "$LOG" >&2; exit 1; }
 PID=
 
-echo "boot-smoke ok (workers=$WORKERS, /health 200 twice, clean exit)"
+echo "boot-smoke ok (workers=$WORKERS, /health 200 twice, /json and /config.toml wired, clean exit)"
 
 # STDERR MUST BE CLEAN OF CRASH SIGNATURES. A stack trace or an unhandled
 # exception on the way out is exactly the regression this catches (the logging

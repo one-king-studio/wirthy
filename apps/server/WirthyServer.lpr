@@ -20,7 +20,7 @@ uses
   HttpProtocol, HttpOutboundExchange, NetOutbound, NetProtocol,
   NetWebSocket, NetWebSocketFrame,
   HttpWebSocketUpgrade, ServerSettings, ConfigStore, LogCore, LogFacade,
-  Serializable, Json, Arena;
+  Serializable, Json, Toml, Arena;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -98,6 +98,10 @@ type
     { The app's service container. Booting it eagerly is the design: singletons
       are built before serving so Resolve needs no lock. }
     FContainer: TServiceContainer;
+    { The configuration store, kept so /config.toml can render the EFFECTIVE
+      settings - the ones this process actually resolved - not a remembered
+      default. }
+    FConfig: TConfigStore;
     { The log configuration, held so BuildLogService — a METHOD, not a closure —
       can read it. A closure capturing a local cannot bind to TServiceBuilder,
       because that type is `of object`. }
@@ -111,6 +115,11 @@ type
       encoded by OUR serialization library (Json over Serializable) - no
       third-party parser anywhere in the path. }
     function ActJson(const ARequest: TRequest; var AResponse: TResponse;
+      const ACtx: TRequestContext): Boolean;
+    { GET /config.toml: the effective settings as TOML, encoded through
+      TTomlValue. Same value model as /json, different format layer - which is
+      what the per-format view record is for. }
+    function ActToml(const ARequest: TRequest; var AResponse: TResponse;
       const ACtx: TRequestContext): Boolean;
     procedure OnStage(const AStage: TRequestStage);
     function HandleStreamFile(const ARequest: TRequest;
@@ -268,6 +277,7 @@ var
   LogCfg: TLogConfig;
 begin
   inherited Create;
+  FConfig := AConfig;
   FStreamLeft := 0;
   SFiles := TStringList.Create;
   FRouter := TRouter.Create;
@@ -347,6 +357,9 @@ begin
     POST because a REST endpoint that takes a document is not a GET, and the
     router already distinguishes the methods. }
   FRouter.Post('/json', ActJson);
+  { GET a TOML document. A second format over the SAME value model, and the
+    reason each format has its own view cast rather than a switch in the core. }
+  FRouter.Get('/config.toml', ActToml);
   { Registered unconditionally but only reachable when --ws turned the seam on:
     without ProtocolFactory the reactor never asks THttpProtocol anything, so a
     101 here would be answered as an ordinary response and the connection would
@@ -677,13 +690,65 @@ begin
     if not JsonEncode(TJsonValue(Reply), @Buf[0], SizeOf(Buf),
       Written, Err) then
     begin
-      AResponse.Status := 500;
-      AResponse.SetBodyText('{"error":"encode failed"}');
+      { A REFUSAL is the caller's fault, not the server's: the value has no JSON
+        form. Anything else is a capacity problem - 500. }
+      if Err.Kind = jeNotRepresentable then
+      begin
+        AResponse.Status := 400;
+        AResponse.SetBodyText('{"error":"value has no JSON form"}');
+      end
+      else
+      begin
+        AResponse.Status := 500;
+        AResponse.SetBodyText('{"error":"encode failed"}');
+      end;
       Exit(True);
     end;
 
     SetLength(Body, Written);
     Move(Buf[0], Body[1], Written);
+    AResponse.SetBodyText(Body);
+  finally
+    Arena.Done;
+  end;
+  Result := True;
+end;
+
+function TDemoApp.ActToml(const ARequest: TRequest; var AResponse: TResponse;
+  const ACtx: TRequestContext): Boolean;
+var
+  Arena: TArena;
+  M: TSerializable;
+  Buf: array[0..2047] of Byte;
+  Written: PtrUInt;
+  Err: TTomlError;
+  Body: string;
+begin
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'application/toml');
+  { The effective settings, encoded by OUR TOML codec. Values come from the
+    config store, so the document is a real reflection of what this process
+    resolved - defaults, file, environment and flags already merged. }
+  Arena.Init(16 * 1024);
+  try
+    M := ValueAggregate(vkMap);
+    ValueAppend(@Arena, M, ValueString(@Arena, 'port'));
+    ValueAppend(@Arena, M, ValueInt64(FConfig.AsInteger('server.port')));
+    ValueAppend(@Arena, M, ValueString(@Arena, 'workers'));
+    ValueAppend(@Arena, M, ValueInt64(FConfig.AsInteger('server.workers')));
+    ValueAppend(@Arena, M, ValueString(@Arena, 'log_level'));
+    ValueAppend(@Arena, M, ValueString(@Arena, FConfig.AsString('log.level')));
+
+    if not TomlEncode(TTomlValue(M), @Buf[0], SizeOf(Buf), Written, Err) then
+    begin
+      AResponse.Status := 500;
+      AResponse.SetBodyText('# encode failed: ' + Err.Detail + #10);
+      Exit(True);
+    end;
+
+    SetLength(Body, Written);
+    if Written > 0 then
+      Move(Buf[0], Body[1], Written);
     AResponse.SetBodyText(Body);
   finally
     Arena.Done;
