@@ -39,7 +39,7 @@ interface
 uses
   { NetWebSocketFrame for TWsRole: a unit does NOT re-export the identifiers of
     the units it uses, so wrServer has to come in explicitly. }
-  SysUtils, Slice, NetProtocol, NetWebSocketFrame,
+  SysUtils, Slice, NetProtocol, NetOutbound, NetWebSocketFrame,
   NetWebSocket, HttpTypes, HttpParser, HttpResponse, HttpWebSocketUpgrade,
   HttpContext, HttpRespond, HttpDispatch, HttpRequestState, HttpLifecycle;
 
@@ -70,9 +70,43 @@ type
     That separation is deliberate: policy at the handler, wiring here. }
   TWebSocketReady = procedure(AProto: TWebSocketProtocol) of object;
 
-  THttpProtocol = class(TInterfacedObject, IConnectionProtocol)
+  { Lets the LOOP hand its three HTTP hooks to a protocol it did not construct.
+
+    WHY AN INTERFACE. The reactor owns the hooks (they are application settings
+    applied through ServerSettings) but the factory creates the protocol, so the
+    reactor cannot reach it as a class - and an interface-to-class cast is not
+    legal. One small interface checked with Supports is the whole seam. }
+  IHttpHooks = interface
+    ['{D5A9B3F1-62C4-4E07-9B3A-8F1C0D7E5A29}']
+    procedure ApplyHooks(AOffload: TOffloadHook; AOutbound: TOutboundHook;
+      AFileHook: TFileHook);
+  end;
+
+  THttpProtocol = class(TInterfacedObject, IConnectionProtocol, IResumableProtocol,
+    IHttpHooks)
   private
     FLimits: TParseLimits;
+    { The loop's own surface (IProtocolHost). Nil in a unit test, and nil is a
+      supported configuration: a protocol with no host simply cannot park, so a
+      hook that claims a request gets a 503 rather than a stall. }
+    FHost: IProtocolHost;
+    { This connection's slot, which is how a park request names itself back to
+      the host. }
+    FSlot: Integer;
+    { THE THREE HOOKS, and they are POLICY, which is why they live here rather
+      than on the host: an app decides which requests leave the inline path; the
+      host provides the pool, the outbound driver and the file machinery. Nil
+      means the hook is not consulted, so an app that uses none pays one
+      Assigned test per request. }
+    FOffload: TOffloadHook;
+    FOutbound: TOutboundHook;
+    FFileHook: TFileHook;
+    { The keep-alive decision of the request that parked, so the answer built on
+      resume is framed the same way it would have been inline. }
+    FParkKeepAlive: Boolean;
+    { Set while a park is in flight, so a second OnData cannot start a request
+      on top of it. }
+    FParked: Boolean;
     FDispatcher: THttpDispatcher;
     { ONE slot: a protocol is one connection, and the slot index only exists to
       key the lifecycle and the request scope. }
@@ -135,7 +169,25 @@ type
       a field of THIS object, and FRequestState.Observer is a field of another
       one ("Record or object type expected"). }
     property Observer: TStageObserver read GetObserver write SetObserver;
+    { The three hooks. POLICY, so an app sets them; the host supplies the
+      machinery. Nil means "not consulted", so an app that uses none pays one
+      Assigned test per request. }
+    property Offload: TOffloadHook read FOffload write FOffload;
+    property Outbound: TOutboundHook read FOutbound write FOutbound;
+    property FileHook: TFileHook read FFileHook write FFileHook;
+    { The loop's surface and this connection's slot. Set by the FACTORY that
+      created the protocol, which is why they are plain writable properties:
+      the factory receives them and hands them on, and every existing caller
+      that creates a protocol directly keeps compiling with no host. }
+    property Host: IProtocolHost read FHost write FHost;
+    property Slot: Integer read FSlot write FSlot;
     function OnData(const AIncoming: TSlice): TProtocolAction;
+    { IResumableProtocol: whatever this connection parked on has completed.
+      Returns an action just as OnData did. }
+    function OnResume: TProtocolAction;
+    { IHttpHooks: the loop's three hooks, handed over by the reactor. }
+    procedure ApplyHooks(AOffload: TOffloadHook; AOutbound: TOutboundHook;
+      AFileHook: TFileHook);
     function TakeOutput: TSlice;
     procedure OnClosed;
     function TakeUpgrade: IConnectionProtocol;
@@ -182,6 +234,16 @@ begin
   FStreamDone := False;
   FStreamMode := bmEmpty;
   FStreamProducer := nil;
+  { No host by default: a unit test drives the protocol directly, and a hook
+    that claims a request then gets a 503 rather than a stall. The reactor sets
+    both through the factory's parameters. }
+  FHost := nil;
+  FSlot := 0;
+  FOffload := nil;
+  FOutbound := nil;
+  FFileHook := nil;
+  FParkKeepAlive := False;
+  FParked := False;
   { No container: the protocol layer never names one (docs/features/
     Http_As_Protocol: DI stays optional). TRequestState returns a nil scope and
     the whole path works without DI. }
@@ -344,6 +406,11 @@ var
   Ok: Boolean;
   Ctx: TRequestContext;
   Check: TWsUpgradeCheck;
+  Call: IOutboundCall;
+  HookPath: string;
+  HookType: string;
+  HookStatus: Word;
+  BusyMs: Integer;
 begin
   Result := paContinue;
   if FClosed then
@@ -412,12 +479,100 @@ begin
   FRequestState.EnsureLifecycle(0);
   FRequestState.EnsureScope(0);
   FRequestState.AdvanceStage(0, rsReceived);
-  FRequestState.AdvanceStage(0, rsHandling);
+  { rsHandling is NOT published here. The built-in path advances it AFTER the
+    hooks, because a parked request is not handled here - it publishes
+    rsFollowup instead, and claiming rsHandling for it would misdescribe where
+    the time went. An observer measures "handler time" from rsHandling, so the
+    stage belongs immediately before the dispatch and nowhere earlier. }
 
   FStreamBody := False;
   FStreamDone := False;
   FStreamMode := bmEmpty;
   FStreamProducer := nil;
+
+  { THE HOOKS, in the precedence the built-in path established: OUTBOUND first
+    (it costs no thread at all), then FILE (no worker, and the body never passes
+    through a thread), then OFFLOAD (a pool thread). A hook that claims the
+    request parks this connection on something only the loop can drive, so the
+    answer comes back through OnResume rather than from here.
+
+    The ordering is not cosmetic - each hook's doc in HttpContext says why - and
+    a hook that declines (returns False) falls through to the next one. }
+  if Assigned(FOutbound) then
+  begin
+    Call := nil;
+    if FOutbound(Req, Call) and (Call <> nil) then
+    begin
+      FParkKeepAlive := KeepAlive;
+      Delete(FInput, 1, Res.Consumed);
+      Inc(FRequestsServed);
+      if (FHost <> nil) and FHost.ParkOnOutbound(FSlot, Call) then
+      begin
+        FParked := True;
+        FRequestState.AdvanceStage(0, rsFollowup);
+        Exit(paPark);
+      end;
+      { No host, or the outbound table is full. Fail closed with a 503 rather
+        than parking on something nobody drives - the built-in path's rule. }
+      BuildErrorResponse(Status503ServiceUnavailable,
+        'Service Unavailable' + #10, False);
+      FRequestState.FinishLifecycle(0);
+      FRequestState.FinishScope(0);
+      Exit(paClose);
+    end;
+  end;
+
+  if Assigned(FFileHook) then
+  begin
+    HookPath := '';
+    HookStatus := 200;
+    HookType := 'application/octet-stream';
+    if FFileHook(Req, HookPath, HookStatus, HookType) then
+    begin
+      if (FHost <> nil) and
+         FHost.ParkOnFile(FSlot, HookPath, HookStatus, HookType) then
+      begin
+        FParkKeepAlive := KeepAlive;
+        Delete(FInput, 1, Res.Consumed);
+        Inc(FRequestsServed);
+        FParked := True;
+        FRequestState.AdvanceStage(0, rsFollowup);
+        Exit(paPark);
+      end;
+      { The hook claimed it but no host could serve it. Fall through to the
+        inline handler rather than closing: a 404 for a missing asset is the
+        handler's decision, the same rule the built-in path follows. }
+    end;
+  end;
+
+  if Assigned(FOffload) then
+  begin
+    HookPath := '';
+    BusyMs := 0;
+    if FOffload(Req, HookPath, BusyMs) then
+    begin
+      FParkKeepAlive := KeepAlive;
+      Delete(FInput, 1, Res.Consumed);
+      Inc(FRequestsServed);
+      if (FHost <> nil) and FHost.ParkOnWork(FSlot, HookPath, BusyMs) then
+      begin
+        FParked := True;
+        FRequestState.AdvanceStage(0, rsFollowup);
+        Exit(paPark);
+      end;
+      { The pool is full: fail closed with a 503 rather than queueing without
+        limit, which is what stops a slow disk becoming an OOM. }
+      BuildErrorResponse(Status503ServiceUnavailable,
+        'Service Unavailable' + #10, False);
+      FRequestState.FinishLifecycle(0);
+      FRequestState.FinishScope(0);
+      Exit(paClose);
+    end;
+  end;
+
+  { THE HANDLER IS ABOUT TO RUN. Published here and not earlier: after the
+    hooks, so a parked request does not claim handler time it never spent. }
+  FRequestState.AdvanceStage(0, rsHandling);
 
   Ctx := Default(TRequestContext);
   Ok := False;
@@ -508,13 +663,75 @@ end;
 
 procedure THttpProtocol.OnClosed;
 begin
-  { The connection is going, possibly mid-request: finish the lifecycle so
-    rsCompleted is never missed, and drop the producer. }
+  { The connection is going, possibly mid-request or mid-park: finish the
+    lifecycle so rsCompleted is never missed, and drop the producer. }
   FRequestState.FinishLifecycle(0);
   FRequestState.FinishScope(0);
   FStreamBody := False;
   FStreamProducer := nil;
+  FParked := False;
   FClosed := True;
+end;
+
+procedure THttpProtocol.ApplyHooks(AOffload: TOffloadHook;
+  AOutbound: TOutboundHook; AFileHook: TFileHook);
+begin
+  { The LOOP's three hooks, handed to the protocol it did not construct. The
+    reactor applies its application settings to itself, then calls this so the
+    protocol path consults the same hooks the built-in path did. }
+  FOffload := AOffload;
+  FOutbound := AOutbound;
+  FFileHook := AFileHook;
+end;
+
+function THttpProtocol.OnResume: TProtocolAction;
+var
+  Status: Word;
+  Body: string;
+  KeepAlive: Boolean;
+begin
+  { Whatever the connection parked on has finished. Take the result and
+    serialise it through the ONE serialiser, so a resumed response is framed
+    exactly as an inline one would have been. }
+  Result := paContinue;
+  if not FParked then
+    Exit(paContinue);
+  FParked := False;
+
+  KeepAlive := FParkKeepAlive;
+  Status := 0;
+  Body := '';
+  if (FHost = nil) or (not FHost.TakeParked(FSlot, Status, Body)) then
+  begin
+    { The host has no result: an outbound call that failed, or an outcome that
+      was already taken. A 502 is the honest answer - never a silent close,
+      which would leave the client guessing. }
+    BuildErrorResponse(Status502BadGateway, 'Bad Gateway' + #10, False);
+    FRequestState.AdvanceStage(0, rsResponded);
+    FRequestState.FinishLifecycle(0);
+    FRequestState.FinishScope(0);
+    Result := paClose;
+    Exit;
+  end;
+
+  if not BuildErrorResponse(Status, Body, KeepAlive) then
+  begin
+    { The result did not fit the sink. Close rather than send a truncated
+      response that lies about its Content-Length. }
+    FRequestState.AdvanceStage(0, rsResponded);
+    FRequestState.FinishLifecycle(0);
+    FRequestState.FinishScope(0);
+    Result := paClose;
+    Exit;
+  end;
+
+  FRequestState.AdvanceStage(0, rsResponded);
+  FRequestState.FinishLifecycle(0);
+  FRequestState.FinishScope(0);
+  if KeepAlive then
+    Result := paRespond
+  else
+    Result := paClose;
 end;
 
 function THttpProtocol.TakeUpgrade: IConnectionProtocol;

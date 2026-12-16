@@ -30,6 +30,7 @@ uses
   Arena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
   ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetOutbound, NetListen,
   NetTlsCert, NetReactorCore, HttpRespond, HttpRequestState, HttpDispatch,
+  HttpProtocol,
   LogCore, LogFacade,
   EventBus, EventIpc;
 
@@ -209,6 +210,15 @@ type
       and the three clocks live here. }
     FHttp: array of TConnHttpState;
     FStreamProducers: array of TBodyProduce;
+    { THE PARKED RESULT, keyed by slot: what a worker or an outbound call
+      produced for a connection whose protocol parked. The protocol picks it up
+      through IProtocolHost.TakeParked when the reactor calls OnResume, so the
+      outcome crosses the seam as a value (status + body) rather than the
+      reactor building the response itself - which would bypass the protocol's
+      serialiser and loss its framing. }
+    FParkedStatus: array of Word;
+    FParkedBody: array of string;
+    FParkedReady: array of Boolean;
     { The reactor as an IProtocolHost, created on first use. Interface, so the
       reference is counted - and the host's back-pointer is a plain field, so
       there is no cycle. }
@@ -320,6 +330,11 @@ type
       come. Found by the upgrade test, which saw the 101 but not the frame the
       replacement queued. }
     procedure DriveProtocolWritable(ASlot: Integer);
+    { A connection that was PARKED (paPark) has something to say now: what it
+      parked on completed. Ask the protocol to resume, queue whatever it
+      produces, and re-arm interest. The mirror of DriveProtocol for a
+      connection that is not being read. }
+    procedure ResumeProtocol(ASlot: Integer);
     { Complete a paUpgrade: queue the OLD protocol's output, swap in the
       replacement, then queue the NEW protocol's output. Both must reach the
       socket and in that order - the 101 before the first frame. }
@@ -651,12 +666,18 @@ begin
   SetLength(FHttp, ConnectionCount);
   SetLength(FStreamModes, ConnectionCount);
   SetLength(FStreamProducers, ConnectionCount);
+  SetLength(FParkedStatus, ConnectionCount);
+  SetLength(FParkedBody, ConnectionCount);
+  SetLength(FParkedReady, ConnectionCount);
   for I := 0 to ConnectionCount - 1 do
   begin
     { fd 0 is STDIN: a zeroed FileFd would mean "stream standard input". }
     FHttp[I].FileFd := -1;
     FStreamModes[I] := bmEmpty;
     FStreamProducers[I] := nil;
+    FParkedStatus[I] := 0;
+    FParkedBody[I] := '';
+    FParkedReady[I] := False;
   end;
   for I := 0 to ConnectionCount - 1 do
   begin
@@ -1057,6 +1078,72 @@ begin
   end;
 end;
 
+procedure TReactor.ResumeProtocol(ASlot: Integer);
+var
+  P: PConnection;
+  R: IResumableProtocol;
+  Action: TProtocolAction;
+  OutSlice: TSlice;
+begin
+  P := Conn(ASlot);
+  if (P = nil) or (P^.State = csFree) then
+    Exit;
+  if FProtocols[ASlot] = nil then
+    Exit;
+
+  { A PROTOCOL THAT NEVER PARKS has no resume entry point and nothing to say:
+    the parked result belongs to a protocol that asked for the park. }
+  if not Supports(FProtocols[ASlot], IResumableProtocol, R) then
+    Exit;
+
+  Action := R.OnResume;
+
+  { A RESUMED PROTOCOL MAY UPGRADE OR CLOSE. The same order as DriveProtocol:
+    the upgrade is completed before the generic output path, because paUpgrade
+    also produces output (the response) and taking output first would consume it
+    and never reach the swap. }
+  if Action = paUpgrade then
+  begin
+    OutSlice := FProtocols[ASlot].TakeOutput;
+    SwapProtocol(ASlot, OutSlice);
+    Exit;
+  end;
+
+  { Output first, whatever the action: a protocol that answers and then closes
+    must have its answer flushed before the fd goes. }
+  OutSlice := FProtocols[ASlot].TakeOutput;
+  if OutSlice.Len > 0 then
+  begin
+    if not QueueProtocolOutput(ASlot, OutSlice, Action = paClose) then
+    begin
+      CloseConnection(ASlot);
+      Exit;
+    end;
+    P^.State := csWriting;
+    FCore.WantWrite(P);
+    Exit;
+  end;
+
+  case Action of
+    paClose:
+      CloseConnection(ASlot);
+    paPark:
+      begin
+        { It parked AGAIN - a streamed body that is not ready yet, for instance.
+          Stay unwatched until whatever it waits for completes. }
+        P^.State := csWaiting;
+        FCore.Unwatch(P);
+      end;
+    paUpgrade, paContinue, paRespond:
+      begin
+        { Nothing more to say right now, and the connection was parked mid-
+          request: re-arm the READ so the next pipelined request is served. }
+        P^.State := csReading;
+        FCore.WantRead(P);
+      end;
+  end;
+end;
+
 procedure TReactor.SweepTimeouts;
 var
   I: Integer;
@@ -1158,6 +1245,19 @@ begin
     P := Conn(Outcome.Slot);
     if P^.State <> csWaiting then
       Continue;
+
+    { A PARKED PROTOCOL ANSWERS THROUGH ITSELF. Stow the outcome where the
+      protocol's TakeParked will find it and let OnResume serialise it, so the
+      response is framed by the ONE serialiser - building it here would bypass
+      the protocol's sink and lose its framing entirely. }
+    if FProtocols[Outcome.Slot] <> nil then
+    begin
+      FParkedStatus[Outcome.Slot] := Outcome.Status;
+      FParkedBody[Outcome.Slot] := Outcome.Body;
+      FParkedReady[Outcome.Slot] := True;
+      ResumeProtocol(Outcome.Slot);
+      Continue;
+    end;
 
     { Only now is the lifecycle certainly the one that submitted this work: a
       slot in csWaiting cannot have begun a new request, because ServeRequests is
@@ -1333,11 +1433,23 @@ end;
 function TReactorHost.TakeParked(ASlot: Integer; out AStatus: Word;
   out ABody: string): Boolean;
 begin
-  { NOT YET - Phase 2c step 3. The work-pool and outbound outcomes are still
-    answered by DrainWork and CoreOnOutboundDone, so nothing is parked to take. }
+  { ONE TAKE PER PARK. The flag is cleared here so a second OnResume cannot
+    answer the same parked request twice - the reactor would then have sent two
+    responses for one request on a keep-alive connection. }
   AStatus := 0;
   ABody := '';
   Result := False;
+  if Reactor = nil then
+    Exit;
+  if (ASlot < 0) or (ASlot >= ConnectionCount) then
+    Exit;
+  if not Reactor.FParkedReady[ASlot] then
+    Exit;
+  Reactor.FParkedReady[ASlot] := False;
+  AStatus := Reactor.FParkedStatus[ASlot];
+  ABody := Reactor.FParkedBody[ASlot];
+  Reactor.FParkedBody[ASlot] := '';
+  Result := True;
 end;
 
 
@@ -1650,6 +1762,7 @@ procedure TReactor.CoreOnAccept(const AConn: PCoreConnection);
 var
   Slot: Integer;
   Host: TReactorHost;
+  Hooks: IHttpHooks;
 begin
   Slot := AConn^.Slot;
 
@@ -1688,6 +1801,13 @@ begin
       FHost := Host;
     end;
     FProtocols[Slot] := FProtocolFactory(FHost, Slot);
+    { APPLY THE THREE HOOKS the reactor owns. A protocol that can consult them
+      (IHttpHooks) gets the same hooks the built-in path used, so a route that
+      offloads, proxies or serves a static file behaves identically on either
+      path. A protocol that does not implement the interface pays one Supports
+      per accept and never parks. }
+    if Supports(FProtocols[Slot], IHttpHooks, Hooks) then
+      Hooks.ApplyHooks(FOffload, FOutbound, FFileHook);
   end;
 
   { TLS FIRST, before any byte is read. StartTls may close the connection
@@ -1867,6 +1987,37 @@ begin
     Exit;
 
   P^.WaitingOutbound := False;
+
+  { A PARKED PROTOCOL ANSWERS THROUGH ITSELF. Stow the outcome for TakeParked
+    and let OnResume serialise it, so the response is framed by the ONE
+    serialiser rather than by BuildResponse here, which would bypass the
+    protocol's sink entirely. }
+  if FProtocols[ASlot] <> nil then
+  begin
+    if ATakeResultOk then
+    begin
+      FParkedStatus[ASlot] := AStatus;
+      FParkedBody[ASlot] := ABody;
+    end
+    else
+    begin
+      { Not a stowed 502: the protocol answers its OWN 502 when TakeParked
+        reports nothing, so the framing stays its own. }
+      FParkedStatus[ASlot] := 0;
+      FParkedBody[ASlot] := '';
+    end;
+    FParkedReady[ASlot] := ATakeResultOk;
+    if not ATakeResultOk then
+    begin
+      { There is no result to take. Resume anyway so the protocol answers 502
+        through its own serialiser - TakeParked returning False is exactly the
+        signal it uses. }
+      ResumeProtocol(ASlot);
+      Exit;
+    end;
+    ResumeProtocol(ASlot);
+    Exit;
+  end;
 
   if not ATakeResultOk then
   begin
