@@ -202,3 +202,67 @@ config (router, the three handlers, middleware chain, request state) set once;
 the cascade, the middleware wrap and the error boundary that currently lives in
 `ServeRequests`. `ServeRequests` keeps the parse, the hooks and the stage
 advances.
+
+## Step 4 — the pieces are IN; only the reactor wiring remains
+
+Done and committed: `ITlsMemorySession` (`3073b0e`) and `TTlsProtocol`
+(`c06088d`, `src/net/NetTlsProtocol.pas`, 5 tests, no socket). What is left is
+to point the reactor at the decorator instead of its own TLS code.
+
+### The exact wiring, surveyed at `c06088d`
+
+Today (fd-driven TLS, ~63 references in `ServerHttpReactor.pas`):
+
+- `CoreOnAccept` builds `FProtocols[Slot] := FProtocolFactory`, then calls
+  `StartTls(Slot)` — the START is on the connection path, not the protocol.
+- `OnReadable` has a TLS guard BEFORE the protocol path: `if TlsState <>
+  tlsReady then if not DriveTls then Exit` — so a TLS connection is stepped by
+  the reactor, not by its protocol.
+- `OnWritable` checks `FProtocols[ASlot] <> nil` FIRST, then a handshake-step
+  branch — the two orders differ between Read and Write, which is itself a
+  smell the wiring removes.
+- `DriveProtocol` reads through `ConnRecv` and writes through
+  `ConnSend`/`QueueProtocolOutput`; both are TLS-aware.
+- `SweepTimeouts` checks `HandshakeDeadlineMs` with `TlsState = tlsHandshake`.
+- `FTlsFileBuf` is the bounce buffer for `/static` over TLS (sendfile cannot
+  encrypt).
+
+### The change (one commit, gated by TestTlsReactor + boot smoke)
+
+1. `CoreOnAccept`: when `FTlsEnabled` and a `FProtocolFactory` is assigned,
+   `FProtocols[Slot] := TTlsProtocol.Create(FTlsCred, FProtocolFactory())`;
+   otherwise `FProtocols[Slot] := FProtocolFactory` exactly as now. `StartTls`
+   is not called on that path.
+2. Delete `StartTls`, `DriveTls`, `CloseTls`, `FTlsSessions`, the `TlsState`
+   guards in `OnReadable`, the handshake branch in `OnWritable`, the
+   `FTlsSessions` branches in `ConnRecv`/`ConnSend` — the decorator owns the
+   handshake and the record framing.
+3. `ConnRecv`/`ConnSend` become plain `fpRecv`/`fpSend` again, so
+   `DriveProtocol` reads the socket once and the decorator does the TLS.
+4. `SweepTimeouts`'s handshake deadline: keep `FHandshakeTimeoutMs` and
+   `HttpFor(P)^.HandshakeDeadlineMs`, but the state test becomes
+   "the protocol is a `TTlsProtocol` still in `tlsWrappedHandshake`" — reachable
+   via `(FProtocols[I] as TTlsProtocol).State`, so `src/server` now uses
+   `NetTlsProtocol`. (Alternative: `TTlsProtocol` exposes the deadline itself;
+   decided against — the deadline is a POLICY, and the reactor already owns the
+   other two.)
+5. `FTlsFileBuf` stays in the reactor: serving a file over TLS is the reactor's
+   `ServeFromFile`/`OnWritable` path, not the protocol's. Its write goes through
+   the flush path, which is now protocol output — so the bounce buffer must
+   queue into `QueueProtocolOutput`, i.e. the sendfile-over-TLS path still goes
+   through the protocol. **This is the fiddliest part** — check
+   `OnWritable`'s `FTlsFileBuf` branch against the new protocol-output path.
+6. `--tls-self-signed` and `TestTlsReactor`'s 12 tests are the gate; also
+   re-verify the boot smoke at `--tls-self-signed` (it is NOT in `boot_smoke.sh`
+   today — consider adding a TLS smoke step).
+
+### What NOT to change
+
+- `ServerSettings.ApplyTo` keeps setting `TlsEnabled`/`TlsCredentials`; the
+  reactor turns them into the decorator on accept, so nothing above changes.
+- The demo's `MakeProtocol` (THttpProtocol + OnWebSocket) is unchanged; TLS
+  wrapping happens in the reactor, so a WebSocket over TLS is the *inner*
+  protocol's own `TakeUpgrade` — and `TTlsProtocol` currently REFUSES an inner
+  `paUpgrade` (stated in its header). That refusal is correct until the
+  upgrade-over-TLS question is decided; it will make `--ws --tls-self-signed`
+  fail cleanly rather than silently, which is the right first move.
