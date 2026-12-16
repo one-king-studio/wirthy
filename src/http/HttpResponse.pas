@@ -38,6 +38,18 @@ const
   MaxHeaderCount = 64;
   MaxHeaderBytes = 16 * 1024;
 
+  { The largest response the SERVER will build in one buffer (64 MiB). Beyond
+    this the response builder fails closed rather than sending a truncated body
+    that lies about its Content-Length. It is a POLICY limit (memory per
+    connection), not an implementation ceiling.
+
+    NAMED `HttpMaxResponseBytes`, not `MaxResponseBytes`, because
+    HttpExchange.pas already exports a `MaxResponseBytes` of its own (16 MiB, the
+    CLIENT-side ceiling). Two used units exporting one identifier is a silent
+    shadowing trap in Pascal - the later unit in the uses clause wins - so the
+    server-side cap gets a name that cannot be confused with the client's. }
+  HttpMaxResponseBytes = 64 * 1024 * 1024;
+
 type
   TBodyMode = (bmEmpty, bmFixed, bmStreaming);
 
@@ -246,6 +258,13 @@ begin
   FFixedLen := -1;
   FProduce := nil;
   FBody := SliceEmpty;
+  { FBodyOwned MUST be reset here, or a response record whose storage was never
+    zeroed (a stack local, or a record reused without ReleaseBody) starts out
+    claiming to own a heap body. ReleaseBody then frees whatever FBody happens
+    to point at - arena memory it does not own - and the crash lands in the
+    allocator, nowhere near the cause. Found by TestHttpRespond, whose local
+    TResponse records are uninitialised stack. }
+  FBodyOwned := False;
   FBodyStarted := False;
   FChunked := False;
 end;

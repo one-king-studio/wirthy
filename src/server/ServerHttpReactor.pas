@@ -29,7 +29,7 @@ uses
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   Arena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
   ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetOutbound, NetListen,
-  NetTlsCert, NetReactorCore, LogCore, LogFacade, EventBus, EventIpc;
+  NetTlsCert, NetReactorCore, HttpRespond, LogCore, LogFacade, EventBus, EventIpc;
 
 const
   ConnectionCount = 10000;
@@ -58,13 +58,11 @@ const
     a working network, and TLS has its own retry. }
   HandshakeTimeoutMs = 10000;
 
-  { The largest response the reactor will build in one buffer. Beyond this it
-    fails closed with 503 rather than closing the connection silently. This is a
-    POLICY limit (memory per connection), not an implementation ceiling - the
-    buffer is allocated at whatever size the response needs. Streaming responses
-    via writev would remove it entirely; that is the next step, not a requirement
-    for correctness. }
-  MaxResponseBytes = 64 * 1024 * 1024;
+  { HttpMaxResponseBytes used to be declared here. It now lives in
+    src/http/HttpResponse.pas, next to the response shape it caps, because the
+    response serialiser is being extracted to src/http and a src/http unit
+    cannot `uses` a src/server one. One definition, not two. }
+
 
   { Per-request arena for response headers and small bodies. Fixed size, never
     grown - see the note in the constructor. }
@@ -1444,20 +1442,11 @@ end;
 
 procedure TReactor.ResetResponseState(ASlot: Integer; P: PConnection);
 begin
-  { Every field describing a PENDING RESPONSE. Buffers are deliberately untouched:
-    they are this connection's working storage with their own class-size
-    accounting. This clears only the per-RESPONSE description, which is what must
-    not leak from one request into the next on a reused connection. }
-  P^.WriteLen := 0;
-  HttpFor(P)^.CloseAfterWrite := False;
-  HttpFor(P)^.StreamBody := False;
+  { EXTRACTION STEP 1: the connection/HTTP-state half is in HttpRespond. The
+    per-slot stream arrays are the reactor's, so they are cleared here. }
+  HttpRespond.ResetResponseState(P, HttpFor(P));
   FStreamProducers[ASlot] := nil;
-  HttpFor(P)^.StreamDone := False;
   FStreamModes[ASlot] := bmEmpty;
-  { FileFd is left alone on purpose: it is set to -1 in ReleaseSlot and on accept,
-    and a descriptor still open here belongs to a stream that has not finished -
-    closing it out from under OnWritable would truncate a body already promised
-    to the client. }
 end;
 
 function TReactor.EnsureLifecycle(ASlot: Integer): TLifecycle;
@@ -2129,89 +2118,17 @@ end;
 function TReactor.BuildResponse(ASlot: Integer; AStatus: Word;
   const ABody: string; AKeepAlive: Boolean): Boolean;
 var
-  Head: string;
-  Total: Int64;
-  BodyLen: Int64;
   P: PConnection;
-  ConnHdr: string;
+  CloseAfterWrite: Boolean;
 begin
+  { EXTRACTION STEP 1: the serialiser itself is in src/http/HttpRespond.pas and
+    takes the connection, the HTTP state and the pool as parameters. This method
+    is the reactor-side adapter for the ~10 call sites that still address a slot;
+    it adds nothing but the lookup. The remaining work of the step is to move
+    those call sites onto the pure routine and delete this. }
   P := Conn(ASlot);
-  if AKeepAlive then
-    ConnHdr := 'keep-alive'
-  else
-    ConnHdr := 'close';
-
-  BodyLen := Length(ABody);
-
-  { ONE header form for both sizes. The old code closed the connection for
-    anything over BufClassLarge (16 KiB), which meant the server could not send a
-    100 KB JSON response or a file at all - that was the real bug behind the
-    /file truncation.
-
-    The cap is now a POLICY limit (MaxResponseBytes, memory per connection)
-    checked BEFORE building, failing closed with a definite answer rather than a
-    silent close. The buffer itself is allocated at whatever size the response
-    needs; small responses still come from the pool and cost nothing extra. }
-  if BodyLen > MaxResponseBytes then
-  begin
-    Result := False;
-    Exit;
-  end;
-
-  Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
-    + 'Date: ' + HttpDateNow + #13#10
-    + 'Content-Length: ' + IntToStr(BodyLen) + #13#10
-    + 'Content-Type: text/plain'#13#10
-    + 'Connection: ' + ConnHdr + #13#10
-    + #13#10;
-
-  Total := Int64(Length(Head)) + BodyLen;
-
-  { Reuse the existing write buffer if it is big enough; otherwise take a new
-    one. For a response larger than every pool class, the pool cannot serve it,
-    so allocate directly and mark the capacity as -Size so Release knows it was
-    not pooled. }
-  if (P^.WriteBuf = nil) or (Total > WriteCapacity(P)) then
-  begin
-    if P^.WriteBuf <> nil then
-    begin
-      if P^.WriteCap > 0 then
-        FCore.Pool.Release(P^.WriteBuf, P^.WriteCap)
-      else
-        FreeMem(P^.WriteBuf);
-      P^.WriteBuf := nil;
-      P^.WriteCap := 0;
-    end;
-
-    if Total <= BufClassLarge then
-    begin
-      P^.WriteBuf := FCore.Pool.Acquire(Total);
-      if P^.WriteBuf = nil then
-      begin
-        Result := False;
-        Exit;
-      end;
-      P^.WriteCap := FCore.Pool.ClassSize(Total);
-    end
-    else
-    begin
-      { Not a pooled size: one exact allocation. Freed in ReleaseSlot. }
-      P^.WriteBuf := GetMem(Total);
-      if P^.WriteBuf = nil then
-      begin
-        Result := False;
-        Exit;
-      end;
-      P^.WriteCap := -Integer(Total);
-    end;
-  end;
-
-  Move(Head[1], P^.WriteBuf^, Length(Head));
-  if BodyLen > 0 then
-    Move(ABody[1], (P^.WriteBuf + Length(Head))^, BodyLen);
-  P^.WriteLen := Integer(Total);
-  HttpFor(P)^.CloseAfterWrite := not AKeepAlive;
-  Result := True;
+  Result := HttpRespond.BuildResponse(P, HttpFor(P), FCore.Pool,
+    AStatus, ABody, AKeepAlive, CloseAfterWrite);
 end;
 
 { Hand the protocol bytes to the socket's write queue.
@@ -2227,7 +2144,7 @@ begin
   Result := False;
   if AOut.Len = 0 then
     Exit(True);
-  if AOut.Len > PtrUInt(MaxResponseBytes) then
+  if AOut.Len > PtrUInt(HttpMaxResponseBytes) then
     Exit;
   P := Conn(ASlot);
 
@@ -2264,95 +2181,22 @@ end;
 function TReactor.BuildResponseFrom(ASlot: Integer; var AResponse: TResponse;
   AKeepAlive: Boolean): Boolean;
 var
-  HeadBuf: array[0..2047] of Byte;
-  HeadLen, Total: PtrUInt;
   P: PConnection;
+  CloseAfterWrite, StreamBody: Boolean;
+  StreamMode: TBodyMode;
+  Producer: TBodyProduce;
 begin
-  Result := False;
+  { EXTRACTION STEP 1: the serialiser is in src/http/HttpRespond.pas. This is
+    the reactor-side adapter: it resolves the slot and then writes the streaming
+    dispositions into the per-slot arrays, which stay the reactor's. }
   P := Conn(ASlot);
-
-  { Connection is NOT set here. The dispatcher sets it before calling the
-    handler, because choosing a body mode closes the headers - a late SetHeader
-    raises, correctly. Setting it here crashed the server on the first request. }
-  HeadLen := AResponse.WriteHead(@HeadBuf[0], SizeOf(HeadBuf));
-  if HeadLen = 0 then
-    Exit;
-
-  { A PRODUCER means the body is pulled, regardless of Mode. Keying this on
-    `Mode = bmStreaming` was wrong: Pipe with a known length deliberately sets
-    bmFixed so the wire carries Content-Length and no chunk framing, and that
-    response then fell through to the buffered branch below, which copies
-    AResponse.Body - empty for a producer - and sent headers with ZERO body
-    bytes. A 200 with a correct Content-Length and no body is worse than an
-    error: the client waits for bytes that never come. }
-  if Assigned(AResponse.Produces) then
+  Result := HttpRespond.BuildResponseFrom(P, HttpFor(P), FCore.Pool,
+    AResponse, AKeepAlive, CloseAfterWrite, StreamBody, StreamMode, Producer);
+  if Result and StreamBody then
   begin
-    { Headers only; the producer is pulled by OnWritable. }
-    if (P^.WriteBuf = nil) or (HeadLen > WriteCapacity(P)) then
-    begin
-      if P^.WriteBuf <> nil then
-      begin
-        if P^.WriteCap > 0 then FCore.Pool.Release(P^.WriteBuf, P^.WriteCap)
-        else FreeMem(P^.WriteBuf);
-        P^.WriteBuf := nil;
-        P^.WriteCap := 0;
-      end;
-      P^.WriteBuf := FCore.Pool.Acquire(HeadLen);
-      if P^.WriteBuf = nil then Exit;
-      P^.WriteCap := FCore.Pool.ClassSize(HeadLen);
-    end;
-    Move(HeadBuf[0], P^.WriteBuf^, HeadLen);
-    P^.WriteLen := Integer(HeadLen);
-    HttpFor(P)^.CloseAfterWrite := not AKeepAlive;
-    HttpFor(P)^.StreamBody := True;
-    { RESET, or the second streamed response on a keep-alive connection hangs:
-      the drain loop is gated on `StreamBody and not StreamDone`, and StreamDone
-      is still true from the previous request's completion. Same class of bug as
-      the signed WriteCap - state that is initialised on accept but not on
-      reuse. }
-    HttpFor(P)^.StreamDone := False;
-    FStreamModes[ASlot] := AResponse.Mode;
-    FStreamProducers[ASlot] := AResponse.Produces;
-    Result := True;
-    Exit;
+    FStreamModes[ASlot] := StreamMode;
+    FStreamProducers[ASlot] := Producer;
   end;
-
-  { bmFixed / bmEmpty: head and body in one buffer, one send - the path we
-    measured at 3 GB/s. }
-  Total := HeadLen + AResponse.Body.Len;
-  if Int64(Total) > MaxResponseBytes then
-    Exit;
-
-  if (P^.WriteBuf = nil) or (Total > WriteCapacity(P)) then
-  begin
-    if P^.WriteBuf <> nil then
-    begin
-      if P^.WriteCap > 0 then FCore.Pool.Release(P^.WriteBuf, P^.WriteCap)
-      else FreeMem(P^.WriteBuf);
-      P^.WriteBuf := nil;
-      P^.WriteCap := 0;
-    end;
-    if Total <= BufClassLarge then
-    begin
-      P^.WriteBuf := FCore.Pool.Acquire(Total);
-      if P^.WriteBuf = nil then Exit;
-      P^.WriteCap := FCore.Pool.ClassSize(Total);
-    end
-    else
-    begin
-      P^.WriteBuf := GetMem(Total);
-      if P^.WriteBuf = nil then Exit;
-      P^.WriteCap := -Integer(Total);
-    end;
-  end;
-
-  Move(HeadBuf[0], P^.WriteBuf^, HeadLen);
-  if AResponse.Body.Len > 0 then
-    Move(AResponse.Body.P^, (P^.WriteBuf + HeadLen)^, AResponse.Body.Len);
-  P^.WriteLen := Integer(Total);
-  HttpFor(P)^.CloseAfterWrite := not AKeepAlive;
-  HttpFor(P)^.StreamBody := False;
-  Result := True;
 end;
 
 function TReactor.ServeFromFile(ASlot: Integer; const APath: string;

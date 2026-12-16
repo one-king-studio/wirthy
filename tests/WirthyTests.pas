@@ -19,7 +19,7 @@ uses
   TestVersion, TestArena, TestSlice, TestSerializable,
   TestResp, TestJson, TestToml,
   TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
-  TestNetBufferPool, TestHttpReactor, TestNetAsyncBridge, TestHttpResponse,
+  TestNetBufferPool, TestHttpReactor, TestNetAsyncBridge, TestHttpResponse, TestHttpRespond,
   TestHttpLifecycle, TestHttpRouter, TestContainerRegistry, TestNetTls,
   TestLogCore, TestLogFacade, TestEventWire, TestEventBus, TestEventIpc,
   TestBusCluster,
