@@ -91,12 +91,7 @@ type
       size-class accounting silently rather than failing. The HTTP layer used the
       sign for years; this flag is what lets it stop. }
     WriteDirect: Boolean;
-    { Absolute deadline in GetTickCount64 milliseconds, or 0 for none. }
-    DeadlineMs: Int64;
-    { Opaque to the core; passed back to the expiry callback. }
-    DeadlineTag: Integer;
-    { True while parked on an outbound call, so the sweep does not also treat it
-      as idle. }
+    { True while parked on an outbound call. }
     WaitingOutbound: Boolean;
     { This connection's index in the table. STORED, not derived: the app's
       callbacks are handed a PCoreConnection, and it must be able to key its own
@@ -112,11 +107,6 @@ type
   end;
 
   PCoreConnection = ^TCoreConnection;
-
-  { Called when a connection's deadline has passed. The APP decides what that
-    means — the core only knows the deadline expired. Returning True means the
-    app has taken responsibility (typically by closing the connection). }
-  TDeadlineExpired = function(AConn: PCoreConnection): Boolean of object;
 
   TCoreListener = procedure(const AConn: PCoreConnection) of object;
 
@@ -142,8 +132,6 @@ type
       on this project. 0 means "resume next turn", which is only safe when
       something else certainly freed a descriptor. }
     AcceptRetryMs: Int64;
-    { How often the generic deadline sweep walks the table. }
-    SweepIntervalMs: Integer;
   end;
 
   { The app drives this connection's I/O itself. Called on a readable (or
@@ -192,16 +180,8 @@ type
     FOutboundSlot: array of Integer;
     FProtocolFactory: TProtocolFactory;
     FRunning: Boolean;
-    FDeadlineExpired: TDeadlineExpired;
     FOnAccept: TCoreListener;
     FOnClose: TCoreListener;
-    FSweepIntervalMs: Integer;
-    FLastSweepMs: Int64;
-    { How many connections currently carry a deadline. The sweep walks 10,000
-      slots, so it must not run when nothing can expire: an app that schedules no
-      deadlines - the HTTP reactor has its own three-policy sweep - would
-      otherwise pay a full table walk twice a second for nothing. }
-    FDeadlineCount: Integer;
     FReadChunk: Integer;
     FEvents: array[0..255] of TIoEvent;
     FAcceptPaused: Boolean;
@@ -237,7 +217,6 @@ type
     procedure DriveOutbound(AIndex: Integer);
     function FreeOutboundSlot: Integer;
     function QueueOutput(ASlot: Integer; const AData: TSlice): Boolean;
-    procedure Sweep;
     procedure RaiseAccept;
   public
     constructor Create(APort: Integer);
@@ -272,11 +251,6 @@ type
     property BoundPort: Integer read FBoundPort;
     property ProtocolFactory: TProtocolFactory
       read FProtocolFactory write FProtocolFactory;
-    { Called for a connection whose deadline passed. Nil means "close it", which
-      is the safe default: an expiring deadline with nobody to interpret it must
-      not leak the slot. }
-    property OnDeadlineExpired: TDeadlineExpired
-      read FDeadlineExpired write FDeadlineExpired;
     property OnAccept: TCoreListener read FOnAccept write FOnAccept;
     property OnClose: TCoreListener read FOnClose write FOnClose;
 
@@ -326,8 +300,6 @@ type
     { Connections currently in a slot. }
     function ActiveCount: Integer;
     function ConnectionAt(ASlot: Integer): PCoreConnection;
-    { Park a connection with an absolute deadline. 0 clears it. }
-    procedure SetDeadline(ASlot: Integer; ADeadlineMs: Int64; ATag: Integer);
 
     { Park a connection on an OUTBOUND call the core will drive.
 
@@ -348,7 +320,6 @@ implementation
 const
   AcceptBacklog = 4096;
   DefaultReadChunk = 16 * 1024;
-  SweepEveryMs = 1000;
 
 constructor TReactorCore.Create(APort: Integer);
 var
@@ -361,15 +332,12 @@ begin
   FReserveFd := -1;
   FRunning := False;
   FReadChunk := DefaultReadChunk;
-  FSweepIntervalMs := SweepEveryMs;
-  FDeadlineCount := 0;
   { The conservative defaults: behave exactly as before this record existed, so
     every existing caller - including the five tests - is unaffected. }
   Config.AcceptBacklog := AcceptBacklog;
   Config.ReserveFd := True;
   Config.TcpNoDelay := False;
   Config.AcceptRetryMs := 0;
-  Config.SweepIntervalMs := SweepEveryMs;
   FListenFamily := lfIPv4Only;
   for I := 0 to CoreMaxExternal - 1 do
     FExtFds[I] := -1;
@@ -610,24 +578,6 @@ begin
   Result := @FConns[ASlot];
 end;
 
-procedure TReactorCore.SetDeadline(ASlot: Integer; ADeadlineMs: Int64;
-  ATag: Integer);
-var
-  Had: Boolean;
-begin
-  if (ASlot < 0) or (ASlot >= CoreMaxConnections) then
-    Exit;
-  Had := FConns[ASlot].DeadlineMs <> 0;
-  FConns[ASlot].DeadlineMs := ADeadlineMs;
-  FConns[ASlot].DeadlineTag := ATag;
-  { Keep the count honest in both directions: setting the first deadline on a
-    slot enables the sweep, clearing it may disable it entirely. }
-  if (ADeadlineMs <> 0) and not Had then
-    Inc(FDeadlineCount)
-  else if (ADeadlineMs = 0) and Had then
-    Dec(FDeadlineCount);
-end;
-
 procedure TReactorCore.ReleaseSlot(ASlot: Integer);
 var
   Pool: TBufferPool;
@@ -660,12 +610,6 @@ begin
   FConns[ASlot].WriteLen := 0;
   FConns[ASlot].WriteCap := 0;
   FConns[ASlot].WriteDirect := False;
-  { A slot going free must not leave a phantom deadline behind: the sweep would
-    walk forever for a connection that no longer exists. }
-  if FConns[ASlot].DeadlineMs <> 0 then
-    Dec(FDeadlineCount);
-  FConns[ASlot].DeadlineMs := 0;
-  FConns[ASlot].DeadlineTag := 0;
   FConns[ASlot].WaitingOutbound := False;
   FConns[ASlot].State := ccFree;
   FConns[ASlot].Fd := -1;
@@ -1145,46 +1089,12 @@ begin
   Result := True;
 end;
 
-procedure TReactorCore.Sweep;
-var
-  I: Integer;
-  Now64: Int64;
-  P: PCoreConnection;
-begin
-  { NOTHING CAN EXPIRE, so do not walk 10,000 slots to prove it. An app that
-    schedules no deadlines - the HTTP reactor keeps its own three-policy sweep -
-    would otherwise pay two full table walks a second for nothing. }
-  if FDeadlineCount <= 0 then
-    Exit;
-  Now64 := Int64(GetTickCount64);
-  for I := 0 to CoreMaxConnections - 1 do
-  begin
-    P := @FConns[I];
-    if P^.State = ccFree then
-      Continue;
-    if P^.DeadlineMs = 0 then
-      Continue;
-    if Now64 < P^.DeadlineMs then
-      Continue;
-    { THE APP DECIDES what an expired deadline means. With no handler, closing is
-      the safe default - an expiring deadline with nobody to interpret it must
-      not leak the slot. }
-    if Assigned(FDeadlineExpired) then
-    begin
-      if FDeadlineExpired(P) then
-        Continue;
-    end;
-    CloseSlot(I);
-  end;
-end;
-
 procedure TReactorCore.Run;
 var
   N, I: Integer;
   Tag: PtrUInt;
   Ready: TIoReady;
   Slot: Integer;
-  Now64: Int64;
 
   { Route readiness to whichever driver owns this connection: the attached
     protocol, or the app. Local routines because they are the loop's business and
@@ -1228,8 +1138,6 @@ var
   end;
 
 begin
-  if Config.SweepIntervalMs > 0 then
-    FSweepIntervalMs := Config.SweepIntervalMs;
   FRunning := True;
   while FRunning do
   begin
@@ -1306,14 +1214,6 @@ begin
         DriveWrite(Slot);
     end;
 
-    { The sweep runs on a timer, not every turn: walking 10k slots per event
-      would be pointless work under load and would never run when idle. }
-    Now64 := Int64(GetTickCount64);
-    if Now64 - FLastSweepMs >= FSweepIntervalMs then
-    begin
-      FLastSweepMs := Now64;
-      Sweep;
-    end;
   end;
 end;
 

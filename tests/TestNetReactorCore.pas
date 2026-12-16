@@ -95,11 +95,6 @@ type
     FRunner: TCoreRunner;
     FMaker: TCoreMaker;
     FPort: Integer;
-    { How many times the core reported an expired deadline. }
-    FDeadlineHits: Integer;
-    { Answer an expired deadline by CLOSING it, which is the documented contract:
-      returning True means the app took responsibility. }
-    function OnExpired(AConn: PCoreConnection): Boolean;
     procedure Start(AMake: TProtocolFactory);
     procedure Stop;
     function Connect: Integer;
@@ -119,11 +114,6 @@ type
     procedure TheCoreCarriesNoHttpDependency;
     { A slot is recycled after close, so the table does not leak. }
     procedure SlotsAreReleasedAfterClose;
-    { THE DEADLINE SWEEP FIRES, and fires ONLY when a deadline is set. The sweep
-      is skipped entirely when no connection carries one, so this test is what
-      proves the counter that gates it is maintained correctly - a wrong count
-      would silence the mechanism rather than break it loudly. }
-    procedure ADeadlineExpiresAndIsReported;
     { THE DRIVER SEAM: no protocol factory at all. The app reads, queues and
       flushes, and the core still owns the table and the close funnel. This is
       the shape the HTTP reactor uses. }
@@ -340,16 +330,6 @@ begin
   Stop;
   FreeAndNil(FMaker);
   inherited TearDown;
-end;
-
-{ Take responsibility for an expired deadline by closing the connection, which is
-  the documented contract: True means the app handled it, so the core must not
-  also close. Counting is what the test asserts on. }
-function TNetReactorCoreTest.OnExpired(AConn: PCoreConnection): Boolean;
-begin
-  Inc(FDeadlineHits);
-  FCore.Close(AConn^.Slot);
-  Result := True;
 end;
 
 function TNetReactorCoreTest.Connect: Integer;
@@ -577,40 +557,6 @@ begin
   finally
     Stop;
     Drv.Free;
-  end;
-end;
-
-procedure TNetReactorCoreTest.ADeadlineExpiresAndIsReported;
-var
-  Fd: Integer;
-  Deadline: Int64;
-begin
-  Start(FMaker.MakeEcho);
-  FDeadlineHits := 0;
-  FCore.OnDeadlineExpired := OnExpired;
-  try
-    Fd := Connect;
-    AssertTrue('connected', Fd >= 0);
-    Exchange(Fd, 'hi', 7, 1000);
-
-    { Park the slot with a deadline already in the past, so the very next sweep
-      must fire. The sweep runs at most once a second, so the wait below is the
-      honest bound rather than a guess. }
-    Deadline := Int64(GetTickCount64) - 1;
-    FCore.SetDeadline(0, Deadline, 0);
-
-    { Wait for the sweep to act. Polled rather than assumed. }
-    Deadline := Int64(GetTickCount64) + 3000;
-    while (FDeadlineHits = 0) and (Int64(GetTickCount64) < Deadline) do
-      Sleep(20);
-
-    AssertEquals('the expired deadline was reported exactly once', 1, FDeadlineHits);
-    { The handler closed it, so the peer sees EOF rather than a live socket. }
-    AssertEquals('the handler closed the connection', '',
-      Exchange(Fd, '', 1, 500));
-    fpClose(Fd);
-  finally
-    Stop;
   end;
 end;
 
