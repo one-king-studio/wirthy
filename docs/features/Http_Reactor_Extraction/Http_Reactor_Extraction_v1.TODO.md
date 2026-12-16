@@ -103,12 +103,61 @@ function remains in the reactor. What is left starts at the listed items.
       isolation, boot smoke. `TestTlsReactor`'s handshake-abandonment cases and
       the slowloris tests still pass, so the three timeout policies are intact.
 
-## Remaining: step 4 — TLS behind the protocol seam
+## Remaining: step 4 — TLS behind the protocol seam — **BLOCKED on a seam shape**
 
-Not started. `StartTls`, `DriveTls`, `CloseTls`, `FTlsSessions`, `FTlsFileBuf`
-and `FHandshakeTimeoutMs` become an `IConnectionProtocol` implementation, gated
-by `TestTlsReactor`'s 21 tests. This is the step that makes the seam cover HTTP,
-and where `ServeRequests`/`OnReadable`/`OnWritable` can finally move.
+Surveyed 2026-12-16. `StartTls`, `DriveTls`, `CloseTls`, `FTlsSessions`,
+`FTlsFileBuf` and `FHandshakeTimeoutMs` are the target (63 references), gated by
+`TestTlsReactor`. **It is not a mechanical move, and the obstacle is in `NetTls`.**
+
+### The obstacle: the TLS BIO owns the fd, `IConnectionProtocol` does not
+
+`ITlsSession` is driven by mbedTLS's **fd-backed BIO**: `NetTls.pas:615` does
+`mbedtls_ssl_set_bio(..., @TlsBioSend, @TlsBioRecv, nil)`, and those two
+callbacks call `fpSend`/`fpRecv` on `FBio.Fd` directly. The session reads and
+writes the SOCKET — it is never handed bytes.
+
+`IConnectionProtocol` is the opposite contract: the reactor reads the socket and
+calls `OnData(const AIncoming: TSlice)` (the doc even says "AIncoming is valid
+only for the duration of the call: it points into the connection's read
+buffer"), and takes bytes back through `TakeOutput`. **A protocol never touches
+an fd.** The core's own `TReactorCore.DriveProtocol` is the proof: it does
+`fpRecv` on the fd itself and hands the slice to the protocol.
+
+So `THttpTls` as an `IConnectionProtocol` cannot simply wrap `ITlsSession`:
+on the first `OnData` the session would go back to the socket for more bytes
+and hit EAGAIN while the reactor holds the real bytes in its slice.
+
+The reactor works today only because its protocol path is **already TLS-aware in
+a different way**: `TReactor.DriveProtocol` reads through `ConnRecv` (line 1007),
+which is the TLS-aware read — so TLS sits *under* the protocol seam, not behind
+it. And the comment at `ServerHttpReactor.pas:632` says it outright:
+`DELIBERATELY NOT FCore.ProtocolFactory. Protocols must stay behind this unit's
+TLS step; the core would drive them on raw ciphertext.`
+
+### What step 4 therefore needs first — pick one
+
+1. **A memory BIO in `NetTls`.** Give `ITlsSession` a second mode where the BIO
+   callbacks read from an input buffer and append to an output buffer instead of
+   calling `fpRecv`/`fpSend`. Then `OnData` feeds the buffer, `Step` runs, and
+   `TakeOutput` returns what the BIO produced. This is the standard way TLS is
+   put over a non-fd transport, and it is a change to `src/net/NetTls.pas` plus
+   its tests — **not** to the reactor. `TestTlsReactor`'s 12 tests (21 assertions
+   elsewhere) are the gate either way.
+2. **Keep TLS under the seam** and drop the "TLS behind `IConnectionProtocol`"
+   goal: accept that `ConnRecv`/`ConnSend` are the TLS-aware I/O pair and that
+   TLS is a property of the connection, not a protocol. Cheaper, and honest
+   about what the code already does — but it means the seam never covers TLS.
+
+**Recommendation: 1**, because a cache or SSE client that needs TLS would
+otherwise re-implement `ConnRecv`/`ConnSend` per protocol, which is the
+duplication the seam exists to remove. But it is a design decision for the
+operator, not a detail to pick inside a refactor step.
+
+### What step 4 is NOT
+
+Not blocked: `ServeRequests`/`OnReadable`/`OnWritable`. They could move to the
+dispatcher independently of the TLS question, since `ConnRecv`/`ConnSend` stay
+in the reactor as the TLS-aware pair.
 
 ## Close out
 
