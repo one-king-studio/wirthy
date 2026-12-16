@@ -60,9 +60,29 @@ function remains in the reactor. What is left starts at the listed items.
 
 ## Step 3 — the HTTP dispatch
 
-- [ ] `DispatchTerminal`, `DispatchAsLink`, `ServeRequests`, `OnReadable`,
-      `OnWritable` into a `THttpKernel` owned by the reactor
-- [ ] Gate: `make check`; `make boot-smoke`; throughput re-measure
+- [x] `DispatchTerminal` and `DispatchAsLink` (plus the response scratch, the
+      middleware chain and the four handler shapes) into `THttpDispatcher` in
+      `src/http/HttpDispatch.pas` — the name in the plan was `THttpKernel`; the
+      class is `THttpDispatcher` because that is what it turned out to be
+      (`efa27ed`, `1eb5424`)
+- [x] Prerequisite: the three handler types moved to `src/http/HttpContext.pas`
+      — a `src/http` dispatcher cannot use a `src/server` unit
+- [ ] `ServeRequests`, `OnReadable`, `OnWritable` into the same unit — **not
+      done.** They read the connection table, the pool, the core hooks and the
+      per-slot buffers; that is a larger move than the cascade and it belongs
+      with step 4 (the protocol seam), where those accesses get replaced by the
+      seam rather than moved.
+- [x] Gate: `make check` green (888 tests, leak, isolation, boot smoke at 1 and
+      2 workers) and the release binary re-verified — `/health`, `/big` 64 KiB,
+      `/stream` 40960 bytes, 404, JSON POST, `/config.toml`, stderr clean
+- [ ] Throughput re-measure — the plan's gate for this step. Not run yet:
+      `make bench SCALE=0.2`.
+- Still open from step 1: the reactor's three response adapters
+      (`BuildResponse`, `BuildResponseFrom`, `ResetResponseState`). The
+      dispatcher no longer uses them — it calls `HttpRespond` directly — but the
+      reactor's own error, offload and outbound paths still do, so they did not
+      become dead code in this step.
+
 
 ## Step 4 — TLS behind the protocol seam
 
