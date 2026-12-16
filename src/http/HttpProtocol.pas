@@ -41,7 +41,8 @@ uses
     the units it uses, so wrServer has to come in explicitly. }
   SysUtils, Slice, NetProtocol, NetOutbound, NetWebSocketFrame,
   NetWebSocket, HttpTypes, HttpParser, HttpResponse, HttpWebSocketUpgrade,
-  HttpContext, HttpRespond, HttpDispatch, HttpRequestState, HttpLifecycle;
+  HttpContext, HttpRespond, HttpDispatch, HttpRequestState, HttpLifecycle,
+  HttpFileBody;
 
 type
   { Produces a response for a parsed request. Same shape as the reactor's
@@ -107,6 +108,10 @@ type
     { Set while a park is in flight, so a second OnData cannot start a request
       on top of it. }
     FParked: Boolean;
+    { The bounded-buffer file body for a /static response, owned for exactly
+      one request. Freed when the last chunk is produced or when the
+      connection closes, whichever comes first. }
+    FFileBody: TFileBody;
     FDispatcher: THttpDispatcher;
     { ONE slot: a protocol is one connection, and the slot index only exists to
       key the lifecycle and the request scope. }
@@ -258,6 +263,7 @@ end;
 
 destructor THttpProtocol.Destroy;
 begin
+  FreeAndNil(FFileBody);
   FRequestState.Free;
   FDispatcher.Free;
   inherited Destroy;
@@ -359,6 +365,8 @@ begin
           Content-Length or the chunk stream already promised, so the body ends
           here and the connection is closed rather than left waiting. }
         FStreamDone := True;
+        FStreamProducer := nil;
+        FreeAndNil(FFileBody);
         Exit;
       end;
     bsMore, bsDone:
@@ -387,6 +395,14 @@ begin
   if State = bsDone then
   begin
     FStreamDone := True;
+    { The body is complete: release the file descriptor NOW rather than waiting
+      for the connection to close, which for a keep-alive client could be a long
+      time - and would hold an fd per idle socket. Clear the PRODUCER with it:
+      it is a method reference INTO the object just freed, and leaving it
+      dangling would be a call into freed memory the moment anything ran it
+      again. }
+    FStreamProducer := nil;
+    FreeAndNil(FFileBody);
     if FStreamMode = bmStreaming then
     begin
       WireLen := EncodeLastChunkWire(@Wire[0], SizeOf(Wire));
@@ -411,6 +427,8 @@ var
   HookType: string;
   HookStatus: Word;
   BusyMs: Integer;
+  CloseAfter: Boolean;
+  FileSize: Int64;
 begin
   Result := paContinue;
   if FClosed then
@@ -529,19 +547,35 @@ begin
     HookType := 'application/octet-stream';
     if FFileHook(Req, HookPath, HookStatus, HookType) then
     begin
-      if (FHost <> nil) and
-         FHost.ParkOnFile(FSlot, HookPath, HookStatus, HookType) then
+      FFileBody := TFileBody.Create(HookPath);
+      if FFileBody.Opened then
       begin
-        FParkKeepAlive := KeepAlive;
-        Delete(FInput, 1, Res.Consumed);
-        Inc(FRequestsServed);
-        FParked := True;
-        FRequestState.AdvanceStage(0, rsFollowup);
-        Exit(paPark);
+        { HEAD FIRST with the file's own length, so the framing is
+          Content-Length and NOT chunked: a static file's wire format stays
+          identical to what sendfile produced. The BODY is pulled one bounded
+          chunk per TakeOutput, which is what keeps RSS flat for any size. }
+        FFileBody.Length(FileSize);
+        if BuildHeadTo(FSink, HookStatus, FileSize, HookType,
+          KeepAlive, CloseAfter) then
+        begin
+          FStreamMode := bmFixed;
+          FStreamProducer := FFileBody.Produce;
+          FStreamBody := True;
+          FStreamDone := False;
+          Delete(FInput, 1, Res.Consumed);
+          Inc(FRequestsServed);
+          FRequestState.AdvanceStage(0, rsResponded);
+          if KeepAlive then
+            Exit(paRespond)
+          else
+            Exit(paClose);
+        end;
+        FreeAndNil(FFileBody);
       end;
-      { The hook claimed it but no host could serve it. Fall through to the
-        inline handler rather than closing: a 404 for a missing asset is the
-        handler's decision, the same rule the built-in path follows. }
+      { The hook claimed it but the file could not be opened (or the head could
+        not be serialised). Fall through to the inline handler rather than
+        closing: a 404 for a missing asset is the handler's decision, the same
+        rule the built-in path follows. }
     end;
   end;
 
@@ -669,6 +703,9 @@ begin
   FRequestState.FinishScope(0);
   FStreamBody := False;
   FStreamProducer := nil;
+  { A connection that dies mid-file leaves the descriptor open otherwise - the
+    leak gate would find it, but closing here is the correct lifetime anyway. }
+  FreeAndNil(FFileBody);
   FParked := False;
   FClosed := True;
 end;

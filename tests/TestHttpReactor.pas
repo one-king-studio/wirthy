@@ -27,7 +27,7 @@ uses
   Classes, SysUtils, SyncObjs, fpcunit, testregistry, BaseUnix, Sockets,
   Slice, HttpTypes, HttpParser, HttpResponse, HttpLifecycle,
   HttpRouter, HttpContext, ContainerRegistry, HttpMiddleware, NetProtocol,
-  ServerHttpReactor;
+  HttpProtocol, ServerHttpReactor;
 
 type
   { Runs the reactor loop on its own thread so the test can talk to it. }
@@ -190,6 +190,16 @@ type
     function MakeOne(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
   end;
 
+  { Produces a real THttpProtocol, so an ordinary HTTP request travels the
+    PROTOCOL path with the reactor's hooks and router in place. This is what
+    makes "the hooks work on the protocol path" assertable: the protocol owns
+    the cascade, so a route or a static file has to be served by IT. }
+  THttpProtocolMaker = class
+  public
+    Handler: TTestHandler;
+    function MakeOne(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
+  end;
+
   THttpReactorTest = class(TTestCase)
   private
     FReactor: TReactor;
@@ -269,6 +279,13 @@ type
     procedure KeepsServingWhileOffloadWorkIsInFlight;
     procedure ServesAStaticFileWithSendfile;
     procedure SendfileBodyMatchesTheSourceBytes;
+    { The same offload, but every connection travels the PROTOCOL path: the
+      protocol owns the cascade, so the hook has to be consulted by IT. This is
+      the regression Phase 3 would create for every server if it were absent. }
+    procedure OffloadWorksOnTheProtocolPath;
+    { And the same for a static file: served through a bounded buffer by the
+      protocol, with Content-Length rather than chunked framing. }
+    procedure AStaticFileIsServedOnTheProtocolPath;
     procedure StreamsAChunkedBody;
     procedure StreamedBodyIsComplete;
     procedure LifecycleObservesAServedRequest;
@@ -464,6 +481,20 @@ end;
 function TUpgradingMaker.MakeOne(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
 begin
   Result := TUpgradingProtocol.Create;
+end;
+
+function THttpProtocolMaker.MakeOne(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
+var
+  P: THttpProtocol;
+begin
+  { A REAL protocol: the handler it dispatches is the same response-shaped one
+    the built-in path uses, so the two paths are comparable. AHost and ASlot are
+    bound so a park request can name its own connection back to the reactor. }
+  P := THttpProtocol.Create(DefaultParseLimits, Handler.Respond);
+  P.Host := AHost;
+  P.Slot := ASlot;
+  Result := P;
 end;
 
 constructor TReactorRunner.Create(AReactor: TReactor);
@@ -1564,6 +1595,105 @@ begin
   finally
     StopServer;
     DeleteFile(Path);
+  end;
+end;
+
+{ THE GATE FOR PHASE 2c: the hooks must work when every connection travels the
+  PROTOCOL path. The protocol owns the cascade there, so the hook is only
+  consulted if THttpProtocol consults it - and Phase 3 deletes the built-in
+  path, which is what would take --offload dark for every server if this were
+  absent. }
+procedure THttpReactorTest.OffloadWorksOnTheProtocolPath;
+var
+  Maker: THttpProtocolMaker;
+  Got: AnsiString;
+begin
+  Maker := THttpProtocolMaker.Create;
+  try
+    FHandler := TTestHandler.Create;
+    FStages := TStageRecorder.Create;
+    Maker.Handler := FHandler;
+    FReactor := TReactor.Create(0, FHandler.Handle);
+    FReactor.ProtocolFactory := Maker.MakeOne;
+    FReactor.ResponseHandler := FHandler.Respond;
+    FReactor.Offload := FHandler.Offload;
+    FReactor.OffloadThreads := 2;
+    AssertTrue('Listen must succeed', FReactor.Listen);
+    FPort := FReactor.BoundPort;
+    FRunner := TReactorRunner.Create(FReactor);
+    FRunner.Start;
+    Sleep(120);
+    try
+      Got := Exchange('GET /slow HTTP/1.1'#13#10'Host: t'#13#10#13#10, 10);
+      AssertTrue('the offloaded response arrived ON THE PROTOCOL PATH, got: [' +
+        Got + ']', Pos('HTTP/1.1 200', Got) = 1);
+      AssertEquals('the hook claimed it', 1, FHandler.OffloadCount);
+      AssertEquals('the inline handler did not run', 0, FHandler.Requests);
+    finally
+      StopServer;
+    end;
+  finally
+    Maker.Free;
+  end;
+end;
+
+{ And the same for a static file: served by the protocol through a BOUNDED
+  BUFFER with the file's own length as Content-Length - not chunked, and not
+  through the handler. }
+procedure THttpReactorTest.AStaticFileIsServedOnTheProtocolPath;
+var
+  Maker: THttpProtocolMaker;
+  Path: string;
+  F: TFileStream;
+  Body, Got: AnsiString;
+  HdrEnd: Integer;
+begin
+  Path := IncludeTrailingPathDelimiter(GetTempDir(False)) +
+    'wirthy-proto-static.bin';
+  Body := StringOfChar('B', 100 * 1024);
+  F := TFileStream.Create(Path, fmCreate);
+  try
+    F.WriteBuffer(Body[1], Length(Body));
+  finally
+    F.Free;
+  end;
+
+  Maker := THttpProtocolMaker.Create;
+  try
+    FHandler := TTestHandler.Create;
+    FStages := TStageRecorder.Create;
+    Maker.Handler := FHandler;
+    FReactor := TReactor.Create(0, FHandler.Handle);
+    FReactor.ProtocolFactory := Maker.MakeOne;
+    FReactor.ResponseHandler := FHandler.Respond;
+    FReactor.FileHook := FHandler.FileHook;
+    AssertTrue('Listen must succeed', FReactor.Listen);
+    FPort := FReactor.BoundPort;
+    FRunner := TReactorRunner.Create(FReactor);
+    FRunner.Start;
+    Sleep(120);
+    try
+      FHandler.StaticPath := Path;
+      Got := Exchange('GET /static HTTP/1.1'#13#10'Host: t'#13#10#13#10,
+        Length(Body) + 512);
+      AssertTrue('status 200 on the protocol path, got: [' +
+        Copy(Got, 1, 40) + ']', Pos('HTTP/1.1 200', Got) = 1);
+      AssertTrue('Content-Length is the file size',
+        Pos('Content-Length: ' + IntToStr(Length(Body)), Got) > 0);
+      AssertTrue('no chunk framing for a known length',
+        Pos('Transfer-Encoding: chunked', Got) = 0);
+      HdrEnd := Pos(#13#10#13#10, Got);
+      AssertTrue('header terminator found', HdrEnd > 0);
+      AssertEquals('the whole file body arrived',
+        Length(Body), Length(Got) - (HdrEnd + 3));
+      AssertEquals('the hook was consulted once', 1, FHandler.FileHookCount);
+      AssertEquals('the inline handler never ran', 0, FHandler.Requests);
+    finally
+      StopServer;
+      DeleteFile(Path);
+    end;
+  finally
+    Maker.Free;
   end;
 end;
 

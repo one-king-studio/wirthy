@@ -77,6 +77,14 @@ function BuildResponseTo(const ASink: TResponseSink; AStatus: Word;
   const ABody: string; AKeepAlive: Boolean;
   out ACloseAfterWrite: Boolean): Boolean;
 
+{ Write ONLY the head for a body the caller will stream itself - a file served
+  through a bounded buffer. The length is known (fstat), so the framing is
+  Content-Length and NOT chunked, which keeps the wire format of a static file
+  identical to what sendfile produced. }
+function BuildHeadTo(const ASink: TResponseSink; AStatus: Word;
+  AContentLength: Int64; const AContentType: string; AKeepAlive: Boolean;
+  out ACloseAfterWrite: Boolean): Boolean;
+
 { Serialise an arbitrary TResponse into ANY sink: a producer's headers only,
   or head+body in one buffer. }
 function BuildResponseFromTo(const ASink: TResponseSink;
@@ -237,6 +245,42 @@ begin
   if BodyLen > 0 then
     Move(ABody[1], (Dest + Length(Head))^, BodyLen);
   ASink.Commit(ASink.Context, PtrUInt(Total));
+  ACloseAfterWrite := not AKeepAlive;
+  Result := True;
+end;
+
+function BuildHeadTo(const ASink: TResponseSink; AStatus: Word;
+  AContentLength: Int64; const AContentType: string; AKeepAlive: Boolean;
+  out ACloseAfterWrite: Boolean): Boolean;
+var
+  Head: string;
+  ConnHdr: string;
+  Dest: PByte;
+begin
+  Result := False;
+  ACloseAfterWrite := False;
+  if AKeepAlive then
+    ConnHdr := 'keep-alive'
+  else
+    ConnHdr := 'close';
+
+  { THE SAME POLICY LIMIT, checked before anything is allocated. A file larger
+    than HttpMaxResponseBytes is refused rather than promised. }
+  if AContentLength > HttpMaxResponseBytes then
+    Exit;
+
+  Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
+    + 'Date: ' + HttpDateNow + #13#10
+    + 'Content-Length: ' + IntToStr(AContentLength) + #13#10
+    + 'Content-Type: ' + AContentType + #13#10
+    + 'Connection: ' + ConnHdr + #13#10
+    + #13#10;
+
+  Dest := ASink.Reserve(ASink.Context, PtrUInt(Length(Head)));
+  if Dest = nil then
+    Exit;
+  Move(Head[1], Dest^, Length(Head));
+  ASink.Commit(ASink.Context, PtrUInt(Length(Head)));
   ACloseAfterWrite := not AKeepAlive;
   Result := True;
 end;

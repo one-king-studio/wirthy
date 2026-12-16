@@ -931,6 +931,17 @@ begin
     Exit;
   end;
 
+  { CLOSE AFTER THE LAST BYTE IS FLUSHED. QueueProtocolOutput records the
+    protocol's paClose decision in CloseAfterWrite, and without this check the
+    connection would flush a "Connection: close" response and stay open for the
+    next request the client never sends - an idle socket held until the reaper
+    found it. The built-in path has the same check in OnWritable. }
+  if HttpFor(P)^.CloseAfterWrite then
+  begin
+    CloseConnection(ASlot);
+    Exit;
+  end;
+
   { Nothing left: back to reading. Re-arm read interest, which is what the
     protocol path needs after every flush. }
   P^.State := csReading;
