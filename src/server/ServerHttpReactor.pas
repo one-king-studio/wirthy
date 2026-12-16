@@ -105,42 +105,9 @@ type
     unit still `uses HttpContext`, so every existing reference resolves
     unchanged. }
 
-  { Consulted BEFORE the inline handler. Returning True means this request must
-    be offloaded: the reactor hands APath to the work pool and the connection
-    waits in csWaiting, so the reactor can serve everything else while the pool
-    blocks on whatever it needs to. The inline handler is then not called.
-
-    Additive rather than a change to TRequestHandler, so an app that does no
-    blocking work is unaffected. }
-  TOffloadHook = function(const ARequest: TRequest; out APath: string;
-    out ABusyMs: Integer): Boolean of object;
-
-  { Consulted BEFORE the offload hook. Returning True hands the reactor an
-    OUTBOUND call to drive, and the connection waits in csWaiting until it
-    completes.
-
-    WHY THIS IS NOT TOffloadHook. That one copies work to a POOL THREAD, so N
-    workers cap you at N concurrent slow operations - correct for a database
-    query, wrong for a proxy where thousands of upstream calls should be in flight
-    on one thread. This seam costs no thread at all: the reactor watches the
-    outbound socket and calls Step, exactly as it does for an inbound connection.
-
-    Additive: an app that makes no outbound calls assigns nothing and pays one
-    Assigned test per request. }
-  TOutboundHook = function(const ARequest: TRequest;
-    out ACall: IOutboundCall): Boolean of object;
-
-  { Consulted before the inline handler. Returning True means "serve this from
-    disk": the reactor opens APath, writes the headers with the file's size as
-    Content-Length, and streams the body with sendfile - so the file never enters
-    process memory. AStatus/AContentType are the header values to send.
-
-    Distinct from TOffloadHook on purpose: offloading COPIES work to a thread,
-    whereas this never reads the file at all. For static assets that is strictly
-    better when the bytes are wanted verbatim. }
-  TFileHook = function(const ARequest: TRequest; out APath: string;
-    out AStatus: Word; out AContentType: string): Boolean of object;
-  TConnEvent = procedure(AOpen: Boolean) of object;
+  { TOffloadHook, TOutboundHook, TFileHook and TConnEvent now live in
+    src/http/HttpContext.pas: the dispatcher that consults them is a src/http
+    unit. This unit still `uses HttpContext`, so every reference resolves. }
 
   { Creates the protocol for a NEW connection, or nil to leave the connection on
     the built-in HTTP path.

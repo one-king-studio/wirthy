@@ -27,7 +27,7 @@ unit HttpContext;
 interface
 
 uses
-  SysUtils, Slice, HttpTypes, HttpResponse, ContainerRegistry;
+  SysUtils, Slice, HttpTypes, HttpResponse, ContainerRegistry, NetOutbound;
 
 type
   { POD. Holds a scope the reactor creates and disposes; the record does NOT own
@@ -66,6 +66,51 @@ type
     Handler - so no existing handler breaks. When assigned, it takes precedence. }
   TContextHandler = function(const ARequest: TRequest;
     var AResponse: TResponse; const ACtx: TRequestContext): Boolean of object;
+
+  { THE HOOKS. These describe when a request leaves the inline HTTP path — to a
+    worker pool, to an fd the reactor drives, or to a static file. They lived in
+    src/server with the reactor that first implemented them; they are here
+    because the dispatcher that consults them is a src/http unit (extraction
+    step 3a's rule again: a src/http unit may not use a src/server one). }
+
+  { Consulted BEFORE the inline handler. Returning True means this request must
+    be offloaded: the caller hands APath to a work pool and the connection
+    waits, so the loop can serve everything else while the pool blocks on
+    whatever it needs to. The inline handler is then not called.
+
+    Additive rather than a change to TRequestHandler, so an app that does no
+    blocking work is unaffected. }
+  TOffloadHook = function(const ARequest: TRequest; out APath: string;
+    out ABusyMs: Integer): Boolean of object;
+
+  { Consulted BEFORE the offload hook. Returning True hands the caller an
+    OUTBOUND call to drive, and the connection waits until it completes.
+
+    WHY THIS IS NOT TOffloadHook. That one copies work to a POOL THREAD, so N
+    workers cap you at N concurrent slow operations - correct for a database
+    query, wrong for a proxy where thousands of upstream calls should be in
+    flight on one thread. This seam costs no thread at all: the reactor watches
+    the outbound socket and calls Step, exactly as it does for an inbound
+    connection.
+
+    Additive: an app that makes no outbound calls assigns nothing and pays one
+    Assigned test per request. }
+  TOutboundHook = function(const ARequest: TRequest;
+    out ACall: IOutboundCall): Boolean of object;
+
+  { Consulted before the inline handler. Returning True means "serve this from
+    disk": the caller opens APath, writes the headers with the file's size as
+    Content-Length, and streams the body with sendfile - so the file never
+    enters process memory. AStatus/AContentType are the header values to send.
+
+    Distinct from TOffloadHook on purpose: offloading COPIES work to a thread,
+    whereas this never reads the file at all. For static assets that is strictly
+    better when the bytes are wanted verbatim. }
+  TFileHook = function(const ARequest: TRequest; out APath: string;
+    out AStatus: Word; out AContentType: string): Boolean of object;
+
+  { A connection opened or closed. }
+  TConnEvent = procedure(AOpen: Boolean) of object;
 
 
 { An RAII guard that disposes a scope when it leaves scope.
