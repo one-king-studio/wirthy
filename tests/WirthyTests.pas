@@ -23,7 +23,7 @@ uses
   TestHttpLifecycle, TestHttpRouter, TestContainerRegistry, TestNetTls,
   TestLogCore, TestLogFacade, TestEventWire, TestEventBus, TestEventIpc,
   TestBusCluster,
-  TestConformance, TestServerSettings, TestTlsReactor, TestConfigStore, TestMiddleware, TestNetProtocol, TestHttpProtocol, TestNetWebSocketFrame, TestNetWebSocketMessage, TestNetWebSocket, TestHttpWebSocketUpgrade, TestHttpWebSocketReactor, TestNetWebSocketClient, TestNetWebSocketCompliance, TestHttpInterop, TestNetReactorCore, TestHttpUrl, TestTcpConnect, TestHttpClient, TestHttpExchange, TestHttpClientTls, TestNetTlsCert,
+  TestConformance, TestServerSettings, TestTlsReactor, TestConfigStore, TestMiddleware, TestNetProtocol, TestHttpProtocol, TestNetWebSocketFrame, TestNetWebSocketMessage, TestNetWebSocket, TestHttpWebSocketUpgrade, TestHttpWebSocketReactor, TestNetWebSocketClient, TestNetWebSocketCompliance, TestNetTlsProtocol, TestHttpInterop, TestNetReactorCore, TestHttpUrl, TestTcpConnect, TestHttpClient, TestHttpExchange, TestHttpClientTls, TestNetTlsCert,
   { The Async Core's OWN suites, vendored with the library. These cover the
     11,000 lines we depend on most, which were previously verified only
     indirectly through code that wraps them. }
