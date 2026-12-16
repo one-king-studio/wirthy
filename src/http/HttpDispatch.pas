@@ -56,9 +56,8 @@ type
     { Bound for ONE synchronous dispatch — see the unit header. }
     FLinkSlot: Integer;
     FLinkKeepAlive: Boolean;
-    FLinkConn: PCoreConnection;
+    FLinkSink: TResponseSink;
     FLinkHttp: PConnHttp;
-    FLinkPool: TBufferPool;
     { True once the terminal has serialised the response. A middleware that
       SHORT-CIRCUITS never calls next, so nothing has built the response and the
       dispatcher must — without this a short-circuit produced no bytes at all. }
@@ -70,13 +69,13 @@ type
     FResp: TResponse;
     function DispatchAsLink(const AReq: TRequest; var AResp: TResponse;
       const ACtx: TRequestContext): Boolean;
-    function DispatchTerminal(ASlot: Integer; AConn: PCoreConnection;
-      AHttp: PConnHttp; APool: TBufferPool; const AReq: TRequest;
+    function DispatchTerminal(ASlot: Integer; const ASink: TResponseSink;
+      AHttp: PConnHttp; const AReq: TRequest;
       AKeepAlive: Boolean; const ACtx: TRequestContext): Boolean;
-    function SerialiseFResp(ASlot: Integer; AConn: PCoreConnection;
-      AHttp: PConnHttp; APool: TBufferPool; AKeepAlive: Boolean): Boolean;
-    function BuildFixed(ASlot: Integer; AConn: PCoreConnection;
-      AHttp: PConnHttp; APool: TBufferPool; AStatus: Word; const ABody: string;
+    function SerialiseFResp(ASlot: Integer; const ASink: TResponseSink;
+      AHttp: PConnHttp; AKeepAlive: Boolean): Boolean;
+    function BuildFixed(ASlot: Integer; const ASink: TResponseSink;
+      AHttp: PConnHttp; AStatus: Word; const ABody: string;
       AKeepAlive: Boolean): Boolean;
     procedure EmitStream(ASlot: Integer; AMode: TBodyMode;
       AProducer: TBodyProduce);
@@ -93,8 +92,8 @@ type
       (or the terminal), serialise the result. Returns False when the handler
       asked for the connection to be closed. MAY RAISE — the caller owns the
       error boundary. }
-    function Run(ASlot: Integer; AConn: PCoreConnection; AHttp: PConnHttp;
-      APool: TBufferPool; const AReq: TRequest; AKeepAlive: Boolean;
+    function Run(ASlot: Integer; const ASink: TResponseSink; AHttp: PConnHttp;
+      const AReq: TRequest; AKeepAlive: Boolean;
       const ACtx: TRequestContext): Boolean;
 
     property Router: TRouter read FRouter write FRouter;
@@ -144,33 +143,45 @@ begin
     FDispatch := FMiddleware.Build(DispatchAsLink);
 end;
 
-function THttpDispatcher.SerialiseFResp(ASlot: Integer; AConn: PCoreConnection;
-  AHttp: PConnHttp; APool: TBufferPool; AKeepAlive: Boolean): Boolean;
+function THttpDispatcher.SerialiseFResp(ASlot: Integer;
+  const ASink: TResponseSink; AHttp: PConnHttp;
+  AKeepAlive: Boolean): Boolean;
 var
   CloseAfterWrite, StreamBody: Boolean;
   StreamMode: TBodyMode;
   Producer: TBodyProduce;
 begin
-  Result := HttpRespond.BuildResponseFrom(AConn, AHttp, APool, FResp,
-    AKeepAlive, CloseAfterWrite, StreamBody, StreamMode, Producer);
+  Result := HttpRespond.BuildResponseFromTo(ASink, FResp, AKeepAlive,
+    CloseAfterWrite, StreamBody, StreamMode, Producer);
+  { The per-connection HTTP state is the caller's: a protocol has no
+    connection, so this is nil-tolerant. }
+  if AHttp <> nil then
+  begin
+    AHttp^.CloseAfterWrite := CloseAfterWrite;
+    AHttp^.StreamBody := StreamBody;
+    if StreamBody then
+      AHttp^.StreamDone := False;
+  end;
   if Result and StreamBody then
     EmitStream(ASlot, StreamMode, Producer);
 end;
 
-function THttpDispatcher.BuildFixed(ASlot: Integer; AConn: PCoreConnection;
-  AHttp: PConnHttp; APool: TBufferPool; AStatus: Word; const ABody: string;
-  AKeepAlive: Boolean): Boolean;
+function THttpDispatcher.BuildFixed(ASlot: Integer;
+  const ASink: TResponseSink; AHttp: PConnHttp; AStatus: Word;
+  const ABody: string; AKeepAlive: Boolean): Boolean;
 var
   CloseAfterWrite: Boolean;
 begin
   { A fixed body has no producer, so there is no stream disposition to hand
     back — only the framing decision the caller still needs. }
-  Result := HttpRespond.BuildResponse(AConn, AHttp, APool, AStatus, ABody,
+  Result := HttpRespond.BuildResponseTo(ASink, AStatus, ABody,
     AKeepAlive, CloseAfterWrite);
+  if AHttp <> nil then
+    AHttp^.CloseAfterWrite := CloseAfterWrite;
 end;
 
-function THttpDispatcher.Run(ASlot: Integer; AConn: PCoreConnection;
-  AHttp: PConnHttp; APool: TBufferPool; const AReq: TRequest;
+function THttpDispatcher.Run(ASlot: Integer; const ASink: TResponseSink;
+  AHttp: PConnHttp; const AReq: TRequest;
   AKeepAlive: Boolean; const ACtx: TRequestContext): Boolean;
 var
   Ctx: TRequestContext;
@@ -178,9 +189,8 @@ begin
   { Park everything the chain's signature cannot carry. }
   FLinkSlot := ASlot;
   FLinkKeepAlive := AKeepAlive;
-  FLinkConn := AConn;
+  FLinkSink := ASink;
   FLinkHttp := AHttp;
-  FLinkPool := APool;
 
   { THE SCOPE IS BOUND HERE, before dispatch, not only inside the terminal. A
     middleware that wants to resolve an auth guard from the container must see
@@ -211,11 +221,10 @@ begin
       serialised the response. The dispatcher owns framing, so it builds it
       here — the same call every cascade branch makes. }
     if Result and (not FTerminalRan) then
-      Result := SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive);
+      Result := SerialiseFResp(ASlot, ASink, AHttp, AKeepAlive);
   end
   else
-    Result := DispatchTerminal(ASlot, AConn, AHttp, APool, AReq, AKeepAlive,
-      Ctx);
+    Result := DispatchTerminal(ASlot, ASink, AHttp, AReq, AKeepAlive, Ctx);
 end;
 
 function THttpDispatcher.DispatchAsLink(const AReq: TRequest;
@@ -223,12 +232,12 @@ function THttpDispatcher.DispatchAsLink(const AReq: TRequest;
 begin
   { AResponse is the dispatcher's own FResp: the terminal writes into it
     directly. The parameter exists only to satisfy the chain's signature. }
-  Result := DispatchTerminal(FLinkSlot, FLinkConn, FLinkHttp, FLinkPool, AReq,
+  Result := DispatchTerminal(FLinkSlot, FLinkSink, FLinkHttp, AReq,
     FLinkKeepAlive, ACtx);
 end;
 
 function THttpDispatcher.DispatchTerminal(ASlot: Integer;
-  AConn: PCoreConnection; AHttp: PConnHttp; APool: TBufferPool;
+  const ASink: TResponseSink; AHttp: PConnHttp;
   const AReq: TRequest; AKeepAlive: Boolean;
   const ACtx: TRequestContext): Boolean;
 var
@@ -267,7 +276,7 @@ begin
         Result := False;
         Exit;
       end;
-      if not SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive) then
+      if not SerialiseFResp(ASlot, ASink, AHttp, AKeepAlive) then
       begin
         Result := False;
         Exit;
@@ -278,7 +287,7 @@ begin
       { 405, not 404: the path exists and the method does not. The Allow set
         comes from the terminal node, so the client is told what WOULD work. }
       Body := 'Method Not Allowed' + #10;
-      if not BuildFixed(ASlot, AConn, AHttp, APool, 405, Body, AKeepAlive) then
+      if not BuildFixed(ASlot, ASink, AHttp, 405, Body, AKeepAlive) then
       begin
         Result := False;
         Exit;
@@ -295,7 +304,7 @@ begin
         Result := False;
         Exit;
       end;
-      if not SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive) then
+      if not SerialiseFResp(ASlot, ASink, AHttp, AKeepAlive) then
       begin
         Result := False;
         Exit;
@@ -304,7 +313,7 @@ begin
     else
     begin
       Body := 'Not Found' + #10;
-      if not BuildFixed(ASlot, AConn, AHttp, APool, 404, Body, AKeepAlive) then
+      if not BuildFixed(ASlot, ASink, AHttp, 404, Body, AKeepAlive) then
       begin
         Result := False;
         Exit;
@@ -335,7 +344,7 @@ begin
       Result := False;
       Exit;
     end;
-    if not SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive) then
+    if not SerialiseFResp(ASlot, ASink, AHttp, AKeepAlive) then
     begin
       Result := False;
       Exit;
@@ -349,7 +358,7 @@ begin
       Result := False;
       Exit;
     end;
-    if not SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive) then
+    if not SerialiseFResp(ASlot, ASink, AHttp, AKeepAlive) then
     begin
       Result := False;
       Exit;
@@ -364,7 +373,7 @@ begin
       Result := False;
       Exit;
     end;
-    if not BuildFixed(ASlot, AConn, AHttp, APool, Status, Body, AKeepAlive) then
+    if not BuildFixed(ASlot, ASink, AHttp, Status, Body, AKeepAlive) then
     begin
       Result := False;
       Exit;

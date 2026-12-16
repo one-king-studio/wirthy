@@ -2005,6 +2005,7 @@ var
   FileType: string;
   FileStatus: Word;
   Ctx: TRequestContext;
+  SinkCtx: TReactorSinkCtx;
   Ok: Boolean;
 begin
   Result := True;
@@ -2155,8 +2156,8 @@ begin
     context rather than an uninitialised stack record. }
   Ctx := Default(TRequestContext);
   try
-    Ok := FDispatcher.Run(ASlot, P, HttpFor(P), FCore.Pool, Req, KeepAlive,
-      Ctx);
+    Ok := FDispatcher.Run(ASlot, ReactorSink(SinkCtx, P, FCore.Pool),
+      HttpFor(P), Req, KeepAlive, Ctx);
   except
     on E: Exception do
     begin
