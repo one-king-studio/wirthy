@@ -16,11 +16,12 @@ unit NetTlsProtocol;
   ITlsMemorySession instead (NetTls.pas), which feeds and drains ciphertext in
   memory - the reason that was built first.
 
-  WHAT IT DOES NOT DO YET: surface an inner protocol's UPGRADE (the WebSocket
-  handshake). A TLS decorator that upgrades must re-wrap the replacement in a
-  session that keeps the keys; that is a separate piece of work. An inner
-  paUpgrade is therefore reported as paClose with FErr set, rather than
-  silently dropping TLS.
+  UPGRADES TRAVEL THROUGH. An inner protocol may upgrade (the WebSocket
+  handshake, 101 in the clear inside a TLS session). TakeUpgrade returns a NEW
+  TTlsProtocol that adopts the SAME mbedTLS session - the keys are not
+  renegotiated - and wraps the inner replacement. The session is DETACHED from
+  this object first, so the reactor's OnClosed on the old wrapper cannot close a
+  session its successor is still using.
 
   THREADING AND OWNERSHIP. Every method is called on the reactor thread, for one
   connection, never re-entrantly. The wrapper OWNS the inner protocol and frees
@@ -56,6 +57,11 @@ type
     FState: TTlsProtoState;
     FErr: string;
     FInnerLongLived: Boolean;
+    { Set when the inner protocol returned paUpgrade. TakeUpgrade reads it. }
+    FUpgradeReady: Boolean;
+    { True once the session was handed to a successor wrapper, so OnClosed
+      must not close it. }
+    FSessionMoved: Boolean;
     procedure CollectCiphertext;
     function PushInnerOutput: Boolean;
     function StepHandshake: Boolean;
@@ -64,6 +70,10 @@ type
   public
     constructor Create(const ACredentials: TTlsCredentials;
       AInner: IConnectionProtocol);
+    { A successor for an UPGRADED inner protocol: adopts the handshaken
+      session instead of starting a new one. }
+    constructor CreateAdopting(AInner: IConnectionProtocol;
+      ASession: ITlsMemorySession);
     function OnData(const AIncoming: TSlice): TProtocolAction;
     function TakeOutput: TSlice;
     procedure OnClosed;
@@ -108,6 +118,19 @@ begin
       FErr := E.Message;
     end;
   end;
+  CollectCiphertext;
+end;
+
+constructor TTlsProtocol.CreateAdopting(AInner: IConnectionProtocol;
+  ASession: ITlsMemorySession);
+begin
+  inherited Create;
+  FInner := AInner;
+  FInnerLongLived := (AInner <> nil) and AInner.IsLongLived;
+  FTls := ASession;
+  { The handshake is already done - the session came from a live wrapper. }
+  FState := tlsWrappedReady;
+  SetLength(FPlain, PlainChunk);
   CollectCiphertext;
 end;
 
@@ -235,12 +258,14 @@ begin
         AAction := FInner.OnData(SliceOf(@FPlain[0], PtrUInt(Count)));
         if AAction = paUpgrade then
         begin
-          { A TLS decorator cannot hand the reactor a plaintext replacement:
-            the replacement would need the same keys. Refuse loudly. }
-          FState := tlsWrappedFailed;
-          FErr := 'an upgraded protocol cannot be carried over the TLS ' +
-            'decorator yet';
-          Exit(False);
+          { The inner protocol upgraded. Its parting output (the 101) still has
+            to be encrypted and flushed BEFORE the swap, so push it now and stop
+            draining. TakeUpgrade will hand out the successor. }
+          FUpgradeReady := True;
+          if not PushInnerOutput then
+            Exit(False);
+          CollectCiphertext;
+          Exit(True);
         end;
         if not PushInnerOutput then
           Exit(False);
@@ -290,8 +315,11 @@ begin
     end;
     if FState in [tlsWrappedFailed, tlsWrappedClosed] then
       Exit(FState = tlsWrappedClosed);
+    if FUpgradeReady then
+      Exit(True);
   until (FOutLen = Before) and (AAction <> paRespond);
-  AAction := paContinue;
+  if not FUpgradeReady then
+    AAction := paContinue;
 end;
 
 function TTlsProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
@@ -315,6 +343,8 @@ begin
     Exit(paClose);
   if FState = tlsWrappedFailed then
     Exit(paClose);
+  if FUpgradeReady then
+    Exit(paUpgrade);
   if FOutLen > 0 then
     Exit(paRespond);
   Result := paContinue;
@@ -337,14 +367,29 @@ begin
   FState := tlsWrappedClosed;
   if FInner <> nil then
     FInner.OnClosed;
-  if FTls <> nil then
+  { A session handed to a SUCCESSOR wrapper must not be closed here - the
+    successor is still using it. }
+  if (FTls <> nil) and (not FSessionMoved) then
     FTls.Close;
 end;
 
 function TTlsProtocol.TakeUpgrade: IConnectionProtocol;
+var
+  Next: IConnectionProtocol;
+  Sess: ITlsMemorySession;
 begin
-  { TLS never upgrades the connection itself. }
   Result := nil;
+  if (not FUpgradeReady) or (FInner = nil) then
+    Exit;
+  Next := FInner.TakeUpgrade;
+  if Next = nil then
+    Exit;
+  { DETACH the session before the reactor calls OnClosed on this wrapper: the
+    successor owns the keys now. }
+  Sess := FTls;
+  FTls := nil;
+  FSessionMoved := True;
+  Result := TTlsProtocol.CreateAdopting(Next, Sess);
 end;
 
 function TTlsProtocol.IsLongLived: Boolean;
