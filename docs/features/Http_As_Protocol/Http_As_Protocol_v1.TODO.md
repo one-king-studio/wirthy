@@ -32,7 +32,21 @@ wiring and the TLS wrap, then the re-measure.
       sink gets the same bytes as the connection buffer, with no
       `PCoreConnection` in sight)
 
-## Phase 2 — the dispatcher into `THttpProtocol`
+## Phase 1b — the sink in the DISPATCHER  — DONE (`1122d68`)
+
+- [x] `THttpDispatcher.Run/DispatchTerminal/SerialiseFResp/BuildFixed` take
+      `const ASink: TResponseSink` where they took `PCoreConnection` +
+      `TBufferPool`; `AConn`/`APool` have 0 references in the unit
+- [x] the parked link fields shrink 3 -> 2 (Sink, Http): a sink carries its own
+      context
+- [x] the per-connection HTTP state (`CloseAfterWrite`, `StreamBody`,
+      `StreamDone`) is still set here, NIL-TOLERANT: a protocol passes nil
+- [x] the reactor builds the sink per request, `ReactorSink(SinkCtx, P,
+      FCore.Pool)`, with SinkCtx a stack local (the sink POINTS at it)
+- [x] **Gate:** `make check` green, 899 tests — the sink is threaded through
+      and the cascade is unchanged
+
+## Phase 2 — the dispatcher into `THttpProtocol`   — START HERE
 
 - [ ] `THttpProtocol` owns a `THttpDispatcher`, a `TRequestState`, the three
       hooks (`Offload`, `Outbound`, `FileHook`) and a sink
