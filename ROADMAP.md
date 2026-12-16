@@ -186,7 +186,7 @@ when a decision is actually made.
 
 ## Live work not yet in a tier
 
-- **`ServerHttpReactor` extraction** — six `make check`-gated steps in
+- **`ServerHttpReactor` extraction** — see `docs/features/Http_Reactor_Extraction/` (FEATURE · SPEC · TODO); six `make check`-gated steps in
   `docs/design/server-http-reactor-extraction-plan.md` (step 0: pure helpers out
   to `src/http`; step 1: the response serialiser). The unit is ~3,160 lines and
   69% of `src/server`; recommendation 3 of the architecture review, documented
