@@ -1819,7 +1819,16 @@ begin
       path. A protocol that does not implement the interface pays one Supports
       per accept and never parks. }
     if Supports(FProtocols[Slot], IHttpHooks, Hooks) then
+    begin
       Hooks.ApplyHooks(FOffload, FOutbound, FFileHook);
+      { ADOPT THE SHARED CASCADE AND REQUEST STATE. One dispatcher and one
+        request state serve every connection on this thread - that is what
+        gives the protocol path the router, the middleware chain, the lifecycle
+        observer and the container the reactor was configured with. Without
+        this a protocol would answer from a bare handler and every one of those
+        settings would be silently absent on the protocol path. }
+      Hooks.ApplyDispatch(FDispatcher, FRequestState);
+    end;
   end;
 
   { TLS FIRST, before any byte is read. StartTls may close the connection

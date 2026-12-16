@@ -81,6 +81,13 @@ type
     ['{D5A9B3F1-62C4-4E07-9B3A-8F1C0D7E5A29}']
     procedure ApplyHooks(AOffload: TOffloadHook; AOutbound: TOutboundHook;
       AFileHook: TFileHook);
+    { ADOPT the reactor's shared cascade and request state. Without this a
+      protocol with its own dispatcher has no router, no middleware, no
+      observer and no container - the settings the reactor was given - so the
+      protocol path would silently serve a different configuration from the
+      built-in one. The protocol does NOT free what it did not create. }
+    procedure ApplyDispatch(ADispatcher: THttpDispatcher;
+      ARequestState: TRequestState);
   end;
 
   THttpProtocol = class(TInterfacedObject, IConnectionProtocol, IResumableProtocol,
@@ -116,6 +123,11 @@ type
     { ONE slot: a protocol is one connection, and the slot index only exists to
       key the lifecycle and the request scope. }
     FRequestState: TRequestState;
+    { True while the dispatcher and request state are the protocol's OWN, which
+      is the standalone case (unit tests, and a protocol nothing has adopted).
+      The reactor adopts its shared ones through IHttpHooks.ApplyDispatch and
+      clears this, so Destroy frees only what it created. }
+    FOwnDispatch: Boolean;
     FOnWebSocket: TWebSocketReady;
     { Bytes received but not yet consumed. A request may arrive split across
       any number of reads, and pipelined requests mean the buffer can hold more
@@ -189,6 +201,9 @@ type
     { IHttpHooks: the loop's three hooks, handed over by the reactor. }
     procedure ApplyHooks(AOffload: TOffloadHook; AOutbound: TOutboundHook;
       AFileHook: TFileHook);
+    { IHttpHooks: adopt the reactor's shared cascade and request state. }
+    procedure ApplyDispatch(ADispatcher: THttpDispatcher;
+      ARequestState: TRequestState);
     function TakeOutput: TSlice;
     procedure OnClosed;
     function TakeUpgrade: IConnectionProtocol;
@@ -251,6 +266,7 @@ begin
   FRequestState := TRequestState.Create(1);
   FDispatcher := THttpDispatcher.Create(nil, FRequestState);
   FDispatcher.ResponseHandler := AHandler;
+  FOwnDispatch := True;
   FSink.Context := Pointer(Self);
   FSink.Reserve := @ProtoSinkReserve;
   FSink.Commit := @ProtoSinkCommit;
@@ -259,8 +275,13 @@ end;
 destructor THttpProtocol.Destroy;
 begin
   FreeAndNil(FFileBody);
-  FRequestState.Free;
-  FDispatcher.Free;
+  { ONLY what this protocol created. An adopted dispatcher and request state
+    belong to the reactor and are freed by the reactor's own destructor. }
+  if FOwnDispatch then
+  begin
+    FRequestState.Free;
+    FDispatcher.Free;
+  end;
   inherited Destroy;
 end;
 
@@ -478,9 +499,9 @@ begin
   { THE LIFECYCLE, per request and per slot 0. Created before dispatch so a
     middleware observer sees rsReceived; finished after it, so rsCompleted fires
     exactly once on every path - including the failure one below. }
-  FRequestState.EnsureLifecycle(0);
-  FRequestState.EnsureScope(0);
-  FRequestState.AdvanceStage(0, rsReceived);
+  FRequestState.EnsureLifecycle(FSlot);
+  FRequestState.EnsureScope(FSlot);
+  FRequestState.AdvanceStage(FSlot, rsReceived);
   { rsHandling is NOT published here. The built-in path advances it AFTER the
     hooks, because a parked request is not handled here - it publishes
     rsFollowup instead, and claiming rsHandling for it would misdescribe where
@@ -511,15 +532,15 @@ begin
       if (FHost <> nil) and FHost.ParkOnOutbound(FSlot, Call) then
       begin
         FParked := True;
-        FRequestState.AdvanceStage(0, rsFollowup);
+        FRequestState.AdvanceStage(FSlot, rsFollowup);
         Exit(paPark);
       end;
       { No host, or the outbound table is full. Fail closed with a 503 rather
         than parking on something nobody drives - the built-in path's rule. }
       BuildErrorResponse(Status503ServiceUnavailable,
         'Service Unavailable' + #10, False);
-      FRequestState.FinishLifecycle(0);
-      FRequestState.FinishScope(0);
+      FRequestState.FinishLifecycle(FSlot);
+      FRequestState.FinishScope(FSlot);
       Exit(paClose);
     end;
   end;
@@ -548,7 +569,7 @@ begin
           FStreamDone := False;
           Delete(FInput, 1, Res.Consumed);
           Inc(FRequestsServed);
-          FRequestState.AdvanceStage(0, rsResponded);
+          FRequestState.AdvanceStage(FSlot, rsResponded);
           if KeepAlive then
             Exit(paRespond)
           else
@@ -575,22 +596,22 @@ begin
       if (FHost <> nil) and FHost.ParkOnWork(FSlot, HookPath, BusyMs) then
       begin
         FParked := True;
-        FRequestState.AdvanceStage(0, rsFollowup);
+        FRequestState.AdvanceStage(FSlot, rsFollowup);
         Exit(paPark);
       end;
       { The pool is full: fail closed with a 503 rather than queueing without
         limit, which is what stops a slow disk becoming an OOM. }
       BuildErrorResponse(Status503ServiceUnavailable,
         'Service Unavailable' + #10, False);
-      FRequestState.FinishLifecycle(0);
-      FRequestState.FinishScope(0);
+      FRequestState.FinishLifecycle(FSlot);
+      FRequestState.FinishScope(FSlot);
       Exit(paClose);
     end;
   end;
 
   { THE HANDLER IS ABOUT TO RUN. Published here and not earlier: after the
     hooks, so a parked request does not claim handler time it never spent. }
-  FRequestState.AdvanceStage(0, rsHandling);
+  FRequestState.AdvanceStage(FSlot, rsHandling);
 
   Ctx := Default(TRequestContext);
   Ok := False;
@@ -599,7 +620,7 @@ begin
     the response may be half-built, and a partial response that lies about its
     Content-Length is worse than a closed socket. }
   try
-    Ok := FDispatcher.Run(0, FSink, nil, Req, KeepAlive, Ctx);
+    Ok := FDispatcher.Run(FSlot, FSink, nil, Req, KeepAlive, Ctx);
   except
     on E: Exception do
       Ok := False;
@@ -616,9 +637,9 @@ begin
     FStreamProducer := FDispatcher.StreamProducer;
   end;
 
-  FRequestState.AdvanceStage(0, rsResponded);
-  FRequestState.FinishLifecycle(0);
-  FRequestState.FinishScope(0);
+  FRequestState.AdvanceStage(FSlot, rsResponded);
+  FRequestState.FinishLifecycle(FSlot);
+  FRequestState.FinishScope(FSlot);
 
   { THE UPGRADE DECISION, made only when the application actually answered 101 -
     and BEFORE the request bytes are consumed.
@@ -694,8 +715,8 @@ procedure THttpProtocol.OnClosed;
 begin
   { The connection is going, possibly mid-request or mid-park: finish the
     lifecycle so rsCompleted is never missed, and drop the producer. }
-  FRequestState.FinishLifecycle(0);
-  FRequestState.FinishScope(0);
+  FRequestState.FinishLifecycle(FSlot);
+  FRequestState.FinishScope(FSlot);
   FStreamBody := False;
   FStreamProducer := nil;
   { A connection that dies mid-file leaves the descriptor open otherwise - the
@@ -714,6 +735,30 @@ begin
   FOffload := AOffload;
   FOutbound := AOutbound;
   FFileHook := AFileHook;
+end;
+
+procedure THttpProtocol.ApplyDispatch(ADispatcher: THttpDispatcher;
+  ARequestState: TRequestState);
+begin
+  { ADOPT, do not copy: the reactor owns one cascade and one request state for
+    every connection, and this protocol points at them. That is what gives the
+    protocol path the router, the middleware chain, the lifecycle observer and
+    the container the reactor was configured with - none of which a per-connection
+    dispatcher could have had. }
+  if ADispatcher = nil then
+    Exit;
+  { FREE WHAT WE CREATED, and only that: the protocol's own dispatcher and
+    request state are replaced here, but the adopted ones belong to the reactor
+    and must never be freed from here. FOwnDispatch is the flag both Destroy
+    and FinishDispatch read. }
+  if FOwnDispatch then
+  begin
+    FDispatcher.Free;
+    FRequestState.Free;
+  end;
+  FDispatcher := ADispatcher;
+  FRequestState := ARequestState;
+  FOwnDispatch := False;
 end;
 
 function THttpProtocol.OnResume: TProtocolAction;
@@ -739,9 +784,9 @@ begin
       was already taken. A 502 is the honest answer - never a silent close,
       which would leave the client guessing. }
     BuildErrorResponse(Status502BadGateway, 'Bad Gateway' + #10, False);
-    FRequestState.AdvanceStage(0, rsResponded);
-    FRequestState.FinishLifecycle(0);
-    FRequestState.FinishScope(0);
+    FRequestState.AdvanceStage(FSlot, rsResponded);
+    FRequestState.FinishLifecycle(FSlot);
+    FRequestState.FinishScope(FSlot);
     Result := paClose;
     Exit;
   end;
@@ -750,16 +795,16 @@ begin
   begin
     { The result did not fit the sink. Close rather than send a truncated
       response that lies about its Content-Length. }
-    FRequestState.AdvanceStage(0, rsResponded);
-    FRequestState.FinishLifecycle(0);
-    FRequestState.FinishScope(0);
+    FRequestState.AdvanceStage(FSlot, rsResponded);
+    FRequestState.FinishLifecycle(FSlot);
+    FRequestState.FinishScope(FSlot);
     Result := paClose;
     Exit;
   end;
 
-  FRequestState.AdvanceStage(0, rsResponded);
-  FRequestState.FinishLifecycle(0);
-  FRequestState.FinishScope(0);
+  FRequestState.AdvanceStage(FSlot, rsResponded);
+  FRequestState.FinishLifecycle(FSlot);
+  FRequestState.FinishScope(FSlot);
   if KeepAlive then
     Result := paRespond
   else
