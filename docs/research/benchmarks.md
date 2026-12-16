@@ -15,6 +15,18 @@ translating it). All eight phases passed. `/health` reads ~6% lower than the pas
 before it, so read the endpoint table's absolute figures against that run-to-run
 spread rather than as a like-for-like comparison.
 
+**A second pass the same day** — the `ServerHttpReactor` extraction's step-3 gate
+(the dispatch cascade moved to `THttpDispatcher`, 2,898 → 2,708 lines). All eight
+phases passed and **every figure is within the run-to-run spread above**: `/health`
+80,851 / 153,380 / 202,146 at 1/2/4 workers (the table below says 82,321 /
+151,397 / 198,505), `/json` 70,925 / 141,181 / 194,275, `/static` 1 MiB 5,109 at
+5.36 GB/s, TLS −29.5% (85,341 → 60,196), 10,000 connections on one thread
+27,956 KB / 0 failures, worker scaling 77,291 → 300,990 at 6 → 314,322 at 8,
+logging −22.9% (floor −4.3%). **The extraction is throughput-neutral**; the
+tables below are not rewritten for it, because a second 1 s pass that matches the
+first to within its own noise is the result, not a new record.
+
+
 ## How to run it
 
 ```sh

@@ -75,8 +75,9 @@ function remains in the reactor. What is left starts at the listed items.
 - [x] Gate: `make check` green (888 tests, leak, isolation, boot smoke at 1 and
       2 workers) and the release binary re-verified — `/health`, `/big` 64 KiB,
       `/stream` 40960 bytes, 404, JSON POST, `/config.toml`, stderr clean
-- [ ] Throughput re-measure — the plan's gate for this step. Not run yet:
-      `make bench SCALE=0.2`.
+- [x] Throughput re-measure — `make bench SCALE=0.2`, all eight phases PASS,
+      every figure within the run-to-run spread. The extraction is
+      throughput-neutral; recorded in `docs/research/benchmarks.md`.
 - Still open from step 1: the reactor's three response adapters
       (`BuildResponse`, `BuildResponseFrom`, `ResetResponseState`). The
       dispatcher no longer uses them — it calls `HttpRespond` directly — but the
