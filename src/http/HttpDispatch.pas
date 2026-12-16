@@ -62,6 +62,12 @@ type
       SHORT-CIRCUITS never calls next, so nothing has built the response and the
       dispatcher must — without this a short-circuit produced no bytes at all. }
     FTerminalRan: Boolean;
+    { The status of the response just serialised. NEEDED BY THE PROTOCOL: the
+      upgrade decision is "the application actually answered 101", and after the
+      move the response belongs to the dispatcher, not to the caller. Recorded
+      on every branch, including the 405/404 BuildFixed paths, so it describes
+      what went on the wire rather than only what a handler chose. }
+    FLastStatus: Word;
     { The response scratch. One arena and one header array serve every connection
       on this thread, like the reactor's own parse scratch. }
     FRespHeaders: array[0..31] of THeader;
@@ -103,6 +109,13 @@ type
     property ContextHandler: TContextHandler read FContextHandler
       write FContextHandler;
     property StreamSink: TStreamSink read FStreamSink write FStreamSink;
+    { The string-shaped handler, exposed so a caller can tell whether the
+      cascade has ANY branch to run before it dispatches into a nil one. }
+    property StringHandler: TRequestHandler read FHandler;
+    { The status of the last response Run (or a BuildFixed branch) produced.
+      Read after Run returns: a protocol asks it whether the application
+      answered 101 and therefore wants the connection upgraded. }
+    property LastStatus: Word read FLastStatus;
   end;
 
 implementation
@@ -153,6 +166,9 @@ var
 begin
   Result := HttpRespond.BuildResponseFromTo(ASink, FResp, AKeepAlive,
     CloseAfterWrite, StreamBody, StreamMode, Producer);
+  { What went on the wire, for a caller that must react to the status - the
+    protocol's 101 upgrade decision is the only such caller today. }
+  FLastStatus := FResp.Status;
   { The per-connection HTTP state is the caller's: a protocol has no
     connection, so this is nil-tolerant. }
   if AHttp <> nil then
@@ -176,6 +192,7 @@ begin
     back — only the framing decision the caller still needs. }
   Result := HttpRespond.BuildResponseTo(ASink, AStatus, ABody,
     AKeepAlive, CloseAfterWrite);
+  FLastStatus := AStatus;
   if AHttp <> nil then
     AHttp^.CloseAfterWrite := CloseAfterWrite;
 end;

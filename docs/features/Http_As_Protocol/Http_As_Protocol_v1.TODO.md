@@ -46,16 +46,102 @@ wiring and the TLS wrap, then the re-measure.
 - [x] **Gate:** `make check` green, 899 tests — the sink is threaded through
       and the cascade is unchanged
 
-## Phase 2 — the dispatcher into `THttpProtocol`   — START HERE
+## Phase 2 — the dispatcher into `THttpProtocol`   — DONE
 
-- [ ] `THttpProtocol` owns a `THttpDispatcher`, a `TRequestState`, the three
-      hooks (`Offload`, `Outbound`, `FileHook`) and a sink
-- [ ] `OnData` becomes: parse → lifecycle stages → hooks → `FDispatcher.Run` →
+- [x] `THttpProtocol` owns a `THttpDispatcher`, a `TRequestState` and a sink.
+      **The three hooks moved to Phase 2c** (below): they are reactor machinery
+      and the seam has no way to park a connection, so owning the properties
+      before the seam can honour them would be a setting that does nothing.
+- [x] `OnData` becomes: parse → lifecycle stages → `FDispatcher.Run` →
       `TakeOutput`
-- [ ] **Streaming bodies** (`bmStreaming`) — currently 501: must move, or
-      `/stream` breaks. Check `TakeOutput` can hand out a producer's chunks
-- [ ] **Gate:** `make check`; a new test that a ROUTED route answers on the
-      protocol path; a new test that a streaming body works there
+- [x] **Streaming bodies** — the 501 is gone. `TakeOutput` pulls one bounded
+      chunk per call (`PullChunk`), framing it chunked on `bmStreaming`; the
+      old `Serialise` and its duplicate head format were deleted, so there is
+      one serialiser again.
+- [x] **Gate:** `make check` green (900 tests, leak, isolation, boot smoke);
+      new `ARoutedRouteAnswersOnTheProtocolPath` and
+      `AStreamingBodyArrivesChunked` in `TestHttpProtocol`, replacing the
+      `StreamingIsRefusedRatherThanTruncated` test whose premise this phase
+      removed
+
+Two bugs the existing suite caught, both worth remembering:
+
+- **`Req`'s headers are SLICES into `FInput`.** Deciding the 101 upgrade after
+  `Delete(FInput, 1, Res.Consumed)` read moved bytes and refused every
+  WebSocket handshake (two failing tests). The decision must come BEFORE the
+  consume.
+- **`THttpDispatcher.LastStatus` must be set in BOTH `SerialiseFResp` and
+  `BuildFixed`.** Only `BuildFixed` had it at first, so a handler's 101 left
+  the status at 0 and no upgrade ever fired — and the *other* edit to
+  `SerialiseFResp` had silently failed to apply. When a test fails for a
+  reason that looks impossible, verify the edit landed before re-deriving the
+  logic.
+
+### Phase 2 survey notes (read before editing)
+
+- **The three hooks cannot be RUN through the seam.** `Offload` (work pool +
+  `csWaiting` + `Unwatch`), `Outbound` (`FCore.SubmitOutbound`) and `FileHook`
+  (`FileFd` + sendfile) are all reactor machinery, and `TProtocolAction` has no
+  value that means "park me; something will wake me". `THttpProtocol` can own
+  the hook properties, but running them needs a seam extension (or they stay
+  reactor-side). Phase 3 deletes the built-in path — do not do that while
+  `--offload`, `/static` and `--proxy` have nowhere to live.
+- **101 → paUpgrade loses its input.** The protocol can no longer read the
+  response status once the dispatcher owns `FResp`. Expose
+  `THttpDispatcher.LastStatus` (and set it on the 405/404 `BuildFixed` branches
+  too, or say plainly it is the handler's status only).
+- **Streaming works when the producer is ready.** `DriveProtocolWritable` calls
+  `TakeOutput` again after each write completes, so a chunk-at-a-time protocol
+  streams with no seam change. A producer returning `bsNotReady` has no wake
+  path in a protocol; the built-in path used `FCore.Unwatch` + the bridge.
+- **Wiring:** `THttpProtocolHandler` ≡ `TResponseHandler`, so assign it straight
+  to `FDispatcher.ResponseHandler`. Own `TRequestState.Create(1)` and use slot
+  0; `EnsureLifecycle`/`EnsureScope` before `Run`, finish both in `OnClosed`.
+  Sink must APPEND (`SetLength(FOutput, FLen + ANeed)`; `Commit` advances `FLen`)
+  so one sink serves the head and then the stream chunks. `AHttp = nil` is
+  correct; `CloseAfterWrite` is `not KeepAlive`, which the protocol knows.
+
+### Phase 2 survey notes — RESOLVED, and the one that became Phase 2c
+
+- **The three hooks cannot be RUN through the seam** — CONFIRMED, and it is
+  Phase 2c below. `Offload`, `Outbound` and `FileHook` are reactor machinery
+  (work pool, `SubmitOutbound`, sendfile) and `TProtocolAction` has no value
+  meaning "park me; something will wake me". They are dead on the protocol path
+  TODAY too (`--ws` sets a factory and the reactor then never consults them),
+  so Phase 2 regressed nothing; Phase 3 would make the hole universal, which is
+  why 2c comes first.
+- **101 → paUpgrade loses its input** — SOLVED with
+  `THttpDispatcher.LastStatus`, set in BOTH `SerialiseFResp` and `BuildFixed`.
+- **Streaming** — SOLVED for a ready producer (`PullChunk`, one bounded chunk
+  per `TakeOutput`, chunked framing on `bmStreaming`). A `bsNotReady` producer
+  has NO wake path: nothing in the tree returns `bsNotReady` and no test covers
+  it, and the built-in path's `FCore.Unwatch` park has no re-watch either — it
+  stalls there today. Stated in `HttpProtocol.pas`'s header rather than given a
+  guess at a wake mechanism.
+- **Wiring** — as predicted: `THttpProtocolHandler` became an ALIAS of
+  `TResponseHandler` (FPC rejects two structurally identical procedural type
+  *declarations* as incompatible), `Owner` of slot 0, appending sink.
+
+## Phase 2c — the hooks across the seam  (NEW; do this BEFORE Phase 3)
+
+Needed because Phase 3 deletes the built-in path and would take `--offload`,
+`/static` and `--proxy` dark.
+
+- [ ] `paPark` in `TProtocolAction` and `function OnResume: TProtocolAction` on
+      `IConnectionProtocol` (net/src)
+- [ ] `IProtocolHost` in `src/net`: `ParkOnWork` / `ParkOnOutbound` /
+      `ParkOnFile` / `Wake` / `TakeParked`
+- [ ] `TProtocolFactory` takes the host;
+      `TReactor` implements `IProtocolHost` by lifting `TryOutbound` + the
+      offload branch + `ServeFromFile` into methods
+- [ ] `THttpProtocol` owns the three hook properties and the precedence
+      outbound → file → offload → dispatch
+- [ ] **The sendfile trade (operator-approved):** the file path goes through a
+      bounded buffer as a producer, which DELETES `FileFd`/`FileOffset`/
+      `FileRemaining`, the sendfile branch in `OnWritable`, and `FTlsFileBuf`.
+      Record the zero-copy regression for `/static` with TLS off in the SPEC.
+- [ ] **Gate:** `make check`; `TestHttpReactor`'s offload and static tests over
+      the protocol path, with a factory set
 
 ## Phase 3 — the reactor wiring
 

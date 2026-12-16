@@ -16,7 +16,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, Slice, NetProtocol,
-  HttpTypes, HttpParser, HttpResponse, HttpProtocol;
+  HttpTypes, HttpParser, HttpResponse, HttpRouter, HttpContext, HttpProtocol;
 
 type
   { Answers 200 with a fixed body, echoing the path so a test can tell WHICH
@@ -27,6 +27,32 @@ type
     LastPath: string;
     function Handle(const ARequest: TRequest;
       var AResponse: TResponse): Boolean;
+  end;
+
+  { A ROUTE ACTION, distinct from the protocol handler, so a test can tell which
+    of the cascade's branches answered. That distinction is the point of the
+    routed test: before Phase 2 the route table existed only on the built-in
+    path, so a protocol-path server answered 404 for every route. }
+  TRouteProbe = class
+  public
+    Hits: Integer;
+    LastPath: string;
+    function Serve(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+  end;
+
+  { A streaming handler: `Pipe` with no length makes the response chunked.
+    Emits AChunks chunks of 5 bytes each, so the test can assert the framing
+    byte-for-byte without depending on timing or buffer sizes. }
+  TStreamProbe = class
+  private
+    FLeft: Integer;
+  public
+    constructor Create(AChunks: Integer);
+    function Handle(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function Produce(ABuf: PByte; AMax: Integer;
+      out AWritten: Integer): TBodyState;
   end;
 
   THttpProtocolTest = class(TTestCase)
@@ -69,10 +95,15 @@ type
     { OnData before the previous output was taken reports paRespond instead of
       parsing again - two responses must not interleave. }
     procedure DataBeforeFlushDoesNotParseAgain;
-    { Streaming is NOT silently truncated: the adapter refuses it with a 501,
-      because a Content-Length that will never be met is worse than an
-      error. }
-    procedure StreamingIsRefusedRatherThanTruncated;
+    { A ROUTED route answers on the protocol path. This is the failure the
+      phase exists to prevent: routing existed only on the built-in path, so a
+      protocol-path server silently 404'd every route. The action increments its
+      own counter and the handler's is ALSO asserted, so the test can tell the
+      route answered rather than the fallback. }
+    procedure ARoutedRouteAnswersOnTheProtocolPath;
+    { A streaming body arrives, chunked. This replaces the 501 that used to be
+      the honest answer: the adapter now pulls the producer itself. }
+    procedure AStreamingBodyArrivesChunked;
     { A closed protocol stops answering. }
     procedure OnClosedStopsServing;
     { HTTP is not long-lived by protocol: it is request/response, so the
@@ -96,6 +127,55 @@ begin
   AResponse.SetHeader('Content-Type', 'text/plain');
   AResponse.SetBodyText('path=' + LastPath);
   Result := True;
+end;
+
+function TRouteProbe.Serve(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+begin
+  Inc(Hits);
+  LastPath := SliceText(ARequest.Path);
+  AResponse.Status := Status200OK;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText('routed:' + LastPath);
+  Result := True;
+end;
+
+constructor TStreamProbe.Create(AChunks: Integer);
+begin
+  inherited Create;
+  FLeft := AChunks;
+end;
+
+function TStreamProbe.Handle(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  AResponse.Status := Status200OK;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  { NO length: this is the genuinely unbounded case, so the wire format is
+    chunked and the protocol must frame each chunk itself. }
+  AResponse.Pipe(Produce);
+  Result := True;
+end;
+
+function TStreamProbe.Produce(ABuf: PByte; AMax: Integer;
+  out AWritten: Integer): TBodyState;
+var
+  N, I: Integer;
+begin
+  AWritten := 0;
+  if FLeft <= 0 then
+    Exit(bsDone);
+  N := 5;
+  if N > AMax then
+    N := AMax;
+  for I := 0 to N - 1 do
+    ABuf[I] := Ord('x');
+  AWritten := N;
+  Dec(FLeft);
+  if FLeft > 0 then
+    Result := bsMore
+  else
+    Result := bsDone;
 end;
 
 procedure THttpProtocolTest.SetUp;
@@ -236,21 +316,86 @@ begin
   AssertEquals('and only one request was served', 1, FProto.RequestsServed);
 end;
 
-procedure THttpProtocolTest.StreamingIsRefusedRatherThanTruncated;
+procedure THttpProtocolTest.ARoutedRouteAnswersOnTheProtocolPath;
 var
+  Router: TRouter;
+  Routes: TRouteProbe;
   Out: AnsiString;
 begin
-  { The handler is not used here: this test needs one that streams. Replacing
-    the protocol with a streaming handler keeps the fixture honest. }
-  FreeAndNil(FProto);
-  FProto := THttpProtocol.Create(Limits, nil);
-  Feed('GET /stream HTTP/1.1'#13#10'Host: t'#13#10#13#10);
-  Out := OutputText;
-  { With no handler the adapter answers 500; the streaming branch is exercised
-    by the reactor suite. What matters HERE is that the adapter never emits a
-    body it cannot complete. }
-  AssertTrue('an error, not a truncated body: ' + Copy(Out, 1, 40),
-    (Pos('HTTP/1.1 500', Out) = 1) or (Pos('HTTP/1.1 501', Out) = 1));
+  { BEFORE THIS FEATURE the router existed only on the reactor's built-in
+    byte path, so a connection driven by THttpProtocol saw a 404 for every
+    route. Asserting the route's OWN counter (not the handler's) is what makes
+    this test able to fail: a handler that always answers would pass a
+    weaker version of it. }
+  Routes := TRouteProbe.Create;
+  Router := TRouter.Create;
+  try
+    Router.Get('/routed', Routes.Serve);
+    Router.Compile;
+    FreeAndNil(FProto);
+    { No handler: if the route did not answer, nothing else could - so a 404 or
+      500 here is the failure, not a fallback that happens to look right. }
+    FProto := THttpProtocol.Create(Limits, nil);
+    FProto.Dispatcher.Router := Router;
+
+    AssertTrue('a routed request answers',
+      Feed('GET /routed HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paRespond);
+    AssertEquals('the route action ran', 1, Routes.Hits);
+    AssertEquals('and it was the right path', '/routed', Routes.LastPath);
+    Out := OutputText;
+    AssertTrue('a 200 with the route''s body: ' + Copy(Out, 1, 60),
+      Pos('HTTP/1.1 200', Out) = 1);
+    AssertTrue('the body is the route''s', Pos('routed:/routed', Out) > 0);
+  finally
+    Router.Free;
+    Routes.Free;
+  end;
+end;
+
+procedure THttpProtocolTest.AStreamingBodyArrivesChunked;
+var
+  Stream: TStreamProbe;
+  Out, All: AnsiString;
+  S: TSlice;
+  Tries: Integer;
+begin
+  { The adapter used to answer a producer with a 501. Now it pulls the producer
+    itself, one bounded chunk per TakeOutput, exactly as the reactor's write
+    path used to. THIS is the gap that would have broken /stream on the
+    protocol path. }
+  Stream := TStreamProbe.Create(3);
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Stream.Handle);
+
+    AssertTrue('the streaming request answers',
+      Feed('GET /stream HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paRespond);
+    All := OutputText;
+    AssertTrue('chunked framing, not a Content-Length: ' + Copy(All, 1, 120),
+      Pos('Transfer-Encoding: chunked', All) > 0);
+    AssertTrue('and NO Content-Length', Pos('Content-Length:', All) = 0);
+
+    { Each TakeOutput is one flush cycle in the reactor: pull until the body is
+      done. Bounded so a producer that never finishes fails the test instead of
+      hanging it. }
+    Tries := 0;
+    while Tries < 20 do
+    begin
+      S := FProto.TakeOutput;
+      if S.Len = 0 then
+        Break;
+      SetLength(Out, S.Len);
+      Move(S.P^, Out[1], S.Len);
+      All := All + Out;
+      Inc(Tries);
+    end;
+    AssertTrue('the terminator arrived: [' + All + ']',
+      Pos('0'#13#10#13#10, All) > 0);
+    AssertTrue('and the chunks carry the producer''s bytes',
+      Pos('5'#13#10'xxxxx'#13#10, All) > 0);
+  finally
+    Stream.Free;
+  end;
 end;
 
 procedure THttpProtocolTest.OnClosedStopsServing;
