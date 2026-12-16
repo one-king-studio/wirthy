@@ -86,3 +86,36 @@ function remains in the reactor. What is left starts at the listed items.
 
 `docs/design/server-http-reactor-extraction-plan.md` — the constraints, the
 traps from the last migration, and the target metrics.
+
+## Step 3 — the seam, worked out before writing it
+
+Measured in the tree at `619ad88` (so the next session starts here rather than
+re-deriving it):
+
+| What `DispatchTerminal` reads | Reference count | Where it should live |
+| --- | ---: | --- |
+| `FResp` (the response record) | 12 | scratch, owned by the dispatcher |
+| `FRouter` / `FResponseHandler` / `FContextHandler` / `FHandler` | 5 / 5 / 7 / 3 | dispatcher config |
+| `FRequestState` (`ScopeAt`, `AdvanceStage`) | 3 | passed in from the reactor |
+| `FRespHeaders`, `FRequestArena` | 3 / 2 | scratch, owned by the dispatcher |
+| `FTerminalRan`, `FLinkSlot`, `FLinkKeepAlive`, `FDispatch` | 4 / 3 / 3 / 6 | dispatcher state |
+
+`DispatchAsLink` is a one-line forwarder that exists only because `TNextLink`
+cannot carry a slot or the keep-alive decision — those two parked fields
+(`FLinkSlot`, `FLinkKeepAlive`) are the signal that the chain's signature and
+the dispatch's needs disagree. A `THttpDispatcher` that owns the parked state
+makes that honest rather than adding a third field.
+
+**The one real coupling to break first:** `DispatchTerminal` calls
+`BuildResponseFrom(ASlot, ...)` and `BuildResponse(ASlot, ...)` — the reactor
+adapters. `HttpRespond` already takes `P`, `AHttp` and the pool explicitly, so
+the dispatcher must be handed the connection and pool once per `Run` and call
+`HttpRespond` directly. Doing that also deletes the three adapters left over
+from step 1, which is the remaining unticked box there.
+
+**Suggested shape:** `src/http/HttpDispatch.pas`, class `THttpDispatcher` —
+config (router, the three handlers, middleware chain, request state) set once;
+`Run(ASlot, P, AHttp, APool, const AReq, AKeepAlive, const ACtx): Boolean` does
+the cascade, the middleware wrap and the error boundary that currently lives in
+`ServeRequests`. `ServeRequests` keeps the parse, the hooks and the stage
+advances.
