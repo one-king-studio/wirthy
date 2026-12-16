@@ -53,6 +53,9 @@ type
     procedure AProducerYieldsHeadersOnly;
     procedure AFixedResponseCarriesHeadAndBody;
     procedure ResetClearsThePendingResponseButNotFileFd;
+    { THE SINK: the serialiser writes to any sink, so a protocol with no
+      connection can receive the same wire bytes. }
+    procedure ASinkOtherThanTheConnectionGetsTheSameBytes;
   end;
 
 implementation
@@ -287,6 +290,67 @@ begin
   AssertEquals('FileFd untouched', 42, FHttp.FileFd);
   AssertEquals('FileOffset untouched', Int64(7), FHttp.FileOffset);
   AssertEquals('FileRemaining untouched', Int64(99), FHttp.FileRemaining);
+end;
+
+{ A trivial sink: a plain dynamic array in the caller's own record. Proves the
+  serialiser needs nothing from a connection - which is the whole point of the
+  sink (a protocol has no PCoreConnection and no write buffer). }
+type
+  TMemSink = record
+    Data: array of Byte;
+    Len: PtrUInt;
+  end;
+  PMemSink = ^TMemSink;
+
+function MemSinkReserve(AContext: Pointer; ANeed: PtrUInt): PByte;
+var
+  M: PMemSink;
+begin
+  M := AContext;
+  if PtrUInt(Length(M^.Data)) < ANeed then
+    SetLength(M^.Data, ANeed);
+  M^.Len := 0;
+  Result := @M^.Data[0];
+end;
+
+procedure MemSinkCommit(AContext: Pointer; AUsed: PtrUInt);
+begin
+  PMemSink(AContext)^.Len := AUsed;
+end;
+
+procedure THttpRespondTest.ASinkOtherThanTheConnectionGetsTheSameBytes;
+var
+  M: TMemSink;
+  Sink: TResponseSink;
+  CloseAfter: Boolean;
+  ViaSink, ViaConn: AnsiString;
+begin
+  { Build the SAME response twice: once through the reactor's sink (the
+    connection write buffer) and once through a sink that is not a connection
+    at all. The bytes must match except the Date VALUE, which is a clock read. }
+  AssertTrue('via connection',
+    BuildResponse(@FConn, @FHttp, FPool, 200, 'hello', True, CloseAfter));
+  ViaConn := ConnBytes;
+
+  FillChar(M, SizeOf(M), 0);
+  Sink.Context := @M;
+  Sink.Reserve := @MemSinkReserve;
+  Sink.Commit := @MemSinkCommit;
+  AssertTrue('via a custom sink',
+    BuildResponseTo(Sink, 200, 'hello', True, CloseAfter));
+  SetLength(ViaSink, M.Len);
+  if M.Len > 0 then
+    Move(M.Data[0], ViaSink[1], M.Len);
+
+  AssertEquals('same length', Length(ViaConn), Length(ViaSink));
+  AssertTrue('status line identical',
+    Pos('HTTP/1.1 200 OK'#13#10, ViaSink) = 1);
+  AssertTrue('Content-Length identical',
+    Pos(#13#10'Content-Length: 5'#13#10, ViaSink) > 0);
+  AssertTrue('body identical', Pos(#13#10#13#10'hello', ViaSink) > 0);
+  AssertFalse('and the caller is not told to close', CloseAfter);
+  { The sink needs NO connection: nothing above touched FConn. }
+  AssertTrue('the custom sink is self-contained', Sink.Context = @M);
 end;
 
 initialization

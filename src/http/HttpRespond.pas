@@ -33,6 +33,57 @@ uses
   first short-circuited on WriteBuf = nil before the comparison ran. }
 function WriteCapacity(P: PCoreConnection): PtrUInt;
 
+type
+  { WHERE SERIALISED BYTES GO.
+
+    WHY A SINK AND NOT THE CONNECTION. This serialiser used to write straight
+    into PCoreConnection^.WriteBuf - the reactor's storage. A protocol
+    (IConnectionProtocol) has NO connection and no write buffer: it hands bytes
+    to the process through TakeOutput. A sink is the one seam that serves both,
+    so ONE serialiser still produces the ONE wire format - see
+    docs/features/Http_As_Protocol/.
+
+    Plain function pointers, NOT `of object`: a sink is built on the stack for
+    one call, so there is no allocation and no hidden interface reference on the
+    per-response path. }
+  TResponseSink = record
+    Context: Pointer;
+    { Reserve ANeed contiguous bytes and return a pointer to them, or nil when
+      the storage cannot hold that much. }
+    Reserve: function(AContext: Pointer; ANeed: PtrUInt): PByte;
+    { Commit the AUsed bytes written into the reserved block. }
+    Commit: procedure(AContext: Pointer; AUsed: PtrUInt);
+  end;
+
+{ The sink that writes into a connection's write buffer - what this code has
+  always done: from the pool when the size fits a class, from GetMem otherwise,
+  with the sign convention WriteCapacity normalises.
+
+  ACtx is CALLER-OWNED and must outlive the sink: a stack local beside the sink
+  is the intended use. Nothing is allocated - a New() here would leak, because
+  a record holding plain function pointers has no destructor to free it. }
+  TReactorSinkCtx = record
+    P: PCoreConnection;
+    Pool: TBufferPool;
+  end;
+  PReactorSinkCtx = ^TReactorSinkCtx;
+
+function ReactorSink(var ACtx: TReactorSinkCtx; P: PCoreConnection;
+  APool: TBufferPool): TResponseSink;
+
+{ Serialise a fixed-body response into ANY sink. The wire bytes are identical
+  to what BuildResponse has always produced. }
+function BuildResponseTo(const ASink: TResponseSink; AStatus: Word;
+  const ABody: string; AKeepAlive: Boolean;
+  out ACloseAfterWrite: Boolean): Boolean;
+
+{ Serialise an arbitrary TResponse into ANY sink: a producer's headers only,
+  or head+body in one buffer. }
+function BuildResponseFromTo(const ASink: TResponseSink;
+  var AResponse: TResponse; AKeepAlive: Boolean;
+  out ACloseAfterWrite, AStreamBody: Boolean; out AStreamMode: TBodyMode;
+  out AProducer: TBodyProduce): Boolean;
+
 { Serialise a fixed-body response into P's write buffer.
 
   Returns False when the body exceeds HttpMaxResponseBytes or the buffer cannot be
@@ -81,14 +132,78 @@ begin
     Result := PtrUInt(P^.WriteCap);
 end;
 
-function BuildResponse(P: PCoreConnection; AHttp: PConnHttp; APool: TBufferPool;
-  AStatus: Word; const ABody: string; AKeepAlive: Boolean;
+{ ---- the reactor's sink --------------------------------------------------- }
+
+function ReactorSinkReserve(AContext: Pointer; ANeed: PtrUInt): PByte;
+var
+  Ctx: PReactorSinkCtx;
+  P: PCoreConnection;
+begin
+  Result := nil;
+  Ctx := AContext;
+  P := Ctx^.P;
+  if P = nil then
+    Exit;
+
+  { Reuse the existing write buffer if it is big enough; otherwise take a new
+    one. For a response larger than every pool class the pool cannot serve it,
+    so allocate directly and mark the capacity as -Size so Release knows it was
+    not pooled. }
+  if (P^.WriteBuf <> nil) and (ANeed <= WriteCapacity(P)) then
+    Exit(P^.WriteBuf);
+
+  if P^.WriteBuf <> nil then
+  begin
+    if P^.WriteCap > 0 then
+      Ctx^.Pool.Release(P^.WriteBuf, P^.WriteCap)
+    else
+      FreeMem(P^.WriteBuf);
+    P^.WriteBuf := nil;
+    P^.WriteCap := 0;
+  end;
+
+  if ANeed <= BufClassLarge then
+  begin
+    P^.WriteBuf := Ctx^.Pool.Acquire(ANeed);
+    if P^.WriteBuf = nil then
+      Exit;
+    P^.WriteCap := Ctx^.Pool.ClassSize(ANeed);
+  end
+  else
+  begin
+    { Not a pooled size: one exact allocation. Freed in ReleaseSlot. }
+    P^.WriteBuf := GetMem(ANeed);
+    if P^.WriteBuf = nil then
+      Exit;
+    P^.WriteCap := -Integer(ANeed);
+  end;
+  Result := P^.WriteBuf;
+end;
+
+procedure ReactorSinkCommit(AContext: Pointer; AUsed: PtrUInt);
+begin
+  PReactorSinkCtx(AContext)^.P^.WriteLen := Integer(AUsed);
+end;
+
+function ReactorSink(var ACtx: TReactorSinkCtx; P: PCoreConnection;
+  APool: TBufferPool): TResponseSink;
+begin
+  ACtx.P := P;
+  ACtx.Pool := APool;
+  Result.Context := @ACtx;
+  Result.Reserve := ReactorSinkReserve;
+  Result.Commit := ReactorSinkCommit;
+end;
+
+function BuildResponseTo(const ASink: TResponseSink; AStatus: Word;
+  const ABody: string; AKeepAlive: Boolean;
   out ACloseAfterWrite: Boolean): Boolean;
 var
   Head: string;
   Total: Int64;
   BodyLen: Int64;
   ConnHdr: string;
+  Dest: PByte;
 begin
   Result := False;
   ACloseAfterWrite := False;
@@ -99,15 +214,10 @@ begin
 
   BodyLen := Length(ABody);
 
-  { ONE header form for both sizes. The old code closed the connection for
-    anything over BufClassLarge (16 KiB), which meant the server could not send a
-    100 KB JSON response or a file at all - that was the real bug behind the
-    /file truncation.
-
-    The cap is now a POLICY limit (HttpMaxResponseBytes, memory per connection)
+  { THE CAP IS A POLICY LIMIT (HttpMaxResponseBytes, memory per connection)
     checked BEFORE building, failing closed with a definite answer rather than a
-    silent close. The buffer itself is allocated at whatever size the response
-    needs; small responses still come from the pool and cost nothing extra. }
+    silent close. It is checked before the sink is asked for anything, so a
+    refused response allocates nothing. }
   if BodyLen > HttpMaxResponseBytes then
     Exit;
 
@@ -119,47 +229,82 @@ begin
     + #13#10;
 
   Total := Int64(Length(Head)) + BodyLen;
+  Dest := ASink.Reserve(ASink.Context, PtrUInt(Total));
+  if Dest = nil then
+    Exit;
 
-  { Reuse the existing write buffer if it is big enough; otherwise take a new
-    one. For a response larger than every pool class, the pool cannot serve it,
-    so allocate directly and mark the capacity as -Size so Release knows it was
-    not pooled. }
-  if (P^.WriteBuf = nil) or (Total > WriteCapacity(P)) then
-  begin
-    if P^.WriteBuf <> nil then
-    begin
-      if P^.WriteCap > 0 then
-        APool.Release(P^.WriteBuf, P^.WriteCap)
-      else
-        FreeMem(P^.WriteBuf);
-      P^.WriteBuf := nil;
-      P^.WriteCap := 0;
-    end;
-
-    if Total <= BufClassLarge then
-    begin
-      P^.WriteBuf := APool.Acquire(Total);
-      if P^.WriteBuf = nil then
-        Exit;
-      P^.WriteCap := APool.ClassSize(Total);
-    end
-    else
-    begin
-      { Not a pooled size: one exact allocation. Freed in ReleaseSlot. }
-      P^.WriteBuf := GetMem(Total);
-      if P^.WriteBuf = nil then
-        Exit;
-      P^.WriteCap := -Integer(Total);
-    end;
-  end;
-
-  Move(Head[1], P^.WriteBuf^, Length(Head));
+  Move(Head[1], Dest^, Length(Head));
   if BodyLen > 0 then
-    Move(ABody[1], (P^.WriteBuf + Length(Head))^, BodyLen);
-  P^.WriteLen := Integer(Total);
+    Move(ABody[1], (Dest + Length(Head))^, BodyLen);
+  ASink.Commit(ASink.Context, PtrUInt(Total));
   ACloseAfterWrite := not AKeepAlive;
+  Result := True;
+end;
+
+function BuildResponse(P: PCoreConnection; AHttp: PConnHttp; APool: TBufferPool;
+  AStatus: Word; const ABody: string; AKeepAlive: Boolean;
+  out ACloseAfterWrite: Boolean): Boolean;
+var
+  Ctx: TReactorSinkCtx;
+begin
+  { The reactor's sink writes into P^.WriteBuf exactly as this routine used to
+    do directly; the wire bytes are identical. The context is a stack local
+    because the sink holds a POINTER to it. }
+  Result := BuildResponseTo(ReactorSink(Ctx, P, APool), AStatus, ABody,
+    AKeepAlive, ACloseAfterWrite);
   if AHttp <> nil then
     AHttp^.CloseAfterWrite := ACloseAfterWrite;
+end;
+
+function BuildResponseFromTo(const ASink: TResponseSink;
+  var AResponse: TResponse; AKeepAlive: Boolean;
+  out ACloseAfterWrite, AStreamBody: Boolean; out AStreamMode: TBodyMode;
+  out AProducer: TBodyProduce): Boolean;
+var
+  HeadBuf: array[0..2047] of Byte;
+  HeadLen, Total: PtrUInt;
+  Dest: PByte;
+begin
+  Result := False;
+  ACloseAfterWrite := False;
+  AStreamBody := False;
+  AStreamMode := bmEmpty;
+  AProducer := nil;
+
+  { The caller sets Connection BEFORE the handler runs, because choosing a body
+    mode closes the headers - a late SetHeader raises, correctly. }
+  HeadLen := AResponse.WriteHead(@HeadBuf[0], SizeOf(HeadBuf));
+  if HeadLen = 0 then
+    Exit;
+
+  { A PRODUCER means the body is pulled, regardless of Mode: headers only. }
+  if Assigned(AResponse.Produces) then
+  begin
+    Dest := ASink.Reserve(ASink.Context, HeadLen);
+    if Dest = nil then
+      Exit;
+    Move(HeadBuf[0], Dest^, HeadLen);
+    ASink.Commit(ASink.Context, HeadLen);
+    ACloseAfterWrite := not AKeepAlive;
+    AStreamBody := True;
+    AStreamMode := AResponse.Mode;
+    AProducer := AResponse.Produces;
+    Result := True;
+    Exit;
+  end;
+
+  { bmFixed / bmEmpty: head and body in one buffer, one send. }
+  Total := HeadLen + AResponse.Body.Len;
+  if Int64(Total) > HttpMaxResponseBytes then
+    Exit;
+  Dest := ASink.Reserve(ASink.Context, Total);
+  if Dest = nil then
+    Exit;
+  Move(HeadBuf[0], Dest^, HeadLen);
+  if AResponse.Body.Len > 0 then
+    Move(AResponse.Body.P^, (Dest + HeadLen)^, AResponse.Body.Len);
+  ASink.Commit(ASink.Context, Total);
+  ACloseAfterWrite := not AKeepAlive;
   Result := True;
 end;
 
@@ -168,106 +313,19 @@ function BuildResponseFrom(P: PCoreConnection; AHttp: PConnHttp;
   out ACloseAfterWrite, AStreamBody: Boolean; out AStreamMode: TBodyMode;
   out AProducer: TBodyProduce): Boolean;
 var
-  HeadBuf: array[0..2047] of Byte;
-  HeadLen, Total: PtrUInt;
+  Ctx: TReactorSinkCtx;
 begin
-  Result := False;
-  ACloseAfterWrite := False;
-  AStreamBody := False;
-  AStreamMode := bmEmpty;
-  AProducer := nil;
-
-  { Connection is NOT set here. The dispatcher sets it before calling the
-    handler, because choosing a body mode closes the headers - a late SetHeader
-    raises, correctly. Setting it here crashed the server on the first request. }
-  HeadLen := AResponse.WriteHead(@HeadBuf[0], SizeOf(HeadBuf));
-  if HeadLen = 0 then
-    Exit;
-
-  { A PRODUCER means the body is pulled, regardless of Mode. Keying this on
-    `Mode = bmStreaming` was wrong: Pipe with a known length deliberately sets
-    bmFixed so the wire carries Content-Length and no chunk framing, and that
-    response then fell through to the buffered branch below, which copies
-    AResponse.Body - empty for a producer - and sent headers with ZERO body
-    bytes. A 200 with a correct Content-Length and no body is worse than an
-    error: the client waits for bytes that never come. }
-  if Assigned(AResponse.Produces) then
-  begin
-    { Headers only; the producer is pulled by the write path. }
-    if (P^.WriteBuf = nil) or (HeadLen > WriteCapacity(P)) then
-    begin
-      if P^.WriteBuf <> nil then
-      begin
-        if P^.WriteCap > 0 then APool.Release(P^.WriteBuf, P^.WriteCap)
-        else FreeMem(P^.WriteBuf);
-        P^.WriteBuf := nil;
-        P^.WriteCap := 0;
-      end;
-      P^.WriteBuf := APool.Acquire(HeadLen);
-      if P^.WriteBuf = nil then Exit;
-      P^.WriteCap := APool.ClassSize(HeadLen);
-    end;
-    Move(HeadBuf[0], P^.WriteBuf^, HeadLen);
-    P^.WriteLen := Integer(HeadLen);
-    ACloseAfterWrite := not AKeepAlive;
-    AStreamBody := True;
-    AStreamMode := AResponse.Mode;
-    AProducer := AResponse.Produces;
-    if AHttp <> nil then
-    begin
-      AHttp^.CloseAfterWrite := ACloseAfterWrite;
-      AHttp^.StreamBody := True;
-      { RESET, or the second streamed response on a keep-alive connection hangs:
-        the drain loop is gated on `StreamBody and not StreamDone`, and
-        StreamDone is still true from the previous request's completion. Same
-        class of bug as the signed WriteCap - state that is initialised on
-        accept but not on reuse. }
-      AHttp^.StreamDone := False;
-    end;
-    Result := True;
-    Exit;
-  end;
-
-  { bmFixed / bmEmpty: head and body in one buffer, one send - the path we
-    measured at 3 GB/s. }
-  Total := HeadLen + AResponse.Body.Len;
-  if Int64(Total) > HttpMaxResponseBytes then
-    Exit;
-
-  if (P^.WriteBuf = nil) or (Total > WriteCapacity(P)) then
-  begin
-    if P^.WriteBuf <> nil then
-    begin
-      if P^.WriteCap > 0 then APool.Release(P^.WriteBuf, P^.WriteCap)
-      else FreeMem(P^.WriteBuf);
-      P^.WriteBuf := nil;
-      P^.WriteCap := 0;
-    end;
-    if Total <= BufClassLarge then
-    begin
-      P^.WriteBuf := APool.Acquire(Total);
-      if P^.WriteBuf = nil then Exit;
-      P^.WriteCap := APool.ClassSize(Total);
-    end
-    else
-    begin
-      P^.WriteBuf := GetMem(Total);
-      if P^.WriteBuf = nil then Exit;
-      P^.WriteCap := -Integer(Total);
-    end;
-  end;
-
-  Move(HeadBuf[0], P^.WriteBuf^, HeadLen);
-  if AResponse.Body.Len > 0 then
-    Move(AResponse.Body.P^, (P^.WriteBuf + HeadLen)^, AResponse.Body.Len);
-  P^.WriteLen := Integer(Total);
-  ACloseAfterWrite := not AKeepAlive;
+  Result := BuildResponseFromTo(ReactorSink(Ctx, P, APool), AResponse,
+    AKeepAlive, ACloseAfterWrite, AStreamBody, AStreamMode, AProducer);
+  { The per-connection HTTP state belongs to the REACTOR's wrapper, not to the
+    sink-based core: a protocol owns no connection to write into. }
   if AHttp <> nil then
   begin
     AHttp^.CloseAfterWrite := ACloseAfterWrite;
-    AHttp^.StreamBody := False;
+    AHttp^.StreamBody := AStreamBody;
+    if AStreamBody then
+      AHttp^.StreamDone := False;
   end;
-  Result := True;
 end;
 
 procedure ResetResponseState(P: PCoreConnection; AHttp: PConnHttp);
