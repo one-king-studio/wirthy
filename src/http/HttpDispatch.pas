@@ -1,0 +1,370 @@
+unit HttpDispatch;
+{ The HTTP dispatch cascade — extraction step 3.
+
+  WHAT THIS OWNS. The four handler shapes (router, context-, response-, and
+  string-handler), the assembled middleware chain, the response scratch (the
+  request arena, the header array and the TResponse record), and the parked
+  fields TNextLink's signature cannot carry: the slot, the keep-alive decision,
+  the connection, its HTTP state and the buffer pool.
+
+  WHY THEY ARE PARKED. TNextLink takes (request, response, context) and nothing
+  else. A dispatch needs a slot (to bind the request scope and advance the
+  lifecycle), the keep-alive decision (to frame the response with the right
+  Connection header), and the connection/HTTP state/pool (to serialise into the
+  write buffer). All five are bound for the duration of ONE synchronous dispatch
+  on the reactor thread; dispatch does not re-enter.
+
+  WHAT IT DOES NOT OWN. No sockets, no loop, no lifecycle object, no pool. The
+  connection, its HTTP state, the pool and the request state arrive as
+  parameters, so the cascade is exercisable with no reactor. The error boundary
+  stays with the CALLER: an exception raised here propagates, and the reactor
+  logs it and counts it — which is where the counter lives.
+
+  STREAMING. A producer response's mode and producer go out through StreamSink;
+  the per-slot stream arrays are the reactor's, and a callback keeps them there. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, Slice, Arena, HttpTypes, HttpResponse, HttpRouter, HttpContext,
+  HttpMiddleware, HttpLifecycle, ContainerRegistry, HttpRequestState,
+  HttpRespond, NetReactorCore, NetBufferPool;
+
+type
+  { Where a producer response's disposition goes: the reactor owns the per-slot
+    arrays, so the dispatcher hands the two values back through this. }
+  TStreamSink = procedure(ASlot: Integer; AMode: TBodyMode;
+    AProducer: TBodyProduce) of object;
+
+  THttpDispatcher = class
+  private
+    FRequestState: TRequestState;
+    FRouter: TRouter;
+    FHandler: TRequestHandler;
+    FResponseHandler: TResponseHandler;
+    FContextHandler: TContextHandler;
+    FMiddleware: TMiddlewareChain;
+    FDispatch: TNextLink;
+    FStreamSink: TStreamSink;
+    { Bound for ONE synchronous dispatch — see the unit header. }
+    FLinkSlot: Integer;
+    FLinkKeepAlive: Boolean;
+    FLinkConn: PCoreConnection;
+    FLinkHttp: PConnHttp;
+    FLinkPool: TBufferPool;
+    { True once the terminal has serialised the response. A middleware that
+      SHORT-CIRCUITS never calls next, so nothing has built the response and the
+      dispatcher must — without this a short-circuit produced no bytes at all. }
+    FTerminalRan: Boolean;
+    { The response scratch. One arena and one header array serve every connection
+      on this thread, like the reactor's own parse scratch. }
+    FRespHeaders: array[0..31] of THeader;
+    FRequestArena: TArena;
+    FResp: TResponse;
+    function DispatchAsLink(const AReq: TRequest; var AResp: TResponse;
+      const ACtx: TRequestContext): Boolean;
+    function DispatchTerminal(ASlot: Integer; AConn: PCoreConnection;
+      AHttp: PConnHttp; APool: TBufferPool; const AReq: TRequest;
+      AKeepAlive: Boolean; const ACtx: TRequestContext): Boolean;
+    function SerialiseFResp(ASlot: Integer; AConn: PCoreConnection;
+      AHttp: PConnHttp; APool: TBufferPool; AKeepAlive: Boolean): Boolean;
+    function BuildFixed(ASlot: Integer; AConn: PCoreConnection;
+      AHttp: PConnHttp; APool: TBufferPool; AStatus: Word; const ABody: string;
+      AKeepAlive: Boolean): Boolean;
+    procedure EmitStream(ASlot: Integer; AMode: TBodyMode;
+      AProducer: TBodyProduce);
+  public
+    constructor Create(AHandler: TRequestHandler; ARequestState: TRequestState);
+    destructor Destroy; override;
+
+    { Assemble the middleware chain ONCE, after every setting is in place. With
+      no middleware FDispatch stays nil and the cascade is a direct call, so the
+      default path pays one Assigned test and nothing else. }
+    procedure BuildChain;
+
+    { Dispatch one request: reset the response, bind the scope, run the chain
+      (or the terminal), serialise the result. Returns False when the handler
+      asked for the connection to be closed. MAY RAISE — the caller owns the
+      error boundary. }
+    function Run(ASlot: Integer; AConn: PCoreConnection; AHttp: PConnHttp;
+      APool: TBufferPool; const AReq: TRequest; AKeepAlive: Boolean;
+      const ACtx: TRequestContext): Boolean;
+
+    property Router: TRouter read FRouter write FRouter;
+    property Middleware: TMiddlewareChain read FMiddleware write FMiddleware;
+    property ResponseHandler: TResponseHandler read FResponseHandler
+      write FResponseHandler;
+    property ContextHandler: TContextHandler read FContextHandler
+      write FContextHandler;
+    property StreamSink: TStreamSink read FStreamSink write FStreamSink;
+  end;
+
+implementation
+
+constructor THttpDispatcher.Create(AHandler: TRequestHandler;
+  ARequestState: TRequestState);
+begin
+  inherited Create;
+  FHandler := AHandler;
+  FRequestState := ARequestState;
+  { The request arena is FIXED, never growable: a relocating arena would
+    invalidate every header slice already stored, and the response holds slices
+    rather than copies. 64 KiB is plenty for headers and the small bodies the
+    response path serves; anything larger streams. }
+  FRequestArena.Init(64 * 1024);
+end;
+
+destructor THttpDispatcher.Destroy;
+begin
+  { The last response may hold a heap-backed body if its size exceeded the
+    arena. Without this the process leaks exactly one body at shutdown. }
+  FResp.ReleaseBody;
+  FRequestArena.Done;
+  inherited;
+end;
+
+procedure THttpDispatcher.EmitStream(ASlot: Integer; AMode: TBodyMode;
+  AProducer: TBodyProduce);
+begin
+  if Assigned(FStreamSink) then
+    FStreamSink(ASlot, AMode, AProducer);
+end;
+
+procedure THttpDispatcher.BuildChain;
+begin
+  if Assigned(FMiddleware) and (FMiddleware.Count > 0) then
+    { No `@`: in Delphi mode a method name IS the method reference. }
+    FDispatch := FMiddleware.Build(DispatchAsLink);
+end;
+
+function THttpDispatcher.SerialiseFResp(ASlot: Integer; AConn: PCoreConnection;
+  AHttp: PConnHttp; APool: TBufferPool; AKeepAlive: Boolean): Boolean;
+var
+  CloseAfterWrite, StreamBody: Boolean;
+  StreamMode: TBodyMode;
+  Producer: TBodyProduce;
+begin
+  Result := HttpRespond.BuildResponseFrom(AConn, AHttp, APool, FResp,
+    AKeepAlive, CloseAfterWrite, StreamBody, StreamMode, Producer);
+  if Result and StreamBody then
+    EmitStream(ASlot, StreamMode, Producer);
+end;
+
+function THttpDispatcher.BuildFixed(ASlot: Integer; AConn: PCoreConnection;
+  AHttp: PConnHttp; APool: TBufferPool; AStatus: Word; const ABody: string;
+  AKeepAlive: Boolean): Boolean;
+var
+  CloseAfterWrite: Boolean;
+begin
+  { A fixed body has no producer, so there is no stream disposition to hand
+    back — only the framing decision the caller still needs. }
+  Result := HttpRespond.BuildResponse(AConn, AHttp, APool, AStatus, ABody,
+    AKeepAlive, CloseAfterWrite);
+end;
+
+function THttpDispatcher.Run(ASlot: Integer; AConn: PCoreConnection;
+  AHttp: PConnHttp; APool: TBufferPool; const AReq: TRequest;
+  AKeepAlive: Boolean; const ACtx: TRequestContext): Boolean;
+var
+  Ctx: TRequestContext;
+begin
+  { Park everything the chain's signature cannot carry. }
+  FLinkSlot := ASlot;
+  FLinkKeepAlive := AKeepAlive;
+  FLinkConn := AConn;
+  FLinkHttp := AHttp;
+  FLinkPool := APool;
+
+  { THE SCOPE IS BOUND HERE, before dispatch, not only inside the terminal. A
+    middleware that wants to resolve an auth guard from the container must see
+    it — binding it in the terminal would mean middleware always runs with an
+    empty scope. }
+  Ctx := ACtx;
+  Ctx.Scope := FRequestState.ScopeAt(ASlot);
+
+  { THE RESPONSE MUST EXIST BEFORE MIDDLEWARE RUNS. A link that sets a header
+    before calling next would otherwise hit an uninitialised header array — the
+    symptom was 'TResponse: too many headers (0)' and an access violation. The
+    Connection header is initialised here too: the framing is the dispatcher's
+    decision, and a middleware that wants to override it can, because it runs
+    after. }
+  FRequestArena.Reset;
+  FResp.ReleaseBody;
+  FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+  if AKeepAlive then
+    FResp.SetHeader('Connection', 'keep-alive')
+  else
+    FResp.SetHeader('Connection', 'close');
+
+  if Assigned(FDispatch) then
+  begin
+    FTerminalRan := False;
+    Result := FDispatch(AReq, FResp, Ctx);
+    { A SHORT-CIRCUIT: middleware answered without calling next, so nothing
+      serialised the response. The dispatcher owns framing, so it builds it
+      here — the same call every cascade branch makes. }
+    if Result and (not FTerminalRan) then
+      Result := SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive);
+  end
+  else
+    Result := DispatchTerminal(ASlot, AConn, AHttp, APool, AReq, AKeepAlive,
+      Ctx);
+end;
+
+function THttpDispatcher.DispatchAsLink(const AReq: TRequest;
+  var AResp: TResponse; const ACtx: TRequestContext): Boolean;
+begin
+  { AResponse is the dispatcher's own FResp: the terminal writes into it
+    directly. The parameter exists only to satisfy the chain's signature. }
+  Result := DispatchTerminal(FLinkSlot, FLinkConn, FLinkHttp, FLinkPool, AReq,
+    FLinkKeepAlive, ACtx);
+end;
+
+function THttpDispatcher.DispatchTerminal(ASlot: Integer;
+  AConn: PCoreConnection; AHttp: PConnHttp; APool: TBufferPool;
+  const AReq: TRequest; AKeepAlive: Boolean;
+  const ACtx: TRequestContext): Boolean;
+var
+  Status: Word;
+  Body: string;
+  Ctx: TRequestContext;
+  RMatch: TRouteMatch;
+begin
+  { The cascade. Params and scope are per-request state the terminal owns;
+    middleware receives the caller's context so a link can resolve a service
+    before deciding whether the handler runs. }
+  FTerminalRan := True;
+  Ctx := ACtx;
+  Result := True;
+  if Assigned(FRouter) then
+  begin
+    { ROUTED DISPATCH. rsMatched is published the moment a pattern is selected,
+      so an observer can measure match cost separately from handler cost. }
+    RMatch := FRouter.Match(AReq);
+    if RMatch.PathMatched then
+      FRequestState.AdvanceStage(ASlot, rsMatched);
+
+    { PRECEDENCE, in one place and stated once:
+
+        1. A matched ROUTE ACTION wins. The route table is the app's declared
+           intent; a catch-all context handler must not shadow it.
+        2. A path that matched but not for this method is 405.
+        3. Only an UNMATCHED path reaches the context handler — that is where a
+           container-aware 404 or a catch-all page belongs. }
+    if RMatch.PathMatched and Assigned(RMatch.Action) then
+    begin
+      Ctx.Scope := FRequestState.ScopeAt(ASlot);
+      Ctx.Params := RMatch.Params;
+      if not RMatch.Action(AReq, FResp, Ctx) then
+      begin
+        Result := False;
+        Exit;
+      end;
+      if not SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end
+    else if RMatch.PathMatched then
+    begin
+      { 405, not 404: the path exists and the method does not. The Allow set
+        comes from the terminal node, so the client is told what WOULD work. }
+      Body := 'Method Not Allowed' + #10;
+      if not BuildFixed(ASlot, AConn, AHttp, APool, 405, Body, AKeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end
+    else if Assigned(FContextHandler) then
+    begin
+      { Nothing matched. The context handler gets it with NO params, which is
+        where a container-aware 404 or a catch-all page belongs. }
+      Ctx.Scope := FRequestState.ScopeAt(ASlot);
+      Ctx.Params.Count := 0;
+      if not FContextHandler(AReq, FResp, Ctx) then
+      begin
+        Result := False;
+        Exit;
+      end;
+      if not SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end
+    else
+    begin
+      Body := 'Not Found' + #10;
+      if not BuildFixed(ASlot, AConn, AHttp, APool, 404, Body, AKeepAlive) then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+  end
+  else if Assigned(FContextHandler) then
+  begin
+    { ContextHandler WITHOUT a router. It must work here too: otherwise
+      assigning it is a silent no-op that falls through to ResponseHandler,
+      which is the same "setting silently absent" bug the cluster had with the
+      router. Params stay empty because nothing matched.
+
+      The response is re-initialised here as it always was — a middleware that
+      ran before the terminal and set a header has that wiped in this branch.
+      Preserved deliberately: it is the behaviour the middleware tests pin. }
+    FRequestArena.Reset;
+    FResp.ReleaseBody;
+    FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FRequestArena, 200);
+    if AKeepAlive then
+      FResp.SetHeader('Connection', 'keep-alive')
+    else
+      FResp.SetHeader('Connection', 'close');
+    Ctx.Scope := FRequestState.ScopeAt(ASlot);
+    Ctx.Params.Count := 0;
+    if not FContextHandler(AReq, FResp, Ctx) then
+    begin
+      Result := False;
+      Exit;
+    end;
+    if not SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end
+  else if Assigned(FResponseHandler) then
+  begin
+    { Initialised before dispatch; see Run. }
+    if not FResponseHandler(AReq, FResp) then
+    begin
+      Result := False;
+      Exit;
+    end;
+    if not SerialiseFResp(ASlot, AConn, AHttp, APool, AKeepAlive) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end
+  else
+  begin
+    Status := 200;
+    Body := '';
+    if not FHandler(AReq, Status, Body) then
+    begin
+      Result := False;
+      Exit;
+    end;
+    if not BuildFixed(ASlot, AConn, AHttp, APool, Status, Body, AKeepAlive) then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+end.
