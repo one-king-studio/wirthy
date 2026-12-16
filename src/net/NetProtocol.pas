@@ -26,7 +26,7 @@ unit NetProtocol;
 interface
 
 uses
-  SysUtils, Slice;
+  SysUtils, Slice, NetOutbound;
 
 type
   { What a protocol wants the reactor to do next. The reactor is a dumb executor
@@ -41,7 +41,16 @@ type
     { Output is queued AND this connection now speaks a different protocol; the
       reactor swaps the handler and keeps the fd, buffers and arena. This is the
       upgrade, and it is why WebSocket needs no special case in the loop. }
-    paUpgrade);
+    paUpgrade,
+    { Parked: the protocol is waiting for something the LOOP owns - a worker,
+      an upstream socket, a file - and must not be read from until it wakes.
+      The reactor unwatches the descriptor and does not call OnData again until
+      whatever it was waiting for completes, then calls OnResume.
+
+      A protocol that needs this implements IResumableProtocol; one that does
+      not - an echo server, a WebSocket - never returns paPark and pays
+      nothing. }
+    paPark);
 
   { One protocol implementation, one connection.
 
@@ -92,10 +101,60 @@ type
     function IsLongLived: Boolean;
   end;
 
+  { A protocol that can be PARKED and RESUMED.
+
+    A SEPARATE interface, not a method on IConnectionProtocol, and the reason is
+    cost: only a protocol that waits for something the loop owns (a worker, an
+    upstream socket, a file) ever returns paPark, so only those need a resume
+    entry point. Adding it to IConnectionProtocol would give every echo server
+    and every WebSocket a method it never implements.
+
+    The reactor calls OnResume when whatever the protocol parked on completes -
+    for a worker, when the work pool reports the outcome - and the protocol
+    answers with an action just as OnData did. Output is taken afterwards, the
+    same way it is after OnData. }
+  IResumableProtocol = interface
+    ['{B41E7C2D-9A63-4F58-8C1E-5D2A6B0F9E47}']
+    function OnResume: TProtocolAction;
+  end;
+
+  { What the LOOP owns and a protocol cannot: the offload pool, the outbound
+    driver, and the write path's zero-copy file machinery.
+
+    WHY AN INTERFACE AND NOT A WIDENED PROTOCOL. A protocol is bytes-in,
+    bytes-out (see the header of NetProtocol); a worker pool, an upstream
+    descriptor and a sendfile are the loop's business. This is the smallest
+    surface a protocol can ask the loop for, and it is handed in at creation so
+    the dependency is visible in the type.
+
+    NIL IS LEGAL: a protocol created without a host (every unit test) must
+    refuse a park request rather than dereference nothing. Each method returns
+    False when the host cannot take it, which the protocol answers as a 503. }
+  IProtocolHost = interface
+    ['{6F2C81A5-3E47-4D9B-B0C7-9A15D8E3F206}']
+    { Hand this request to the work pool. False when the pool is full. }
+    function ParkOnWork(ASlot: Integer; const APath: string;
+      ABusyMs: Integer): Boolean;
+    { Park on an outbound call the loop will drive. False when the outbound
+      table is full. }
+    function ParkOnOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
+    { Park on a file the loop will stream. False when it cannot be opened. }
+    function ParkOnFile(ASlot: Integer; const APath: string; AStatus: Word;
+      const AContentType: string): Boolean;
+    { Whatever the connection parked on is finished: hand back the result for
+      the protocol to serialise. False when there is nothing to take. }
+    function TakeParked(ASlot: Integer; out AStatus: Word;
+      out ABody: string): Boolean;
+  end;
+
   { Makes a protocol for one connection. Declared HERE rather than in the server
     layer: the reactor core creates protocols, and the core is protocol-agnostic,
-    so the factory type must be too. }
-  TProtocolFactory = function: IConnectionProtocol of object;
+    so the factory type must be too.
+
+    AHost is the loop's own surface (see IProtocolHost). It may be nil: a
+    protocol that is never asked to park does not need one, and a test that
+    drives a protocol directly passes nil. }
+  TProtocolFactory = function(AHost: IProtocolHost): IConnectionProtocol of object;
 
 { A protocol implementation that does nothing, for tests and for a connection
   that must exist before its protocol is chosen.

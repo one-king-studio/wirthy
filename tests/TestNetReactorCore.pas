@@ -50,8 +50,8 @@ type
 
   TCoreMaker = class
   public
-    function MakeEcho: IConnectionProtocol;
-    function MakeClose: IConnectionProtocol;
+    function MakeEcho(AHost: IProtocolHost): IConnectionProtocol;
+    function MakeClose(AHost: IProtocolHost): IConnectionProtocol;
   end;
 
   TCoreRunner = class(TThread)
@@ -200,12 +200,12 @@ begin
   Result := False;
 end;
 
-function TCoreMaker.MakeEcho: IConnectionProtocol;
+function TCoreMaker.MakeEcho(AHost: IProtocolHost): IConnectionProtocol;
 begin
   Result := TEchoProtocol.Create;
 end;
 
-function TCoreMaker.MakeClose: IConnectionProtocol;
+function TCoreMaker.MakeClose(AHost: IProtocolHost): IConnectionProtocol;
 begin
   Result := TCloseProtocol.Create;
 end;

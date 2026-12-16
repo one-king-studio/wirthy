@@ -1019,6 +1019,13 @@ begin
   case Action of
     paClose:
       CloseConnection(ASlot);
+    paPark:
+      begin
+        { Parked on a worker, an upstream call or a file: the reactor owns that
+          completion, so it stops watching the socket until it wakes. }
+        P^.State := csWaiting;
+        FCore.Unwatch(P);
+      end;
     paUpgrade, paContinue, paRespond:
       ;   { upgrade handled earlier; the rest keep watching for reads }
   end;
@@ -1575,9 +1582,12 @@ begin
     FHighWater := FConnCount;
 
   { A PROTOCOL, if a factory is set. Created after the fd is known and before
-    any byte arrives. }
+    any byte arrives. The host is nil for now: the reactor does not yet supply
+    one (Phase 2c step 2), so a protocol that returns paPark here would wait for
+    something nobody delivers. Nothing returns paPark yet, so this is
+    behaviour-neutral. }
   if Assigned(FProtocolFactory) then
-    FProtocols[Slot] := FProtocolFactory;
+    FProtocols[Slot] := FProtocolFactory(nil);
 
   { TLS FIRST, before any byte is read. StartTls may close the connection
     itself, in which case State is already ccFree and the core will not re-arm

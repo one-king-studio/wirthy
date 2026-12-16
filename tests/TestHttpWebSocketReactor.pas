@@ -55,7 +55,7 @@ type
   TProtocolMaker = class
   public
     Handler: TUpgradeHandler;
-    function MakeOne: IConnectionProtocol;
+    function MakeOne(AHost: IProtocolHost): IConnectionProtocol;
   end;
 
   THttpWebSocketReactorTest = class(TTestCase)
@@ -101,7 +101,7 @@ begin
   end;
 end;
 
-function TProtocolMaker.MakeOne: IConnectionProtocol;
+function TProtocolMaker.MakeOne(AHost: IProtocolHost): IConnectionProtocol;
 begin
   Result := THttpProtocol.Create(DefaultParseLimits, Handler.Handle);
 end;

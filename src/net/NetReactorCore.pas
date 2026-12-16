@@ -815,7 +815,13 @@ begin
   Result := False;
   if not Assigned(FProtocolFactory) then
     Exit;
-  Proto := FProtocolFactory();
+  { NIL HOST: the core owns no work pool, no outbound table and no file
+    machinery, so it has nothing to hand a protocol that wants to park. An app
+    that needs parking creates its protocols itself (the reactor does) and
+    supplies its own IProtocolHost. A protocol created here that returns paPark
+    has asked for something nobody can deliver - it will sit parked, which is
+    the honest outcome for a factory the app wired without a host. }
+  Proto := FProtocolFactory(nil);
   if Proto = nil then
     Exit;
   FProtocols[ASlot] := Proto;
@@ -871,6 +877,14 @@ begin
 
   case Action of
     paClose: CloseSlot(ASlot);
+    paPark:
+      begin
+        { Parked on something the app owns: stop reading it until the app says
+          otherwise. ccWaiting is exactly this state - the core must not read a
+          connection whose protocol is waiting. }
+        P^.State := ccWaiting;
+        FMultiplexer.Unwatch(P^.Fd);
+      end;
     paUpgrade, paContinue, paRespond:
       ;   { paUpgrade returned above; the rest keep reading }
   end;

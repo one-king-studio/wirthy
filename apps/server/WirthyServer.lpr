@@ -161,7 +161,7 @@ type
       setting it moves every connection off the reactor's built-in byte path and
       onto THttpProtocol, which is what allocates per connection. That is the
       price of supporting an upgrade. }
-    function MakeProtocol: IConnectionProtocol;
+    function MakeProtocol(AHost: IProtocolHost): IConnectionProtocol;
     { --proxy URL: claim /proxy and drive the upstream call WITHOUT blocking.
       The reactor watches the upstream socket; no worker is involved. }
     function ActOutbound(const ARequest: TRequest;
@@ -612,7 +612,7 @@ begin
   Result := True;
 end;
 
-function TDemoApp.MakeProtocol: IConnectionProtocol;
+function TDemoApp.MakeProtocol(AHost: IProtocolHost): IConnectionProtocol;
 var
   P: THttpProtocol;
 begin
