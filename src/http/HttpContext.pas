@@ -44,11 +44,29 @@ type
     function HasParam(const AName: string): Boolean;
   end;
 
+  { Called with a parsed request. Returns the body to send. Returning False
+    closes the connection without responding.
+
+    THESE THREE HANDLER SHAPES LIVE IN src/http, not in the reactor. They
+    describe what an HTTP handler IS; the reactor only calls them. Extraction
+    step 3 moved them here so the dispatcher can be a src/http unit - a
+    src/http unit may not use a src/server one. }
+  TRequestHandler = function(const ARequest: TRequest;
+    out AStatus: Word; out ABody: string): Boolean of object;
+
+  { The response-shaped handler. Preferred over TRequestHandler when assigned: it
+    can set headers, choose a body mode, and STREAM - none of which an
+    `out ABody: string` can express. TRequestHandler stays for the simple case and
+    for error responses, so existing handlers keep working unchanged. }
+  TResponseHandler = function(const ARequest: TRequest;
+    var AResponse: TResponse): Boolean of object;
+
   { The handler shape that receives the context. Added ALONGSIDE
     TResponseHandler - the same additive way ResponseHandler was added alongside
     Handler - so no existing handler breaks. When assigned, it takes precedence. }
   TContextHandler = function(const ARequest: TRequest;
     var AResponse: TResponse; const ACtx: TRequestContext): Boolean of object;
+
 
 { An RAII guard that disposes a scope when it leaves scope.
 

@@ -98,24 +98,11 @@ type
     successful. }
   TShutdownPhase = (spRunning, spDraining, spDone);
 
-  { Called with a parsed request. Returns the body to send. Returning False
-    closes the connection without responding. }
-  TRequestHandler = function(const ARequest: TRequest;
-    out AStatus: Word; out ABody: string): Boolean of object;
-
-  { The response-shaped handler. Preferred over TRequestHandler when assigned: it
-    can set headers, choose a body mode, and STREAM - none of which an
-    `out ABody: string` can express. TRequestHandler stays for the simple case and
-    for error responses, so existing handlers keep working unchanged. }
-  TResponseHandler = function(const ARequest: TRequest;
-    var AResponse: TResponse): Boolean of object;
-
-  { The context-aware handler: same shape plus the request's service scope and
-    matched route params. Added ALONGSIDE TResponseHandler - the same additive
-    way ResponseHandler was added alongside Handler - so no existing handler
-    breaks. When assigned it takes precedence over ResponseHandler. }
-  TContextHandler = function(const ARequest: TRequest;
-    var AResponse: TResponse; const ACtx: TRequestContext): Boolean of object;
+  { TRequestHandler, TResponseHandler and TContextHandler now live in
+    src/http/HttpContext.pas (extraction step 3): they describe what an HTTP
+    handler IS, and the dispatcher that calls them is a src/http unit. This
+    unit still `uses HttpContext`, so every existing reference resolves
+    unchanged. }
 
   { Consulted BEFORE the inline handler. Returning True means this request must
     be offloaded: the reactor hands APath to the work pool and the connection
