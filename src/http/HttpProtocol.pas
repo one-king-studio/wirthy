@@ -44,6 +44,18 @@ uses
   HttpContext, HttpRespond, HttpDispatch, HttpRequestState, HttpLifecycle,
   HttpFileBody;
 
+const
+  { THE MOST REQUEST BYTES THIS PROTOCOL WILL BUFFER BEFORE THE PARSER
+    COMPLETES. Mirrors the built-in path's read-buffer ceiling (the largest
+    pool class, 16 KiB): a client that sends bytes and never a terminator must
+    not grow FInput without bound. At the ceiling the answer is 431 rather than
+    an unbounded allocation - the same status the built-in path sends.
+
+    A COMPLETE request is never refused here: the check runs only when the
+    parse came back poIncomplete, so a pipelined second request sitting in the
+    same buffer cannot trip it. }
+  HttpMaxBufferedRequestBytes = 16 * 1024;
+
 type
   { Produces a response for a parsed request. Same shape as the reactor's
     TResponseHandler, but declared HERE because `src/http` may not use
@@ -459,7 +471,26 @@ begin
 
   case Res.Outcome of
     poIncomplete:
-      Exit(paContinue);
+      begin
+        { A REQUEST THAT NEVER COMPLETES MUST NOT GROW THIS BUFFER WITHOUT
+          BOUND. The built-in path capped its pooled read buffer at the largest
+          class and answered 431; without the same check here a client that
+          sends bytes and no terminator would grow FInput forever. A COMPLETE
+          request is never refused - this branch only runs when the parser
+          still needs more bytes. }
+        if Length(FInput) > HttpMaxBufferedRequestBytes then
+        begin
+          if not BuildErrorResponse(Status431RequestHeaderFieldsTooLarge,
+            ReasonPhrase(Status431RequestHeaderFieldsTooLarge) + #10, False) then
+            Exit(paClose);
+          Delete(FInput, 1, Length(FInput));
+          Inc(FRequestsServed);
+          if FHost <> nil then
+            FHost.CountRequest(FSlot, True);
+          Exit(paClose);
+        end;
+        Exit(paContinue);
+      end;
     poRejected:
       begin
         { A rejected request is answered, not dropped: the client deserves to
