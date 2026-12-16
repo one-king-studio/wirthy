@@ -29,8 +29,13 @@ interface
 
 uses
   SysUtils, Slice, Arena, HttpTypes, HttpResponse, HttpRouter, HttpContext,
-  HttpMiddleware, HttpLifecycle, ContainerRegistry, HttpRequestState,
+  HttpMiddleware, HttpLifecycle, HttpRequestState,
   HttpRespond, NetReactorCore, NetBufferPool;
+{ NO ContainerRegistry. The container is a FRAMEWORK component, not runtime: the
+  dispatcher never names one - the scope arrives inside ACtx, which is nil when
+  no container is wired, and the whole reactor runs without one. The only unit
+  in the HTTP layer that names the container is HttpRequestState, which creates
+  the optional scope, and HttpContext, which holds it in TRequestContext. }
 
 type
   { Where a producer response's disposition goes: the reactor owns the per-slot

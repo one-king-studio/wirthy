@@ -59,6 +59,19 @@ wiring and the TLS wrap, then the re-measure.
 - [ ] Update the `FEATURES.md` row and `docs/features/Http_Reactor_Extraction/`
       (step 4 done)
 
+## A constraint on every phase: DI stays optional
+
+The container is a FRAMEWORK component, not runtime infrastructure. The reactor,
+`THttpProtocol` and `TTlsProtocol` must all serve requests with **no container
+wired** — DI is a convenience for application handlers, and nothing here may
+make it a precondition.
+
+- `HttpDispatch`'s unused `ContainerRegistry` uses entry was removed for this
+  reason; the protocol layer names no container identifier at all.
+- `TRequestState` already checks `if Container = nil then Exit(nil)`; keep that
+  path alive and covered — the demo's `--no-container` flag measures it.
+- If a phase of this TODO ever needs a container to work, that phase is wrong.
+
 ## Ordering notes
 
 - **Phase 1 before 2.** The sink is behaviour-neutral and testable on its own;

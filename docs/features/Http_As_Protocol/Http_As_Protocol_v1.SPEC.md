@@ -44,14 +44,18 @@ not. All of it already exists in `src/http` after `c8d345e`:
 
 | Gap | Source |
 | --- | --- |
-| router, middleware, DI, error boundary | `THttpDispatcher` (`HttpDispatch.pas`) |
+| router, middleware, error boundary | `THttpDispatcher` (`HttpDispatch.pas`) |
+| the optional request scope (nil with no container) | bound by the same dispatcher from `TRequestState` |
 | `Offload`, `Outbound`, `FileHook` | `TOffloadHook`, `TOutboundHook`, `TFileHook` (`HttpContext.pas`) |
 | lifecycle stages | `TRequestState` (`HttpRequestState.pas`) |
 | request/connection scopes | same |
 | streaming bodies (`bmStreaming`) | currently 501 — must move, or `/stream` breaks |
 
 `THttpProtocol` therefore owns: a `THttpDispatcher`, a `TRequestState`, the
-three hooks, and a sink. Its `OnData` becomes: parse → `TRequestState` stages →
+three hooks, and a sink. **It does NOT own or require a container.** The
+dispatcher binds `Ctx.Scope` from `TRequestState.ScopeAt`, which is nil when no
+container was configured — the same code path serves both. DI stays a framework
+convenience for application handlers; the runtime runs without it. Its `OnData` becomes: parse → `TRequestState` stages →
 hooks → `FDispatcher.Run` → `TakeOutput`.
 
 ## 4. The reactor becomes wiring

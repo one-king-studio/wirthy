@@ -17,7 +17,7 @@ what makes `TTlsProtocol` usable: a decorator needs something to wrap.
 | --- | --- | --- |
 | when | `ProtocolFactory = nil` (the default) | `--ws` / a factory is set |
 | parser | reactor's `ServeRequests` | `THttpProtocol.OnData` |
-| router, middleware, DI | **yes** (`FDispatcher.Run`) | **no** |
+| router, middleware (DI: optional, see below) | **yes** (`FDispatcher.Run`) | **no** |
 | offload / outbound / file hooks | **yes** | **no** |
 | request lifecycle, scopes | **yes** | **no** |
 | streaming bodies | yes | **no** — 501 |
@@ -27,13 +27,34 @@ That split is what blocked extraction step 4: `TTlsProtocol` can wrap a
 protocol, but the HTTP path that real servers use is not one. Wiring TLS to the
 protocol path today would silently drop routing from every TLS server.
 
+## DI is optional, and not part of the runtime
+
+The service container is a **framework** component, not runtime
+infrastructure. The reactor, the HTTP protocol and the TLS decorator must all
+run with **no container at all** — and they do:
+
+- the protocol layer never names the container: `NetTlsProtocol`,
+  `NetProtocol`, `HttpProtocol`, `HttpRespond`, `HttpLifecycle`, `HttpRouter`
+  and `HttpMiddleware` have **zero** references to `ContainerRegistry`;
+  `HttpDispatch` had exactly one, an unused `uses` entry, now removed;
+- `TRequestState` creates a scope **only if** a container is wired
+  (`if Container = nil then Exit(nil)`), so the no-DI path costs one nil test;
+- `TRequestContext.Scope` is nil with no container, and `Resolve` raises a
+  message that says so. A handler that never resolves pays nothing;
+- the demo has `--no-container` precisely to measure a server with no DI.
+
+So DI is a **convenience for consumer application code**, not a dependency of
+this feature. Nothing here may make the container a precondition for serving a
+request — and if any phase of the TODO ever needs it, that phase is wrong.
+
 ## Goals
 
 - **One HTTP path.** The reactor builds a protocol per connection always; the
   built-in byte path is deleted, not kept as a fast alternative.
 - `THttpProtocol` gains what the protocol path lacks: the dispatcher (router,
-  middleware, DI), the three hooks, the lifecycle stages, the scopes and
-  streaming bodies.
+  middleware, the error boundary), the three hooks, the lifecycle stages and
+  streaming bodies. **The optional request scope** rides along because the same
+  dispatcher already binds it — but the container is never required.
 - `TTlsProtocol` wraps it when TLS is on — deleting `ConnRecv`/`ConnSend`'s TLS
   branches, `StartTls`, `DriveTls`, `CloseTls`, `FTlsSessions` and the two
   `TlsState` guards from the reactor.
