@@ -498,6 +498,14 @@ begin
         if not BuildErrorResponse(Res.Status, ReasonPhrase(Res.Status) + #10,
           False) then
           Exit(paClose);
+        { A REJECTED REQUEST STILL HAS A LIFECYCLE. The built-in path created
+          one here and so must this: an observer expects rsCompleted for every
+          request the connection received, and a lifecycle that is never
+          finished leaks its subject and everything attached to it. The
+          connection closes next (paClose), and OnClosed finishes it. }
+        FRequestState.EnsureLifecycle(FSlot);
+        FRequestState.EnsureScope(FSlot);
+        FRequestState.AdvanceStage(FSlot, rsReceived);
         Delete(FInput, 1, Res.Consumed);
         Inc(FRequestsServed);
         { A REJECTION IS COUNTED SEPARATELY from a served request: the loop's

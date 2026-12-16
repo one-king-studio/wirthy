@@ -176,6 +176,11 @@ type
       THttpDispatcher now. The reactor keeps ONE handle and forwards its four
       properties, so the public surface is unchanged. }
     FDispatcher: THttpDispatcher;
+    { The handler the reactor was CONSTRUCTED with, kept because Phase 3
+      creates an HTTP protocol for every connection and a protocol needs a
+      handler - the dispatcher holds it too, but the factory is built before
+      any connection and must be able to read it. }
+    FDefaultHandler: TRequestHandler;
     { Per-request lifecycle, indexed by SLOT and nil between requests. Per slot
       because a slot is reused by many connections while a TSubject is one-shot:
       a lifecycle can serve exactly one request, so it is created at dispatch and
@@ -326,6 +331,11 @@ type
       whatever it wants to send. Used instead of the HTTP path when a factory is
       set - the reactor contributes no framing of its own. }
     procedure DriveProtocol(ASlot: Integer);
+    { Act on what a protocol just returned: upgrade first, then queue its
+      output, then close/park/keep reading. Shared by the read path and by the
+      post-flush DRAIN, because both reach the same decision. }
+    procedure ApplyProtocolAction(ASlot: Integer;
+      const AAction: TProtocolAction);
     { The writable half: flush queued protocol output, then ask the protocol for
       more. Without this a protocol's SECOND response never reaches the socket -
       the first flushes and the connection then waits for a read that may never
@@ -351,6 +361,12 @@ type
     procedure OnReadable(ASlot: Integer);
     procedure OnWritable(ASlot: Integer);
     function ServeRequests(ASlot: Integer): Boolean;
+    { THE DEFAULT PROTOCOL: an ordinary HTTP connection when the app set no
+      ProtocolFactory. Phase 3 makes every connection a protocol - there is no
+      built-in byte path left - so this is what an app that never mentions
+      protocols gets. }
+    function MakeHttpProtocol(AHost: IProtocolHost;
+      ASlot: Integer): IConnectionProtocol;
     { Queue a file body for zero-copy streaming. Returns False when the file
       cannot be opened or its size overflows Content-Length. }
     function ServeFromFile(ASlot: Integer; const APath: string;
@@ -658,6 +674,7 @@ begin
     response scratch, its 64 KiB arena included. Created here so the four
     properties can be set before Listen, which is where the chain is assembled. }
   FDispatcher := THttpDispatcher.Create(AHandler, FRequestState);
+  FDefaultHandler := AHandler;
   SetLength(FTlsSessions, ConnectionCount);
   SetLength(FProtocols, ConnectionCount);
   SetLength(FHttp, ConnectionCount);
@@ -723,13 +740,15 @@ begin
     end;
   { The listener and the EMFILE reserve belong to the core, which closes them in
     its own destructor. Closing them here would be a double close. }
-  { Lifecycles and scopes have their own backstops: TRequestState.Destroy
-    finishes and disposes whatever a slot never closed. }
-  FRequestState.Free;
-  { Same backstop for protocols. ReleaseSlot releases them on an ordinary close,
-    but Destroy may run with connections still active - the leak gate caught
-    exactly that: one protocol per unclosed connection, holding its own arena.
-    Dropping the reference is what frees it, since this array owns it. }
+  { PROTOCOLS FIRST, before the request state they ADOPT is freed. Since Phase
+    2c a protocol's dispatcher and request state are the reactor's own (handed
+    over by ApplyDispatch), so OnClosed - which calls FinishLifecycle - runs
+    against FRequestState. Freeing it first was a use-after-free, which the
+    range checker caught as ERangeError inside HttpRequestState.
+    ReleaseSlot releases protocols on an ordinary close, but Destroy may run
+    with connections still active - the leak gate caught exactly that: one
+    protocol per unclosed connection, holding its own arena. Dropping the
+    reference is what frees it, since this array owns it. }
   if FProtocols <> nil then
     for I := 0 to High(FProtocols) do
       if FProtocols[I] <> nil then
@@ -737,6 +756,9 @@ begin
         FProtocols[I].OnClosed;
         FProtocols[I] := nil;
       end;
+  { Lifecycles and scopes have their own backstops: TRequestState.Destroy
+    finishes and disposes whatever a slot never closed. }
+  FRequestState.Free;
   { The dispatcher owns the response scratch, and its destructor releases the
     last response's heap body - the same backstop this unit used to carry. }
   FDispatcher.Free;
@@ -893,6 +915,7 @@ var
   P: PConnection;
   Sent: Integer;
   OutSlice: TSlice;
+  Action: TProtocolAction;
 begin
   P := Conn(ASlot);
 
@@ -936,6 +959,24 @@ begin
   if HttpFor(P)^.CloseAfterWrite then
   begin
     CloseConnection(ASlot);
+    Exit;
+  end;
+
+  { A PIPELINED REQUEST MAY ALREADY BE BUFFERED IN THE PROTOCOL. After the
+    first response is flushed there may be a second complete request sitting in
+    the protocol's own buffer, and no further readable event will arrive for
+    bytes that were already read - so without this drain the second request sat
+    there forever. Measured as one lifecycle for two pipelined requests.
+
+    OnData with an EMPTY slice is the drain the seam's contract already
+    promises ("may be called with no new bytes arriving"). paContinue means the
+    protocol consumed what it had and wants more; anything else is a real
+    action, which ApplyProtocolAction handles exactly as the read path does. }
+  Action := FProtocols[ASlot].OnData(SliceEmpty);
+  if Action <> paContinue then
+  begin
+    HttpFor(P)^.RequestStartMs := 0;
+    ApplyProtocolAction(ASlot, Action);
     Exit;
   end;
 
@@ -1054,6 +1095,17 @@ begin
   if Action <> paContinue then
     HttpFor(P)^.RequestStartMs := 0;
 
+  ApplyProtocolAction(ASlot, Action);
+end;
+
+procedure TReactor.ApplyProtocolAction(ASlot: Integer;
+  const AAction: TProtocolAction);
+var
+  P: PConnection;
+  OutSlice: TSlice;
+begin
+  P := Conn(ASlot);
+
   { THE UPGRADE MUST BE HANDLED BEFORE THE GENERIC OUTPUT PATH.
 
     This is a bug I introduced and the socket test caught: taking output first
@@ -1063,7 +1115,7 @@ begin
 
     Order here: queue the old protocol's output, swap, then queue the new
     protocol's output. Both have to reach the socket, in that order. }
-  if Action = paUpgrade then
+  if AAction = paUpgrade then
   begin
     OutSlice := FProtocols[ASlot].TakeOutput;
     SwapProtocol(ASlot, OutSlice);
@@ -1075,7 +1127,7 @@ begin
   OutSlice := FProtocols[ASlot].TakeOutput;
   if OutSlice.Len > 0 then
   begin
-    if not QueueProtocolOutput(ASlot, OutSlice, Action = paClose) then
+    if not QueueProtocolOutput(ASlot, OutSlice, AAction = paClose) then
     begin
       CloseConnection(ASlot);
       Exit;
@@ -1087,7 +1139,7 @@ begin
 
   { paUpgrade already returned above; the arm is listed so -Sew's exhaustive
     check passes and so a reader sees every action accounted for in one place. }
-  case Action of
+  case AAction of
     paClose:
       CloseConnection(ASlot);
     paPark:
@@ -1098,7 +1150,7 @@ begin
         FCore.Unwatch(P);
       end;
     paUpgrade, paContinue, paRespond:
-      ;   { upgrade handled earlier; the rest keep watching for reads }
+      ;
   end;
 end;
 
@@ -1684,6 +1736,28 @@ begin
   FDispatcher.ContextHandler := AValue;
 end;
 
+function TReactor.MakeHttpProtocol(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
+var
+  P: THttpProtocol;
+begin
+  { The ordinary HTTP protocol, for an app that never set a ProtocolFactory.
+
+    NO HANDLER IS PASSED. The protocol's own dispatcher is only a placeholder:
+    ApplyDispatch in CoreOnAccept replaces it with the reactor's SHARED one,
+    which already carries every handler shape the app configured - so the
+    dispatcher the protocol actually runs on has the real handlers. The default
+    reactor handler (FDefaultHandler, a TRequestHandler) is a different shape
+    from the response handler the constructor expects, and passing it would be
+    a type error rather than a behaviour. }
+  P := THttpProtocol.Create(DefaultParseLimits, nil);
+  { Host and slot, so a park/count request names its own connection - the same
+    binding the test makers do. }
+  P.Host := AHost;
+  P.Slot := ASlot;
+  Result := P;
+end;
+
 function TReactor.HttpFor(P: PConnection): PConnHttp;
 begin
   { Keyed on the slot index, which the accept path sets. Guarded because a
@@ -1830,35 +1904,40 @@ begin
   if FConnCount > FHighWater then
     FHighWater := FConnCount;
 
-  { A PROTOCOL, if a factory is set. Created after the fd is known and before
-    any byte arrives. The HOST is the reactor's own, created on first use: it is
-    what a protocol asks for a worker, an outbound call or a file, and it is the
-    only surface the loop exposes (IProtocolHost, declared in src/net). }
-  if Assigned(FProtocolFactory) then
+  { A PROTOCOL, ALWAYS. Phase 3: there is no built-in byte path left, so every
+    connection is a protocol - the app's factory if it set one, and an ordinary
+    HTTP protocol if it did not. Created after the fd is known and before any
+    byte arrives.
+
+    The HOST is the reactor's own, created on first use: it is what a protocol
+    asks for a worker, an outbound call or a file, and it is the only surface
+    the loop exposes (IProtocolHost, declared in src/net). }
+  if FHost = nil then
   begin
-    if FHost = nil then
-    begin
-      Host := TReactorHost.Create;
-      Host.Reactor := Self;
-      FHost := Host;
-    end;
-    FProtocols[Slot] := FProtocolFactory(FHost, Slot);
-    { APPLY THE THREE HOOKS the reactor owns. A protocol that can consult them
-      (IHttpHooks) gets the same hooks the built-in path used, so a route that
-      offloads, proxies or serves a static file behaves identically on either
-      path. A protocol that does not implement the interface pays one Supports
-      per accept and never parks. }
-    if Supports(FProtocols[Slot], IHttpHooks, Hooks) then
-    begin
-      Hooks.ApplyHooks(FOffload, FOutbound, FFileHook);
-      { ADOPT THE SHARED CASCADE AND REQUEST STATE. One dispatcher and one
-        request state serve every connection on this thread - that is what
-        gives the protocol path the router, the middleware chain, the lifecycle
-        observer and the container the reactor was configured with. Without
-        this a protocol would answer from a bare handler and every one of those
-        settings would be silently absent on the protocol path. }
-      Hooks.ApplyDispatch(FDispatcher, FRequestState);
-    end;
+    Host := TReactorHost.Create;
+    Host.Reactor := Self;
+    FHost := Host;
+  end;
+  if Assigned(FProtocolFactory) then
+    FProtocols[Slot] := FProtocolFactory(FHost, Slot)
+  else
+    FProtocols[Slot] := MakeHttpProtocol(FHost, Slot);
+
+  { APPLY THE THREE HOOKS the reactor owns. A protocol that can consult them
+    (IHttpHooks) gets the same hooks the built-in path used, so a route that
+    offloads, proxies or serves a static file behaves identically on either
+    path. A protocol that does not implement the interface pays one Supports
+    per accept and never parks. }
+  if Supports(FProtocols[Slot], IHttpHooks, Hooks) then
+  begin
+    Hooks.ApplyHooks(FOffload, FOutbound, FFileHook);
+    { ADOPT THE SHARED CASCADE AND REQUEST STATE. One dispatcher and one
+      request state serve every connection on this thread - that is what
+      gives the protocol path the router, the middleware chain, the lifecycle
+      observer and the container the reactor was configured with. Without
+      this a protocol would answer from a bare handler and every one of those
+      settings would be silently absent on the protocol path. }
+    Hooks.ApplyDispatch(FDispatcher, FRequestState);
   end;
 
   { TLS FIRST, before any byte is read. StartTls may close the connection
@@ -2188,14 +2267,25 @@ begin
     P^.WriteCap := 0;
   end;
 
-  P^.WriteBuf := GetMem(AOut.Len);
-  if P^.WriteBuf = nil then
-    Exit;
+  { POOLED WHEN IT FITS A CLASS, direct otherwise - the same convention the
+    reactor's own sink and BuildResponse use. PPooled/ViaPool carries which
+    happened into the capacity: positive means pooled, negative means direct. }
+  if Integer(AOut.Len) <= BufClassLarge then
+  begin
+    P^.WriteBuf := FCore.Pool.Acquire(Integer(AOut.Len));
+    if P^.WriteBuf = nil then
+      Exit;
+    P^.WriteCap := FCore.Pool.ClassSize(Integer(AOut.Len));
+  end
+  else
+  begin
+    P^.WriteBuf := GetMem(AOut.Len);
+    if P^.WriteBuf = nil then
+      Exit;
+    P^.WriteCap := -Integer(AOut.Len);
+  end;
   Move(AOut.P^, P^.WriteBuf^, AOut.Len);
   P^.WriteLen := Integer(AOut.Len);
-  { Negative capacity marks a direct allocation, so ReleaseSlot frees rather
-    than releasing to the pool - the same convention BuildResponse uses. }
-  P^.WriteCap := -Integer(AOut.Len);
   HttpFor(P)^.CloseAfterWrite := ACloseAfter;
   Result := True;
 end;
@@ -2905,11 +2995,20 @@ begin
     if P^.State = csFree then
       Continue;
 
-    { IDLE: nothing queued to write and no request in progress. Closing it now
-      is free - a keep-alive connection between requests has nothing to lose.
-      Without this, every idle browser socket would hold the deploy open for the
-      whole deadline. }
-    if (P^.WriteLen = 0) and (P^.State = csReading) and (P^.ReadLen = 0) then
+    { IDLE: nothing queued to write, no request in progress and no buffered
+      bytes. Closing it now is free - a keep-alive connection between requests
+      has nothing to lose. Without this, every idle browser socket would hold
+      the deploy open for the whole deadline.
+
+      RequestStartMs IS PART OF THE PREDICATE. On the protocol path a half-sent
+      request lives inside the protocol's own buffer, not in P^.ReadBuf - so
+      ReadLen is 0 and the connection looked idle. A protocol connection with a
+      request in flight was closed as idle and never counted, which read as "a
+      clean deploy" in DrainedWhileActive. The clock is the path-independent
+      signal: it is set when the first byte of a request arrives and cleared
+      when that request is answered. }
+    if (P^.WriteLen = 0) and (P^.State = csReading) and (P^.ReadLen = 0) and
+       (HttpFor(P)^.RequestStartMs = 0) then
     begin
       CloseConnection(I);
       Continue;
