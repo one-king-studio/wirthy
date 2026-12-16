@@ -29,7 +29,8 @@ uses
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   Arena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
   ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetOutbound, NetListen,
-  NetTlsCert, NetReactorCore, HttpRespond, LogCore, LogFacade, EventBus, EventIpc;
+  NetTlsCert, NetReactorCore, HttpRespond, HttpRequestState, LogCore, LogFacade,
+  EventBus, EventIpc;
 
 const
   ConnectionCount = 10000;
@@ -208,23 +209,12 @@ type
 
       An array of pointers, not objects inline, so 10,000 idle slots cost 80 KB
       of pointers and no subjects at all. }
-    FRequestLifecycles: array of TLifecycle;
-    { Per-request service scope, indexed by slot and nil between requests. Held
-      per SLOT for the same reason as the lifecycle: a slot is reused by many
-      connections, and a scope serves exactly one request.
+    { Per-request lifecycle and the two service scopes, keyed by slot.
+      EXTRACTION STEP 2: this used to be three parallel arrays plus two config
+      fields on the reactor. All five live in TRequestState now, so the reactor
+      holds one object and the stage machine is testable without a socket. }
+    FRequestState: TRequestState;
 
-      Nil when no container is configured, so an app that uses no DI pays one
-      nil pointer per slot and nothing else. }
-    FRequestScopes: array of TServiceScope;
-    { Per-CONNECTION scope, per slot. The chain is
-        global -> connection -> request
-      so a connection-lifetime service is shared by every request on this socket
-      and is disposed when the socket is, not when a request ends.
-
-      Created LAZILY, at first dispatch: an accepted connection that never sends
-      a byte must cost its record and nothing else, which is the same discipline
-      the read buffers follow. }
-    FConnScopes: array of TServiceScope;
     { TLS sessions, per slot, in a PARALLEL array rather than a field of
       TConnection. An interface field in the record would make it managed, which
       would change every bulk copy and keep the record from being POD - the
@@ -261,13 +251,6 @@ type
       and the mbedTLS shim keeps its own parsed copy, so this exists only to make
       the ownership explicit. }
     FGeneratedCert: TSelfSignedCert;
-    { Optional container. When assigned, each request gets a scope and handlers
-      may resolve services through TRequestContext. Nil keeps the no-DI path. }
-    FContainer: TServiceContainer;
-    { Optional observer. NIL on the default path, which costs one Assigned test
-      per transition and nothing else: the lifecycle is observability, never a
-      participant in deciding what goes on the wire. }
-    FOnStage: TStageObserver;
     { Optional route table. When assigned, dispatch goes through it and
       rsMatched becomes reachable; when nil, the legacy handler is called
       directly, so an app that does not route is unaffected. }
@@ -469,6 +452,12 @@ type
     function ConnSend(ASlot: Integer; ABuf: Pointer; ALen: Integer): Integer;
     function EnsureConnScope(ASlot: Integer): TServiceScope;
     procedure FinishConnScope(ASlot: Integer);
+    { Property accessors for the two handles that live in TRequestState now
+      (EXTRACTION STEP 2). They forward, so the public surface is unchanged. }
+    function GetOnStage: TStageObserver;
+    procedure SetOnStage(const AValue: TStageObserver);
+    function GetContainer: TServiceContainer;
+    procedure SetContainer(const AValue: TServiceContainer);
   public
     constructor Create(APort: Integer; AHandler: TRequestHandler);
     { HTTP's per-connection state for a slot. Never nil: the array is allocated
@@ -522,7 +511,7 @@ type
     property OnConn: TConnEvent read FOnConn write FOnConn;
     { Observe each request's lifecycle. NIL on the default path, so a server that
       does not care pays one Assigned test per transition and no allocation. }
-    property OnStage: TStageObserver read FOnStage write FOnStage;
+    property OnStage: TStageObserver read GetOnStage write SetOnStage;
     { The route table. NIL keeps the legacy direct-handler dispatch, so this is
       purely additive: an app that does not route is unaffected. When assigned,
       a route hit publishes rsMatched before rsHandling. }
@@ -538,7 +527,7 @@ type
     { Optional service container. When assigned, each request gets its own scope,
       disposed at completion, and handlers receive it via TRequestContext.
       Nil keeps the no-DI path: no scope is created and nothing allocates. }
-    property Container: TServiceContainer read FContainer write FContainer;
+    property Container: TServiceContainer read GetContainer write SetContainer;
     { Enable TLS. Set BEFORE Run: credentials are read once at boot.
       A server with TLS enabled and an empty CertPem generates a self-signed pair
       in-process - supported, not a workaround. }
@@ -697,9 +686,7 @@ begin
   FRequestArena.Init(RequestArenaBytes);
   { One nil pointer per slot: 80 KB at 10,000 connections, and no subjects at
     all until a request actually arrives. }
-  SetLength(FRequestLifecycles, ConnectionCount);
-  SetLength(FRequestScopes, ConnectionCount);
-  SetLength(FConnScopes, ConnectionCount);
+  FRequestState := TRequestState.Create(ConnectionCount);
   SetLength(FTlsSessions, ConnectionCount);
   SetLength(FProtocols, ConnectionCount);
   SetLength(FHttp, ConnectionCount);
@@ -714,16 +701,10 @@ begin
   end;
   for I := 0 to ConnectionCount - 1 do
   begin
-    FRequestScopes[I] := nil;
-    FConnScopes[I] := nil;
     FTlsSessions[I] := nil;
     FProtocols[I] := nil;
   end;
   FTlsEnabled := False;
-  FContainer := nil;
-  for I := 0 to ConnectionCount - 1 do
-    FRequestLifecycles[I] := nil;
-  FOnStage := nil;
   FRouter := nil;
 end;
 
@@ -764,36 +745,9 @@ begin
     end;
   { The listener and the EMFILE reserve belong to the core, which closes them in
     its own destructor. Closing them here would be a double close. }
-  { Last resort: a lifecycle still here means its slot never closed. Finishing
-    and freeing it is the difference between a clean shutdown and a leak that the
-    leak check blames on whatever test runs next. }
-  if FRequestLifecycles <> nil then
-    for I := 0 to High(FRequestLifecycles) do
-      if FRequestLifecycles[I] <> nil then
-      begin
-        FRequestLifecycles[I].Finish;
-        FRequestLifecycles[I].Free;
-        FRequestLifecycles[I] := nil;
-      end;
-  { Same backstop for scopes: an undisposed scope leaks every service it adopted.
-    Dispose is idempotent, so a scope already disposed at request completion is
-    harmless here. }
-  if FRequestScopes <> nil then
-    for I := 0 to High(FRequestScopes) do
-      if FRequestScopes[I] <> nil then
-      begin
-        FRequestScopes[I].Dispose;
-        FRequestScopes[I].Free;
-        FRequestScopes[I] := nil;
-      end;
-  if FConnScopes <> nil then
-    for I := 0 to High(FConnScopes) do
-      if FConnScopes[I] <> nil then
-      begin
-        FConnScopes[I].Dispose;
-        FConnScopes[I].Free;
-        FConnScopes[I] := nil;
-      end;
+  { Lifecycles and scopes have their own backstops: TRequestState.Destroy
+    finishes and disposes whatever a slot never closed. }
+  FRequestState.Free;
   { Same backstop for protocols. ReleaseSlot releases them on an ordinary close,
     but Destroy may run with connections still active - the leak gate caught
     exactly that: one protocol per unclosed connection, holding its own arena.
@@ -1016,7 +970,7 @@ begin
           takes the context too, so a ROUTED handler can use DI and params - it
           could not before, which meant container-aware code could only run on an
           unrouted path. }
-        Ctx.Scope := FRequestScopes[ASlot];
+        Ctx.Scope := FRequestState.ScopeAt(ASlot);
         Ctx.Params := RMatch.Params;
         { The route action, unconditionally: it is the matched handler. }
         if not RMatch.Action(AReq, FResp, Ctx) then
@@ -1045,7 +999,7 @@ begin
       begin
         { Nothing matched. The context handler gets it with NO params, which is
           where a container-aware 404 or a catch-all page belongs. }
-        Ctx.Scope := FRequestScopes[ASlot];
+        Ctx.Scope := FRequestState.ScopeAt(ASlot);
         Ctx.Params.Count := 0;
         if not FContextHandler(AReq, FResp, Ctx) then
         begin
@@ -1081,7 +1035,7 @@ begin
         FResp.SetHeader('Connection', 'keep-alive')
       else
         FResp.SetHeader('Connection', 'close');
-      Ctx.Scope := FRequestScopes[ASlot];
+      Ctx.Scope := FRequestState.ScopeAt(ASlot);
       Ctx.Params.Count := 0;
       if not FContextHandler(AReq, FResp, Ctx) then
       begin
@@ -1451,50 +1405,17 @@ end;
 
 function TReactor.EnsureLifecycle(ASlot: Integer): TLifecycle;
 begin
-  Result := FRequestLifecycles[ASlot];
-  if Result <> nil then
-    Exit;
-  { NO OBSERVER, NO LIFECYCLE. A TLifecycle owns a TSubject, which owns a
-    critical section, so creating one per request would put a mutex init and two
-    allocations on the hot path to serve nobody. The completion invariant exists
-    because an uncompleted subject leaks its subscribers; with no subscriber
-    there is nothing to leak, so no object is the correct representation.
-
-    Consequence, stated because it is a real constraint: OnStage must be set
-    BEFORE Run. An observer attached mid-flight would miss stages for requests
-    whose lifecycle was never created. }
-  if not Assigned(FOnStage) then
-    Exit(nil);
-
-  Result := TLifecycle.Create;
-  { Attach, not Subscribe: the lifecycle anchors the subscription so it lives
-    exactly as long as the lifecycle does. }
-  Result.Attach(FOnStage);
-  FRequestLifecycles[ASlot] := Result;
+  Result := FRequestState.EnsureLifecycle(ASlot);
 end;
 
 procedure TReactor.AdvanceStage(ASlot: Integer; const AStage: TRequestStage);
-var
-  L: TLifecycle;
 begin
-  L := FRequestLifecycles[ASlot];
-  if L = nil then
-    Exit;
-  L.Advance(AStage);
+  FRequestState.AdvanceStage(ASlot, AStage);
 end;
 
 procedure TReactor.FinishLifecycle(ASlot: Integer);
-var
-  L: TLifecycle;
 begin
-  L := FRequestLifecycles[ASlot];
-  if L = nil then
-    Exit;
-  { Clear the slot BEFORE freeing: the terminal hook runs inside Finish, and a
-    re-entrant call from it must not find a half-freed object. }
-  FRequestLifecycles[ASlot] := nil;
-  L.Finish;
-  L.Free;
+  FRequestState.FinishLifecycle(ASlot);
 end;
 
 { Create the request's service scope if a container is configured.
@@ -1680,6 +1601,26 @@ end;
 
   Returns the same shape as fpRecv: >0 bytes, 0 on clean EOF, -1 on would-block
   or error, with fpgeterrno set so the caller's existing branches still work. }
+function TReactor.GetOnStage: TStageObserver;
+begin
+  Result := FRequestState.Observer;
+end;
+
+procedure TReactor.SetOnStage(const AValue: TStageObserver);
+begin
+  FRequestState.Observer := AValue;
+end;
+
+function TReactor.GetContainer: TServiceContainer;
+begin
+  Result := FRequestState.Container;
+end;
+
+procedure TReactor.SetContainer(const AValue: TServiceContainer);
+begin
+  FRequestState.Container := AValue;
+end;
+
 function TReactor.HttpFor(P: PConnection): PConnHttp;
 begin
   { Keyed on the slot index, which the accept path sets. Guarded because a
@@ -1761,63 +1702,22 @@ end;
 
 function TReactor.EnsureConnScope(ASlot: Integer): TServiceScope;
 begin
-  Result := FConnScopes[ASlot];
-  if Result <> nil then
-    Exit;
-  if FContainer = nil then
-    Exit(nil);
-  { slConnection, parented to global. This is the middle of the chain. }
-  Result := FContainer.EnterScope(slConnection);
-  FConnScopes[ASlot] := Result;
+  Result := FRequestState.EnsureConnScope(ASlot);
 end;
 
 procedure TReactor.FinishConnScope(ASlot: Integer);
-var
-  Sc: TServiceScope;
 begin
-  Sc := FConnScopes[ASlot];
-  if Sc = nil then
-    Exit;
-  FConnScopes[ASlot] := nil;
-  Sc.Dispose;
-  Sc.Free;
+  FRequestState.FinishConnScope(ASlot);
 end;
 
 function TReactor.EnsureScope(ASlot: Integer): TServiceScope;
-var
-  Conn: TServiceScope;
 begin
-  Result := FRequestScopes[ASlot];
-  if Result <> nil then
-    Exit;
-  if FContainer = nil then
-    Exit(nil);
-  { THE CHAIN: global -> connection -> request. A request scope is parented to
-    the CONNECTION scope, which is what lets a connection-lifetime service be
-    resolved from a handler and shared by every request on this socket. Without
-    this parent, resolving one would raise - by design, since a connection
-    service with no connection above it has no correct lifetime. }
-  Conn := EnsureConnScope(ASlot);
-  Result := FContainer.EnterScope(slScoped, Conn);
-  FRequestScopes[ASlot] := Result;
+  Result := FRequestState.EnsureScope(ASlot);
 end;
 
-{ Dispose the slot's scope. Idempotent, so every close path can call it without
-  checking first - the same discipline FinishLifecycle follows. Disposing here
-  rather than at CloseConnection is what makes request-scoped services die with
-  the REQUEST, not with the socket. }
 procedure TReactor.FinishScope(ASlot: Integer);
-var
-  Sc: TServiceScope;
 begin
-  Sc := FRequestScopes[ASlot];
-  if Sc = nil then
-    Exit;
-  { Clear before disposing: a service Shutdown that resolves through the scope
-    must not find a half-disposed one. }
-  FRequestScopes[ASlot] := nil;
-  Sc.Dispose;
-  Sc.Free;
+  FRequestState.FinishScope(ASlot);
 end;
 
 procedure TReactor.ReleaseSlot(ASlot: Integer);
@@ -2445,7 +2345,7 @@ begin
     empty scope, which would work until someone wrote the first useful
     middleware and then fail in a confusing way. The terminal re-binds the same
     value; it is per-request state, not a live handle. }
-  Ctx.Scope := FRequestScopes[ASlot];
+  Ctx.Scope := FRequestState.ScopeAt(ASlot);
 
   { THE RESPONSE MUST EXIST BEFORE MIDDLEWARE RUNS. Each cascade branch used to
     call FResp.Init itself, which was fine while the cascade WAS the dispatch -
