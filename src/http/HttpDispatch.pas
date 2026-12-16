@@ -20,8 +20,16 @@ unit HttpDispatch;
   stays with the CALLER: an exception raised here propagates, and the reactor
   logs it and counts it — which is where the counter lives.
 
-  STREAMING. A producer response's mode and producer go out through StreamSink;
-  the per-slot stream arrays are the reactor's, and a callback keeps them there. }
+  STREAMING. A producer response's mode and producer are REPORTED on the
+  dispatcher (StreamBody/StreamMode/StreamProducer) after Run, not pushed out
+  through a callback.
+
+  WHY REPORTED AND NOT A CALLBACK. One dispatcher now serves EVERY connection
+  on the reactor thread, so a callback would have to be re-bound per connection
+  before each dispatch and unbound after it - a write to shared state on the hot
+  path, and a window in which the wrong connection's sink is installed. The
+  values are already fields the dispatcher holds; reading them after Run costs
+  nothing and cannot be mis-bound. }
 
 {$mode delphi}{$H+}
 
@@ -38,11 +46,6 @@ uses
   the optional scope, and HttpContext, which holds it in TRequestContext. }
 
 type
-  { Where a producer response's disposition goes: the reactor owns the per-slot
-    arrays, so the dispatcher hands the two values back through this. }
-  TStreamSink = procedure(ASlot: Integer; AMode: TBodyMode;
-    AProducer: TBodyProduce) of object;
-
   THttpDispatcher = class
   private
     FRequestState: TRequestState;
@@ -52,7 +55,13 @@ type
     FContextHandler: TContextHandler;
     FMiddleware: TMiddlewareChain;
     FDispatch: TNextLink;
-    FStreamSink: TStreamSink;
+    { THE STREAMING DISPOSITION of the response just serialised - reported, not
+      pushed through a callback (see the unit header). Reset at the start of
+      Run, so a caller that does not check StreamBody cannot read the previous
+      request's producer. }
+    FStreamBody: Boolean;
+    FStreamMode: TBodyMode;
+    FStreamProducer: TBodyProduce;
     { Bound for ONE synchronous dispatch — see the unit header. }
     FLinkSlot: Integer;
     FLinkKeepAlive: Boolean;
@@ -89,8 +98,6 @@ type
     function BuildFixed(ASlot: Integer; const ASink: TResponseSink;
       AHttp: PConnHttp; AStatus: Word; const ABody: string;
       AKeepAlive: Boolean): Boolean;
-    procedure EmitStream(ASlot: Integer; AMode: TBodyMode;
-      AProducer: TBodyProduce);
     { Allocate the arena on first use and reset it. One call so no Reset can
       ever run against an uninitialised arena. }
     procedure ResetArena;
@@ -117,7 +124,13 @@ type
       write FResponseHandler;
     property ContextHandler: TContextHandler read FContextHandler
       write FContextHandler;
-    property StreamSink: TStreamSink read FStreamSink write FStreamSink;
+    { The streaming disposition of the response just serialised: read these
+      AFTER Run returns. A producer response sets all three; anything else
+      leaves StreamBody False. Reported rather than pushed through a callback,
+      because one dispatcher now serves every connection (see the unit header). }
+    property StreamBody: Boolean read FStreamBody;
+    property StreamMode: TBodyMode read FStreamMode;
+    property StreamProducer: TBodyProduce read FStreamProducer;
     { The string-shaped handler, exposed so a caller can tell whether the
       cascade has ANY branch to run before it dispatches into a nil one - and
       writable, because a protocol that owns one dispatcher per connection
@@ -152,13 +165,6 @@ begin
   if FArenaReady then
     FRequestArena.Done;
   inherited;
-end;
-
-procedure THttpDispatcher.EmitStream(ASlot: Integer; AMode: TBodyMode;
-  AProducer: TBodyProduce);
-begin
-  if Assigned(FStreamSink) then
-    FStreamSink(ASlot, AMode, AProducer);
 end;
 
 procedure THttpDispatcher.ResetArena;
@@ -205,8 +211,15 @@ begin
     if StreamBody then
       AHttp^.StreamDone := False;
   end;
+  { REPORT the streaming disposition for the caller to read after Run. Set
+    only on success: a failed serialise must not leave a previous request's
+    producer in place for the write path to pull. }
   if Result and StreamBody then
-    EmitStream(ASlot, StreamMode, Producer);
+  begin
+    FStreamBody := True;
+    FStreamMode := StreamMode;
+    FStreamProducer := Producer;
+  end;
 end;
 
 function THttpDispatcher.BuildFixed(ASlot: Integer;
@@ -235,6 +248,13 @@ begin
   FLinkKeepAlive := AKeepAlive;
   FLinkSink := ASink;
   FLinkHttp := AHttp;
+  { CLEAR THE REPORTED STREAMING DISPOSITION. One dispatcher serves every
+    connection, so a caller that reads these after Run must not see the
+    PREVIOUS request's producer - the shape of bug this codebase has paid for
+    four times. SerialiseFResp sets them again only when this response streams. }
+  FStreamBody := False;
+  FStreamMode := bmEmpty;
+  FStreamProducer := nil;
 
   { THE SCOPE IS BOUND HERE, before dispatch, not only inside the terminal. A
     middleware that wants to resolve an auth guard from the container must see

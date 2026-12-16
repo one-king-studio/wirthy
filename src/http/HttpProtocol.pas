@@ -135,8 +135,8 @@ type
     { Set when the response was a 101 produced from a valid WebSocket upgrade.
       TakeUpgrade reads it; nothing else does. }
     FUpgradeReady: Boolean;
-    { The streaming disposition, bound from the dispatcher's StreamSink hook -
-      the same way the reactor keeps its per-slot arrays. }
+    { The streaming disposition of the response just serialised, read off the
+      dispatcher after Run. }
     FStreamBody: Boolean;
     FStreamDone: Boolean;
     FStreamMode: TBodyMode;
@@ -146,10 +146,6 @@ type
     function AppendBytes(const AData: PByte; ALen: PtrUInt): Boolean;
     function BuildErrorResponse(AStatus: Word; const ABody: string;
       AKeepAlive: Boolean): Boolean;
-    { The dispatcher's StreamSink: called synchronously during Run with a
-      producer response's mode and producer. }
-    procedure StoreStream(ASlot: Integer; AMode: TBodyMode;
-      AProducer: TBodyProduce);
     { Pull one bounded chunk of a streaming body into FOutput. Returns True when
       bytes were queued. }
     function PullChunk: Boolean;
@@ -255,7 +251,6 @@ begin
   FRequestState := TRequestState.Create(1);
   FDispatcher := THttpDispatcher.Create(nil, FRequestState);
   FDispatcher.ResponseHandler := AHandler;
-  FDispatcher.StreamSink := StoreStream;
   FSink.Context := Pointer(Self);
   FSink.Reserve := @ProtoSinkReserve;
   FSink.Commit := @ProtoSinkCommit;
@@ -324,17 +319,6 @@ begin
     format a handler's response gets. }
   Result := HttpRespond.BuildResponseTo(FSink, AStatus, ABody, AKeepAlive,
     CloseAfter);
-end;
-
-procedure THttpProtocol.StoreStream(ASlot: Integer; AMode: TBodyMode;
-  AProducer: TBodyProduce);
-begin
-  { Called synchronously from inside Run. The per-connection stream state is
-    this protocol's, exactly as it used to be the reactor's per-slot arrays. }
-  FStreamMode := AMode;
-  FStreamProducer := AProducer;
-  FStreamBody := True;
-  FStreamDone := False;
 end;
 
 function THttpProtocol.PullChunk: Boolean;
@@ -619,6 +603,17 @@ begin
   except
     on E: Exception do
       Ok := False;
+  end;
+
+  { THE STREAMING DISPOSITION, read off the dispatcher rather than pushed
+    through a callback: one dispatcher now serves every connection, so a
+    per-connection callback would have to be re-bound around each dispatch. }
+  if Ok and FDispatcher.StreamBody then
+  begin
+    FStreamBody := True;
+    FStreamDone := False;
+    FStreamMode := FDispatcher.StreamMode;
+    FStreamProducer := FDispatcher.StreamProducer;
   end;
 
   FRequestState.AdvanceStage(0, rsResponded);

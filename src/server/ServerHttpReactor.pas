@@ -430,10 +430,6 @@ type
     procedure SetResponseHandler(const AValue: TResponseHandler);
     function GetContextHandler: TContextHandler;
     procedure SetContextHandler(const AValue: TContextHandler);
-    { The dispatcher reports a producer response's disposition and this writes
-      it into the reactor's per-slot arrays, which stay the reactor's. }
-    procedure StoreStream(ASlot: Integer; AMode: TBodyMode;
-      AProducer: TBodyProduce);
   public
     constructor Create(APort: Integer; AHandler: TRequestHandler);
     { HTTP's per-connection state for a slot. Never nil: the array is allocated
@@ -660,7 +656,6 @@ begin
     response scratch, its 64 KiB arena included. Created here so the four
     properties can be set before Listen, which is where the chain is assembled. }
   FDispatcher := THttpDispatcher.Create(AHandler, FRequestState);
-  FDispatcher.StreamSink := StoreStream;
   SetLength(FTlsSessions, ConnectionCount);
   SetLength(FProtocols, ConnectionCount);
   SetLength(FHttp, ConnectionCount);
@@ -1039,7 +1034,23 @@ begin
   if N < 0 then
     Exit;   { would-block; the next readable event continues }
 
+  { THE TWO CLOCKS, on the protocol path too. SweepTimeouts reads them for
+    every connection, and until now only the built-in read path set them - so a
+    protocol-only server (which Phase 3 makes every server) would have had an
+    idle reaper and a slowloris guard that never fired. LastActiveMs is when
+    bytes last arrived; RequestStartMs is when the FIRST byte of the current
+    request arrived and is cleared once the request is answered. }
+  HttpFor(P)^.LastActiveMs := Int64(GetTickCount64);
+  if HttpFor(P)^.RequestStartMs = 0 then
+    HttpFor(P)^.RequestStartMs := HttpFor(P)^.LastActiveMs;
+
   Action := FProtocols[ASlot].OnData(SliceOf(@Buf[0], PtrUInt(N)));
+
+  { The request is answered (or handed off): the slowloris clock stops until
+    the next request's first byte. paContinue means the request is STILL
+    ARRIVING, which is exactly the client the header budget exists to catch. }
+  if Action <> paContinue then
+    HttpFor(P)^.RequestStartMs := 0;
 
   { THE UPGRADE MUST BE HANDLED BEFORE THE GENERIC OUTPUT PATH.
 
@@ -1641,16 +1652,6 @@ end;
 procedure TReactor.SetContextHandler(const AValue: TContextHandler);
 begin
   FDispatcher.ContextHandler := AValue;
-end;
-
-procedure TReactor.StoreStream(ASlot: Integer; AMode: TBodyMode;
-  AProducer: TBodyProduce);
-begin
-  { The dispatcher does not own the per-slot stream arrays; it reports a
-    producer response's disposition and this writes it where the write path
-    reads it. }
-  FStreamModes[ASlot] := AMode;
-  FStreamProducers[ASlot] := AProducer;
 end;
 
 function TReactor.HttpFor(P: PConnection): PConnHttp;
@@ -2444,6 +2445,17 @@ begin
   begin
     Result := False;
     Exit;
+  end;
+
+  { THE STREAMING DISPOSITION, read off the dispatcher after Run: it REPORTS a
+    producer response's mode and producer instead of pushing them through a
+    per-connection callback, because one dispatcher now serves every
+    connection. The per-slot arrays stay the reactor's - the write path reads
+    them. }
+  if FDispatcher.StreamBody then
+  begin
+    FStreamModes[ASlot] := FDispatcher.StreamMode;
+    FStreamProducers[ASlot] := FDispatcher.StreamProducer;
   end;
 
   Start := Integer(Res.Consumed);
