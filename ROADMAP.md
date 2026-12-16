@@ -27,7 +27,8 @@ been read as a build order and it is not one:
   `Storage` (#16) and `Logging` (#13). Following the numbers as written violates
   the one-way rule at step two. The buildable order is
   `log → validation/view → storage → events → cache → database → session →
-  queue → auth`.
+  queue → auth`. **`log` and `events` are done**, so the live order is now
+  `cache → storage → validation → database → session → queue → auth`.
 - **The battery list is not a wish to be Laravel.** It exists because Wirthy
   ships no package manager, so the framework must supply what npm would.
 
@@ -40,8 +41,10 @@ been read as a build order and it is not one:
    this: no per-connection buffer, a shared pool sized by bytes in flight.
 2. **Memory efficiency competitive with C, throughput competitive with Node.**
    Memory is measured and won (240 B/connection idle, vs nginx's preallocated
-   4–8 KiB). Throughput is *unproven* until a benchmark exists — so the reactor
-   feature owns a benchmark harness as a deliverable, and the claim is a gate
+   4–8 KiB). **Throughput is measured too** — `make bench` runs eight phases and
+   `docs/research/benchmarks.md` is the complete record: 82,321 req/s on
+   `/health` at one worker, 313k at 6 workers, 10,000 connections on one thread
+   with 0 failures and ~2.8 KB/connection, TLS at −28.5%. The claim is a gate
    that can fail, not a promise.
 
 ## Tier 0 — Foundation (done)
@@ -55,23 +58,30 @@ been read as a build order and it is not one:
 | Per-connection memory calibration | done |
 | Spec-chain templates and guidelines | done |
 
-## Tier 1 — The minimum that serves a request
+## Tier 1 — The minimum that serves a request (done)
 
-Nothing above this tier is useful until a request can be routed and answered.
+**All of it is built and measured.** The names below are the feature rows on the
+status board (`docs/features/FEATURES.md`); `Io_Reactor` landed as `Net_Core` +
+`Tcp_Server`, and `Http_Foundation` is the directory behind the `Http_Message`
+row.
 
-| # | Feature | Why here | Depends on |
+| # | Feature | Why here | State |
 | --- | --- | --- | --- |
-| 1 | `Service_Container` | every feature resolves through it | support |
-| 2 | `Configuration` | env + config files; the server cannot boot without it | support |
-| 3 | `Http_Foundation` | request, response, headers, cookies, status | support |
-| 4 | `Routing` | verbs, path params, middleware binding | http |
-| 5 | `Io_Reactor` | epoll, connection lifecycle, **10k/thread**, benchmark | async, config |
-| 6 | `Server_Kernel` | boot, middleware pipeline, graceful shutdown | all above |
+| 1 | `Service_Container` | every feature resolves through it | done |
+| 2 | `Configuration` | env + config files; the server cannot boot without it | done |
+| 3 | `Http_Foundation` | request, response, headers, cookies, status | done (`Http_Message`) |
+| 4 | `Routing` | verbs, path params, middleware binding | done |
+| 5 | `Io_Reactor` | epoll, connection lifecycle, **10k/thread**, benchmark | done (`Net_Core`, `Tcp_Server`) |
+| 6 | `Server_Kernel` | boot, middleware pipeline, graceful shutdown | done |
 
-`Io_Reactor` is where the two targets are won or lost, and it is intentionally
-*spec'd after* HTTP and Routing so the reactor knows what a connection actually
-has to carry. Speccing a reactor against a hypothetical request shape is how you
-get a buffer policy that does not fit the framework.
+The reactor was where the two targets were won, and they were: 10,000
+connections on one thread at ~2.8 KB/connection, and 82k req/s on a constant
+route. The rest of the network stack shipped alongside it and is `done` on the
+board: `Request_Lifecycle`, `Async_Io_Bridge`, `Tls`, `Tcp_Client`,
+`Http_Protocol`, `WebSocket` — plus, below HTTP, `Async_Core`,
+`Arena_Allocator`, `Support_Slice` and **`Serialization`** (the POD value model
+`TSerializable` with RESP3, JSON and TOML codecs), which is the framing both the
+event bus and the cache are built on.
 
 ## Tier 2 — The batteries
 
@@ -82,18 +92,22 @@ web framework conventionally has it.
 
 Ordered by what a real application needs first, not by what is interesting.
 
-| # | Feature | Notes |
-| --- | --- | --- |
-| 7 | `Validation` | request validation rules |
-| 8 | `Database` | connection, migrations, **raw SQL** — no ORM, no query builder |
-| 9 | `Sessions` | cookie + store; needs http and storage |
-| 10 | `Auth` | guards, providers, password hashing |
-| 11 | `Views` | template rendering, layouts, escaping |
-| 12 | `Events` | dispatch, listeners, queueable events |
-| 13 | `Logging` | structured, levelled, request-scoped |
-| 14 | `Caching` | store contract, memory + file drivers |
-| 15 | `Queues` | jobs, workers, retries, delayed dispatch |
-| 16 | `Storage` | local filesystem service |
+| # | Feature | State | Notes |
+| --- | --- | --- | --- |
+| 7 | `Validation` | planned | request validation rules |
+| 8 | `Database` | planned | connection, migrations, **raw SQL** — no ORM, no query builder |
+| 9 | `Sessions` | planned | cookie + store; needs http and storage |
+| 10 | `Auth` | planned | guards, providers, password hashing |
+| 11 | `Views` | planned | template rendering, layouts, escaping |
+| 12 | `Events` | **done** | the event bus, `src/events` — supervisor-routed, drop-and-count |
+| 13 | `Logging` | **done** | `src/log` — structured, fire-and-forget, drained per reactor turn |
+| 14 | `Caching` | planned | cache contract; the RESP server on the reactor |
+| 15 | `Queues` | planned | jobs, workers, retries, delayed dispatch |
+| 16 | `Storage` | planned | local filesystem service |
+
+**Everything above is `planned` except `Events` and `Logging`, which are done
+and gated.** The first item in the live order is the **cache** — a RESP server on
+`TReactorCore` — because it is the battery the runtime itself is shaped by.
 
 **No ORM, and no query builder.** An ORM existed to save a human from typing SQL;
 that trade does not survive an agent writing the code, and a hand-written query is
@@ -155,6 +169,29 @@ when a decision is actually made.
 - **`MergeAll`-style nested-generic operators.** FPC 3.3.1 forbids a generic
   inside a generic as a type; the reference project already hit this wall and
   it will constrain any combinator we add.
+- **RTTI for serialization or row mapping.** Measured here: the `Rtti` unit adds
+  ~443 KB and cannot enumerate record fields in FPC 3.3.1 at all; `TSerializable`
+  is a variant record, so there is nothing to reflect over; and the explicit
+  `case V.Kind` arms are exhaustive, which `-Sew` checks and RTTI would not.
+  See also the no-ORM stance above.
+- **Database wire protocols (Postgres, MySQL) — deferred, not rejected.** The
+  reactor can drive them (`IOutboundCall`, `NetTcpConnect`, TLS), but the work
+  waits on a driver: `IOutboundCall`'s result shape is HTTP-shaped, an outbound
+  TLS upgrade does not exist, and there is no connection pool or await-the-query
+  model. Any core types a database needs (date/datetime, decimal) are added to
+  `TSerializable` **when a driver exists**, not before.
+- **Class-based DI via RTTI auto-wiring.** Deferred. The container resolves by
+  explicit registration and is interface-driven; auto-wiring by type would cost
+  the RTTI binary above for no caller that needs it.
+
+## Live work not yet in a tier
+
+- **`ServerHttpReactor` extraction** — six `make check`-gated steps in
+  `docs/design/server-http-reactor-extraction-plan.md` (step 0: pure helpers out
+  to `src/http`; step 1: the response serialiser). The unit is ~3,160 lines and
+  69% of `src/server`; recommendation 3 of the architecture review, documented
+  and not started. It unblocks the protocol seam covering HTTP and should be done
+  before the cache grows more dependencies on that file.
 
 ## Conventions for this document
 
