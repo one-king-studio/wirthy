@@ -145,12 +145,10 @@ var
   Out: TSerializable;
   Consumed: PtrUInt;
   R: TJsonResult;
-  Opts: TJsonOptions;
 begin
   Result := False;
   S := Default(TCodecStats);
-  Opts := DefaultJsonOptions;
-  if not JsonEncode(V, Opts, @GEnc[0], SizeOf(GEnc), N, E) then
+  if not JsonEncode(TJsonValue(V), @GEnc[0], SizeOf(GEnc), N, E) then
   begin
     S.Note := 'encode failed: ' + E.Detail;
     Exit;
@@ -159,7 +157,7 @@ begin
 
   T0 := NowUs;
   for I := 1 to AIterations do
-    if not JsonEncode(V, Opts, @GEnc[0], SizeOf(GEnc), N, E) then
+    if not JsonEncode(TJsonValue(V), @GEnc[0], SizeOf(GEnc), N, E) then
       Exit;
   T1 := NowUs;
   S.EncodeUs := (T1 - T0) / AIterations;

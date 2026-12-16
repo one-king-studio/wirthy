@@ -29,7 +29,7 @@ begin
   K := 200;
   T0 := Int64(GetTickCount64)*1000;
   for I := 1 to K do
-    JsonEncode(Doc, DefaultJsonOptions, @Buf[0], SizeOf(Buf), W, E);
+    JsonEncode(TJsonValue(Doc), @Buf[0], SizeOf(Buf), W, E);
   T1 := Int64(GetTickCount64)*1000;
   Us := (T1-T0)/K;
   WriteLn(Format('encode %d doubles:   %8.1f us   %6.1f ns/value', [N, Us, Us*1000/N]));

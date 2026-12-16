@@ -674,7 +674,7 @@ begin
     ValueAppend(@Arena, Reply, ValueString(@Arena, 'bytes'));
     ValueAppend(@Arena, Reply, ValueInt64(Integer(ARequest.Body.Len)));
 
-    if not JsonEncode(Reply, DefaultJsonOptions, @Buf[0], SizeOf(Buf),
+    if not JsonEncode(TJsonValue(Reply), @Buf[0], SizeOf(Buf),
       Written, Err) then
     begin
       AResponse.Status := 500;

@@ -1,35 +1,33 @@
 unit Json;
-{ JSON encode and decode over TSerializable.
+{ JSON encode and decode over TSerializable - SPEC JSON AND NOTHING ELSE.
 
-  THE MAPPING IS TOTAL BY DESIGN. JSON has no native form for several RESP3 types,
-  so each is given a marker rather than refused - otherwise the cross-codec
-  round-trip (a value read from RESP must write as JSON) would be conditional and
-  the single TSerializable model would not be worth having.
+  WHAT JSON CAN HOLD: null, boolean, number, string, array, object. That is the
+  entire mapping, and everything else is REFUSED rather than translated.
 
-    vkNull                     null
-    vkBool                     true / false
-    vkInt64                    number, emitted exactly as an integer literal
-    vkDouble                   number; inf/-inf/nan become strings, since JSON has
-                               no literal for them
-    vkBytes                    a UTF-8 string, or a base64-marked object when the
-                               bytes are not valid UTF-8
-    vkSimpleString             string
-    vkVerbatim                 string; the 'fmt:' prefix is kept so it round-trips
-    vkSimpleError, vkBlobError an error-marked object holding the code and message
-    vkBignum                   a quoted string of digits, because a JSON number
-                               would lose precision
-    vkArray, vkSet             array
-    vkMap                      object when every key is a string, else an
-                               entry-list-marked object
-    vkPush                     a push-marked object
+    vkNull          null
+    vkBool          true / false
+    vkInt64         number, emitted exactly as an integer literal
+    vkDouble        number; non-finite is refused, since JSON has no such literal
+    vkBytes         string, UTF-8 only; invalid bytes are refused
+    vkSimpleString  string
+    vkArray         array
+    vkMap           object; every key must be a UTF-8 string
 
-  MARKER KEYS START WITH A DOLLAR SIGN. A caller would not choose one
-  deliberately, so the markers cannot collide with real data.
+    REFUSED with jeNotRepresentable: vkSet (no set type), vkSimpleError and
+    vkBlobError (no error type), vkVerbatim (its format tag has no JSON form),
+    vkBignum (a JSON number would lose precision and a string would change the
+    type), vkPush (nothing out of band), and any vkMap with a non-string key.
 
-  NOTE ON THIS COMMENT: the marker shapes are described in words above rather than
-  written literally, because a brace inside a brace-comment opens a NESTED comment
-  level and kills the unit - the exact trap docs/guidelines/fpc-gotchas.md warns
-  about, hit while writing this file.
+  NO MARKER OBJECTS. An earlier version emitted dollar-prefixed objects to force
+  the mapping to be total, and never decoded them. Both halves are gone: a value
+  that goes out as JSON comes back as the same value, or it does not go out. A
+  format that needs what JSON does not offer is a DIFFERENT format, and belongs
+  in its own unit.
+
+  WHERE FORMAT RULES LIVE: TJsonValue, below. TSerializable knows nothing about
+  any format; a format unit declares its own view type and its own cast, so a
+  future format (TOML, YAML, a Mongo-style document store) never touches the
+  core value model.
 
   HONEST STATUS: a straightforward recursive-descent implementation, not a tuned
   one. It exists so the RESP-versus-JSON comparison has a real second opinion
@@ -57,7 +55,8 @@ type
     jeDepthExceeded,
     jeSizeExceeded,
     jeTrailingGarbage,
-    jeBadUtf8);
+    jeBadUtf8,
+    jeNotRepresentable);   { no JSON form; see TJsonValue }
 
   TJsonError = record
     Kind: TJsonErrorKind;
@@ -71,16 +70,7 @@ type
     MaxItems: Integer;
   end;
 
-  TJsonOptions = record
-    { Refuse invalid UTF-8 in vkBytes rather than emitting the base64 marker. }
-    StrictUtf8: Boolean;
-    { Indent output. Off by default: this codec exists to be compared with a
-      binary format, and pretty-printing would make that comparison dishonest. }
-    Pretty: Boolean;
-  end;
-
 function DefaultJsonLimits: TJsonLimits;
-function DefaultJsonOptions: TJsonOptions;
 function JsonErrorOf(AKind: TJsonErrorKind; AOffset: PtrUInt;
   const ADetail: string): TJsonError;
 
@@ -88,9 +78,29 @@ function JsonDecode(const AInput: TSlice; AArena: PArena;
   const ALimits: TJsonLimits; out AValue: TSerializable; out AConsumed: PtrUInt;
   out AErr: TJsonError): TJsonResult;
 
-function JsonEncode(const AValue: TSerializable; const AOpts: TJsonOptions;
-  ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
-  out AErr: TJsonError): Boolean;
+type
+  { A TSerializable cast into JSON's value space.
+
+    THE CAST IS THE PROMISE, and it is unchecked, so IsRepresentable answers
+    whether the promise holds. JSON's rules live here and not in
+    Serializable.pas: a format declares its own view and its own cast, so a new
+    format is a new unit rather than an edit to the core model.
+
+        if TJsonValue(V).IsRepresentable then
+          TJsonValue(V).Serialize(Buf, Cap, Written, Err);
+
+    Serialize refuses anything with no JSON form (jeNotRepresentable) rather
+    than translating it, so a successful encode is a faithful one. }
+  TJsonValue = record
+    Value: TSerializable;
+    class operator Explicit(const A: TSerializable): TJsonValue;
+    function IsRepresentable: Boolean;
+    function Serialize(ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
+      out AErr: TJsonError): Boolean;
+  end;
+
+function JsonEncode(const AValue: TJsonValue; ABuf: PByte; ACap: PtrUInt;
+  out AWritten: PtrUInt; out AErr: TJsonError): Boolean;
 
 const
   JsonDefaultMaxDepth = 64;
@@ -107,12 +117,6 @@ begin
   Result.MaxDepth := JsonDefaultMaxDepth;
   Result.MaxBytes := JsonDefaultMaxBytes;
   Result.MaxItems := JsonDefaultMaxItems;
-end;
-
-function DefaultJsonOptions: TJsonOptions;
-begin
-  Result.StrictUtf8 := False;
-  Result.Pretty := False;
 end;
 
 function JsonErrorOf(AKind: TJsonErrorKind; AOffset: PtrUInt;
@@ -675,6 +679,10 @@ type
     Cap: PtrUInt;
     Len: PtrUInt;
     Ok: Boolean;
+    { A value with no JSON form was reached. Kept apart from Ok so the caller
+      can tell a REFUSAL from a buffer that was merely too small. }
+    Bad: Boolean;
+    BadKind: TSerializableKind;
   end;
 
 procedure OutByte(var O: TOut; B: Byte);
@@ -839,53 +847,23 @@ begin
   end;
 end;
 
-const
-  B64: array[0..63] of Char =
-    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+{ Is AD a finite double? BY BITS, not by comparison.
 
-procedure OutBase64(var O: TOut; AData: PByte; ALen: PtrUInt);
+  A floating-point comparison against NaN raises EInvalidOp when the FPU
+  exception mask is unmasked, which the test build does - so `D <> D` and
+  `D > 1.0e308` are not safe ways to ask this question. The exponent field is
+  all ones for both infinity and NaN, and nothing else. }
+function IsFiniteDouble(AD: Double): Boolean;
 var
-  I: PtrUInt;
-  B0, B1, B2: Byte;
-  Tri: Integer;
+  Bits: QWord;
 begin
-  I := 0;
-  while I + 2 < ALen do
-  begin
-    B0 := AData[I]; B1 := AData[I + 1]; B2 := AData[I + 2];
-    Tri := (B0 shl 16) or (B1 shl 8) or B2;
-    OutByte(O, Ord(B64[(Tri shr 18) and 63]));
-    OutByte(O, Ord(B64[(Tri shr 12) and 63]));
-    OutByte(O, Ord(B64[(Tri shr 6) and 63]));
-    OutByte(O, Ord(B64[Tri and 63]));
-    Inc(I, 3);
-  end;
-  if I < ALen then
-  begin
-    B0 := AData[I];
-    B1 := 0;
-    if I + 1 < ALen then B1 := AData[I + 1];
-    Tri := (B0 shl 16) or (B1 shl 8);
-    OutByte(O, Ord(B64[(Tri shr 18) and 63]));
-    OutByte(O, Ord(B64[(Tri shr 12) and 63]));
-    if I + 1 < ALen then
-    begin
-      OutByte(O, Ord(B64[(Tri shr 6) and 63]));
-      OutByte(O, Ord('='));
-    end
-    else
-    begin
-      OutByte(O, Ord('='));
-      OutByte(O, Ord('='));
-    end;
-  end;
+  Bits := PQWord(@AD)^;
+  Result := (Bits and $7FF0000000000000) <> $7FF0000000000000;
 end;
 
-function EncodeJValue(const V: TSerializable; const AOpts: TJsonOptions;
-  var O: TOut; ADepth: Integer): Boolean; forward;
+function EncodeJValue(const V: TSerializable; var O: TOut; ADepth: Integer): Boolean; forward;
 
-function EncodeJAggregate(const V: TSerializable; const AOpts: TJsonOptions;
-  var O: TOut; ADepth: Integer): Boolean;
+function EncodeJAggregate(const V: TSerializable; var O: TOut; ADepth: Integer): Boolean;
 var
   State: PSerializableChunk;
   Idx: Integer;
@@ -910,33 +888,39 @@ begin
         nested level and kills the unit. This file has now hit that trap twice.) }
       if not First then OutByte(O, Ord(','));
       First := False;
-      { A key is emitted as a string regardless of its stored kind. }
-      if ValueIsStringKind(Item.Kind) then
+      { A key MUST be a string. A placeholder for anything else silently
+        changed the document, so the map is refused instead. }
+      if ((Item.Kind = vkBytes) or (Item.Kind = vkSimpleString))
+        and LooksUtf8(Item.Data, Item.DataLen) then
         OutQuoted(O, Item.Data, Item.DataLen)
       else
-        OutText(O, '"?"');
+      begin
+        O.Bad := True;
+        O.BadKind := Item.Kind;
+        O.Ok := False;
+        Exit(False);
+      end;
       OutByte(O, Ord(':'));
       Continue;
     end;
     if IsObject then
     begin
       { The VALUE half of a pair: no separator, the key already emitted one. }
-      if not EncodeJValue(Item, AOpts, O, ADepth + 1) then
+      if not EncodeJValue(Item, O, ADepth + 1) then
         Exit(False);
       Continue;
     end;
     { An array: separator before every item. }
     if not First then OutByte(O, Ord(','));
     First := False;
-    if not EncodeJValue(Item, AOpts, O, ADepth + 1) then
+    if not EncodeJValue(Item, O, ADepth + 1) then
       Exit(False);
   end;
   if IsObject then OutByte(O, Ord('}')) else OutByte(O, Ord(']'));
   Result := O.Ok;
 end;
 
-function EncodeJValue(const V: TSerializable; const AOpts: TJsonOptions;
-  var O: TOut; ADepth: Integer): Boolean;
+function EncodeJValue(const V: TSerializable; var O: TOut; ADepth: Integer): Boolean;
 var
   S: AnsiString;
   Dbl: Double;
@@ -962,60 +946,107 @@ begin
     vkDouble:
       begin
         Dbl := V.DoubleVal;
-        if Dbl <> Dbl then
-          OutText(O, '"nan"')
-        else if (Dbl > 1.0e308) then
-          OutText(O, '"inf"')
-        else if (Dbl < -1.0e308) then
-          OutText(O, '"-inf"')
-        else
+        { JSON numbers are finite decimals. A non-finite value has no literal,
+          and writing it as a string would change the type - so refuse. Asked by
+          BITS: a NaN comparison raises here, see IsFiniteDouble. }
+        if not IsFiniteDouble(Dbl) then
         begin
-          S := AnsiString(FloatToStrF(Dbl, ffGeneral, 17, 0));
-          OutRaw(O, PByte(@S[1]), PtrUInt(Length(S)));
+          O.Bad := True;
+          O.BadKind := vkDouble;
+          O.Ok := False;
+          Exit(False);
         end;
+        S := AnsiString(FloatToStrF(Dbl, ffGeneral, 17, 0));
+        OutRaw(O, PByte(@S[1]), PtrUInt(Length(S)));
       end;
-    vkBytes:
+    vkBytes, vkSimpleString:
       begin
-        if (not AOpts.StrictUtf8) and (not LooksUtf8(V.Data, V.DataLen)) then
+        if not LooksUtf8(V.Data, V.DataLen) then
         begin
-          OutText(O, '{"$b64":"');
-          OutBase64(O, V.Data, V.DataLen);
-          OutText(O, '"}');
-        end
-        else
-          OutQuoted(O, V.Data, V.DataLen);
-      end;
-    vkSimpleString, vkVerbatim:
-      OutQuoted(O, V.Data, V.DataLen);
-    vkSimpleError, vkBlobError:
-      begin
-        OutText(O, '{"$err":');
+          O.Bad := True;
+          O.BadKind := V.Kind;
+          O.Ok := False;
+          Exit(False);
+        end;
         OutQuoted(O, V.Data, V.DataLen);
-        OutByte(O, Ord('}'));
       end;
-    vkBignum:
-      begin
-        OutText(O, '"');
-        OutRaw(O, V.Data, V.DataLen);
-        OutText(O, '"');
-      end;
-    vkArray, vkSet:
-      EncodeJAggregate(V, AOpts, O, ADepth);
+    vkArray:
+      EncodeJAggregate(V, O, ADepth);
     vkMap:
-      EncodeJAggregate(V, AOpts, O, ADepth);
-    vkPush:
-      begin
-        OutText(O, '{"$push":');
-        EncodeJAggregate(V, AOpts, O, ADepth);
-        OutByte(O, Ord('}'));
-      end;
+      EncodeJAggregate(V, O, ADepth);
+  else
+    { vkSet, vkSimpleError, vkBlobError, vkVerbatim, vkBignum, vkPush: JSON has
+      no form for any of these. Refused, never translated. }
+    begin
+      O.Bad := True;
+      O.BadKind := V.Kind;
+      O.Ok := False;
+      Exit(False);
+    end;
   end;
   Result := O.Ok;
 end;
 
-function JsonEncode(const AValue: TSerializable; const AOpts: TJsonOptions;
-  ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
-  out AErr: TJsonError): Boolean;
+function JsonRepresentable(const V: TSerializable): Boolean;
+var
+  State: PSerializableChunk;
+  Idx, Seen: Integer;
+  Item: TSerializable;
+begin
+  { The recursive half of TJsonValue.IsRepresentable. It has to agree with the
+    encoder arm by arm, so TestJson walks every kind and compares the two. }
+  case V.Kind of
+    vkNull, vkBool, vkInt64: Result := True;
+    vkDouble:
+      Result := IsFiniteDouble(V.DoubleVal);
+    vkBytes, vkSimpleString:
+      Result := LooksUtf8(V.Data, V.DataLen);
+    vkSimpleError, vkBlobError, vkVerbatim, vkBignum, vkSet, vkPush:
+      Result := False;
+    vkArray:
+      begin
+        Result := True;
+        State := nil;
+        Idx := 0;
+        while ValueNext(V, State, Idx, Item) do
+          if not JsonRepresentable(Item) then
+            Exit(False);
+      end;
+    vkMap:
+      begin
+        Result := True;
+        State := nil;
+        Idx := 0;
+        Seen := 0;
+        while ValueNext(V, State, Idx, Item) do
+        begin
+          if (Seen mod 2) = 0 then
+          begin
+            if not ((Item.Kind = vkBytes) or (Item.Kind = vkSimpleString)) then
+              Exit(False);
+            if not LooksUtf8(Item.Data, Item.DataLen) then
+              Exit(False);
+          end
+          else if not JsonRepresentable(Item) then
+            Exit(False);
+          Inc(Seen);
+        end;
+      end;
+  end;
+end;
+
+class operator TJsonValue.Explicit(const A: TSerializable): TJsonValue;
+begin
+  Result.Value := A;
+end;
+
+function TJsonValue.IsRepresentable: Boolean;
+begin
+  Result := JsonRepresentable(Value);
+end;
+
+function JsonEncode(const AValue: TJsonValue; ABuf: PByte; ACap: PtrUInt;
+  out AWritten: PtrUInt; out AErr: TJsonError): Boolean;
 var
   O: TOut;
 begin
@@ -1025,11 +1056,22 @@ begin
   O.Cap := ACap;
   O.Len := 0;
   O.Ok := True;
-  Result := EncodeJValue(AValue, AOpts, O, 0);
+  O.Bad := False;
+  O.BadKind := vkNull;
+  Result := EncodeJValue(AValue.Value, O, 0);
   if Result then
     AWritten := O.Len
+  else if O.Bad then
+    AErr := JsonErrorOf(jeNotRepresentable, O.Len,
+      'no JSON form for ' + ValueKindName(O.BadKind))
   else
     AErr := JsonErrorOf(jeSizeExceeded, O.Len, 'buffer too small');
+end;
+
+function TJsonValue.Serialize(ABuf: PByte; ACap: PtrUInt; out AWritten: PtrUInt;
+  out AErr: TJsonError): Boolean;
+begin
+  Result := JsonEncode(Self, ABuf, ACap, AWritten, AErr);
 end;
 
 end.

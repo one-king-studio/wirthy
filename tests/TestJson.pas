@@ -63,11 +63,15 @@ type
     procedure SinglePairObjectIsValid;
     procedure SkipWhitespaceEverywhere;
 
-    { Totality of the mapping }
-    procedure BignumBecomesAQuotedString;
-    procedure ErrorsUseTheErrorMarker;
-    procedure NonUtf8BytesUseBase64Marker;
-    procedure PushUsesItsMarker;
+    { JSON's value space: representable, or refused }
+    procedure BignumIsRefusedNotTranslated;
+    procedure ErrorsAreRefused;
+    procedure NonUtf8BytesAreRefused;
+    procedure NonFiniteDoubleIsRefused;
+    procedure PushIsRefused;
+    procedure SetIsRefused;
+    procedure NonStringKeyIsRefused;
+    procedure RepresentableAgreesWithTheEncoder;
 
     { Resumability and bounds }
     procedure TruncationAtEveryOffsetNeedsMore;
@@ -133,7 +137,7 @@ var
   N: PtrUInt;
   E: TJsonError;
 begin
-  if not JsonEncode(V, DefaultJsonOptions, @Buf[0], SizeOf(Buf), N, E) then
+  if not JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E) then
     Fail('encode failed: ' + E.Detail);
   SetLength(Result, N);
   if N > 0 then
@@ -360,52 +364,153 @@ begin
   AssertEquals('kind', Ord(vkMap), Ord(V.Kind));
 end;
 
-procedure TJsonTest.BignumBecomesAQuotedString;
+procedure TJsonTest.BignumIsRefusedNotTranslated;
 var
-  Digits: AnsiString;
   V: TSerializable;
-  Out1: AnsiString;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
 begin
-  { A JSON number would lose precision, so a bignum is a QUOTED string. }
-  Digits := '3492890328409238509324850943850943825024385';
-  V := ValueBignum(@FArena, Digits);
-  Out1 := Enc(V);
-  AssertEquals('quoted', '"' + Digits + '"', Out1);
+  { JSON has no arbitrary-precision number, and a string of digits would change
+    the type. Refused, not translated. }
+  V := ValueBignum(@FArena, '3492890328409238509324850943850943825024385');
+  AssertFalse('a bignum has no JSON form',
+    JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('and says so', Ord(jeNotRepresentable), Ord(E.Kind));
+  AssertFalse('the predicate agrees', TJsonValue(V).IsRepresentable);
 end;
 
-procedure TJsonTest.ErrorsUseTheErrorMarker;
+procedure TJsonTest.ErrorsAreRefused;
 var
   V: TSerializable;
-  Out1: AnsiString;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
 begin
   V := ValueKindOf(@FArena, vkSimpleError, PByte(PAnsiChar('ERR bad')), 7);
-  Out1 := Enc(V);
-  AssertTrue('has the error marker', Pos('$err', string(Out1)) > 0);
-  AssertTrue('carries the message', Pos('ERR bad', string(Out1)) > 0);
+  AssertFalse('a simple error has no JSON form',
+    JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused, not marked', Ord(jeNotRepresentable), Ord(E.Kind));
+  V := ValueKindOf(@FArena, vkBlobError, PByte(PAnsiChar('ERR bad')), 7);
+  AssertFalse('nor a blob error',
+    JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E));
 end;
 
-procedure TJsonTest.NonUtf8BytesUseBase64Marker;
+procedure TJsonTest.NonUtf8BytesAreRefused;
 var
   Src: array[0..2] of Byte = ($FF, $FE, $FD);
   V: TSerializable;
-  Out1: AnsiString;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
 begin
-  { Invalid UTF-8 cannot become a JSON string, so it gets a base64 marker rather
-    than being refused - refusal would make the mapping conditional. }
+  { A JSON string is Unicode text. Bytes that are not UTF-8 cannot become one,
+    and base64 with a marker was a second format wearing JSON's coat. }
   V := ValueBytes(@FArena, @Src[0], 3);
-  Out1 := Enc(V);
-  AssertTrue('has the base64 marker', Pos('$b64', string(Out1)) > 0);
+  AssertFalse('invalid UTF-8 has no JSON form',
+    JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused, not base64ed', Ord(jeNotRepresentable), Ord(E.Kind));
 end;
 
-procedure TJsonTest.PushUsesItsMarker;
+procedure TJsonTest.NonFiniteDoubleIsRefused;
 var
   V: TSerializable;
-  Out1: AnsiString;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
+begin
+  { JSON numbers are finite decimals. Writing inf as a string would change it
+    from a number to a string. }
+  V := ValueDouble(1.0 / 0.0);
+  AssertFalse('inf has no JSON form',
+    JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused', Ord(jeNotRepresentable), Ord(E.Kind));
+  V := ValueDouble(0.0 / 0.0);
+  AssertFalse('nan has no JSON form',
+    JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E));
+end;
+
+procedure TJsonTest.PushIsRefused;
+var
+  V: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
 begin
   V := ValueAggregate(vkPush);
   ValueAppend(@FArena, V, ValueInt64(1));
-  Out1 := Enc(V);
-  AssertTrue('has the push marker', Pos('$push', string(Out1)) > 0);
+  AssertFalse('a push has no JSON form',
+    JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused', Ord(jeNotRepresentable), Ord(E.Kind));
+end;
+
+procedure TJsonTest.SetIsRefused;
+var
+  V: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
+begin
+  { JSON HAS NO SET. An array would silently change the value's meaning. }
+  V := ValueAggregate(vkSet);
+  ValueAppend(@FArena, V, ValueInt64(1));
+  AssertFalse('a set has no JSON form',
+    JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused', Ord(jeNotRepresentable), Ord(E.Kind));
+end;
+
+procedure TJsonTest.NonStringKeyIsRefused;
+var
+  M: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
+begin
+  { An object key is a string. A numeric key used to become "?" - a silent
+    change to the document. }
+  M := ValueAggregate(vkMap);
+  ValueAppend(@FArena, M, ValueInt64(1));
+  ValueAppend(@FArena, M, ValueInt64(2));
+  AssertFalse('a non-string key has no JSON form',
+    JsonEncode(TJsonValue(M), @Buf[0], SizeOf(Buf), N, E));
+  AssertEquals('refused', Ord(jeNotRepresentable), Ord(E.Kind));
+end;
+
+procedure TJsonTest.RepresentableAgreesWithTheEncoder;
+var
+  K: TSerializableKind;
+  V: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
+  Encoded: Boolean;
+begin
+  { The predicate and the encoder are two implementations of one rule. This is
+    the check that keeps them from drifting apart. }
+  for K := Low(TSerializableKind) to High(TSerializableKind) do
+  begin
+    case K of
+      vkNull: V := ValueNull;
+      vkBool: V := ValueBool(True);
+      vkInt64: V := ValueInt64(1);
+      vkDouble: V := ValueDouble(1.5);
+      vkBytes: V := ValueBytesOf(@FArena, 'bytes');
+      vkSimpleString: V := ValueString(@FArena, 'text');
+      vkSimpleError: V := ValueKindOf(@FArena, vkSimpleError,
+        PByte(PAnsiChar('ERR x')), 5);
+      vkBlobError: V := ValueKindOf(@FArena, vkBlobError,
+        PByte(PAnsiChar('ERR x')), 5);
+      vkVerbatim: V := ValueVerbatim(@FArena, 'txt', PByte(PAnsiChar('hi')), 2);
+      vkBignum: V := ValueBignum(@FArena, '12345');
+      vkArray: V := ValueAggregate(vkArray);
+      vkSet: V := ValueAggregate(vkSet);
+      vkMap: V := ValueAggregate(vkMap);
+      vkPush: V := ValueAggregate(vkPush);
+    end;
+    Encoded := JsonEncode(TJsonValue(V), @Buf[0], SizeOf(Buf), N, E);
+    AssertEquals(ValueKindName(K) + ': predicate and encoder agree',
+      TJsonValue(V).IsRepresentable, Encoded);
+  end;
 end;
 
 procedure TJsonTest.TruncationAtEveryOffsetNeedsMore;
@@ -610,40 +715,15 @@ procedure TJsonTest.StringKindsKeepTheirKindAcrossJson;
 var
   V, Back: TSerializable;
 begin
-  { WHAT ACTUALLY HAPPENS, and why it is a SPEC divergence rather than a bug:
-    JSON has ONE string type. A plain JSON string decodes to vkBytes, so a
-    vkSimpleString cannot keep its Kind across JSON - there is no marker for it
-    (the markers are $b64, $err, $push only).
-
-    The SPEC's mapping table said `vkSimpleString` -> string, so the SPEC itself
-    granted this: the criterion "the string-typed kinds keep their Kind via the
-    markers" only holds for the MARKED kinds. Recorded in the close-out.
-
-    The content still round-trips, which is what a wire cares about; and the
-    marked kinds ($b64 for invalid UTF-8, $err, $push) do keep theirs. }
+  { JSON HAS ONE STRING TYPE, and the format decides the types. A vkSimpleString
+    encodes as an ordinary string and decodes back as vkBytes - no marker fixes
+    that, by design. The content still round-trips, which is what a wire needs. }
   V := ValueString(@FArena, 'plain');
   AssertTrue('simple string round trips', DecOk(Enc(V), Back));
   AssertEquals('content preserved', PtrUInt(5), Back.DataLen);
-  AssertEquals('and is a string kind', True,
-    ValueIsStringKind(Back.Kind));
-
-  { KNOWN GAP, recorded rather than asserted silently: the encoder emits the
-    $b64 / $err / $push markers, but ParseJObject does not recognise them - it
-    decodes any object as a vkMap. So a blob with invalid UTF-8 encodes to the
-    b64-marked object and comes back as a MAP, not a vkBytes. The SPEC's line
-    "Invalid UTF-8 in vkBytes becomes the $b64 form and round-trips" is
-    therefore half true: it becomes the form, it does not round-trip.
-
-    (The marker shape is described in words rather than written here: a brace
-    inside a brace-comment opens a nested level and kills the unit.)
-
-    What the test asserts here is the behaviour that exists, so the gap is
-    pinned rather than hidden; the close-out names it as open work. }
-  V := ValueKindOf(@FArena, vkBytes, PByte(PAnsiChar(#$FF#$FE)), 2);
-  AssertTrue('binary blob encodes', Length(Enc(V)) > 0);
-  AssertTrue('and decodes', DecOk(Enc(V), Back));
-  AssertEquals('but comes back as a map, not a blob - the $b64 marker is not '
-    + 'recognised by the decoder', Ord(vkMap), Ord(Back.Kind));
+  AssertEquals('JSON returns its own string kind',
+    Ord(vkBytes), Ord(Back.Kind));
+  AssertEquals('and it is a string kind', True, ValueIsStringKind(Back.Kind));
 end;
 
 initialization

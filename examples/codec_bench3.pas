@@ -133,12 +133,12 @@ var
 begin
   Result := False;
   S := Default(TStats);
-  if not JsonEncode(V, DefaultJsonOptions, @GEnc[0], SizeOf(GEnc), W, E) then
+  if not JsonEncode(TJsonValue(V), @GEnc[0], SizeOf(GEnc), W, E) then
   begin S.Note := 'enc: ' + E.Detail; Exit; end;
   S.Bytes := W;
   T0 := NowUs;
   for I := 1 to N do
-    JsonEncode(V, DefaultJsonOptions, @GEnc[0], SizeOf(GEnc), W, E);
+    JsonEncode(TJsonValue(V), @GEnc[0], SizeOf(GEnc), W, E);
   T1 := NowUs;
   S.EncUs := (T1 - T0) / N;
   if W > SizeOf(GDec) then Exit;
