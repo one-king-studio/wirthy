@@ -150,8 +150,6 @@ type
     function ParkOnWork(ASlot: Integer; const APath: string;
       ABusyMs: Integer): Boolean;
     function ParkOnOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
-    function ParkOnFile(ASlot: Integer; const APath: string; AStatus: Word;
-      const AContentType: string): Boolean;
     function TakeParked(ASlot: Integer; out AStatus: Word;
       out ABody: string): Boolean;
     procedure CountRequest(ASlot: Integer; ARejected: Boolean);
@@ -1475,16 +1473,6 @@ begin
     Exit;
   end;
   Result := True;
-end;
-
-function TReactorHost.ParkOnFile(ASlot: Integer; const APath: string;
-  AStatus: Word; const AContentType: string): Boolean;
-begin
-  { NOT YET - Phase 2c step 4. The file body becomes a bounded-buffer producer
-    driven through the protocol's TakeOutput, which is what removes sendfile
-    and FTlsFileBuf. Until then a protocol asking to park on a file is refused
-    and answers 503 rather than parking on something nobody drives. }
-  Result := False;
 end;
 
 function TReactorHost.TakeParked(ASlot: Integer; out AStatus: Word;

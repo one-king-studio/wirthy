@@ -138,9 +138,6 @@ type
     { Park on an outbound call the loop will drive. False when the outbound
       table is full. }
     function ParkOnOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
-    { Park on a file the loop will stream. False when it cannot be opened. }
-    function ParkOnFile(ASlot: Integer; const APath: string; AStatus: Word;
-      const AContentType: string): Boolean;
     { Whatever the connection parked on is finished: hand back the result for
       the protocol to serialise. False when there is nothing to take. }
     function TakeParked(ASlot: Integer; out AStatus: Word;
