@@ -11,7 +11,8 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  Wirthy.Slice, Wirthy.CacheStore, Wirthy.NetProtocol, Wirthy.CacheProtocol;
+  Wirthy.Slice, Wirthy.CacheStore, Wirthy.NetProtocol, Wirthy.Resp,
+  Wirthy.CacheProtocol;
 
 type
   TCacheProtocolTest = class(TTestCase)
@@ -37,6 +38,21 @@ type
     procedure AnUnknownCommandIsCaseFoldedInItsError;
     procedure AnUnknownCommandNameIsTruncatedAndSanitised;
     procedure WrongArityNamesTheCommandAndStaysOpen;
+    { Batch 2: the remaining commands and SET's options. }
+    procedure SetOptionClashesAreSyntaxErrors;
+    procedure SetExZeroIsInvalidExpireTime;
+    procedure SetExOverflowIsInvalidExpireTime;
+    procedure SetNxOnAnExistingKeyRepliesNullAndChangesNothing;
+    procedure SetWithExSetsADeadline;
+    procedure DelAndExistsCountKeys;
+    procedure IncrDecrAndIncrByDecrBy;
+    procedure IncrOnANonIntegerIsAnErrorAndTheConnectionStaysOpen;
+    procedure ExpireAndTtlAndPersist;
+    procedure DbSizeAndFlushAll;
+    procedure QuitRepliesOkAndReportsClose;
+    procedure HelloThreeSwitchesToResp3MapsAndHelloTwoSwitchesBack;
+    procedure HelloWithAnUnknownVersionIsNoProto;
+    procedure InfoReportsTheSections;
   end;
 
 implementation
@@ -192,6 +208,165 @@ begin
     Send(Cmd(['GET'])));
   { The connection is still usable. }
   AssertEquals('and still open', '+PONG'#13#10, Send(Cmd(['PING'])));
+end;
+
+procedure TCacheProtocolTest.SetOptionClashesAreSyntaxErrors;
+begin
+  { NX together with XX, a repeated option, and an unknown token are all a
+    syntax error - and the connection stays open. }
+  AssertEquals('NX and XX clash', '-ERR syntax error'#13#10,
+    Send(Cmd(['SET', 'k', 'v', 'NX', 'XX'])));
+  AssertEquals('a repeated NX', '-ERR syntax error'#13#10,
+    Send(Cmd(['SET', 'k', 'v', 'NX', 'NX'])));
+  AssertEquals('an unknown token', '-ERR syntax error'#13#10,
+    Send(Cmd(['SET', 'k', 'v', 'WAT'])));
+  AssertEquals('still open', '+PONG'#13#10, Send(Cmd(['PING'])));
+end;
+
+procedure TCacheProtocolTest.SetExZeroIsInvalidExpireTime;
+begin
+  AssertEquals('EX 0', '-ERR invalid expire time in ''set'' command'#13#10,
+    Send(Cmd(['SET', 'k', 'v', 'EX', '0'])));
+  AssertEquals('a negative EX', '-ERR invalid expire time in ''set'' command'#13#10,
+    Send(Cmd(['SET', 'k', 'v', 'EX', '-5'])));
+  AssertEquals('a non-integer EX',
+    '-ERR value is not an integer or out of range'#13#10,
+    Send(Cmd(['SET', 'k', 'v', 'EX', 'soon'])));
+end;
+
+procedure TCacheProtocolTest.SetExOverflowIsInvalidExpireTime;
+begin
+  { A seconds value whose milliseconds overflow Int64 is the invalid-expire-time
+    error, not a wrap. }
+  AssertEquals('EX overflow', '-ERR invalid expire time in ''set'' command'#13#10,
+    Send(Cmd(['SET', 'k', 'v', 'EX', '9223372036854775807'])));
+end;
+
+procedure TCacheProtocolTest.SetNxOnAnExistingKeyRepliesNullAndChangesNothing;
+begin
+  AssertEquals('first SET', '+OK'#13#10, Send(Cmd(['SET', 'k', 'one'])));
+  AssertEquals('NX on an existing key is null', '$-1'#13#10,
+    Send(Cmd(['SET', 'k', 'two', 'NX'])));
+  AssertEquals('and the value is unchanged', '$3'#13#10'one'#13#10,
+    Send(Cmd(['GET', 'k'])));
+  AssertEquals('XX on a missing key is null too', '$-1'#13#10,
+    Send(Cmd(['SET', 'missing', 'v', 'XX'])));
+end;
+
+procedure TCacheProtocolTest.SetWithExSetsADeadline;
+begin
+  AssertEquals('SET with EX', '+OK'#13#10,
+    Send(Cmd(['SET', 'k', 'v', 'EX', '10'])));
+  { TTL is whole seconds, rounded up. }
+  AssertEquals('TTL reports ten seconds', ':10'#13#10, Send(Cmd(['TTL', 'k'])));
+end;
+
+procedure TCacheProtocolTest.DelAndExistsCountKeys;
+begin
+  Send(Cmd(['SET', 'a', '1']));
+  Send(Cmd(['SET', 'b', '2']));
+  AssertEquals('EXISTS counts the live keys', ':2'#13#10,
+    Send(Cmd(['EXISTS', 'a', 'b', 'nope'])));
+  AssertEquals('DEL removes and counts', ':1'#13#10, Send(Cmd(['DEL', 'a'])));
+  AssertEquals('EXISTS now counts one', ':1'#13#10,
+    Send(Cmd(['EXISTS', 'a', 'b'])));
+end;
+
+procedure TCacheProtocolTest.IncrDecrAndIncrByDecrBy;
+begin
+  AssertEquals('INCR on a missing key', ':1'#13#10, Send(Cmd(['INCR', 'n'])));
+  AssertEquals('INCR again', ':2'#13#10, Send(Cmd(['INCR', 'n'])));
+  AssertEquals('INCRBY 5', ':7'#13#10, Send(Cmd(['INCRBY', 'n', '5'])));
+  AssertEquals('DECR', ':6'#13#10, Send(Cmd(['DECR', 'n'])));
+  AssertEquals('DECRBY 4', ':2'#13#10, Send(Cmd(['DECRBY', 'n', '4'])));
+end;
+
+procedure TCacheProtocolTest.IncrOnANonIntegerIsAnErrorAndTheConnectionStaysOpen;
+begin
+  Send(Cmd(['SET', 'k', 'not-a-number']));
+  AssertEquals('INCR refuses', '-ERR value is not an integer or out of range'#13#10,
+    Send(Cmd(['INCR', 'k'])));
+  AssertEquals('and the connection is still open', '+PONG'#13#10,
+    Send(Cmd(['PING'])));
+  AssertEquals('and the value is unchanged', '$12'#13#10'not-a-number'#13#10,
+    Send(Cmd(['GET', 'k'])));
+end;
+
+procedure TCacheProtocolTest.ExpireAndTtlAndPersist;
+begin
+  Send(Cmd(['SET', 'k', 'v']));
+  AssertEquals('no deadline yet', ':-1'#13#10, Send(Cmd(['TTL', 'k'])));
+  AssertEquals('EXPIRE sets one', ':1'#13#10, Send(Cmd(['EXPIRE', 'k', '100'])));
+  AssertEquals('PERSIST clears it', ':1'#13#10, Send(Cmd(['PERSIST', 'k'])));
+  AssertEquals('and now there is none', ':-1'#13#10, Send(Cmd(['TTL', 'k'])));
+  AssertEquals('TTL of a missing key', ':-2'#13#10, Send(Cmd(['TTL', 'nope'])));
+  AssertEquals('EXPIRE on a missing key is 0', ':0'#13#10,
+    Send(Cmd(['EXPIRE', 'nope', '10'])));
+end;
+
+procedure TCacheProtocolTest.DbSizeAndFlushAll;
+begin
+  Send(Cmd(['SET', 'a', '1']));
+  Send(Cmd(['SET', 'b', '2']));
+  AssertEquals('DBSIZE counts them', ':2'#13#10, Send(Cmd(['DBSIZE'])));
+  AssertEquals('FLUSHALL', '+OK'#13#10, Send(Cmd(['FLUSHALL'])));
+  AssertEquals('and now it is empty', ':0'#13#10, Send(Cmd(['DBSIZE'])));
+end;
+
+procedure TCacheProtocolTest.QuitRepliesOkAndReportsClose;
+var
+  Wire: AnsiString;
+  Act: TProtocolAction;
+begin
+  { +OK AND paClose - the reply is queued and the seam flushes then closes. }
+  Wire := Cmd(['QUIT']);
+  Act := FProto.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+  AssertEquals('QUIT reports close', Ord(paClose), Ord(Act));
+  AssertEquals('after answering +OK', '+OK'#13#10, Send(''));
+end;
+
+procedure TCacheProtocolTest.HelloThreeSwitchesToResp3MapsAndHelloTwoSwitchesBack;
+var
+  Got: AnsiString;
+begin
+  { HELLO 3 switches to RESP3 and its OWN reply is encoded in RESP3: a map. }
+  Got := Send(Cmd(['HELLO', '3']));
+  AssertTrue('RESP3 map header: ' + Got, Pos('%', Got) = 1);
+  AssertEquals('and the connection is now RESP3',
+    Ord(rv3), Ord(FProto.ReplyVersion));
+
+  { A miss under RESP3 is the RESP3 null, _ , not $-1. }
+  AssertEquals('RESP3 null', '_'#13#10, Send(Cmd(['GET', 'nope'])));
+
+  { HELLO 2 switches back, and its reply is a flat array. }
+  Got := Send(Cmd(['HELLO', '2']));
+  AssertTrue('RESP2 array header: ' + Got, Pos('*', Got) = 1);
+  AssertEquals('and the connection is RESP2 again',
+    Ord(rv2), Ord(FProto.ReplyVersion));
+end;
+
+procedure TCacheProtocolTest.HelloWithAnUnknownVersionIsNoProto;
+begin
+  AssertEquals('HELLO 4', '-ERR NOPROTO unsupported protocol version'#13#10,
+    Send(Cmd(['HELLO', '4'])));
+  AssertEquals('HELLO abc', '-ERR NOPROTO unsupported protocol version'#13#10,
+    Send(Cmd(['HELLO', 'abc'])));
+  AssertEquals('and the version is unchanged', Ord(rv2),
+    Ord(FProto.ReplyVersion));
+end;
+
+procedure TCacheProtocolTest.InfoReportsTheSections;
+var
+  Got: AnsiString;
+begin
+  Send(Cmd(['SET', 'a', '1']));
+  Got := Send(Cmd(['INFO']));
+  AssertTrue('a bulk string', Pos('$', Got) = 1);
+  AssertTrue('reports the version', Pos('wirthy_version', Got) > 0);
+  AssertTrue('reports the key count', Pos('keys:1', Got) > 0);
+  { An unknown section yields an empty bulk string, not an error. }
+  AssertEquals('an unknown section is empty', '$0'#13#10#13#10,
+    Send(Cmd(['INFO', 'nonsense'])));
 end;
 
 initialization

@@ -20,7 +20,7 @@ interface
 
 uses
   SysUtils, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.Resp,
-  Wirthy.NetProtocol, Wirthy.CacheStore;
+  Wirthy.NetProtocol, Wirthy.CacheStore, Wirthy.Version;
 
 const
   { The reply buffer is NOT the input cap. A single reply is at most
@@ -93,6 +93,10 @@ type
     procedure AppendBytes(const AData: Pointer; ALen: PtrUInt);
     function Encode(const AReply: TSerializable): Boolean;
     function HandleCommand(const AArgv: TSerializable): TSerializable;
+    function HandleHello: TSerializable;
+    function InfoSection(const ASection: string): AnsiString;
+    function CmdError(const AMessage: string): TSerializable;
+    function ReplyBytes(const AText: AnsiString): TSerializable;
     function ReplyError(const AMessage: string): TSerializable;
     function ReplySimple(const AMessage: string): TSerializable;
     function ReplyInt(AValue: Int64): TSerializable;
@@ -263,61 +267,443 @@ begin
   end;
 end;
 
+{ A strict base-10 Int64 out of an argument slice: an optional '-' then one
+  or more digits and nothing else. The cache refuses " 12", "+12" and "012". }
+function ParseArgInt64(const S: TSlice; out V: Int64): Boolean;
+var
+  I: PtrUInt;
+  Neg: Boolean;
+  Acc, Limit: QWord;
+  D: Integer;
+begin
+  Result := False;
+  V := 0;
+  if S.Len = 0 then
+    Exit;
+  I := 0;
+  Neg := False;
+  if S.P[0] = Ord('-') then
+  begin
+    Neg := True;
+    I := 1;
+  end;
+  if I >= S.Len then
+    Exit;
+  if Neg then
+    Limit := QWord(High(Int64)) + 1
+  else
+    Limit := QWord(High(Int64));
+  Acc := 0;
+  while I < S.Len do
+  begin
+    if (S.P[I] < Ord('0')) or (S.P[I] > Ord('9')) then
+      Exit;
+    D := S.P[I] - Ord('0');
+    if Acc > (Limit - QWord(D)) div 10 then
+      Exit;
+    Acc := Acc * 10 + QWord(D);
+    Inc(I);
+  end;
+  if Neg then
+  begin
+    if Acc = QWord(High(Int64)) + 1 then
+      V := Low(Int64)
+    else
+      V := -Int64(Acc);
+  end
+  else
+    V := Int64(Acc);
+  Result := True;
+end;
+
+function TCacheProtocol.CmdError(const AMessage: string): TSerializable;
+begin
+  Result := ReplyError(AMessage);
+end;
+
+function TCacheProtocol.ReplyBytes(const AText: AnsiString): TSerializable;
+begin
+  if Length(AText) = 0 then
+    Result := ValueKindOf(@FArena, vkBytes, nil, 0)
+  else
+    Result := ValueKindOf(@FArena, vkBytes, PByte(@AText[1]),
+      PtrUInt(Length(AText)));
+end;
+
+function TCacheProtocol.HandleHello: TSerializable;
+var
+  M: TSerializable;
+
+  function MkStr(const AText: string): TSerializable;
+  begin
+    Result := ValueString(@FArena, AText);
+  end;
+
+begin
+  { A map of server/version/proto/id/mode/role/modules. Encoded in the version
+    it just selected, which is the encoder's own RESP2 down-conversion. }
+  M := ValueAggregate(vkMap);
+  ValueAppend(@FArena, M, MkStr('server'));
+  ValueAppend(@FArena, M, MkStr('wirthy'));
+  ValueAppend(@FArena, M, MkStr('version'));
+  ValueAppend(@FArena, M, MkStr(WirthyVersion));
+  ValueAppend(@FArena, M, MkStr('proto'));
+  if FVersion = rv3 then
+    ValueAppend(@FArena, M, ValueInt64(3))
+  else
+    ValueAppend(@FArena, M, ValueInt64(2));
+  ValueAppend(@FArena, M, MkStr('id'));
+  ValueAppend(@FArena, M, ValueInt64(FSlot));
+  ValueAppend(@FArena, M, MkStr('mode'));
+  ValueAppend(@FArena, M, MkStr('standalone'));
+  ValueAppend(@FArena, M, MkStr('role'));
+  ValueAppend(@FArena, M, MkStr('master'));
+  ValueAppend(@FArena, M, MkStr('modules'));
+  ValueAppend(@FArena, M, ValueAggregate(vkArray));
+  Result := M;
+end;
+
+function TCacheProtocol.InfoSection(const ASection: string): AnsiString;
+var
+  All: Boolean;
+  S: AnsiString;
+
+  procedure Add(const AKey, AValue: string);
+  begin
+    S := S + AnsiString(AKey) + ':' + AnsiString(AValue) + #13#10;
+  end;
+
+  function Want(const AName: string): Boolean;
+  begin
+    Result := All or (LowerCase(ASection) = AName);
+  end;
+
+begin
+  S := '';
+  All := ASection = '';
+  if Want('server') then
+  begin
+    Add('wirthy_version', WirthyVersion);
+    if FVersion = rv3 then
+      Add('proto', '3')
+    else
+      Add('proto', '2');
+  end;
+  if Want('memory') then
+  begin
+    Add('used_memory_bytes', AnsiString(IntToStr(FStore.BytesUsed)));
+    Add('maxmemory_bytes', AnsiString(IntToStr(FStore.MaxBytes)));
+  end;
+  if Want('stats') then
+  begin
+    Add('total_commands_processed',
+      AnsiString(IntToStr(FStore.Stats.CommandsProcessed)));
+    Add('keyspace_hits', AnsiString(IntToStr(FStore.Stats.KeyspaceHits)));
+    Add('keyspace_misses', AnsiString(IntToStr(FStore.Stats.KeyspaceMisses)));
+    Add('expired_keys', AnsiString(IntToStr(FStore.Stats.ExpiredKeys)));
+    Add('rejected_writes', AnsiString(IntToStr(FStore.Stats.RejectedWrites)));
+  end;
+  if Want('keyspace') then
+    Add('keys', AnsiString(IntToStr(FStore.Count)));
+  { An unknown section yields an EMPTY string, not an error. }
+  Result := S;
+end;
+
 function TCacheProtocol.HandleCommand(const AArgv: TSerializable): TSerializable;
 var
   Verb: TSlice;
-  Arg: TSlice;
-  V: TSlice;
+  Arg, Val, Opt: TSlice;
+  I, Total: Integer;
+  N, Deadline: Int64;
+  OnlyIfAbsent, OnlyIfPresent, HaveEx, HavePx, Syntax: Boolean;
 begin
-  { The verb is argv[0]; a command with no arguments at all is a protocol
-    error, handled by the caller before we get here. }
   if not ArgSlice(AArgv, 0, Verb) then
     Exit(ReplyError('ERR Protocol error: empty command'));
+  Total := AArgv.Total;
 
+  { ---- PING / ECHO / QUIT ------------------------------------------------ }
   if SliceEqNoCase(Verb, 'PING') then
   begin
-    if AArgv.Total = 1 then
+    if Total = 1 then
       Exit(ReplySimple('PONG'));
-    if AArgv.Total = 2 then
+    if Total = 2 then
     begin
       ArgSlice(AArgv, 1, Arg);
       Exit(ValueBytes(@FArena, Arg.P, Arg.Len));
     end;
-    Exit(ReplyError('ERR wrong number of arguments for ''ping'' command'));
+    Exit(CmdError('ERR wrong number of arguments for ''ping'' command'));
   end;
 
   if SliceEqNoCase(Verb, 'ECHO') then
   begin
-    if AArgv.Total <> 2 then
-      Exit(ReplyError('ERR wrong number of arguments for ''echo'' command'));
+    if Total <> 2 then
+      Exit(CmdError('ERR wrong number of arguments for ''echo'' command'));
     ArgSlice(AArgv, 1, Arg);
     Exit(ValueBytes(@FArena, Arg.P, Arg.Len));
   end;
 
+  if SliceEqNoCase(Verb, 'QUIT') then
+  begin
+    { +OK, then close: the caller sees FClosed and returns paClose, and the seam
+      flushes the reply before closing (prerequisite P1). }
+    FClosed := True;
+    Exit(ReplySimple('OK'));
+  end;
+
+  { ---- GET / SET --------------------------------------------------------- }
   if SliceEqNoCase(Verb, 'GET') then
   begin
-    if AArgv.Total <> 2 then
-      Exit(ReplyError('ERR wrong number of arguments for ''get'' command'));
+    if Total <> 2 then
+      Exit(CmdError('ERR wrong number of arguments for ''get'' command'));
     ArgSlice(AArgv, 1, Arg);
-    if FStore.Get(Arg, V) then
-      Exit(ValueBytesView(V.P, V.Len))
+    if FStore.Get(Arg, Val) then
+      Exit(ValueBytesView(Val.P, Val.Len))
     else
       Exit(ReplyNull);
   end;
 
   if SliceEqNoCase(Verb, 'SET') then
   begin
-    if (AArgv.Total < 3) or (AArgv.Total > 7) then
-      Exit(ReplyError('ERR wrong number of arguments for ''set'' command'));
+    if (Total < 3) or (Total > 7) then
+      Exit(CmdError('ERR wrong number of arguments for ''set'' command'));
     ArgSlice(AArgv, 1, Arg);
-    ArgSlice(AArgv, 2, V);
-    case FStore.SetValue(Arg, V, 0, False, False) of
-      srOk: Exit(ReplySimple('OK'));
-      srOutOfMemory: Exit(ReplyError('OOM command not allowed when used memory > ''maxmemory''.'));
-      srValueTooLarge: Exit(ReplyError('ERR string exceeds maximum allowed size'));
-      srKeyTooLarge: Exit(ReplyError('ERR key exceeds maximum allowed size'));
-      srNotSet: Exit(ReplyNull);
+    ArgSlice(AArgv, 2, Val);
+    Deadline := 0;
+    OnlyIfAbsent := False;
+    OnlyIfPresent := False;
+    HaveEx := False;
+    HavePx := False;
+    Syntax := False;
+    I := 3;
+    while (I < Total) and (not Syntax) do
+    begin
+      ArgSlice(AArgv, I, Val);
+      if SliceEqNoCase(Val, 'NX') then
+      begin
+        if OnlyIfAbsent or OnlyIfPresent then
+          Syntax := True
+        else
+          OnlyIfAbsent := True;
+        Inc(I);
+      end
+      else if SliceEqNoCase(Val, 'XX') then
+      begin
+        if OnlyIfAbsent or OnlyIfPresent then
+          Syntax := True
+        else
+          OnlyIfPresent := True;
+        Inc(I);
+      end
+      else if SliceEqNoCase(Val, 'EX') or SliceEqNoCase(Val, 'PX') then
+      begin
+        Opt := Val;
+        if (HaveEx or HavePx) or (I + 1 >= Total) then
+          Syntax := True
+        else
+        begin
+          Inc(I);
+          ArgSlice(AArgv, I, Val);
+          if not ParseArgInt64(Val, N) then
+            Exit(CmdError('ERR value is not an integer or out of range'));
+          if N <= 0 then
+            Exit(CmdError('ERR invalid expire time in ''set'' command'));
+          if SliceEqNoCase(Opt, 'EX') then
+          begin
+            if N > High(Int64) div 1000 then
+              Exit(CmdError('ERR invalid expire time in ''set'' command'));
+            Deadline := FStore.NowMs() + N * 1000;
+            HaveEx := True;
+          end
+          else
+          begin
+            if N > High(Int64) - FStore.NowMs() then
+              Exit(CmdError('ERR invalid expire time in ''set'' command'));
+            Deadline := FStore.NowMs() + N;
+            HavePx := True;
+          end;
+          Inc(I);
+        end;
+      end
+      else
+        Syntax := True;
     end;
+    if Syntax then
+      Exit(CmdError('ERR syntax error'));
+
+    case FStore.SetValue(Arg, Val, Deadline, OnlyIfAbsent, OnlyIfPresent) of
+      srOk:            Exit(ReplySimple('OK'));
+      srNotSet:        Exit(ReplyNull);
+      srOutOfMemory:   Exit(CmdError('OOM command not allowed when used memory > ''maxmemory''.'));
+      srValueTooLarge: Exit(CmdError('ERR string exceeds maximum allowed size'));
+      srKeyTooLarge:   Exit(CmdError('ERR key exceeds maximum allowed size'));
+    end;
+  end;
+
+  { ---- DEL / EXISTS / DBSIZE / FLUSHALL ---------------------------------- }
+  if SliceEqNoCase(Verb, 'DEL') or SliceEqNoCase(Verb, 'EXISTS') then
+  begin
+    if Total < 2 then
+      Exit(CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command'));
+    N := 0;
+    for I := 1 to Total - 1 do
+    begin
+      ArgSlice(AArgv, I, Arg);
+      if SliceEqNoCase(Verb, 'DEL') then
+      begin
+        if FStore.Del(Arg) then
+          Inc(N);
+      end
+      else if FStore.Exists(Arg) then
+        Inc(N);
+    end;
+    Exit(ReplyInt(N));
+  end;
+
+  if SliceEqNoCase(Verb, 'DBSIZE') then
+  begin
+    if Total <> 1 then
+      Exit(CmdError('ERR wrong number of arguments for ''dbsize'' command'));
+    Exit(ReplyInt(FStore.Count));
+  end;
+
+  if SliceEqNoCase(Verb, 'FLUSHALL') then
+  begin
+    if Total <> 1 then
+      Exit(CmdError('ERR wrong number of arguments for ''flushall'' command'));
+    FStore.FlushAll;
+    Exit(ReplySimple('OK'));
+  end;
+
+  { ---- counters ---------------------------------------------------------- }
+  if SliceEqNoCase(Verb, 'INCR') or SliceEqNoCase(Verb, 'DECR') then
+  begin
+    if Total <> 2 then
+      Exit(CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command'));
+    ArgSlice(AArgv, 1, Arg);
+    if SliceEqNoCase(Verb, 'INCR') then
+      N := 1
+    else
+      N := -1;
+    case FStore.IncrBy(Arg, N, Deadline) of
+      irOk:          Exit(ReplyInt(Deadline));
+      irNotANumber:  Exit(CmdError('ERR value is not an integer or out of range'));
+      irOverflow:    Exit(CmdError('ERR increment or decrement would overflow'));
+      irOutOfMemory: Exit(CmdError('OOM command not allowed when used memory > ''maxmemory''.'));
+      irKeyTooLarge: Exit(CmdError('ERR key exceeds maximum allowed size'));
+    end;
+  end;
+
+  if SliceEqNoCase(Verb, 'INCRBY') or SliceEqNoCase(Verb, 'DECRBY') then
+  begin
+    if Total <> 3 then
+      Exit(CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command'));
+    ArgSlice(AArgv, 1, Arg);
+    ArgSlice(AArgv, 2, Val);
+    if not ParseArgInt64(Val, N) then
+      Exit(CmdError('ERR value is not an integer or out of range'));
+    if SliceEqNoCase(Verb, 'DECRBY') then
+    begin
+      if N = Low(Int64) then
+        Exit(CmdError('ERR increment or decrement would overflow'));
+      N := -N;
+    end;
+    case FStore.IncrBy(Arg, N, Deadline) of
+      irOk:          Exit(ReplyInt(Deadline));
+      irNotANumber:  Exit(CmdError('ERR value is not an integer or out of range'));
+      irOverflow:    Exit(CmdError('ERR increment or decrement would overflow'));
+      irOutOfMemory: Exit(CmdError('OOM command not allowed when used memory > ''maxmemory''.'));
+      irKeyTooLarge: Exit(CmdError('ERR key exceeds maximum allowed size'));
+    end;
+  end;
+
+  { ---- the TTL family ---------------------------------------------------- }
+  if SliceEqNoCase(Verb, 'EXPIRE') or SliceEqNoCase(Verb, 'PEXPIRE') then
+  begin
+    if Total <> 3 then
+      Exit(CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command'));
+    ArgSlice(AArgv, 1, Arg);
+    ArgSlice(AArgv, 2, Val);
+    if not ParseArgInt64(Val, N) then
+      Exit(CmdError('ERR value is not an integer or out of range'));
+    if SliceEqNoCase(Verb, 'EXPIRE') then
+    begin
+      if N > High(Int64) div 1000 then
+        N := High(Int64)
+      else
+        N := N * 1000;
+    end;
+    if N <= 0 then
+      Deadline := FStore.NowMs()
+    else if N > High(Int64) - FStore.NowMs() then
+      Deadline := High(Int64)
+    else
+      Deadline := FStore.NowMs() + N;
+    if FStore.SetDeadline(Arg, Deadline) then
+      Exit(ReplyInt(1))
+    else
+      Exit(ReplyInt(0));
+  end;
+
+  if SliceEqNoCase(Verb, 'TTL') or SliceEqNoCase(Verb, 'PTTL') then
+  begin
+    if Total <> 2 then
+      Exit(CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command'));
+    ArgSlice(AArgv, 1, Arg);
+    N := FStore.TtlMs(Arg);
+    if N >= 0 then
+    begin
+      if SliceEqNoCase(Verb, 'TTL') then
+        N := (N + 999) div 1000;
+    end;
+    Exit(ReplyInt(N));
+  end;
+
+  if SliceEqNoCase(Verb, 'PERSIST') then
+  begin
+    if Total <> 2 then
+      Exit(CmdError('ERR wrong number of arguments for ''persist'' command'));
+    ArgSlice(AArgv, 1, Arg);
+    if FStore.Persist(Arg) then
+      Exit(ReplyInt(1))
+    else
+      Exit(ReplyInt(0));
+  end;
+
+  { ---- HELLO / INFO ------------------------------------------------------ }
+  if SliceEqNoCase(Verb, 'HELLO') then
+  begin
+    if Total > 2 then
+      Exit(CmdError('ERR wrong number of arguments for ''hello'' command'));
+    if Total = 2 then
+    begin
+      ArgSlice(AArgv, 1, Val);
+      if not ParseArgInt64(Val, N) then
+        Exit(CmdError('ERR NOPROTO unsupported protocol version'));
+      if (N <> 2) and (N <> 3) then
+        Exit(CmdError('ERR NOPROTO unsupported protocol version'));
+      if N = 2 then
+        FVersion := rv2
+      else
+        FVersion := rv3;
+    end;
+    Exit(HandleHello());
+  end;
+
+  if SliceEqNoCase(Verb, 'INFO') then
+  begin
+    if Total > 2 then
+      Exit(CmdError('ERR wrong number of arguments for ''info'' command'));
+    if Total = 2 then
+    begin
+      ArgSlice(AArgv, 1, Val);
+      Exit(ReplyBytes(InfoSection(SliceText(Val))));
+    end;
+    Exit(ReplyBytes(InfoSection('')));
   end;
 
   Result := ReplyError('ERR unknown command ''' + Sanitise(SliceText(Verb)) + '''');
