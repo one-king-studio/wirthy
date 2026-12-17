@@ -57,7 +57,7 @@ abandon without a half-moved table.
 ### Step 0 — the pure helpers (no reactor state)
 
 `ReasonPhrase`, the date helper, and any other function that reads no `F` field.
-Move them to a new `src/http/HttpRespond.pas` (or into `HttpResponse.pas`, which
+Move them to a new `src/http/Wirthy.HttpRespond.pas` (or into `HttpResponse.pas`, which
 already owns serialisation).
 
 - **Gate**: `make check`; the unit's line count drops and nothing else changes.

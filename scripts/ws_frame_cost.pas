@@ -1,7 +1,7 @@
 program frame_cost;
 {$mode delphi}{$H+}
 { Per-frame encode/decode cost, so a later claim is a number rather than a guess. }
-uses SysUtils, NetWebSocketFrame;
+uses SysUtils, Wirthy.NetWebSocketFrame;
 var
   Payload: AnsiString;
   Buf: array[0..4095] of Byte;

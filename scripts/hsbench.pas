@@ -19,7 +19,7 @@ program hsbench;
   RUN (needs build/hsbench/cert.pem and key.pem; RSA and ECDSA both work, which
   is how the two were compared):
     ./build/hsbench }
-uses cthreads, SysUtils, DateUtils, BaseUnix, Sockets, NetTls;
+uses cthreads, SysUtils, DateUtils, BaseUnix, Sockets, Wirthy.NetTls;
 
 var
   CertPem, KeyPem: string;

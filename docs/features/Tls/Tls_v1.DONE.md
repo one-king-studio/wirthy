@@ -22,7 +22,7 @@ the section below.
 
 ## Self-signed generation (in process, no openssl)
 
-`src/net/NetTlsCert.pas`. `TlsEnabled` with an empty `CertPem` mints a 2048-bit
+`src/net/Wirthy.NetTlsCert.pas`. `TlsEnabled` with an empty `CertPem` mints a 2048-bit
 certificate at boot from `Listen`, once — a 2048-bit keygen costs ~450 ms, so per
 connection would add half a second to every first request and lazy-on-first-accept
 would stall the reactor thread. Before this the server raised per connection and
@@ -113,7 +113,7 @@ raised to 2048, and a reactor booting with TLS on and no certificate. A generato
 that returns two non-empty strings would pass the obvious test and still produce
 material that parses nowhere.
 
-**CLIENT TLS IS NOW WIRED** (this item is closed). `src/net/NetTlsClient.pas` is
+**CLIENT TLS IS NOW WIRED** (this item is closed). `src/net/Wirthy.NetTlsClient.pas` is
 the client half the shim deliberately did not have: trust-store discovery, client
 credentials with verification on, and a deadline-bounded blocking handshake drive
 for a worker thread with no reactor. `THttpClient` and `THttpExchange` both use
@@ -146,7 +146,7 @@ The last three are the point: a client that accepted everything would also retur
 
 ## Trust policy: three modes, one record
 
-`TTlsClientPolicy` (`src/net/NetTlsClient.pas`) is shared by both HTTP clients and
+`TTlsClientPolicy` (`src/net/Wirthy.NetTlsClient.pas`) is shared by both HTTP clients and
 is deliberately free of HTTP, because the next consumer is a database or broker
 client rather than a web request.
 
@@ -181,7 +181,7 @@ has needed it.
 - [x] `scripts/fetch-mbedtls.sh` — pins 3.6.7 by SHA-256, refuses a mismatch,
       builds three static archives into `deps/` (gitignored)
 - [x] `docs/features/Tls/Tls_v1.SPEC.md` — with the VERIFIED linking method
-- [x] `src/net/NetTls.pas` — `ITlsSession` (`Start`/`Step`/`Read`/`Write`/`Close`),
+- [x] `src/net/Wirthy.NetTls.pas` — `ITlsSession` (`Start`/`Step`/`Read`/`Write`/`Close`),
       step-driven handshake, bio callbacks mapping EAGAIN to WANT_*
 - [x] Certificate and key parsing (`x509_crt_parse` + `pk_parse_key` +
       `conf_own_cert`), with lifetime ordered so the config outlives them

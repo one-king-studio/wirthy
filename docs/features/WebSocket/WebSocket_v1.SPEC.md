@@ -40,9 +40,9 @@ HTTP. So:
 
 | File | Responsibility |
 | --- | --- |
-| `src/net/NetWebSocketFrame.pas` | Pure framing: encode/decode, no I/O, no sockets. Fully testable with byte arrays. |
-| `src/net/NetWebSocket.pas` | `TWebSocketProtocol : IConnectionProtocol` — drives frames over the seam. |
-| `src/http/HttpWebSocketUpgrade.pas` | Validates the upgrade request, computes `Sec-WebSocket-Accept`, builds the 101. |
+| `src/net/Wirthy.NetWebSocketFrame.pas` | Pure framing: encode/decode, no I/O, no sockets. Fully testable with byte arrays. |
+| `src/net/Wirthy.NetWebSocket.pas` | `TWebSocketProtocol : IConnectionProtocol` — drives frames over the seam. |
+| `src/http/Wirthy.HttpWebSocketUpgrade.pas` | Validates the upgrade request, computes `Sec-WebSocket-Accept`, builds the 101. |
 
 Splitting the framing out is not tidiness: it is what lets the security-sensitive
 part (masking, length parsing, control-frame rules) be fuzzed with no reactor, no

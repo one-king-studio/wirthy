@@ -18,16 +18,16 @@ uses
   SysUtils, fpcunit, testregistry, consoletestrunner,
   { COLOCATED unit tests: `src/<lib>/<Unit>.Test.pas` beside the unit it
     tests, with a dotted unit name. A single-library test lives here. }
-  Version.Test, Arena.Test, Slice.Test, Serializable.Test,
-  Resp.Test, Json.Test, Toml.Test,
-  HttpTypes.Test, HttpParser.Test, HttpProtocol.Test,
-  NetBufferPool.Test, NetAsyncBridge.Test, HttpResponse.Test, HttpRespond.Test,
-  HttpRequestState.Test, HttpLifecycle.Test, HttpRouter.Test,
-  ContainerRegistry.Test, NetTls.Test, NetTlsProtocol.Test,
-  LogCore.Test, LogFacade.Test, EventWire.Test, EventBus.Test, EventIpc.Test,
-  ServerSettings.Test, ConfigStore.Test, NetProtocol.Test,
-  NetReactorCore.Test, NetWebSocketFrame.Test, NetWebSocketMessage.Test,
-  NetWebSocket.Test, HttpWebSocketUpgrade.Test, HttpUrl.Test,
+  Wirthy.Version.Test, Wirthy.Arena.Test, Wirthy.Slice.Test, Wirthy.Serializable.Test,
+  Wirthy.Resp.Test, Wirthy.Json.Test, Wirthy.Toml.Test,
+  Wirthy.HttpTypes.Test, Wirthy.HttpParser.Test, Wirthy.HttpProtocol.Test,
+  Wirthy.NetBufferPool.Test, Wirthy.NetAsyncBridge.Test, Wirthy.HttpResponse.Test, Wirthy.HttpRespond.Test,
+  Wirthy.HttpRequestState.Test, Wirthy.HttpLifecycle.Test, Wirthy.HttpRouter.Test,
+  Wirthy.ContainerRegistry.Test, Wirthy.NetTls.Test, Wirthy.NetTlsProtocol.Test,
+  Wirthy.LogCore.Test, Wirthy.LogFacade.Test, Wirthy.EventWire.Test, Wirthy.EventBus.Test, Wirthy.EventIpc.Test,
+  Wirthy.ServerSettings.Test, Wirthy.ConfigStore.Test, Wirthy.NetProtocol.Test,
+  Wirthy.NetReactorCore.Test, Wirthy.NetWebSocketFrame.Test, Wirthy.NetWebSocketMessage.Test,
+  Wirthy.NetWebSocket.Test, Wirthy.HttpWebSocketUpgrade.Test, Wirthy.HttpUrl.Test,
   { INTEGRATION tests: they span libraries (a reactor plus a client, a fork, a
     cluster) or have no single source unit, so they stay in tests/. }
   TestHttpParserAdversarial, TestHttpReactor, TestHttpWebSocketReactor,
@@ -39,9 +39,9 @@ uses
     They cover the 11,000 lines we depend on most, which were previously
     verified only indirectly through code that wraps them. TestAsyncParity is
     the library-wide sweep, so it stays in tests/. }
-  AsyncScheduler.Test, AsyncFuture.Test, AsyncQueue.Test, AsyncTimers.Test,
-  AsyncObservable.Test, AsyncSubject.Test, AsyncOperators.Test, AsyncTime.Test,
-  AsyncContext.Test, AsyncConcurrency.Test,
+  Wirthy.AsyncScheduler.Test, Wirthy.AsyncFuture.Test, Wirthy.AsyncQueue.Test, Wirthy.AsyncTimers.Test,
+  Wirthy.AsyncObservable.Test, Wirthy.AsyncSubject.Test, Wirthy.AsyncOperators.Test, Wirthy.AsyncTime.Test,
+  Wirthy.AsyncContext.Test, Wirthy.AsyncConcurrency.Test,
   TestAsyncParity,
   TestArchitecture;
 

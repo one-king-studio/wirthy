@@ -25,7 +25,7 @@ program codec_bench3;
 
 uses
   cthreads, SysUtils, fpjson, jsonparser,
-  Slice, Arena, Serializable, Resp, Json;
+  Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.Resp, Wirthy.Json;
 
 const
   Iters1K = 20000;

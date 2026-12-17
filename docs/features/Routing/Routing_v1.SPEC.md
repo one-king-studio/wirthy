@@ -1,7 +1,7 @@
 # Specification: Routing v1
 
 **Related Feature:** `FEATURE.md`
-**Related Implementation:** `src/http/HttpRouter.pas`
+**Related Implementation:** `src/http/Wirthy.HttpRouter.pas`
 
 ## 1. Scope
 

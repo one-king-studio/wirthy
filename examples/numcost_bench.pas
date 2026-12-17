@@ -1,6 +1,6 @@
 program numcost_bench;
 {$mode delphi}{$H+}
-uses SysUtils, Slice, Arena, Serializable, Json;
+uses SysUtils, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.Json;
 var
   A: TArena; D: array[0..3] of AnsiString; V: TSerializable; C: PtrUInt;
   E: TJsonError; R: TJsonResult; I, J, K: Integer; T0, T1: Int64; US: array[0..3] of Double;

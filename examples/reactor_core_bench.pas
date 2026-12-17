@@ -24,8 +24,8 @@ program reactor_core_bench;
 }
 
 uses
-  cthreads, SysUtils, HttpTypes, HttpParser, HttpResponse, HttpProtocol,
-  NetProtocol, NetReactorCore;
+  cthreads, SysUtils, Wirthy.HttpTypes, Wirthy.HttpParser, Wirthy.HttpResponse, Wirthy.HttpProtocol,
+  Wirthy.NetProtocol, Wirthy.NetReactorCore;
 
 type
   THealthHandler = class

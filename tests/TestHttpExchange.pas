@@ -18,8 +18,8 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  Slice, HttpTypes, HttpResponse, HttpUrl, HttpExchange,
-  NetTcpConnect, ServerHttpReactor;
+  Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpResponse, Wirthy.HttpUrl, Wirthy.HttpExchange,
+  Wirthy.NetTcpConnect, Wirthy.ServerHttpReactor;
 
 type
   TExchangeServerThread = class(TThread)

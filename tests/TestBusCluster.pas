@@ -19,8 +19,8 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix,
-  HttpTypes, HttpRouter, ContainerRegistry, ServerHttpReactor, ServerSettings,
-  ServerCluster;
+  Wirthy.HttpTypes, Wirthy.HttpRouter, Wirthy.ContainerRegistry, Wirthy.ServerHttpReactor, Wirthy.ServerSettings,
+  Wirthy.ServerCluster;
 
 type
   { A holder so the dummy handler can be a METHOD. TRequestHandler is `of object`,

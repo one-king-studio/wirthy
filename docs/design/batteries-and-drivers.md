@@ -33,7 +33,7 @@ another `IConnectionProtocol` on the seam or an `IOutboundCall`.
 
 What does **not** fit yet, in the order it must be fixed:
 
-1. **The cluster is HTTP-bound.** `src/server/ServerCluster.pas` (759 lines) is
+1. **The cluster is HTTP-bound.** `src/server/Wirthy.ServerCluster.pas` (759 lines) is
    generic topology wrapped around `TReactor` / `TReactorSettings`; its worker is
    built with `TReactor.Create(FPort, FSettings.Handler)`. A cache or queue
    deployment cannot use it without depending on `http`. **Lift the fork / bus /

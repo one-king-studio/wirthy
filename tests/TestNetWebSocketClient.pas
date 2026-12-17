@@ -19,9 +19,9 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  Slice, HttpTypes, HttpParser, HttpResponse, HttpWebSocketUpgrade,
-  HttpProtocol, NetProtocol, NetWebSocketFrame, NetWebSocket, NetWebSocketClient,
-  ServerHttpReactor;
+  Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpParser, Wirthy.HttpResponse, Wirthy.HttpWebSocketUpgrade,
+  Wirthy.HttpProtocol, Wirthy.NetProtocol, Wirthy.NetWebSocketFrame, Wirthy.NetWebSocket, Wirthy.NetWebSocketClient,
+  Wirthy.ServerHttpReactor;
 
 type
   TClientTestRunner = class(TThread)

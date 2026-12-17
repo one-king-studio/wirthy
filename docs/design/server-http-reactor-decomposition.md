@@ -5,7 +5,7 @@
 `docs/design/reactor-layers.md`.
 
 The extraction those documents called for **did happen**: `TReactorCore` exists
-(`src/net/NetReactorCore.pas`, 1,320 lines, zero references to
+(`src/net/Wirthy.NetReactorCore.pas`, 1,320 lines, zero references to
 `TRequest`/`TResponse`/`HttpTypes`, 5 tests). What did not happen is the second
 half — the HTTP layer never left the unit. This records exactly what is still in
 there, measured, so the next person does not begin by re-reading 3,146 lines.

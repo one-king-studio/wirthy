@@ -2,7 +2,7 @@
 
 ## Overview
 
-Move the HTTP half out of `src/server/ServerHttpReactor.pas` and back into
+Move the HTTP half out of `src/server/Wirthy.ServerHttpReactor.pas` and back into
 `src/http`, so `src/server` is a thin kernel and `IConnectionProtocol` covers
 HTTP the way it already covers WebSocket.
 
@@ -62,8 +62,8 @@ The plan's six steps, each its own commit: 0 pure helpers → 1 response seriali
 seam → 5 one deadline mechanism.
 
 **Step 0 is already largely done** (verified in the tree 2026-12-16):
-`ReasonPhrase` is in `src/http/HttpTypes.pas`, and `HttpDateNow`,
-`EncodeChunkWire` and `EncodeLastChunkWire` are in `src/http/HttpResponse.pas`.
+`ReasonPhrase` is in `src/http/Wirthy.HttpTypes.pas`, and `HttpDateNow`,
+`EncodeChunkWire` and `EncodeLastChunkWire` are in `src/http/Wirthy.HttpResponse.pas`.
 No unit-level pure helper remains in `ServerHttpReactor.pas`. What is left of
 step 0 is the small pure *method* `WriteCapacity` (it reads only its `P`
 parameter) and the three one-line forwarders `CoreOnReadable`,

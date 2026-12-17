@@ -25,9 +25,9 @@ interface
 
 uses
   Classes, SysUtils, SyncObjs, fpcunit, testregistry, BaseUnix, Sockets,
-  Slice, HttpTypes, HttpParser, HttpResponse, HttpLifecycle,
-  HttpRouter, HttpContext, ContainerRegistry, HttpMiddleware, NetProtocol,
-  HttpProtocol, ServerHttpReactor;
+  Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpParser, Wirthy.HttpResponse, Wirthy.HttpLifecycle,
+  Wirthy.HttpRouter, Wirthy.HttpContext, Wirthy.ContainerRegistry, Wirthy.HttpMiddleware, Wirthy.NetProtocol,
+  Wirthy.HttpProtocol, Wirthy.ServerHttpReactor;
 
 type
   { Runs the reactor loop on its own thread so the test can talk to it. }

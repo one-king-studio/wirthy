@@ -1,8 +1,8 @@
 # Specification: Request Lifecycle v1
 
 **Related Feature:** `FEATURE.md`
-**Related Implementation:** `src/http/HttpLifecycle.pas`,
-`src/server/ServerHttpReactor.pas`
+**Related Implementation:** `src/http/Wirthy.HttpLifecycle.pas`,
+`src/server/Wirthy.ServerHttpReactor.pas`
 
 ## 1. Scope
 

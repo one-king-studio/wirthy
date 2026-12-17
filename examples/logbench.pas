@@ -20,7 +20,7 @@ program logbench;
 {$mode delphi}{$H+}
 
 uses
-  cthreads, SysUtils, Slice, LogCore;
+  cthreads, SysUtils, Wirthy.Slice, Wirthy.LogCore;
 
 const
   Iterations = 2000000;

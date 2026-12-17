@@ -19,8 +19,8 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, SyncObjs, BaseUnix, Sockets,
-  Slice, HttpTypes, HttpResponse, HttpUrl, HttpClient,
-  NetTcpConnect, ServerHttpReactor;
+  Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpResponse, Wirthy.HttpUrl, Wirthy.HttpClient,
+  Wirthy.NetTcpConnect, Wirthy.ServerHttpReactor;
 
 type
   { Runs our reactor so the client has a real server to talk to. }

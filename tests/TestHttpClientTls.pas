@@ -24,8 +24,8 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  Slice, HttpTypes, HttpClient, HttpExchange, NetTls, NetTlsClient,
-  ServerHttpReactor;
+  Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpClient, Wirthy.HttpExchange, Wirthy.NetTls, Wirthy.NetTlsClient,
+  Wirthy.ServerHttpReactor;
 
 type
   { Runs the reactor so the client has a real TLS listener. }

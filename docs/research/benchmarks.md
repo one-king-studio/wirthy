@@ -41,7 +41,7 @@ noise:
   pending (`e898189`, which was `/static` 1 MiB reading **0 req/s** — it now
   reads 1,244 / 2,294 / 4,585 at 1/2/4 workers).
 - **`/static` is no longer sendfile.** The file hook serves through a bounded
-  buffer (`src/http/HttpFileBody.pas`, `TFileBody`), so the `/static` rows are
+  buffer (`src/http/Wirthy.HttpFileBody.pas`, `TFileBody`), so the `/static` rows are
   buffered too and the `sendfile` column label in the table below is stale. The
   zero-copy 1 MiB claim ("5.30 GB/s, flat ~5.6 MB RSS") no longer describes the
   code: `/static` 1 MiB is now 1,244 req/s at 5.98 MB peak (1 worker), 4,585 at

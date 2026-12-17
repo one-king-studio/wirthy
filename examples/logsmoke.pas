@@ -13,7 +13,7 @@ program logsmoke;
 {$mode delphi}{$H+}
 
 uses
-  cthreads, SysUtils, ContainerRegistry, LogCore, LogFacade;
+  cthreads, SysUtils, Wirthy.ContainerRegistry, Wirthy.LogCore, Wirthy.LogFacade;
 
 type
   TSmoke = class

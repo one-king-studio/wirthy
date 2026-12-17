@@ -17,7 +17,7 @@ the completion invariant true outside tests.
 - [x] `DONE.md` — this file
 - [x] Add the row to `docs/features/FEATURES.md`
 
-## Phase 1: The type (`src/http/HttpLifecycle.pas`)
+## Phase 1: The type (`src/http/Wirthy.HttpLifecycle.pas`)
 
 - [x] `TRequestStage`, `StageName`
 - [x] `TStageListener`, `TLifecycle` with `Subscribe`/`Advance`/`Finish`/`SetTerminal`
@@ -26,7 +26,7 @@ the completion invariant true outside tests.
 - [x] `Attach` — an anchored subscription the lifecycle owns
 - [x] 9 unit tests
 
-## Phase 2: Reactor wiring (`src/server/ServerHttpReactor.pas`)
+## Phase 2: Reactor wiring (`src/server/Wirthy.ServerHttpReactor.pas`)
 
 - [x] **Test**: `LifecycleObservesAServedRequest`
 - [x] `HttpLifecycle` in `uses`; `FRequestLifecycles: array of TLifecycle`
@@ -63,8 +63,8 @@ the completion invariant true outside tests.
 ## Files
 
 ```
-src/http/HttpLifecycle.pas            the type (+ Attach)
-src/server/ServerHttpReactor.pas      per-slot lifecycles and the transitions
+src/http/Wirthy.HttpLifecycle.pas            the type (+ Attach)
+src/server/Wirthy.ServerHttpReactor.pas      per-slot lifecycles and the transitions
 tests/TestHttpReactor.pas             TStageRecorder + 5 socket tests
 docs/features/Request_Lifecycle/      this chain
 ```

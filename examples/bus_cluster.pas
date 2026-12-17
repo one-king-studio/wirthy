@@ -24,8 +24,8 @@ program bus_cluster;
 
 uses
   cthreads, SysUtils, Classes, BaseUnix, Sockets, Process,
-  HttpTypes, HttpRouter, ContainerRegistry, ServerHttpReactor, ServerSettings,
-  ServerCluster, EventBus, EventIpc;
+  Wirthy.HttpTypes, Wirthy.HttpRouter, Wirthy.ContainerRegistry, Wirthy.ServerHttpReactor, Wirthy.ServerSettings,
+  Wirthy.ServerCluster, Wirthy.EventBus, Wirthy.EventIpc;
 
 type
   { /publish: make THIS worker publish an event. }

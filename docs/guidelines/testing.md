@@ -34,7 +34,7 @@ The gate is `make check`. Nothing is done until it passes.
 ## Conventions
 
 - **Unit tests are COLOCATED.** A unit test lives next to the unit it tests,
-  as `src/support/Arena.Test.pas` beside `src/support/Arena.pas`, with the unit
+  as `src/support/Wirthy.Arena.Test.pas` beside `src/support/Wirthy.Arena.pas`, with the unit
   named `Arena.Test` (a dotted unit name — FPC accepts it and `uses Arena.Test;`
   resolves it). A test that needs only its own library goes here.
 - **Integration tests stay in `tests/`.** A test that spans libraries (a reactor

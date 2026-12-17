@@ -21,7 +21,7 @@ program bus_bench;
   drops - which is exactly the failure mode under test.
 }
 uses
-  cthreads, SysUtils, Classes, BaseUnix, Sockets, NetMultiplexer, NetReactorCore;
+  cthreads, SysUtils, Classes, BaseUnix, Sockets, Wirthy.NetMultiplexer, Wirthy.NetReactorCore;
 
 const
   { 4-byte length prefix + 16-byte payload. Small on purpose: a bus event that

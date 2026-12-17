@@ -18,7 +18,7 @@ Each task starts with a failing test.
 ## Phase 1 — Middleware chain (unit, no sockets)
 
 - [x] Define `TNextLink`, `TMiddleware`, `TMiddlewareChain` in
-      `src/http/HttpMiddleware.pas`
+      `src/http/Wirthy.HttpMiddleware.pas`
 - [x] Add `TestMiddleware` to `tests/WirthyTests.pas`
 - [ ] Red/Green `RunsLinksInRegistrationOrder`
 - [ ] Red/Green `OutermostLinkRunsFirstAndFinishesLast`
@@ -58,7 +58,7 @@ Each task starts with a failing test.
 
 ### Middleware
 
-`src/http/HttpMiddleware.pas` — an ordered chain, each link able to
+`src/http/Wirthy.HttpMiddleware.pas` — an ordered chain, each link able to
 short-circuit. Built ONCE at `Listen`; with no chain registered `FDispatch` stays
 nil and dispatch is a direct call, so the default path costs one `Assigned` test.
 

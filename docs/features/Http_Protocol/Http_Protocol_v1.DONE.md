@@ -10,12 +10,12 @@ unchecked, 0 checked) and is superseded.
 
 ## Delivered
 
-- **`src/net/NetProtocol.pas`** — the seam. `IConnectionProtocol` with
+- **`src/net/Wirthy.NetProtocol.pas`** — the seam. `IConnectionProtocol` with
   `OnData`/`OnWritable`/`Deadline`-style entry points, a `TProtocolAction`
   distinguishing "keep going", "done" and **`paUpgrade`**, and the ownership rule
   that an upgrade hands the replacement to the reactor explicitly. `paUpgrade`
   is why WebSocket needs no special case in the accept loop.
-- **`src/http/HttpProtocol.pas`** — `THttpProtocol`, HTTP/1.1 as an
+- **`src/http/Wirthy.HttpProtocol.pas`** — `THttpProtocol`, HTTP/1.1 as an
   `IConnectionProtocol` over the existing zero-copy parser. `TakeUpgrade`
   returns nil: HTTP does not upgrade in this adapter, and saying so explicitly is
   what keeps the seam honest.

@@ -21,8 +21,8 @@ interface
 
 uses
   SysUtils, fpcunit, testregistry,
-  Slice, NetProtocol, NetWebSocketFrame, NetWebSocketMessage, NetWebSocket,
-  HttpTypes, HttpParser, HttpResponse, HttpWebSocketUpgrade;
+  Wirthy.Slice, Wirthy.NetProtocol, Wirthy.NetWebSocketFrame, Wirthy.NetWebSocketMessage, Wirthy.NetWebSocket,
+  Wirthy.HttpTypes, Wirthy.HttpParser, Wirthy.HttpResponse, Wirthy.HttpWebSocketUpgrade;
 
 type
   TComplianceSink = class

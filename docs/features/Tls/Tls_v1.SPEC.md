@@ -1,7 +1,7 @@
 # Specification: TLS v1
 
 **Related Feature:** `FEATURE.md`
-**Related Implementation:** `src/net/NetTls.pas` (the shim), `src/server/ServerHttpReactor.pas` (the state machine)
+**Related Implementation:** `src/net/Wirthy.NetTls.pas` (the shim), `src/server/Wirthy.ServerHttpReactor.pas` (the state machine)
 
 ## 1. Scope
 

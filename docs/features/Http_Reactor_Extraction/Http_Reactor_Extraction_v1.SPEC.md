@@ -7,7 +7,7 @@
 
 ## 1. Scope
 
-The *how* of moving HTTP out of `src/server/ServerHttpReactor.pas` into
+The *how* of moving HTTP out of `src/server/Wirthy.ServerHttpReactor.pas` into
 `src/http`. The **order** is the plan's; this specification states the contracts
 each step must preserve and the seams it may introduce. It does not restate the
 plan.
@@ -15,9 +15,9 @@ plan.
 ## 2. The target shape
 
 ```
-src/http/HttpRespond.pas     <- NEW: HTTP response serialisation, no reactor state
+src/http/Wirthy.HttpRespond.pas     <- NEW: HTTP response serialisation, no reactor state
 src/http/HttpKernel.pas      <- step 3: HTTP dispatch, owned by the reactor
-src/server/ServerHttpReactor.pas  <- thin: reactor + wiring only
+src/server/Wirthy.ServerHttpReactor.pas  <- thin: reactor + wiring only
 ```
 
 `HttpRespond` is the only new unit step 0/1 may add. It depends on `Slice`,
@@ -54,7 +54,7 @@ allocate its buffer.
 **The constant must move with the code.** `MaxResponseBytes` is declared in
 `ServerHttpReactor.pas` (line 67, `64 * 1024 * 1024`), and a unit in `src/http`
 cannot `uses` a unit in `src/server` — the one-way rule. So step 1 moves
-`MaxResponseBytes` to `src/http/HttpResponse.pas` (which already owns the
+`MaxResponseBytes` to `src/http/Wirthy.HttpResponse.pas` (which already owns the
 response-shape constants) and `ServerHttpReactor` uses it from there. A single
 definition, not two.
 
@@ -87,9 +87,9 @@ Verified in the tree on 2026-12-16:
 
 | Helper | State |
 | --- | --- |
-| `ReasonPhrase` | already `src/http/HttpTypes.pas` |
-| `HttpDateNow` | already `src/http/HttpResponse.pas` |
-| `EncodeChunkWire`, `EncodeLastChunkWire` | already `src/http/HttpResponse.pas` |
+| `ReasonPhrase` | already `src/http/Wirthy.HttpTypes.pas` |
+| `HttpDateNow` | already `src/http/Wirthy.HttpResponse.pas` |
+| `EncodeChunkWire`, `EncodeLastChunkWire` | already `src/http/Wirthy.HttpResponse.pas` |
 | unit-level pure functions in `ServerHttpReactor.pas` | **none** |
 | `WriteCapacity` | a method that reads only `P` — the one pure helper left |
 | `CoreOnReadable`, `CoreOnWritable`, `CoreOnRefuse` | one-line forwarders; they stay (they are the seam, not helpers) |

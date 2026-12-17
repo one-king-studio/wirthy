@@ -201,8 +201,8 @@ optimisation; `lmSync` on the reactor thread is the head-of-line blocking
 
 ### Phase 6: Absorb the 13 existing call sites — DONE
 
-- [x] Replace `WriteLn(StdErr, ...)` in `src/server/ServerCluster.pas` (2) and
-      `src/server/ServerHttpReactor.pas` (5) with the facade
+- [x] Replace `WriteLn(StdErr, ...)` in `src/server/Wirthy.ServerCluster.pas` (2) and
+      `src/server/Wirthy.ServerHttpReactor.pas` (5) with the facade
 - [x] **`NetReactorCore` handled WITHOUT the edge.** `src/net` is index 2 and
       `src/log` is index 5, so the reactor cannot log. `TReactorCore.Listen` now
       records the reason in a new `LastError` property and `src/server` logs it
@@ -310,8 +310,8 @@ rather than a line.
 ### New Files
 
 ```
-src/log/LogCore.pas
-src/log/LogFacade.pas
+src/log/Wirthy.LogCore.pas
+src/log/Wirthy.LogFacade.pas
 tests/TestLogCore.pas
 tests/TestLogFacade.pas
 ```
@@ -319,12 +319,12 @@ tests/TestLogFacade.pas
 ### Modified Files
 
 ```
-src/container/ContainerRegistry.pas   (add Current; set in Boot, clear in Shutdown)
+src/container/Wirthy.ContainerRegistry.pas   (add Current; set in Boot, clear in Shutdown)
 tests/TestContainerRegistry.pas       (3 new tests)
 tests/WirthyTests.pas                 (add the two test units to uses)
-src/server/ServerCluster.pas          (2 call sites)
-src/server/ServerHttpReactor.pas      (5 call sites)
-src/net/NetReactorCore.pas            (1 call site — see Phase 6 note)
+src/server/Wirthy.ServerCluster.pas          (2 call sites)
+src/server/Wirthy.ServerHttpReactor.pas      (5 call sites)
+src/net/Wirthy.NetReactorCore.pas            (1 call site — see Phase 6 note)
 docs/guidelines/architecture.md       (only if the Phase 6 decision needs it)
 ROADMAP.md                            (correct the Io_Reactor dependency row)
 docs/features/FEATURES.md             (status: planned → building → done)

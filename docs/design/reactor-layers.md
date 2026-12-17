@@ -18,7 +18,7 @@ never the reverse. Today it points the other way.
 
 ## The problem, with evidence
 
-`src/server/ServerHttpReactor.pas` is **3,288 lines**, which is **75% of the entire
+`src/server/Wirthy.ServerHttpReactor.pas` is **3,288 lines**, which is **75% of the entire
 `src/server` layer** (4,359 lines across 4 units), and it contains **40 references
 to `TRequest`/`TResponse`**.
 
@@ -107,8 +107,8 @@ fields**; only **two** are HTTP types:
 
 | Field | Type | Defined in |
 | --- | --- | --- |
-| `StreamMode` | `TBodyMode` | `src/http/HttpResponse.pas` |
-| `StreamProduce` | `TBodyProduce` (method reference) | `src/http/HttpResponse.pas` |
+| `StreamMode` | `TBodyMode` | `src/http/Wirthy.HttpResponse.pas` |
+| `StreamProduce` | `TBodyProduce` (method reference) | `src/http/Wirthy.HttpResponse.pas` |
 
 Everything else is protocol-neutral: `Fd`, `State`, buffers, `FileFd`/`FileOffset`,
 `RequestsServed`, `CloseAfterWrite`, `RequestStartMs`, `LastActiveMs`,

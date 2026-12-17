@@ -21,9 +21,9 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, SyncObjs, BaseUnix, Sockets,
-  Slice, NetWebSocketAccept, HttpTypes, HttpParser, HttpResponse,
-  HttpWebSocketUpgrade,
-  NetWebSocketFrame, HttpProtocol, NetProtocol, ServerHttpReactor;
+  Wirthy.Slice, Wirthy.NetWebSocketAccept, Wirthy.HttpTypes, Wirthy.HttpParser, Wirthy.HttpResponse,
+  Wirthy.HttpWebSocketUpgrade,
+  Wirthy.NetWebSocketFrame, Wirthy.HttpProtocol, Wirthy.NetProtocol, Wirthy.ServerHttpReactor;
 
 type
   TReactorRunner = class(TThread)

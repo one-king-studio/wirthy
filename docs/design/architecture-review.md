@@ -40,10 +40,10 @@ units have implementation-section `uses` clauses that are therefore unchecked:**
 
 | Unit | Implementation uses |
 | --- | --- |
-| `src/http/HttpWebSocketUpgrade.pas` | `sha1` |
-| `src/net/NetTls.pas` | `BaseUnix`, `Sockets`, `SyncObjs` |
-| `src/net/NetWebSocketAccept.pas` | `sha1` |
-| `src/support/Version.pas` | `SysUtils` |
+| `src/http/Wirthy.HttpWebSocketUpgrade.pas` | `sha1` |
+| `src/net/Wirthy.NetTls.pas` | `BaseUnix`, `Sockets`, `SyncObjs` |
+| `src/net/Wirthy.NetWebSocketAccept.pas` | `sha1` |
+| `src/support/Wirthy.Version.pas` | `SysUtils` |
 
 **None violates the rule today** — they are RTL or vendored units. But an
 implementation-section edge to a *higher* library would pass the gate silently,

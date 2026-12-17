@@ -21,7 +21,7 @@ program mem_probe;
 
 uses
   {$ifdef unix}cthreads,{$endif}
-  SysUtils, Classes, Arena;
+  SysUtils, Classes, Wirthy.Arena;
 
 const
   { The connection count the reactor must hold per thread. }

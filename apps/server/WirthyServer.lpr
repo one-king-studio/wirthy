@@ -14,13 +14,13 @@ program WirthyServer;
 
 uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
-  SysUtils, Classes, Version, Slice, HttpTypes, HttpParser,
-  NetMultiplexer, ServerHttpReactor, ServerCluster, ServerWorkPool, HttpResponse,
-  HttpLifecycle, HttpRouter, HttpContext, ContainerRegistry, NetTls,
-  HttpProtocol, HttpOutboundExchange, NetOutbound, NetProtocol,
-  NetWebSocket, NetWebSocketFrame,
-  HttpWebSocketUpgrade, ServerSettings, ConfigStore, LogCore, LogFacade,
-  Serializable, Json, Toml, Arena;
+  SysUtils, Classes, Wirthy.Version, Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpParser,
+  Wirthy.NetMultiplexer, Wirthy.ServerHttpReactor, Wirthy.ServerCluster, Wirthy.ServerWorkPool, Wirthy.HttpResponse,
+  Wirthy.HttpLifecycle, Wirthy.HttpRouter, Wirthy.HttpContext, Wirthy.ContainerRegistry, Wirthy.NetTls,
+  Wirthy.HttpProtocol, Wirthy.HttpOutboundExchange, Wirthy.NetOutbound, Wirthy.NetProtocol,
+  Wirthy.NetWebSocket, Wirthy.NetWebSocketFrame,
+  Wirthy.HttpWebSocketUpgrade, Wirthy.ServerSettings, Wirthy.ConfigStore, Wirthy.LogCore, Wirthy.LogFacade,
+  Wirthy.Serializable, Wirthy.Json, Wirthy.Toml, Wirthy.Arena;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer

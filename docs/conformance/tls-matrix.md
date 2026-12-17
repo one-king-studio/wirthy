@@ -58,7 +58,7 @@ Every row is a requirement on **our** code. `Test` is a fpcunit method in
 
 **Closed this round: the cluster path.** `--workers N --tls-cert … --tls-key …`
 used to start N PLAINTEXT servers: the wiring existed only in the single-process
-path. Fixed by `src/server/ServerSettings.pas` — a `TReactorSettings` record with
+path. Fixed by `src/server/Wirthy.ServerSettings.pas` — a `TReactorSettings` record with
 one `ApplyTo`, consumed by both paths — and verified end to end (cluster on
 `--workers 2`: HTTPS 200, plaintext refused) as well as by
 `ClusterWorkerReceivesEverySetting`, which fails against the old shape. It was

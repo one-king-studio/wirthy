@@ -1,8 +1,8 @@
 # Specification: Service Container v1
 
 **Related Feature:** `FEATURE.md`
-**Related Implementation:** `src/container/ContainerRegistry.pas`,
-`src/http/HttpContext.pas`, `src/server` (offload scope)
+**Related Implementation:** `src/container/Wirthy.ContainerRegistry.pas`,
+`src/http/Wirthy.HttpContext.pas`, `src/server` (offload scope)
 
 ## 1. Scope
 

@@ -11,12 +11,12 @@
 
 | File | What |
 | --- | --- |
-| `src/net/NetWebSocketFrame.pas` | RFC 6455 framing: header encode/decode, masking, every protocol rule a hostile peer can break. No I/O. |
-| `src/net/NetWebSocketMessage.pas` | Fragment reassembly, limits, control-frame interleave. |
-| `src/net/NetWebSocketAccept.pas` | base64 + `Sec-WebSocket-Accept`. At index 2 because the CLIENT verifies it too. |
-| `src/net/NetWebSocket.pas` | `TWebSocketProtocol : IConnectionProtocol` — the seam. |
-| `src/net/NetWebSocketClient.pas` | Blocking client: connect, upgrade, frames. |
-| `src/http/HttpWebSocketUpgrade.pas` | The opening handshake: validate `Upgrade`, build the 101. |
+| `src/net/Wirthy.NetWebSocketFrame.pas` | RFC 6455 framing: header encode/decode, masking, every protocol rule a hostile peer can break. No I/O. |
+| `src/net/Wirthy.NetWebSocketMessage.pas` | Fragment reassembly, limits, control-frame interleave. |
+| `src/net/Wirthy.NetWebSocketAccept.pas` | base64 + `Sec-WebSocket-Accept`. At index 2 because the CLIENT verifies it too. |
+| `src/net/Wirthy.NetWebSocket.pas` | `TWebSocketProtocol : IConnectionProtocol` — the seam. |
+| `src/net/Wirthy.NetWebSocketClient.pas` | Blocking client: connect, upgrade, frames. |
+| `src/http/Wirthy.HttpWebSocketUpgrade.pas` | The opening handshake: validate `Upgrade`, build the 101. |
 
 **`ServerHttpReactor` is unchanged** — verified with `git diff`, not memory. That
 was the architectural claim and the reason the feature was worth building.

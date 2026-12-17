@@ -19,7 +19,7 @@ program realdoc_bench;
 
 uses
   cthreads, SysUtils, fpjson, jsonparser,
-  Slice, Arena, Serializable, Json;
+  Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.Json;
 
 type
   TStat = record

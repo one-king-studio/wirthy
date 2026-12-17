@@ -1,6 +1,6 @@
 program probe_srv;
 {$mode delphi}{$H+}
-uses cthreads, SysUtils, Classes, NetTls, HttpTypes, ServerHttpReactor;
+uses cthreads, SysUtils, Classes, Wirthy.NetTls, Wirthy.HttpTypes, Wirthy.ServerHttpReactor;
 type
   TH = class
     function Handle(const ARequest: TRequest; out AStatus: Word; out ABody: string): Boolean;

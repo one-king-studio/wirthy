@@ -22,7 +22,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets, ctypes,
-  HttpTypes, NetTls, NetTlsCert, ServerHttpReactor, HttpClient, NetTlsClient;
+  Wirthy.HttpTypes, Wirthy.NetTls, Wirthy.NetTlsCert, Wirthy.ServerHttpReactor, Wirthy.HttpClient, Wirthy.NetTlsClient;
 
 function system(command: PAnsiChar): cint; cdecl; external 'c' name 'system';
 

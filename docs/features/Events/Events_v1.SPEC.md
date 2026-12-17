@@ -6,15 +6,15 @@
 
 Three units and one constant.
 
-- **`src/events/EventBus.pas` — the contract and the local implementation.**
+- **`src/events/Wirthy.EventBus.pas` — the contract and the local implementation.**
   Event names, the listener seam, a routing index, and `TLocalBus`: one process,
   no socket, no fork. A bus test is a unit test.
-- **`src/events/EventWire.pas` — the framing.** Pure functions: encode a frame,
+- **`src/events/Wirthy.EventWire.pas` — the framing.** Pure functions: encode a frame,
   decode a frame, report how many bytes were consumed. No socket.
-- **`src/events/EventIpc.pas` — the process transport.** The worker side (publish
+- **`src/events/Wirthy.EventIpc.pas` — the process transport.** The worker side (publish
   and receive over one fd) and the supervisor side (route and fan out to N
   workers).
-- **`CoreMaxExternal` 8 → 256** in `src/net/NetReactorCore.pas`. The supervisor
+- **`CoreMaxExternal` 8 → 256** in `src/net/Wirthy.NetReactorCore.pas`. The supervisor
   watches one fd per worker, and `ResolveWorkerCount` permits 256.
 
 `src/events` is index 6 and may use `async`, `support`, `net`, `container`,

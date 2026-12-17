@@ -18,8 +18,8 @@ program buspath_bench;
   GetTickCount64 is millisecond resolution. }
 
 uses
-  cthreads, SysUtils, Classes, BaseUnix, Sockets, NetMultiplexer,
-  EventWire, EventBus, EventIpc;
+  cthreads, SysUtils, Classes, BaseUnix, Sockets, Wirthy.NetMultiplexer,
+  Wirthy.EventWire, Wirthy.EventBus, Wirthy.EventIpc;
 
 const
   Iterations = 200000;

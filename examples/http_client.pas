@@ -21,7 +21,7 @@ program http_client;
 uses
   {$ifdef unix}cthreads, cwstring,{$endif}
   SysUtils, BaseUnix, Sockets,
-  HttpClient, HttpExchange, NetTcpConnect;
+  Wirthy.HttpClient, Wirthy.HttpExchange, Wirthy.NetTcpConnect;
 
 var
   ExitCode: Integer;

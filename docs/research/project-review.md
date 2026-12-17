@@ -10,7 +10,7 @@ where the claim is surprising.
 
 ### 1. No idle timeout anywhere — a one-line slowloris
 
-`grep -c "idle\|timeout\|sweep" src/server/ServerHttpReactor.pas` → **0**.
+`grep -c "idle\|timeout\|sweep" src/server/Wirthy.ServerHttpReactor.pas` → **0**.
 
 The reactor has no notion of a connection that has gone quiet. A client that
 connects and sends **one byte** occupies a slot, a pooled read buffer and an fd
@@ -130,7 +130,7 @@ from it. The two must not be independently editable.
 
 `docs/design/connection-layers.md` is explicit: **the reactor knows nothing about
 HTTP**; protocols are tenants behind `IConnectionProtocol`. The implementation in
-`src/server/ServerHttpReactor.pas` imports `HttpTypes`, `HttpParser` and calls
+`src/server/Wirthy.ServerHttpReactor.pas` imports `HttpTypes`, `HttpParser` and calls
 `ParseRequest` directly. The seam exists on paper and nowhere in code.
 
 That is defensible as a POC shortcut, but it means the WebSocket claim is

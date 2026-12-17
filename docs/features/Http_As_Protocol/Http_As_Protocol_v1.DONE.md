@@ -117,7 +117,7 @@ was written so the difference can be read.
 | 2 | `TResponseSink` has one `Write` callback | `Context` plus two PLAIN function pointers (`Reserve`/`Commit`): the serialiser needs a POINTER to write into, and an `of object` method reference would carry an interface reference on the per-response path |
 | 3 | `THttpProtocol` owns a `THttpDispatcher` and a `TRequestState` | it **adopts the reactor's** shared ones (`IHttpHooks.ApplyDispatch`) — a per-connection dispatcher had no router, middleware, observer or container |
 | 3 | the three hooks live in the protocol | they do, and getting them there needed **Phase 2c**, which was not planned: `paPark` in `TProtocolAction`, `IResumableProtocol.OnResume` (a separate interface, not a method on `IConnectionProtocol`), `IProtocolHost` in `src/net`, `TProtocolFactory(AHost, ASlot)` |
-| 3 | the file hook is sendfile | a bounded-buffer producer (`src/http/HttpFileBody.pas`, `TFileBody`) — a protocol hands out bytes, so the kernel-to-socket copy is unreachable |
+| 3 | the file hook is sendfile | a bounded-buffer producer (`src/http/Wirthy.HttpFileBody.pas`, `TFileBody`) — a protocol hands out bytes, so the kernel-to-socket copy is unreachable |
 | 4 | `(FProtocols[I] as TTlsProtocol).State = tlsWrappedHandshake` | `ITlsHandshakeProbe.HandshakePending` — an interface-to-class cast is not legal Pascal |
 | 4 | `FTlsFileBuf` stays | deleted with the sendfile path in 2c step 4 |
 | 4 | delete `ConnRecv`/`ConnSend` | they survive as plain `fpRecv`/`fpSend` — the TLS branches went, the two helpers stayed |

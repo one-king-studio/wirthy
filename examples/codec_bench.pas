@@ -24,7 +24,7 @@ program codec_bench;
 
 uses
   cthreads, SysUtils, DateUtils, BaseUnix,
-  Slice, Arena, Serializable, Resp, Json;
+  Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.Resp, Wirthy.Json;
 
 const
   Iters1K = 20000;

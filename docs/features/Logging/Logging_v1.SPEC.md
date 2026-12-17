@@ -6,14 +6,14 @@
 
 Two units and one container change.
 
-- **`src/log/LogCore.pas` — the pure library.** The level enum, the POD record,
+- **`src/log/Wirthy.LogCore.pas` — the pure library.** The level enum, the POD record,
   the open `ILogSink` seam, the dispatcher, and four sinks (null, console, file,
   capture). No container, no global, no reactor, no sockets. Given a record it
   delivers it; given no sinks it does nothing.
-- **`src/log/LogFacade.pas` — the service and the facade.** `TLogService` (a
+- **`src/log/Wirthy.LogFacade.pas` — the service and the facade.** `TLogService` (a
   `TService`, registered as a singleton) and `TLog`, the globally reachable
   static surface that forwards to it.
-- **`src/container/ContainerRegistry.pas` — one accessor added.** A
+- **`src/container/Wirthy.ContainerRegistry.pas` — one accessor added.** A
   `class function Current: TServiceContainer`, set at `Boot`, cleared at
   `Shutdown`. This is what "callable globally via the global service container"
   requires, and it is the only new surface in an existing library.

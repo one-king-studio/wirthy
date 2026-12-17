@@ -10,7 +10,7 @@
 > **31.3 MB** peak RSS, 0 failures.
 
 Measured on Linux x86-64, FPC 3.3.1, single-threaded reactor
-(`src/server/ServerHttpReactor.pas`), epoll driver, `Redis`-free, no async
+(`src/server/Wirthy.ServerHttpReactor.pas`), epoll driver, `Redis`-free, no async
 framework. Client: `examples/loadgen.pas`, one OS thread per connection
 (deliberate — the client is not what is under test).
 

@@ -45,4 +45,4 @@ real, already-working protocol, not by a hypothetical second one.
 
 - `docs/features/WebSocket/` — the next protocol on this seam, and the reason it
   exists.
-- `src/net/NetProtocol.pas` — the seam definition itself.
+- `src/net/Wirthy.NetProtocol.pas` — the seam definition itself.

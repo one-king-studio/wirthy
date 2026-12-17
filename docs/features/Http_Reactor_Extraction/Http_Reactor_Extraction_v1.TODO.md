@@ -19,14 +19,14 @@ function remains in the reactor. What is left starts at the listed items.
 
 ## Step 0 — the pure helpers
 
-- [x] `ReasonPhrase` already in `src/http/HttpTypes.pas`
-- [x] `HttpDateNow`, `EncodeChunkWire`, `EncodeLastChunkWire` already in `src/http/HttpResponse.pas`
+- [x] `ReasonPhrase` already in `src/http/Wirthy.HttpTypes.pas`
+- [x] `HttpDateNow`, `EncodeChunkWire`, `EncodeLastChunkWire` already in `src/http/Wirthy.HttpResponse.pas`
 - [x] Move `WriteCapacity` (reads only `P`) to a unit-level function taking `P: PCoreConnection`
 - [x] Gate: `make check`  (`9c20c16`)
 
 ## Step 1 — the response serialiser
 
-- [x] Move `MaxResponseBytes` to `src/http/HttpResponse.pas` — as
+- [x] Move `MaxResponseBytes` to `src/http/Wirthy.HttpResponse.pas` — as
       `HttpMaxResponseBytes`, because `HttpExchange` already exports a
       client-side `MaxResponseBytes` and two used units exporting one name
       shadow silently
@@ -36,7 +36,7 @@ function remains in the reactor. What is left starts at the listed items.
 - [x] **Test**: a `TResponse` with `Produces` set yields headers only and reports `StreamBody`
 - [x] **Test**: `ResetResponseState` clears exactly its fields and leaves `FileFd` alone
 - [x] Implement `BuildResponse`, `BuildResponseFrom`, `ResetResponseState` in
-      `src/http/HttpRespond.pas`, taking `P` and returning dispositions
+      `src/http/Wirthy.HttpRespond.pas`, taking `P` and returning dispositions
 - [x] Add `TestHttpRespond` to `tests/WirthyTests.pas`
 - [ ] Rewire `TReactor`'s call sites to the extracted routines — **the ~15 call
       sites still go through three thin adapters** (`TReactor.BuildResponse`,
@@ -52,7 +52,7 @@ function remains in the reactor. What is left starts at the listed items.
 
 - [x] `EnsureLifecycle`, `AdvanceStage`, `FinishLifecycle`, `EnsureScope`,
       `FinishScope`, `EnsureConnScope`, `FinishConnScope` move out — into
-      `src/http/HttpRequestState.pas`, with the three per-slot arrays and the two
+      `src/http/Wirthy.HttpRequestState.pas`, with the three per-slot arrays and the two
       config fields; the reactor delegates and forwards `OnStage`/`Container`
 - [x] Gate: `make check`; `TestHttpLifecycle` still proves `rsCompleted` fires
       once, and `TestHttpRequestState` (7 tests) proves it with no reactor at all
@@ -62,10 +62,10 @@ function remains in the reactor. What is left starts at the listed items.
 
 - [x] `DispatchTerminal` and `DispatchAsLink` (plus the response scratch, the
       middleware chain and the four handler shapes) into `THttpDispatcher` in
-      `src/http/HttpDispatch.pas` — the name in the plan was `THttpKernel`; the
+      `src/http/Wirthy.HttpDispatch.pas` — the name in the plan was `THttpKernel`; the
       class is `THttpDispatcher` because that is what it turned out to be
       (`efa27ed`, `1eb5424`)
-- [x] Prerequisite: the three handler types moved to `src/http/HttpContext.pas`
+- [x] Prerequisite: the three handler types moved to `src/http/Wirthy.HttpContext.pas`
       — a `src/http` dispatcher cannot use a `src/server` unit
 - [ ] `ServeRequests`, `OnReadable`, `OnWritable` into the same unit — **not
       done.** They read the connection table, the pool, the core hooks and the
@@ -140,7 +140,7 @@ TLS step; the core would drive them on raw ciphertext.`
    callbacks read from an input buffer and append to an output buffer instead of
    calling `fpRecv`/`fpSend`. Then `OnData` feeds the buffer, `Step` runs, and
    `TakeOutput` returns what the BIO produced. This is the standard way TLS is
-   put over a non-fd transport, and it is a change to `src/net/NetTls.pas` plus
+   put over a non-fd transport, and it is a change to `src/net/Wirthy.NetTls.pas` plus
    its tests — **not** to the reactor. `TestTlsReactor`'s 12 tests (21 assertions
    elsewhere) are the gate either way.
 2. **Keep TLS under the seam** and drop the "TLS behind `IConnectionProtocol`"
@@ -196,7 +196,7 @@ the dispatcher must be handed the connection and pool once per `Run` and call
 `HttpRespond` directly. Doing that also deletes the three adapters left over
 from step 1, which is the remaining unticked box there.
 
-**Suggested shape:** `src/http/HttpDispatch.pas`, class `THttpDispatcher` —
+**Suggested shape:** `src/http/Wirthy.HttpDispatch.pas`, class `THttpDispatcher` —
 config (router, the three handlers, middleware chain, request state) set once;
 `Run(ASlot, P, AHttp, APool, const AReq, AKeepAlive, const ACtx): Boolean` does
 the cascade, the middleware wrap and the error boundary that currently lives in
@@ -206,7 +206,7 @@ advances.
 ## Step 4 — the pieces are IN; only the reactor wiring remains
 
 Done and committed: `ITlsMemorySession` (`3073b0e`) and `TTlsProtocol`
-(`c06088d`, `src/net/NetTlsProtocol.pas`, 5 tests, no socket). What is left is
+(`c06088d`, `src/net/Wirthy.NetTlsProtocol.pas`, 5 tests, no socket). What is left is
 to point the reactor at the decorator instead of its own TLS code.
 
 ### The exact wiring, surveyed at `c06088d`
@@ -297,7 +297,7 @@ offload hook, file hook) moves into `THttpProtocol` (or a successor), and then
 That is the "seam covers HTTP" goal the extraction has been walking toward, and
 it is a feature, not a wiring change:
 
-- the dispatcher already exists (`src/http/HttpDispatch.pas`, `THttpDispatcher`)
+- the dispatcher already exists (`src/http/Wirthy.HttpDispatch.pas`, `THttpDispatcher`)
   — `THttpProtocol` would own one and call `Run` from its parse loop;
 - the hooks (`FOffload`, `FFileHook`, `FContextHandler`) are `src/server` types
   (`TOffloadHook`, `TFileHook`, `TContextHandler`) and would have to move down to

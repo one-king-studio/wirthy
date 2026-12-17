@@ -5,7 +5,7 @@
 
 ## Overview
 
-One unit, `src/http/HttpRouter.pas`, plus its suite. The suite needs no socket
+One unit, `src/http/Wirthy.HttpRouter.pas`, plus its suite. The suite needs no socket
 and no thread — the payoff the architecture doc promises for keeping routing in
 `src/http`.
 
@@ -75,7 +75,7 @@ and no thread — the payoff the architecture doc promises for keeping routing i
 ## Files
 
 ```
-src/http/HttpRouter.pas        the trie, matching, mounting
+src/http/Wirthy.HttpRouter.pas        the trie, matching, mounting
 tests/TestHttpRouter.pas       19 tests, no socket
 ```
 

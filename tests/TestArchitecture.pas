@@ -178,6 +178,26 @@ begin
   end;
 end;
 
+{ A path that exists, given an unprefixed one: `Unit.pas` or `Wirthy.Unit.pas`.
+
+  The units are being renamed into the Wirthy. namespace one library at a time,
+  so a test that hard-codes a path is broken by each rename it has not caught up
+  with yet. This resolves either spelling, which keeps the checks below honest
+  through every batch. }
+function UnitPath(const APath: string): string;
+var
+  Dir, Name: string;
+begin
+  if FileExists(APath) then
+    Exit(APath);
+  Dir := ExtractFilePath(APath);
+  Name := ExtractFileName(APath);
+  Result := Dir + 'Wirthy.' + Name;
+  if FileExists(Result) then
+    Exit;
+  Result := APath;        { neither exists: the caller's own error will say so }
+end;
+
 { The identifiers named by the first `uses` clause after `interface`. }
 function InterfaceUses(const APath: string): TStringArray;
 var
@@ -318,8 +338,12 @@ begin
           Q := P + Length('unit');
           while (Q <= Length(Text)) and (Text[Q] in [' ', #9, #10, #13]) do
             Inc(Q);
+          { A unit name is DOTTED now (`Wirthy.Arena`, `Wirthy.Arena.Test`), so
+            the dot is part of it. Stopping at the dot read `Wirthy` for every
+            one of them - a single shared name, so the index collapsed to one
+            entry and the one-way check would pass vacuously for the whole tree. }
           UnitName := '';
-          while (Q <= Length(Text)) and IsWordChar(Text[Q]) and (Text[Q] <> '.') do
+          while (Q <= Length(Text)) and IsWordChar(Text[Q]) do
           begin
             UnitName := UnitName + Text[Q];
             Inc(Q);
@@ -385,16 +409,17 @@ begin
   { Version declares `uses SysUtils` only in the implementation, so its
     interface clause is empty - that is the honest expected answer, and it
     proves the parser is not matching the implementation clause. }
-  UsesList := InterfaceUses('src/support/Version.pas');
+  UsesList := InterfaceUses(UnitPath('src/support/Version.pas'));
   AssertEquals('Version has no interface uses', 0, Length(UsesList));
 
   { AsyncTimers really does use AsyncBase, AsyncContext and AsyncScheduler, so
     it proves the parser found a clause and split it. }
-  UsesList := InterfaceUses('src/async/AsyncTimers.pas');
+  UsesList := InterfaceUses(UnitPath('src/async/AsyncTimers.pas'));
   AssertTrue('AsyncTimers has a uses clause', Length(UsesList) > 0);
   Found := False;
   for U in UsesList do
-    if AnsiCompareText(U, 'AsyncBase') = 0 then
+    if (AnsiCompareText(U, 'AsyncBase') = 0)
+      or (AnsiCompareText(U, 'Wirthy.AsyncBase') = 0) then
       Found := True;
   AssertTrue('AsyncTimers must use AsyncBase', Found);
 end;

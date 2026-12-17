@@ -17,7 +17,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  Slice, HttpTypes, HttpParser;
+  Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpParser;
 
 type
   THttpParserAdversarialTest = class(TTestCase)

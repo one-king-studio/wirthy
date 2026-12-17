@@ -27,7 +27,7 @@ program tlsload_pas;
 }
 
 uses
-  cthreads, SysUtils, Classes, SyncObjs, BaseUnix, Sockets, NetTls, NetTcpConnect;
+  cthreads, SysUtils, Classes, SyncObjs, BaseUnix, Sockets, Wirthy.NetTls, Wirthy.NetTcpConnect;
 
 const
   MaxSamples = 200000;

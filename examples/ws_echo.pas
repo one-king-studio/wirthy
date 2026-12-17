@@ -16,9 +16,9 @@ program ws_echo;
 
 uses
   cthreads, SysUtils, Classes, BaseUnix,
-  Slice, HttpTypes, HttpParser, HttpResponse, HttpProtocol,
-  NetProtocol, NetWebSocketFrame, NetWebSocket, HttpWebSocketUpgrade,
-  ServerHttpReactor;
+  Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpParser, Wirthy.HttpResponse, Wirthy.HttpProtocol,
+  Wirthy.NetProtocol, Wirthy.NetWebSocketFrame, Wirthy.NetWebSocket, Wirthy.HttpWebSocketUpgrade,
+  Wirthy.ServerHttpReactor;
 
 type
   TApp = class

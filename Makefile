@@ -102,8 +102,8 @@ TLS_LDFLAGS := -Fl$(MBEDTLS_DIR)
 endif
 
 ASYNC_SRCS := $(filter-out %.Test.pas,$(wildcard $(SRC)/async/*.pas))
-# Unit tests are COLOCATED: src/support/Arena.pas has src/support/Arena.Test.pas
-# beside it, and src/async/AsyncFuture.pas has AsyncFuture.Test.pas (a dotted
+# Unit tests are COLOCATED: src/support/Wirthy.Arena.pas has src/support/Wirthy.Arena.Test.pas
+# beside it, and src/async/Wirthy.AsyncFuture.pas has AsyncFuture.Test.pas (a dotted
 # unit name, which FPC accepts). LIB_SRCS is the server's dependency list, so the
 # .Test.pas files are filtered out of it; TEST_SRCS is what the test binary
 # depends on, so they live there instead.

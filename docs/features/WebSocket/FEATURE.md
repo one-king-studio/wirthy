@@ -20,7 +20,7 @@ Two reasons, and the second is the important one.
    — and it exercises `paUpgrade`, `IsLongLived` and the ownership handover for
    real rather than through a fixture.
 
-`src/net/NetProtocol.pas` already states the intent:
+`src/net/Wirthy.NetProtocol.pas` already states the intent:
 
 > This is the upgrade, and it is why WebSocket needs no special case in the loop.
 

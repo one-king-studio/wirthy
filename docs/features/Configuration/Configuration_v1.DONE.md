@@ -10,7 +10,7 @@ Tasks are checkboxes; update them in real time as you work. Each implementation
 task starts with a failing test.
 
 Naming note: this plan uses the project's actual conventions
-(`src/config/ConfigStore.pas`, `tests/TestConfigStore.pas`), not the
+(`src/config/Wirthy.ConfigStore.pas`, `tests/TestConfigStore.pas`), not the
 `wirthy.[component]` placeholders in `docs/templates/TODO.md`, which predate the
 `src/<library>/<PascalCase>.pas` layout.
 
@@ -22,7 +22,7 @@ Naming note: this plan uses the project's actual conventions
       as this session has)
 - [ ] **Add `TestConfigStore`** ✅ to the `uses` clause of `tests/WirthyTests.pas`
       (FPC does not auto-link test units)
-- [ ] **Define the types** ✅ in `src/config/ConfigStore.pas` interface section
+- [ ] **Define the types** ✅ in `src/config/Wirthy.ConfigStore.pas` interface section
       only: `TConfigKind`, `TConfigLayer`, `TConfigDefinition`, `TConfigValue`,
       `TConfigEnvSource`, `TConfigStore`, `EConfigError`, `EConfigNotReady`
 
@@ -56,7 +56,7 @@ no concurrency phase. Instead:
 
 - [ ] **Re-read the SPEC's "Prior Art & Reuse"** and confirm nothing was rebuilt
       that `TStringList` or `SysUtils` already provides.
-- [ ] **Check the one-way rule holds**: `src/config/ConfigStore.pas` uses only
+- [ ] **Check the one-way rule holds**: `src/config/Wirthy.ConfigStore.pas` uses only
       `SysUtils`/`Classes`. It must not name the reactor, HTTP or TLS.
 
 ### Phase 4: Integration — the reactor settings come from the store
@@ -120,7 +120,7 @@ no concurrency phase. Instead:
 ### New files
 
 ```
-src/config/ConfigStore.pas
+src/config/Wirthy.ConfigStore.pas
 tests/TestConfigStore.pas
 ```
 
@@ -135,7 +135,7 @@ docs/features/FEATURES.md         (status)
 ### Not modified
 
 ```
-src/server/ServerSettings.pas     (TReactorSettings stays the WIRING record;
+src/server/Wirthy.ServerSettings.pas     (TReactorSettings stays the WIRING record;
                                    the store is the SOURCE of its values)
 ```
 

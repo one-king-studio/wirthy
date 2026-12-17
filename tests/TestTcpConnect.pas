@@ -17,7 +17,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  NetMultiplexer, NetTcpConnect, NetListen;
+  Wirthy.NetMultiplexer, Wirthy.NetTcpConnect, Wirthy.NetListen;
 
 type
   TTcpConnectTest = class(TTestCase)

@@ -5,12 +5,12 @@
 
 ## Overview
 
-One unit, `src/net/NetTcpConnect.pas`, with a state machine that the caller
+One unit, `src/net/Wirthy.NetTcpConnect.pas`, with a state machine that the caller
 drives. Tasks are ordered so every step is testable without a network.
 
 ## Phase 1 — Foundation
 
-- [x] Create `src/net/NetTcpConnect.pas` with `TConnectResult`,
+- [x] Create `src/net/Wirthy.NetTcpConnect.pas` with `TConnectResult`,
       `TResolveResult`, `TTcpConnect`
 - [x] Add `TestTcpConnect` to `tests/WirthyTests.pas`
 - [x] `ResolveHost` via `netdb.ResolveName` + `StrToHostAddr` — the blocking primitive, exported so the
@@ -68,8 +68,8 @@ with a message that read like a *name* problem.
 
 **Two units, both green, `make check` passing.**
 
-- `src/net/NetTcpConnect.pas` — non-blocking connect, dual-stack resolve
-- `src/http/HttpClient.pas` — synchronous GET: connect, serialise, send, read,
+- `src/net/Wirthy.NetTcpConnect.pas` — non-blocking connect, dual-stack resolve
+- `src/http/Wirthy.HttpClient.pas` — synchronous GET: connect, serialise, send, read,
   parse, close
 
 | Claim | Evidence |
@@ -97,7 +97,7 @@ with a message that read like a *name* problem.
 
 ## Phase 6 — Async exchange and an example (added)
 
-- [x] `src/http/HttpExchange.pas` — `THttpExchange`, the request as STEPS
+- [x] `src/http/Wirthy.HttpExchange.pas` — `THttpExchange`, the request as STEPS
 - [x] Red/Green `StepDoesNotBlockUntilDone` — the property that distinguishes it
 - [x] Red/Green `ADrivenExchangeCompletes`
 - [x] Red/Green `AnInvalidUrlFailsImmediately`

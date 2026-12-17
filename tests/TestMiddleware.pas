@@ -11,8 +11,8 @@ unit TestMiddleware;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, Slice, Arena,
-  HttpTypes, HttpResponse, HttpContext, HttpMiddleware;
+  Classes, SysUtils, fpcunit, testregistry, Wirthy.Slice, Wirthy.Arena,
+  Wirthy.HttpTypes, Wirthy.HttpResponse, Wirthy.HttpContext, Wirthy.HttpMiddleware;
 
 type
   TMiddlewareTest = class(TTestCase)

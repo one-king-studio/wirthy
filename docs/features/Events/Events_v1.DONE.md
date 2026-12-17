@@ -23,7 +23,7 @@ attach to.
 - [ ] **Create branch**: `feature/events/events`
 - [ ] **Register the test units** in `tests/WirthyTests.pas` — `TestEventWire`,
       `TestEventBus`, `TestEventIpc`, `TestBusCluster`
-- [ ] **Raise `CoreMaxExternal` 8 → 256** in `src/net/NetReactorCore.pas`, with
+- [ ] **Raise `CoreMaxExternal` 8 → 256** in `src/net/Wirthy.NetReactorCore.pas`, with
       the comment explaining that a supervisor watches one fd per worker and
       `ResolveWorkerCount` permits 256
 - [ ] **Run** `make check`; the constant change alone must not break anything
@@ -213,9 +213,9 @@ dying-worker one (`DeadWorkerLinkIsRetiredOnEof`).
 ### New Files
 
 ```
-src/events/EventWire.pas
-src/events/EventBus.pas
-src/events/EventIpc.pas
+src/events/Wirthy.EventWire.pas
+src/events/Wirthy.EventBus.pas
+src/events/Wirthy.EventIpc.pas
 tests/TestEventWire.pas
 tests/TestEventBus.pas
 tests/TestEventIpc.pas
@@ -226,8 +226,8 @@ examples/seqcost_bench.pas     (already added; the framing evidence)
 ### Modified Files
 
 ```
-src/net/NetReactorCore.pas        (CoreMaxExternal 8 -> 256)
-src/server/ServerCluster.pas      (socketpairs before fork; supervisor reactor)
+src/net/Wirthy.NetReactorCore.pas        (CoreMaxExternal 8 -> 256)
+src/server/Wirthy.ServerCluster.pas      (socketpairs before fork; supervisor reactor)
 tests/WirthyTests.pas             (the four test units)
 docs/features/FEATURES.md         (status)
 docs/design/supervisor-as-reactor.md  (outbox bound and drop policy, recorded)

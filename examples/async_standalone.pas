@@ -10,7 +10,7 @@ program async_standalone;
 
 uses
   {$ifdef unix}cthreads,{$endif}
-  SysUtils, AsyncBase, AsyncScheduler, AsyncFuture, AsyncQueue, AsyncTimers;
+  SysUtils, Wirthy.AsyncBase, Wirthy.AsyncScheduler, Wirthy.AsyncFuture, Wirthy.AsyncQueue, Wirthy.AsyncTimers;
 
 type
   TCounter = class

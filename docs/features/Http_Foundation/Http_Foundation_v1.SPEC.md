@@ -30,7 +30,7 @@ the parser consumes a buffer the reactor fills.
 
 ### The slice primitive
 
-Lives in `src/support/Slice.pas`, because `validation`, `routing` and
+Lives in `src/support/Wirthy.Slice.pas`, because `validation`, `routing` and
 `session` all need a text view and none of them may depend on `src/http` (the
 one-way rule).
 

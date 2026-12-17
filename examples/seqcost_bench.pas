@@ -15,7 +15,7 @@ program seqcost_bench;
   EMSGSIZE rather than being split. That bound IS the max event size.
 }
 uses
-  cthreads, Classes, SysUtils, BaseUnix, Sockets, NetMultiplexer, NetReactorCore;
+  cthreads, Classes, SysUtils, BaseUnix, Sockets, Wirthy.NetMultiplexer, Wirthy.NetReactorCore;
 
 const
   PayloadLen = 16;

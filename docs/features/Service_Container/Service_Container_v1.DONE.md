@@ -5,7 +5,7 @@
 
 ## Delivered
 
-`src/container/ContainerRegistry.pas` — four lifetimes over generic scope
+`src/container/Wirthy.ContainerRegistry.pas` — four lifetimes over generic scope
 regions, 19 tests, no socket and no thread.
 
 - [x] `TService` base with `Boot`/`Shutdown`
@@ -21,7 +21,7 @@ regions, 19 tests, no socket and no thread.
 Deliberately NOT in this change; the container is complete and independently
 tested, and the wiring touches the reactor.
 
-- [ ] `src/http/HttpContext.pas` — `TRequestContext`, `TContextHandler`
+- [ ] `src/http/Wirthy.HttpContext.pas` — `TRequestContext`, `TContextHandler`
 - [ ] `ServerHttpReactor` — `ContextHandler` alongside `ResponseHandler`
 - [ ] Request scope created at `rsReceived`, disposed via `TLifecycle.SetTerminal`
 - [ ] `ServerWorkPool` — an offload scope per work item, parented to global
