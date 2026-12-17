@@ -13,7 +13,7 @@ rule:
 > top-most and may use anything.
 
 ```
-    src/async      vendored Async Core        uses: nothing of ours
+    src/async      Async Core (first-party)   uses: nothing of ours
     src/support    leaf helpers               uses: async? (no — see below)
     src/container  DI / service container     uses: support
     src/config     configuration              uses: support
@@ -54,10 +54,12 @@ The order is a topological sort: a library only ever points *up* the list. That
 is what makes each one liftable — `src/http` does not know a server exists, and
 `src/container` does not know HTTP exists.
 
-**`src/async` is special.** It is vendored from the reference implementation
-(pinned by commit, see `docs/features/Async_Core/`). It must remain a leaf: it
-may not `uses` any wirthy unit, ever. The `make async-isolation` gate compiles it
-alone, so a violation is a build failure rather than a code-review finding.
+**`src/async` is special.** It is **first-party** — designed after GocciaScript's
+async machinery (MIT) and re-implemented here against the FPC RTL, and owned and
+maintained in this repository (see `docs/features/Async_Core/`). It must remain a
+leaf: it may not `uses` any wirthy unit, ever. The `make async-isolation` gate
+compiles it alone, so a violation is a build failure rather than a code-review
+finding.
 
 ## Why this rule and not fewer directories
 

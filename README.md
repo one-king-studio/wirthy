@@ -232,3 +232,18 @@ save typing rather than remove a limitation.
 The same essay noted the industry prefers "20% design, 80% debugging" because it
 ships sooner. This project is spec-first for that reason: nothing is built until
 its `FEATURE.md` exists, and nothing is done until the gate passes.
+
+---
+
+## License
+
+**MIT** — see [`LICENSE`](LICENSE). Use it, change it, ship it; keep the notice.
+
+One dependency is not ours: **mbedTLS 3.6.7** (TLS), which is fetched into
+`deps/` rather than committed, and is dual-licensed **Apache-2.0 OR
+GPL-2.0-or-later** — choose either. Everything else in `src/` is this project's
+own code, including the Async Core (see below).
+
+The Async Core (`src/async/`) was designed after GocciaScript's async machinery
+(MIT) but is a re-implementation against the FPC RTL, not a derivative work —
+it shares no code with it.

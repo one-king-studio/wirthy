@@ -36,7 +36,7 @@ under `docs/features/<Feature>/` and no feature starts without its `FEATURE.md`.
 The goal is a small, portable, dependency-free framework: one compiled binary
 with no runtime, no package manager, no installer. A modular core of extractable
 libraries, with a thin "server" application as the entrypoint, and a
-multi-threaded I/O server that turns the vendored Async Core into a reactor
+multi-threaded I/O server that turns the Async Core into a reactor
 capable of handling thousands of concurrent connections per thread.
 
 **This file is the entry point.** It states the rules that apply to every
@@ -89,8 +89,9 @@ Full pattern: `docs/guidelines/ponytail.md`.
 - `src/` — the library units, one subdirectory per library, PascalCase files
   (`Version.pas`) in `Version`-style names. The subdirectories are
   listed, in dependency order, in `docs/guidelines/architecture.md`.
-- `src/async/` — the vendored Async Core (see `docs/features/Async_Core/`).
-  Vendored, pinned, and extractable: nothing here may `uses` a wirthy unit.
+- `src/async/` — the Async Core (see `docs/features/Async_Core/`). **First-party**:
+  designed here and maintained here. Extractable: nothing here may `uses` a
+  wirthy unit.
 - `apps/` — the entrypoint applications. `apps/server/` is the "server" the
   framework is built around.
 - `tests/` — fpcunit test suites.
@@ -140,7 +141,7 @@ them extractable:
 > below it.
 
 ```
-    src/async      (vendored, leaf-most — uses nothing of ours)
+    src/async      (first-party, leaf-most — uses nothing of ours)
     src/support    leaf helpers
     src/container  dependency injection
     src/config

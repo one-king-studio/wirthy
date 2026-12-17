@@ -16,17 +16,27 @@ uses
     cwstring immediately after it for non-ASCII text. See fpc-gotchas.md. }
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, fpcunit, testregistry, consoletestrunner,
-  TestVersion, TestArena, TestSlice, TestSerializable,
-  TestResp, TestJson, TestToml,
-  TestHttpTypes, TestHttpParser, TestHttpParserAdversarial,
-  TestNetBufferPool, TestHttpReactor, TestNetAsyncBridge, TestHttpResponse, TestHttpRespond, TestHttpRequestState,
-  TestHttpLifecycle, TestHttpRouter, TestContainerRegistry, TestNetTls,
-  TestLogCore, TestLogFacade, TestEventWire, TestEventBus, TestEventIpc,
-  TestBusCluster,
-  TestConformance, TestServerSettings, TestTlsReactor, TestConfigStore, TestMiddleware, TestNetProtocol, TestHttpProtocol, TestNetWebSocketFrame, TestNetWebSocketMessage, TestNetWebSocket, TestHttpWebSocketUpgrade, TestHttpWebSocketReactor, TestNetWebSocketClient, TestNetWebSocketCompliance, TestNetTlsProtocol, TestHttpInterop, TestNetReactorCore, TestHttpUrl, TestTcpConnect, TestHttpClient, TestHttpExchange, TestHttpClientTls, TestNetTlsCert,
-  { The Async Core's OWN suites, vendored with the library. These cover the
-    11,000 lines we depend on most, which were previously verified only
-    indirectly through code that wraps them. }
+  { COLOCATED unit tests: `src/<lib>/<Unit>.Test.pas` beside the unit it
+    tests, with a dotted unit name. A single-library test lives here. }
+  Version.Test, Arena.Test, Slice.Test, Serializable.Test,
+  Resp.Test, Json.Test, Toml.Test,
+  HttpTypes.Test, HttpParser.Test, HttpProtocol.Test,
+  NetBufferPool.Test, NetAsyncBridge.Test, HttpResponse.Test, HttpRespond.Test,
+  HttpRequestState.Test, HttpLifecycle.Test, HttpRouter.Test,
+  ContainerRegistry.Test, NetTls.Test, NetTlsProtocol.Test,
+  LogCore.Test, LogFacade.Test, EventWire.Test, EventBus.Test, EventIpc.Test,
+  ServerSettings.Test, ConfigStore.Test, NetProtocol.Test,
+  NetReactorCore.Test, NetWebSocketFrame.Test, NetWebSocketMessage.Test,
+  NetWebSocket.Test, HttpWebSocketUpgrade.Test, HttpUrl.Test,
+  { INTEGRATION tests: they span libraries (a reactor plus a client, a fork, a
+    cluster) or have no single source unit, so they stay in tests/. }
+  TestHttpParserAdversarial, TestHttpReactor, TestHttpWebSocketReactor,
+  TestBusCluster, TestConformance, TestTlsReactor, TestMiddleware,
+  TestNetWebSocketClient, TestNetWebSocketCompliance, TestHttpInterop,
+  TestTcpConnect, TestHttpClient, TestHttpExchange, TestHttpClientTls,
+  TestNetTlsCert,
+  { The Async Core's OWN suites. These cover the 11,000 lines we depend on most,
+    which were previously verified only indirectly through code that wraps them. }
   TestAsyncScheduler, TestAsyncFuture, TestAsyncQueue, TestAsyncTimers,
   TestAsyncObservable, TestAsyncSubject, TestAsyncOperators, TestAsyncTime,
   TestAsyncContext, TestAsyncConcurrency, TestAsyncParity,

@@ -63,6 +63,20 @@ begin
   Result := (AChar in ['a'..'z', 'A'..'Z', '0'..'9', '_']) or (AChar = '.');
 end;
 
+{ Unit tests are COLOCATED beside the unit they test: `src/support/Arena.Test.pas`
+  next to `Arena.pas`, with a dotted unit name. They are TEST code, not library
+  code: they use fpcunit, they may use anything the library itself may use, and
+  the one-way rule is about the shipped units. So they are skipped here - the
+  same way `src/async/tests/` is (that directory is not globbed at all). }
+function IsTestUnit(const AFileName: string): Boolean;
+begin
+  Result := False;
+  if Length(AFileName) < Length('.Test.pas') then
+    Exit;
+  Result := AnsiCompareText(Copy(AFileName, Length(AFileName) - Length('.Test.pas') + 1,
+    Length('.Test.pas')), '.Test.pas') = 0;
+end;
+
 { Find AWord as a whole word at or after AFrom (1-based). 0 when absent. }
 function FindWord(const S: string; AFrom: Integer; const AWord: string): Integer;
 var
@@ -295,6 +309,8 @@ begin
         repeat
           if (SR.Name = '') or (SR.Name[1] = '.') then
             Continue;
+          if IsTestUnit(SR.Name) then
+            Continue;
           Path := LibDir + PathDelim + SR.Name;
           Text := StripCommentsAndDirectives(ReadUnitText(Path));
           P := FindWord(Text, 1, 'unit');
@@ -348,6 +364,8 @@ begin
       try
         repeat
           if (SR.Name = '') or (SR.Name[1] = '.') then
+            Continue;
+          if IsTestUnit(SR.Name) then
             Continue;
           Path := LibDir + PathDelim + SR.Name;
           Result.Add(Path + '=' + IntToStr(I));
@@ -418,6 +436,8 @@ begin
           if (SR.Attr and faDirectory) = 0 then
             Continue;
           if (SR.Name = '') or (SR.Name[1] = '.') then
+            Continue;
+          if IsTestUnit(SR.Name) then
             Continue;
           HasUnits := False;
           if FindFirst(SrcRoot + PathDelim + SR.Name + PathDelim + '*.pas',

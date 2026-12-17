@@ -68,7 +68,7 @@ HEAPTRC   := haltonnotreleased:skipifnoleaks
 # list and nothing below it. That one-way rule is what keeps a module liftable
 # into its own package later (see docs/guidelines/architecture.md).
 #
-#   src/async     vendored Async Core (see docs/features/Async_Core/)
+#   src/async     the Async Core, first-party (see docs/features/Async_Core/)
 #   src/support   leaf helpers: strings, env, ids, clocks, results
 #   src/container dependency injection, the service container
 #   src/config    configuration surface
@@ -103,8 +103,13 @@ endif
 
 ASYNC_SRCS := $(wildcard $(SRC)/async/*.pas)
 ASYNC_TEST_SRCS := $(wildcard $(SRC)/async/tests/*.pas)
-LIB_SRCS   := $(wildcard $(SRC)/*/*.pas)
-TEST_SRCS  := $(wildcard $(TESTS)/*.pas) $(wildcard $(SRC)/async/tests/*.pas)
+# Unit tests are COLOCATED: src/support/Arena.pas has src/support/Arena.Test.pas
+# beside it (a dotted unit name, which FPC accepts). LIB_SRCS is the server's
+# dependency list, so the .Test.pas files are filtered out of it; TEST_SRCS is
+# what the test binary depends on, so they live there instead.
+LIB_SRCS   := $(filter-out %.Test.pas,$(wildcard $(SRC)/*/*.pas))
+TEST_SRCS  := $(wildcard $(TESTS)/*.pas) $(wildcard $(SRC)/async/tests/*.pas) \
+              $(wildcard $(SRC)/*/*.Test.pas)
 
 SUITE  ?=
 TARGET ?= test

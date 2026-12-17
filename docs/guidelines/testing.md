@@ -33,11 +33,17 @@ The gate is `make check`. Nothing is done until it passes.
 
 ## Conventions
 
-- One `tests/Test<Unit>.pas` per source unit. Naming: `TestArena.pas` for
-  `src/support/Arena.pas`.
+- **Unit tests are COLOCATED.** A unit test lives next to the unit it tests,
+  as `src/support/Arena.Test.pas` beside `src/support/Arena.pas`, with the unit
+  named `Arena.Test` (a dotted unit name — FPC accepts it and `uses Arena.Test;`
+  resolves it). A test that needs only its own library goes here.
+- **Integration tests stay in `tests/`.** A test that spans libraries (a reactor
+  plus a client, a fork, a cluster), or that has no single source unit, lives in
+  `tests/Test<What>.pas` as before. That is the only reason a test stays there.
 - **Every test unit must be added to the `uses` clause of
-  `tests/WirthyTests.pas`.** FPC does not auto-link test units; a suite that is
-  not listed silently does not run.
+  `tests/WirthyTests.pas`** — dotted name for a colocated one, plain for an
+  integration one. FPC does not auto-link test units; a suite that is not listed
+  silently does not run.
 - Suite and method names describe the behaviour, not the implementation
   (`ContentLengthBodyIsExact`, not `TestParse3`). Every acceptance criterion maps
   to at least one named test.
