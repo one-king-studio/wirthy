@@ -242,7 +242,7 @@ test: $(DEBUG_BIN)/wirthy-tests
 test-leak: $(DEBUG_BIN)/wirthy-tests-leak
 > HEAPTRC=$(HEAPTRC) $(DEBUG_BIN)/wirthy-tests-leak $(TESTARGS)
 
-# The isolation gate for the vendored Async Core: this program uses ONLY the
+# The isolation gate for the Async Core: this program uses ONLY the
 # async units, with no other library root on the search path. If Async ever
 # grows a dependency on the framework, this target stops compiling — which is
 # what keeps the library extractable. Same gate hildi used.

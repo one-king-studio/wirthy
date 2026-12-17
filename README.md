@@ -159,7 +159,7 @@ and an offload hook for work that must not block the loop are in
 
 Seventeen libraries, one direction, enforced by a test that parses every `uses`
 clause. The payoff: `src/http` lifts out with no server, `src/events` runs with no
-HTTP, and the vendored async core is compiled alone to prove it depends on nothing
+HTTP, and the async core is compiled alone to prove it depends on nothing
 of ours.
 
 ---
