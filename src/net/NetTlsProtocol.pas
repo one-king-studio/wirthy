@@ -41,7 +41,7 @@ type
   TTlsProtoState = (tlsWrappedHandshake, tlsWrappedReady, tlsWrappedFailed,
     tlsWrappedClosed);
 
-  TTlsProtocol = class(TInterfacedObject, IConnectionProtocol)
+  TTlsProtocol = class(TInterfacedObject, IConnectionProtocol, IResumableProtocol)
   private
     FInner: IConnectionProtocol;
     FTls: ITlsMemorySession;
@@ -75,6 +75,11 @@ type
     constructor CreateAdopting(AInner: IConnectionProtocol;
       ASession: ITlsMemorySession);
     function OnData(const AIncoming: TSlice): TProtocolAction;
+    { IResumableProtocol: FORWARDED TO THE INNER PROTOCOL. A TLS connection can
+      park on something the loop owns (an offloaded request), so whatever the
+      inner protocol answers on resume is encrypted and handed out here. A
+      wrapper whose inner cannot resume answers paContinue - nothing to say. }
+    function OnResume: TProtocolAction;
     function TakeOutput: TSlice;
     procedure OnClosed;
     function TakeUpgrade: IConnectionProtocol;
@@ -390,6 +395,40 @@ begin
   FTls := nil;
   FSessionMoved := True;
   Result := TTlsProtocol.CreateAdopting(Next, Sess);
+end;
+
+function TTlsProtocol.OnResume: TProtocolAction;
+var
+  R: IResumableProtocol;
+  Action: TProtocolAction;
+begin
+  { FORWARD TO THE INNER PROTOCOL, then encrypt whatever it produced. The
+    wrapper never parks itself - the loop's park is on the inner protocol's
+    behalf - so this is a straight pass-through plus the same output push the
+    read path does. }
+  if FState in [tlsWrappedFailed, tlsWrappedClosed] then
+    Exit(paClose);
+  if (FInner = nil) or (not Supports(FInner, IResumableProtocol, R)) then
+    Exit(paContinue);
+
+  Action := R.OnResume;
+  if Action = paUpgrade then
+  begin
+    FUpgradeReady := True;
+    PushInnerOutput;
+    CollectCiphertext;
+    Exit(paUpgrade);
+  end;
+  if not PushInnerOutput then
+    Exit(paClose);
+  CollectCiphertext;
+  if FOutLen > 0 then
+  begin
+    if Action = paClose then
+      Exit(paClose);
+    Exit(paRespond);
+  end;
+  Result := Action;
 end;
 
 function TTlsProtocol.IsLongLived: Boolean;
