@@ -15,6 +15,13 @@ uses
   Wirthy.CacheProtocol;
 
 type
+  { A store whose Get raises, so the driver's exception boundary can be
+    ASSERTED rather than hoped for. The store's methods are virtual for this. }
+  TRaisingStore = class(TCacheStore)
+  public
+    function Get(const AKey: TSlice; out AValue: TSlice): Boolean; override;
+  end;
+
   TCacheProtocolTest = class(TTestCase)
   private
     FStore: TCacheStore;
@@ -61,9 +68,25 @@ type
     procedure APipelineIsBoundedAtSixtyFourPerTurn;
     procedure OutputIsCappedAndTheRestStaysBuffered;
     procedure BuffersShrinkBackAfterUse;
+    { Batch 4: the rest of Phase 2. }
+    procedure ABadCommandDoesNotDesynchroniseTheNext;
+    procedure AGetHitDoesNotGrowTheArena;
+    procedure AnUnexpectedExceptionBecomesAnInternalErrorAndAClose;
+    procedure CommandsPerTurnIsResetBetweenCalls;
+    procedure IsLongLivedIsTrue;
+    procedure TakeUpgradeIsNil;
   end;
 
 implementation
+
+function TRaisingStore.Get(const AKey: TSlice; out AValue: TSlice): Boolean;
+begin
+  { The result is set first: -Sew treats an unset one as an error, and this
+    raises anyway - the assignment is what makes the warning go away. }
+  Result := False;
+  AValue := SliceEmpty;
+  raise Exception.Create('the store blew up');
+end;
 
 function Cmd(const AParts: array of AnsiString): AnsiString;
 var
@@ -511,6 +534,122 @@ begin
   finally
     P.Free;
   end;
+end;
+
+procedure TCacheProtocolTest.ABadCommandDoesNotDesynchroniseTheNext;
+var
+  Got: AnsiString;
+begin
+  { A recoverable error consumes EXACTLY its command's bytes, so the command
+    pipelined behind it starts at a frame boundary and is served. }
+  Got := Send(Cmd(['NOPE']) + Cmd(['PING']));
+  AssertEquals('the bad command errors, the next one is served',
+    '-ERR unknown command ''NOPE'''#13#10'+PONG'#13#10, Got);
+  AssertEquals('nothing is left buffered', 0, FProto.PendingInputBytes);
+end;
+
+procedure TCacheProtocolTest.AGetHitDoesNotGrowTheArena;
+var
+  Big, KeyName: AnsiString;
+  P: TCacheProtocol;
+  Cfg: TCacheProtocolConfig;
+  Wire: AnsiString;
+  Before, After: PtrUInt;
+begin
+  { A GET hit must not copy the value: it is a VIEW into the store (P4), so the
+    per-connection arena must not move across the read. }
+  SetLength(Big, 4096);
+  FillChar(Big[1], 4096, Ord('v'));
+  KeyName := 'big';
+  FStore.SetValue(SliceOf(@KeyName[1], PtrUInt(Length(KeyName))),
+    SliceOf(@Big[1], 4096), 0, False, False);
+
+  Cfg := DefaultCacheProtocolConfig(FStore);
+  P := TCacheProtocol.Create(FStore, Cfg, nil, 0);
+  try
+    { Prime: one GET to settle the buffers. }
+    Wire := Cmd(['GET', 'big']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    P.TakeOutput;
+
+    { Now measure the arena across a second hit. The reply for a hit is the
+      value as a VIEW: nothing is allocated for the 4 KiB value. }
+    Before := P.ArenaUsed;
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    After := P.ArenaUsed;
+    AssertTrue('the arena did not grow by the value: before=' +
+      IntToStr(Before) + ' after=' + IntToStr(After), After <= Before + 64);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.AnUnexpectedExceptionBecomesAnInternalErrorAndAClose;
+var
+  Rs: TRaisingStore;
+  P: TCacheProtocol;
+  Cfg: TCacheStoreConfig;
+  PCfg: TCacheProtocolConfig;
+  Wire: AnsiString;
+  Act: TProtocolAction;
+  OutSlice: TSlice;
+begin
+  { A store that RAISES must not take the thread down: the driver answers
+    "-ERR internal error" and closes, and LastFatal says cfInternal. }
+  Cfg := DefaultCacheStoreConfig;
+  Rs := TRaisingStore.Create(Cfg, Now);
+  try
+    PCfg := DefaultCacheProtocolConfig(Rs);
+    P := TCacheProtocol.Create(Rs, PCfg, nil, 0);
+    try
+      Wire := Cmd(['GET', 'anything']);
+      Act := P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+      AssertEquals('closes', Ord(paClose), Ord(Act));
+      AssertEquals('as an internal error', Ord(cfInternal), Ord(P.LastFatal));
+      OutSlice := P.TakeOutput;
+      AssertEquals('and says so', '-ERR internal error'#13#10,
+        AnsiString(SliceText(OutSlice)));
+    finally
+      P.Free;
+    end;
+  finally
+    Rs.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.CommandsPerTurnIsResetBetweenCalls;
+var
+  Wire, Got: AnsiString;
+  I: Integer;
+begin
+  { 64 pings fill one turn; the NEXT call gets its own 64 - the counter is
+    per-call, not per-connection. }
+  Wire := '';
+  for I := 1 to 64 do
+    Wire := Wire + Cmd(['PING']);
+  FProto.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+  FProto.TakeOutput;
+
+  Wire := '';
+  for I := 1 to 64 do
+    Wire := Wire + Cmd(['PING']);
+  FProto.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+  Got := AnsiString(SliceText(FProto.TakeOutput));
+  { All 64 were served in the second call: 64 replies of 7 bytes each. }
+  AssertEquals('the counter was reset: 64 more served', 64 * 7, Length(Got));
+  AssertEquals('and nothing is left', 0, FProto.PendingInputBytes);
+end;
+
+procedure TCacheProtocolTest.IsLongLivedIsTrue;
+begin
+  { A cache connection is long-lived (the seam's idle policy asks). }
+  AssertTrue('long-lived', FProto.IsLongLived);
+end;
+
+procedure TCacheProtocolTest.TakeUpgradeIsNil;
+begin
+  { The cache never upgrades to another protocol. }
+  AssertTrue('no upgrade', FProto.TakeUpgrade = nil);
 end;
 
 initialization

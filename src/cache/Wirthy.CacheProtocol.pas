@@ -122,6 +122,9 @@ type
     property Store: TCacheStore read FStore;
     property LastFatal: TCacheFatalKind read FLastFatal;
     function PendingInputBytes: Integer;
+    { Bytes handed out of the per-connection arena since the last Reset. A GET
+      hit must not grow it (that is what ValueBytesView is for). }
+    function ArenaUsed: PtrUInt;
   end;
 
   { THE FACTORY. TProtocolFactory is `of object`, so it must be a method of
@@ -190,6 +193,11 @@ end;
 function TCacheProtocol.PendingInputBytes: Integer;
 begin
   Result := Length(FInput);
+end;
+
+function TCacheProtocol.ArenaUsed: PtrUInt;
+begin
+  Result := FArena.Used;
 end;
 
 procedure TCacheProtocol.AppendBytes(const AData: Pointer; ALen: PtrUInt);

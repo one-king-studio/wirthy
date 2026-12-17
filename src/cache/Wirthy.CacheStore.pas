@@ -141,50 +141,50 @@ type
 
     { O(1). False for a missing OR expired key - the two are the same answer.
       AValue points into the store and is valid until the next mutation. }
-    function Get(const AKey: TSlice; out AValue: TSlice): Boolean;
+    function Get(const AKey: TSlice; out AValue: TSlice): Boolean; virtual;
 
     { O(1). AExpireAtMs is an ABSOLUTE monotonic deadline, 0 for none.
       AOverwrite must already have been decided by the caller (NX/XX), and
       byte-for-byte identical replacement must be a no-op that allocates
       nothing. Atomic: on any refusal, nothing is changed. }
     function SetValue(const AKey, AValue: TSlice; AExpireAtMs: Int64;
-      AOnlyIfAbsent, AOnlyIfPresent: Boolean): TCacheSetResult;
+      AOnlyIfAbsent, AOnlyIfPresent: Boolean): TCacheSetResult; virtual;
 
     { O(1). True when a key was removed - including an already-expired one,
       which counts as removed. }
-    function Del(const AKey: TSlice): Boolean;
-    function Exists(const AKey: TSlice): Boolean;
+    function Del(const AKey: TSlice): Boolean; virtual;
+    function Exists(const AKey: TSlice): Boolean; virtual;
 
     { -2 missing/expired, -1 present with no TTL, else milliseconds remaining.
       NEVER 0 for a live key: a deadline that has passed is missing, so the
       answer is -2 and never a zero that a client reads as "about to expire". }
-    function TtlMs(const AKey: TSlice): Int64;
+    function TtlMs(const AKey: TSlice): Int64; virtual;
 
     { Sets or clears the deadline. False when the key is missing.
       ADeadlineMs <= NowMs deletes the key and returns True, matching Redis's
       `EXPIRE key 0`. }
-    function SetDeadline(const AKey: TSlice; ADeadlineMs: Int64): Boolean;
-    function Persist(const AKey: TSlice): Boolean;
+    function SetDeadline(const AKey: TSlice; ADeadlineMs: Int64): Boolean; virtual;
+    function Persist(const AKey: TSlice): Boolean; virtual;
 
     { Read-modify-write of a base-10 Int64, preserving the TTL. ADelta is
       pre-signed: DECR is IncrBy(-1). Refuses non-integers and overflow without
       changing the key - which is the whole point of doing it inside the store
       rather than as GET+SET in the driver. }
     function IncrBy(const AKey: TSlice; ADelta: Int64;
-      out ANewValue: Int64): TCacheIncrResult;
+      out ANewValue: Int64): TCacheIncrResult; virtual;
 
     { Reclaim up to ASweepBucketsPerTurn buckets, continuing from a rotating
       cursor. Returns how many keys were removed. Called once per turn; O(1)
       amortised, bounded worst case. }
-    function Sweep: Integer;
+    function Sweep: Integer; virtual;
 
     { Drop every key and the byte accounting, keeping the bucket array and the
       cumulative stats. }
-    procedure FlushAll;
+    procedure FlushAll; virtual;
 
     { The store's own clock, so a caller and the store cannot disagree about
       "now" inside one command. }
-    function NowMs: Int64;
+    function NowMs: Int64; virtual;
     function ExpireAtMs(AFromNowMs: Int64): Int64;
 
     property Count: Integer read FCount;
