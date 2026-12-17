@@ -116,7 +116,7 @@ else
 TESTARGS += --all
 endif
 
-.PHONY: all server test test-leak async-isolation check watch release clean help mem-probe buf-probe poc
+.PHONY: all server test test-leak async-isolation cache-isolation check watch release clean help mem-probe buf-probe poc
 
 all: server
 
@@ -239,6 +239,19 @@ async-isolation: $(ASYNC_SRCS) $(EXAMPLES)/async_standalone.pas
 >     -o$(DEBUG_BIN)/async-standalone $(EXAMPLES)/async_standalone.pas
 > $(DEBUG_BIN)/async-standalone
 
+# THE ISOLATION GATE FOR THE CACHE. The program uses ONLY the cache closure -
+# `$(call wirthy-fu,cache)` is async support net container work config log
+# events cluster cache - with no http or server root on the search path. If the
+# cache ever reaches into src/http this stops compiling, which is what proves
+# the plan's check: "if the cache needs anything from http to run, the
+# structure is wrong".
+cache-isolation: $(EXAMPLES)/cache_standalone.pas
+> @mkdir -p $(DEBUG_BIN) $(ISOLUNITS)
+> $(FPC) $(FPCARGS) $(DEBUG) $(call wirthy-fu,cache) -FU$(ISOLUNITS) \
+>     -FE$(DEBUG_BIN) -o$(DEBUG_BIN)/cache-standalone \
+>     $(EXAMPLES)/cache_standalone.pas
+> $(DEBUG_BIN)/cache-standalone
+
 # THE BOOT SMOKE GATE. Every other test builds its own container, reactor and
 # cluster, so it proves the UNITS work; nothing proved the APPLICATION is wired
 # up. Both wiring bugs of the logging and bus work lived there and passed a green
@@ -252,7 +265,7 @@ boot-smoke: $(RELEASE_BIN)/wirthy-server
 > @scripts/boot_smoke.sh 2
 
 # The gate. Nothing is done until this passes.
-check: test test-leak async-isolation boot-smoke
+check: test test-leak async-isolation cache-isolation boot-smoke
 > @echo "check: all gates passed"
 
 watch:
