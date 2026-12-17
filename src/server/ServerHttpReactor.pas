@@ -195,10 +195,7 @@ type
     { TLS sessions, per slot, in a PARALLEL array rather than a field of
       TConnection. An interface field in the record would make it managed, which
       would change every bulk copy and keep the record from being POD - the
-      property the whole design rests on.
-
-      Nil when TLS is off, so a plaintext server allocates nothing here. }
-    FTlsSessions: array of ITlsSession;
+      property the whole design rests on. }
     { Which family the listener actually got. Read-only, for a caller that wants
       to report it - and useful in a test that asserts dual-stack was achieved
       rather than silently fallen back from. }
@@ -387,9 +384,6 @@ type
     function EnsureScope(ASlot: Integer): TServiceScope;
     procedure FinishScope(ASlot: Integer);
     { The connection scope above the request's. Lazily created. }
-    { Start the TLS handshake for a freshly accepted connection. Nil/no-op when
-      TLS is off, so the plaintext path allocates nothing. }
-    procedure StartTls(ASlot: Integer);
     { Consult the outbound hook and, when it claims the request, register the
       call and arm its socket. Returns True when the connection has been parked
       in csWaiting - the caller must then stop touching it. }
@@ -397,11 +391,6 @@ type
       const ARes: TParseResult): Boolean;
     { The outbound call itself is driven by the core; its completion arrives
       through CoreOnOutboundDone. }
-    { Advance the handshake by exactly ONE step and re-arm interest accordingly.
-      Returns True when the connection is ready (or plaintext) and the caller may
-      continue; False when it has been parked, failed or closed. }
-    function DriveTls(ASlot: Integer): Boolean;
-    procedure CloseTls(ASlot: Integer);
     { TLS-AWARE I/O. Every read and write goes through these, which fall back to
       fpRecv/fpSend on a plaintext connection and to session.Read/Write once the
       handshake is done.
@@ -656,7 +645,6 @@ begin
     properties can be set before Listen, which is where the chain is assembled. }
   FDispatcher := THttpDispatcher.Create(AHandler, FRequestState);
   FDefaultHandler := AHandler;
-  SetLength(FTlsSessions, ConnectionCount);
   SetLength(FProtocols, ConnectionCount);
   SetLength(FHttp, ConnectionCount);
   SetLength(FStreamModes, ConnectionCount);
@@ -673,10 +661,7 @@ begin
     FParkedReady[I] := False;
   end;
   for I := 0 to ConnectionCount - 1 do
-  begin
-    FTlsSessions[I] := nil;
     FProtocols[I] := nil;
-  end;
   FTlsEnabled := False;
 end;
 
@@ -1533,114 +1518,6 @@ begin
 end;
 
 
-procedure TReactor.StartTls(ASlot: Integer);
-var
-  P: PConnection;
-  St: TTlsStep;
-begin
-  P := Conn(ASlot);
-  if not FTlsEnabled then
-  begin
-    HttpFor(P)^.TlsState := tlsPlain;
-    Exit;
-  end;
-  FTlsSessions[ASlot] := NewTlsSession;
-  HttpFor(P)^.TlsState := tlsHandshake;
-  try
-    St := FTlsSessions[ASlot].Start(FTlsCred, P^.Fd);
-  except
-    { A session that cannot even start is a per-connection failure, not a reason
-      to take the server down. Close it and count it. }
-    HttpFor(P)^.TlsState := tlsFailed;
-    CloseTls(ASlot);
-    CloseConnection(ASlot);
-    Exit;
-  end;
-  case St of
-    tsDone:
-      begin
-        HttpFor(P)^.TlsState := tlsReady;
-        { Usable: the budget no longer applies. }
-        HttpFor(P)^.HandshakeDeadlineMs := 0;
-      end;
-    tsWantRead, tsWantWrite: HttpFor(P)^.TlsState := tlsHandshake;
-    tsFailed:
-      begin
-        HttpFor(P)^.TlsState := tlsFailed;
-        CloseTls(ASlot);
-        CloseConnection(ASlot);
-      end;
-  end;
-end;
-
-{ One handshake step, then re-arm interest to match what it asked for.
-
-  Returns False when the caller must STOP touching the connection: it has been
-  parked for more handshake, closed, or failed. True means the connection is
-  usable and the caller may proceed with the read/write it was going to do. }
-function TReactor.DriveTls(ASlot: Integer): Boolean;
-var
-  P: PConnection;
-  St: TTlsStep;
-begin
-  Result := False;
-  P := Conn(ASlot);
-  if HttpFor(P)^.TlsState = tlsPlain then
-    Exit(True);
-  if HttpFor(P)^.TlsState = tlsReady then
-    Exit(True);
-  if HttpFor(P)^.TlsState <> tlsHandshake then
-    Exit(False);
-  if FTlsSessions[ASlot] = nil then
-    Exit(False);
-
-  St := FTlsSessions[ASlot].Step;   { ONE call. Never a loop. }
-
-  case St of
-    tsDone:
-      begin
-        HttpFor(P)^.TlsState := tlsReady;
-        HttpFor(P)^.LastActiveMs := Int64(GetTickCount64);
-        { Usable: the budget no longer applies. }
-        HttpFor(P)^.HandshakeDeadlineMs := 0;
-        Result := True;
-      end;
-    tsWantRead:
-      begin
-        HttpFor(P)^.LastActiveMs := Int64(GetTickCount64);
-        FCore.WantRead(P);
-      end;
-    tsWantWrite:
-      begin
-        HttpFor(P)^.LastActiveMs := Int64(GetTickCount64);
-        FCore.WantWrite(P);
-      end;
-    tsFailed:
-      begin
-        if FTlsSessions[ASlot] <> nil then
-          TLog.Error('TLS step failed',
-            [LogField('reason', FTlsSessions[ASlot].LastError)]);
-        HttpFor(P)^.TlsState := tlsFailed;
-        CloseTls(ASlot);
-        CloseConnection(ASlot);
-      end;
-  end;
-end;
-
-procedure TReactor.CloseTls(ASlot: Integer);
-begin
-  if FTlsSessions = nil then
-    Exit;
-  if FTlsSessions[ASlot] <> nil then
-  begin
-    { Best effort: the peer may already be gone. }
-    try
-      FTlsSessions[ASlot].Close;
-    except
-    end;
-    FTlsSessions[ASlot] := nil;
-  end;
-end;
 
 { The only place a connection's bytes are read.
 
@@ -1756,61 +1633,21 @@ end;
 function TReactor.ConnRecv(ASlot: Integer; ABuf: Pointer; ALen: Integer): Integer;
 var
   P: PConnection;
-  St: TTlsStep;
-  Count: Integer;
 begin
+  { PLAIN SOCKET I/O. Phase 4 moved TLS into a decorator: the bytes on this
+    descriptor are ciphertext when the connection is wrapped, and the protocol
+    itself (TTlsProtocol) encrypts and decrypts. The reactor never speaks TLS
+    again - there is no session table and no TLS branch here. }
   P := Conn(ASlot);
-  if HttpFor(P)^.TlsState <> tlsReady then
-  begin
-    { Plaintext, OR not yet handshaken. A caller that reaches here mid-handshake
-      is a bug, but reading raw bytes then would be worse than refusing. }
-    if HttpFor(P)^.TlsState <> tlsPlain then
-      Exit(0);
-    Exit(fpRecv(P^.Fd, ABuf, ALen, 0));
-  end;
-
-  Count := 0;
-  St := FTlsSessions[ASlot].Read(ABuf, ALen, Count);
-  case St of
-    tsDone: Result := Count;
-    tsWantRead, tsWantWrite:
-      begin
-        { Report would-block the way the plaintext path does, so the caller's
-          EAGAIN branch needs no special case. }
-        Result := -1;
-        errno := ESysEAGAIN;
-      end;
-  else
-    Result := 0;   { failure reads as EOF: the caller closes }
-  end;
+  Result := fpRecv(P^.Fd, ABuf, ALen, 0);
 end;
 
 function TReactor.ConnSend(ASlot: Integer; ABuf: Pointer; ALen: Integer): Integer;
 var
   P: PConnection;
-  St: TTlsStep;
-  Count: Integer;
 begin
   P := Conn(ASlot);
-  if HttpFor(P)^.TlsState <> tlsReady then
-  begin
-    if HttpFor(P)^.TlsState <> tlsPlain then
-      Exit(-1);
-    Exit(fpSend(P^.Fd, ABuf, ALen, 0));
-  end;
-
-  Count := 0;
-  St := FTlsSessions[ASlot].Write(ABuf, ALen, Count);
-  case St of
-    tsDone: Result := Count;
-    tsWantRead, tsWantWrite:
-      begin
-        Result := -1;
-        errno := ESysEAGAIN;
-      end;
-  else
-    Result := -1;   { a write failure must not look like success }
-  end;
+  Result := fpSend(P^.Fd, ABuf, ALen, 0);
 end;
 
 function TReactor.EnsureConnScope(ASlot: Integer): TServiceScope;
@@ -1950,11 +1787,9 @@ begin
     place in the funnel that matches its lifetime. After the request scope, so a
     request service shuts down before the connection service it may depend on. }
   FinishConnScope(Slot);
-  { The TLS session holds the same fd, so it goes before the slot is reused.
-    Close, not free: the interface refcount frees it when the last reference
-    goes. }
-  CloseTls(Slot);
-
+  { THE PROTOCOL OWNS THE TLS SESSION NOW. Its OnClosed closes it - the TLS
+    wrapper's OnClosed calls FTls.Close - so there is no session table here to
+    release, and no separate close to run before the slot is reused. }
   if FProtocols[Slot] <> nil then
   begin
     FProtocols[Slot].OnClosed;
@@ -2234,24 +2069,11 @@ var
 begin
   P := Conn(ASlot);
 
-  { TLS HANDSHAKE FIRST. While it is in progress there are no HTTP bytes to read:
-    the readiness IS the next handshake message. DriveTls advances exactly one
-    step and re-arms interest; False means do not touch the connection.
-
-    This guard was MISSING from OnReadable and present only in OnWritable, so the
-    very first readable event went straight to ConnRecv, which refuses mid-
-    handshake by returning 0 - indistinguishable from EOF - and the connection
-    was closed before a single handshake step ran. }
-  if HttpFor(P)^.TlsState <> tlsReady then
-  begin
-    if not DriveTls(ASlot) then
-      Exit;
-  end;
-
-  { EVERY CONNECTION IS A PROTOCOL. Phase 3: CoreOnAccept always creates one, so
-    there is no built-in HTTP byte path left - the parser, the pooled read
-    buffer, the 431-on-overflow arm and ServeRequests are all deleted. The
-    reactor transports bytes and interprets none of them. }
+  { EVERY CONNECTION IS A PROTOCOL, and TLS is a decorator around it. Phase 3
+    deleted the built-in byte path; Phase 4 deleted the handshake guard - the
+    readiness IS the next handshake message and the wrapper consumes it in
+    OnData, exactly as it consumes application bytes. The reactor transports
+    bytes and interprets none of them. }
   DriveProtocol(ASlot);
 end;
 
@@ -2261,37 +2083,11 @@ var
 begin
   P := Conn(ASlot);
 
-  { A HANDSHAKE STEP MAY WANT TO WRITE (tsWantWrite), which re-armed write
-    interest on the socket. Without this the reactor would try to flush an empty
-    write buffer and never advance the handshake. This block stays until Phase 4
-    puts TLS behind the protocol seam.
-
-    PLAINTEXT FALLS THROUGH - tlsPlain is not parked here. An earlier version
-    exited unconditionally for anything other than tlsReady, which meant a
-    plaintext connection NEVER flushed its response. }
-  if (HttpFor(P)^.TlsState <> tlsReady) and (HttpFor(P)^.TlsState <> tlsPlain) then
-  begin
-    if not DriveTls(ASlot) then
-      Exit;
-    { Handshake finished on this writable event. If mbedTLS already holds
-      decrypted application data, READ IT NOW: epoll is level-triggered on the
-      socket, and mbedTLS consumed the whole segment during the handshake, so no
-      further readable event will ever fire for it. curl pipelines its Finished
-      and its HTTP request into one segment, which is exactly this case. }
-    if HttpFor(P)^.TlsState = tlsReady then
-    begin
-      FCore.WantRead(P);
-      if (FTlsSessions[ASlot] <> nil) and
-         (FTlsSessions[ASlot].BytesAvailable > 0) then
-        OnReadable(ASlot);
-      Exit;
-    end;
-    Exit;
-  end;
-
-  { EVERY CONNECTION IS A PROTOCOL. Phase 3 deleted the built-in HTTP write
-    path - the response flush, the streamed body, the sendfile branch and the
-    TLS bounce buffer - so the protocol's own write cycle is the only one left. }
+  { EVERY CONNECTION IS A PROTOCOL, and TLS is a decorator around it. Phase 4
+    deleted the handshake guard: DriveProtocolWritable asks the wrapper for
+    output, and the wrapper's own TakeOutput drives the handshake (it is the
+    state machine) - so a handshake step that wants to WRITE is just a chunk of
+    ciphertext the write path flushes. }
   DriveProtocolWritable(ASlot);
 end;
 
