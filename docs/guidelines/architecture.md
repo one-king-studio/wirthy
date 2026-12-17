@@ -15,9 +15,10 @@ rule:
 ```
     src/async      Async Core (first-party)   uses: nothing of ours
     src/support    leaf helpers               uses: async? (no — see below)
+    src/net        the reactor core           uses: async, support
     src/container  DI / service container     uses: support
     src/config     configuration              uses: support
-    src/log        structured logging         uses: support, async (AsyncQueue)
+    src/log        structured logging         uses: async, container, config
     src/events     event bus (local + IPC)    uses: support, log
     src/cache      cache contract             uses: support, log
     src/queue      jobs and workers           uses: support, log, events
@@ -27,9 +28,17 @@ rule:
     src/session    session store              uses: support, storage
     src/auth       authentication, guards     uses: support, session
     src/view       template rendering         uses: support
-    src/http       request/response/routing   uses: support, container, log
-    src/server     the kernel                 uses: http, container, log, config
+    src/http       request/response/routing   uses: support, net, container, log
+    src/server     the HTTP server app        uses: http, container, log, config
 ```
+
+**This ladder is the plan's shape** — see `docs/design/batteries-and-drivers.md`.
+The core framework libraries are **cache, queue, cluster and validation** (they
+plug into the reactor); everything else is a **driver**. That plan adds two
+entries to the ladder (`src/work` above `container`, `src/cluster` above
+`events`) and moves `validation` up beside `support`; the table above is updated
+when those moves land, and `LibOrder` in `tests/TestArchitecture.pas` is the
+source of truth.
 
 **`src/events` is a BUS, not a Laravel dispatcher.** It is an event bus with a
 buffer, owned by the main process: the main process and every worker can publish

@@ -3,6 +3,10 @@
 The index. One row per feature, with its artifact chain and verified status.
 A feature exists as a row here only once its `FEATURE.md` is written.
 
+**What gets built first** is set by `docs/design/batteries-and-drivers.md`: the
+**core framework libraries** — cache, queue, cluster, validation — plug into the
+reactor and ship with us; everything after is a **driver** to something external.
+
 ## Status vocabulary
 
 | Status | Means |

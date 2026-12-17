@@ -143,10 +143,11 @@ them extractable:
 ```
     src/async      (first-party, leaf-most — uses nothing of ours)
     src/support    leaf helpers
+    src/net        the reactor core (TReactorCore, IConnectionProtocol)
     src/container  dependency injection
     src/config
-    src/events
-    src/log
+    src/log        → depends on async, container, config
+    src/events     → depends on support, log
     src/cache
     src/queue      → depends on events, log
     src/storage
@@ -155,9 +156,16 @@ them extractable:
     src/session
     src/auth
     src/view
-    src/http       → request/response/routing; depends on support, container
-    src/server     → the kernel; depends on http, container, log, config
+    src/http       → request/response/routing; depends on support, net, container
+    src/server     → the HTTP server app; depends on http, container, log, config
 ```
+
+**The plan this order serves** is `docs/design/batteries-and-drivers.md`: the
+**core framework libraries** are cache, queue, cluster and validation (they plug
+into the reactor); everything else is a **driver**. That plan adds `src/work`
+and `src/cluster` to this ladder and moves `validation` up above `support` — the
+table here is updated when those land, and `LibOrder` in
+`tests/TestArchitecture.pas` is the source of truth.
 
 This is enforced by the build: each is a separate `-Fu` root, and
 `docs/guidelines/architecture.md` names the allowed edges. It is checked by a

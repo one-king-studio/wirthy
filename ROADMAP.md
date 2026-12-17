@@ -25,10 +25,12 @@ been read as a build order and it is not one:
 
 - **The tier numbers are priority, not sequence.** `Database` (#8) needs
   `Storage` (#16) and `Logging` (#13). Following the numbers as written violates
-  the one-way rule at step two. The buildable order is
-  `log → validation/view → storage → events → cache → database → session →
-  queue → auth`. **`log` and `events` are done**, so the live order is now
-  `cache → storage → validation → database → session → queue → auth`.
+  the one-way rule at step two. The **build order is the core-libraries-first
+  split** in `docs/design/batteries-and-drivers.md`: the core framework libraries
+  (cache, queue, cluster, validation) plug into the reactor and ship with us;
+  everything else is a driver. **`log` and `events` are done**, so the live order
+  is now `cache → queue → cluster → validation → storage → database → session →
+  auth`.
 - **The battery list is not a wish to be Laravel.** It exists because Wirthy
   ships no package manager, so the framework must supply what npm would.
 
@@ -53,7 +55,7 @@ been read as a build order and it is not one:
 | --- | --- |
 | Directory skeleton, one-way dependency rule | done |
 | Build/test/leak/isolation gates (`make check`) | done |
-| Async Core vendored, pinned, isolated | done |
+| Async Core first-party, isolated | done |
 | `TestArchitecture` enforcing the one-way rule | done |
 | Per-connection memory calibration | done |
 | Spec-chain templates and guidelines | done |
@@ -88,26 +90,36 @@ event bus and the cache are built on.
 What the framework must supply because there is no package manager, not because a
 web framework conventionally has it.
 
-**The numbers are priority, not sequence** — see the note at the top.
+**The split is the build order** — see `docs/design/batteries-and-drivers.md`.
+The **core framework libraries** are the ones that plug into `TReactorCore` and
+ship with us; everything else is a **driver** to something external. Build the
+core first: the framework *is* those libraries running in our reactor.
 
-Ordered by what a real application needs first, not by what is interesting.
+### Core framework libraries (build these first)
 
-| # | Feature | State | Notes |
-| --- | --- | --- | --- |
-| 7 | `Validation` | planned | request validation rules |
-| 8 | `Database` | planned | connection, migrations, **raw SQL** — no ORM, no query builder |
-| 9 | `Sessions` | planned | cookie + store; needs http and storage |
-| 10 | `Auth` | planned | guards, providers, password hashing |
-| 11 | `Views` | planned | template rendering, layouts, escaping |
-| 12 | `Events` | **done** | the event bus, `src/events` — supervisor-routed, drop-and-count |
-| 13 | `Logging` | **done** | `src/log` — structured, fire-and-forget, drained per reactor turn |
-| 14 | `Caching` | planned | cache contract; the RESP server on the reactor |
-| 15 | `Queues` | planned | jobs, workers, retries, delayed dispatch |
-| 16 | `Storage` | planned | local filesystem service |
+| Feature | State | Notes |
+| --- | --- | --- |
+| `Caching` | planned | **the first one** — the RESP server on `TReactorCore`; it is the battery the runtime is shaped by |
+| `Queues` | planned | reactor-pluggable: jobs, workers, retries, delayed dispatch |
+| `Cluster` | planned | multiple deployments; **blocked on lifting the supervisor out of `src/server`** (it is HTTP-bound today) |
+| `Validation` | planned | pure, over `TSerializable`; `support` is its only dependency |
+| `Events` | **done** | the event bus, `src/events` — supervisor-routed, drop-and-count |
+| `Logging` | **done** | `src/log` — structured, fire-and-forget, drained per reactor turn |
+
+### Drivers (after the core)
+
+| Feature | State | Notes |
+| --- | --- | --- |
+| `Database` | planned | connection, migrations, **raw SQL** — no ORM, no query builder |
+| `Storage` | planned | local filesystem service |
+| `Sessions` | planned | cookie + store; needs http and storage |
+| `Auth` | planned | guards, providers, password hashing |
+| `Views` | planned | template rendering, layouts, escaping |
 
 **Everything above is `planned` except `Events` and `Logging`, which are done
 and gated.** The first item in the live order is the **cache** — a RESP server on
-`TReactorCore` — because it is the battery the runtime itself is shaped by.
+`TReactorCore` — because it is the battery the runtime itself is shaped by. If the
+cache needs anything from `http` to run, the structure is wrong.
 
 **No ORM, and no query builder.** An ORM existed to save a human from typing SQL;
 that trade does not survive an agent writing the code, and a hand-written query is
