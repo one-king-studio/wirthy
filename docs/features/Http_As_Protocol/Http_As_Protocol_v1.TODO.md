@@ -1,7 +1,12 @@
 # Implementation Plan: HTTP As A Protocol v1
 
-**Related Specification:** `Http_As_Protocol_v1.SPEC.md`
+**Related Specification:** `Http_As_Protocol_v1.DONE.md` (was `.SPEC.md`)
 **Related Feature:** `FEATURE.md`
+
+**STATUS: DONE.** All five phases plus the unplanned Phase 2c are committed and
+gated: 902 tests, `make check` green (leak, isolation, boot smoke with TLS),
+`make bench SCALE=0.2` all 8 phases PASS. The divergences from the SPEC are
+recorded at the bottom of this file.
 
 ## Overview
 
@@ -127,47 +132,74 @@ Two bugs the existing suite caught, both worth remembering:
 Needed because Phase 3 deletes the built-in path and would take `--offload`,
 `/static` and `--proxy` dark.
 
-- [ ] `paPark` in `TProtocolAction` and `function OnResume: TProtocolAction` on
-      `IConnectionProtocol` (net/src)
-- [ ] `IProtocolHost` in `src/net`: `ParkOnWork` / `ParkOnOutbound` /
-      `ParkOnFile` / `Wake` / `TakeParked`
-- [ ] `TProtocolFactory` takes the host;
-      `TReactor` implements `IProtocolHost` by lifting `TryOutbound` + the
-      offload branch + `ServeFromFile` into methods
-- [ ] `THttpProtocol` owns the three hook properties and the precedence
+- [x] `paPark` in `TProtocolAction` and `IResumableProtocol.OnResume` —
+      **NOT** a method on `IConnectionProtocol` (that would give nine
+      implementors a method they never write); a separate interface, checked
+      with `Supports`. `TTlsProtocol` forwards it.
+- [x] `IProtocolHost` in `src/net`: `ParkOnWork`, `ParkOnOutbound`,
+      `TakeParked`, `CountRequest`, `NoteHandlerFailure`. **`ParkOnFile` was
+      dropped** — the file hook serves inline through `TFileBody` and never
+      parks.
+- [x] `TProtocolFactory(AHost, ASlot)`; `TReactorHost` (a separate
+      `TInterfacedObject`, plain back-pointer so no cycle) implements the host
+      by lifting the pool submit and `SubmitOutbound` out of `ServeRequests`
+- [x] `THttpProtocol` owns the three hook properties and the precedence
       outbound → file → offload → dispatch
-- [ ] **The sendfile trade (operator-approved):** the file path goes through a
-      bounded buffer as a producer, which DELETES `FileFd`/`FileOffset`/
-      `FileRemaining`, the sendfile branch in `OnWritable`, and `FTlsFileBuf`.
-      Record the zero-copy regression for `/static` with TLS off in the SPEC.
-- [ ] **Gate:** `make check`; `TestHttpReactor`'s offload and static tests over
-      the protocol path, with a factory set
+- [x] **The sendfile trade (operator-approved):** `HttpFileBody.pas`
+      (`TFileBody`), `BuildHeadTo`, and the deletion of `FileFd`/`FileOffset`/
+      `FileRemaining`, the sendfile branch and `FTlsFileBuf`
+- [x] **Gate:** `make check` 902 tests; `OffloadWorksOnTheProtocolPath` and
+      `AStaticFileIsServedOnTheProtocolPath` in `TestHttpReactor`
 
 ## Phase 3 — the reactor wiring
 
-- [ ] `CoreOnAccept` always sets `FProtocols[Slot] := FProtocolFactory`
-- [ ] Delete `ServeRequests`, `OnReadable`'s built-in branch, `OnWritable`'s
-      response branch, `ConnRecv`, `ConnSend`
-- [ ] **Gate:** `make check` — `TestHttpReactor`, the middleware suite, the boot
-      smoke
+- [x] `CoreOnAccept` always creates a protocol — the app's factory, else
+      `MakeHttpProtocol` (an ordinary `THttpProtocol`; the handler comes from
+      the **shared** dispatcher via `IHttpHooks.ApplyDispatch`, so the factory
+      passes nil)
+- [x] Delete `ServeRequests`, `ServeFromFile`, `BuildResponseFrom`,
+      `GrowReadBuffer`, the built-in `OnReadable`/`OnWritable` branches, the
+      sendfile state, `FScratch`, `FTlsFileBuf`. **`ConnRecv`/`ConnSend` stayed
+      until Phase 4** — they were the TLS seam.
+- [x] **Gate:** `make check`; the four defects this surfaced are in
+      `70681f9`: pipelined drain, rejected-request lifecycle, idle detection
+      (RequestStartMs), and a shutdown use-after-free
 
 ## Phase 4 — TLS as the wrap
 
-- [ ] `TTlsProtocol.Create(cred, inner)` when TLS is on; delete `StartTls`,
+- [x] `TTlsProtocol.Create(cred, inner)` on accept; delete `StartTls`,
       `DriveTls`, `CloseTls`, `FTlsSessions`, the two `TlsState` guards
-- [ ] The handshake deadline stays in the reactor sweep, keyed to
-      `(FProtocols[I] as TTlsProtocol).State = tlsWrappedHandshake`
-- [ ] `FTlsFileBuf` stays; its write queues through the protocol output
-- [ ] `boot_smoke.sh` gains a `--tls-self-signed` step (it has none today)
-- [ ] **Gate:** `make check`; `TestTlsReactor`'s 12 tests
+- [x] The handshake deadline stays in the sweep — **keyed to
+      `ITlsHandshakeProbe.HandshakePending`, not a class cast** (an
+      interface-to-class cast is not legal Pascal)
+- [x] `FTlsFileBuf` did not stay: it went with the sendfile path in 2c step 4
+- [x] `boot_smoke.sh` gains a `--tls-self-signed` step, and gates on a 200
+- [x] **Gate:** `make check`; `TestTlsReactor`'s 9 tests
 
 ## Phase 5 — close out
 
-- [ ] `make bench SCALE=0.2` — the throughput re-measure (SPEC §7: +3% measured,
-      gate is "inside the spread")
-- [ ] Update `SPEC.md` where the implementation diverged; rename to `.DONE.md`
-- [ ] Update the `FEATURES.md` row and `docs/features/Http_Reactor_Extraction/`
-      (step 4 done)
+- [x] `make bench SCALE=0.2` — **all 8 phases PASS** (`5fdd12f`). See the
+      divergence note below: the TLS-at-10k phase now ramps over 30 s, and the
+      decorator's handshake-latency regression was found and fixed (`ff38423`)
+- [x] `SPEC.md` divergences recorded; renamed to `.DONE.md`
+- [x] `FEATURES.md` row and `docs/features/Http_Reactor_Extraction/` (step 4)
+
+### Where the implementation diverged from the SPEC
+
+The SPEC is a plan; these are the places the code said something different and
+the plan was wrong. Each is a measured finding, not a preference.
+
+| SPEC said | Shipped |
+| --- | --- |
+| `TResponseSink` has one `Write` callback | `Context` + two PLC function pointers (`Reserve`/`Commit`): the serialiser needs a POINTER to write into, and `of object` would carry an interface reference per response |
+| `THttpProtocol` owns a `THttpDispatcher` and a `TRequestState` | it **adopts the reactor's** (one shared each) — a per-connection dispatcher had no router, middleware, observer or container |
+| three hooks live in the protocol | they do, plus `paPark` / `IProtocolHost` / `IResumableProtocol` (Phase 2c, discovered not planned) |
+| the file hook is sendfile | a bounded-buffer producer (`TFileBody`): a protocol hands out bytes, so kernel-to-socket copy is unreachable |
+| `(FProtocols[I] as TTlsProtocol).State` | `ITlsHandshakeProbe.HandshakePending` — the cast is not legal Pascal |
+| `FTlsFileBuf` stays | deleted with the sendfile path |
+| the throughput gate is a +3% re-measure | that number was the `--ws` seam; the TLS decorator's first cut cost 40–60% handshake p50 and was fixed (`ff38423`) |
+| "10,000 established, 0 failures" is the TLS-at-10k gate | failure count is a bad acceptance test: the 10 s deadline is now enforced where the old path skipped `csWriting` connections. Ramp 30 s (1 worker) or use 4 workers |
+
 
 ## A constraint on every phase: DI stays optional
 

@@ -311,3 +311,35 @@ regressed; the decorator is ready for the day HTTP becomes a protocol.
 
 **Not to do:** do NOT make `TlsEnabled` force `ProtocolFactory` — that trades a
 working TLS server with routing for a TLS server without it.
+
+## Step 4 — DONE (`ea65f3b`, `0d977cf`, part of `Http_As_A_Protocol`)
+
+The blocker above is gone: HTTP's default path IS a protocol now, so
+`TTlsProtocol` wraps it uniformly for every connection.
+
+- `CoreOnAccept` creates the protocol (the app's factory, else
+  `MakeHttpProtocol`) and then wraps it: `if FTlsEnabled then FProtocols[Slot] :=
+  TTlsProtocol.Create(FTlsCred, FProtocols[Slot])`.
+- deleted: `StartTls`, `DriveTls`, `CloseTls`, `FTlsSessions` (the array and its
+  construction), the two `TlsState` guards in `OnReadable`/`OnWritable`, and the
+  TLS branches of `ConnRecv`/`ConnSend` — those two are plain `fpRecv`/`fpSend`
+  now, because the bytes on the wire are ciphertext the decorator owns.
+- the handshake deadline stayed in the reactor sweep, keyed to a new
+  `ITlsHandshakeProbe.HandshakePending` — **not** `(FProtocols[I] as
+  TTlsProtocol).State`, which is not legal Pascal (an interface has no static
+  relationship to its implementor).
+- `FTlsFileBuf` did not survive: it was already deleted with the sendfile path
+  when the file hook became a bounded-buffer producer (2c step 4).
+- `boot_smoke.sh` gained a `--tls-self-signed` step (a second server on PORT+1,
+  `https /health` 200 with `curl -k`).
+- gate: `TestTlsReactor`'s 9 tests, `make check` (902 tests, leak, isolation,
+  boot smoke with TLS).
+
+**A regression the wrap introduced and that was found by the bench**
+(`ff38423`): the decorator made TLS handshake p50 40–60% worse under concurrency
+at identical aggregate throughput, because the fd-backed session used to write
+ciphertext inside its own handshake step while the decorator queued it and armed
+write interest — an extra event-loop turn per flight. `SendOrQueue` (try a
+direct non-blocking send before queueing) plus a bounded pull-and-drain loop
+restored it: p50 at 2,000 connections 3,171 ms → 1,988 ms (baseline 1,978);
+p50 at 10,000 15,459 ms → 8,560 ms (baseline 9,840).
