@@ -41,7 +41,20 @@ type
   TTlsProtoState = (tlsWrappedHandshake, tlsWrappedReady, tlsWrappedFailed,
     tlsWrappedClosed);
 
-  TTlsProtocol = class(TInterfacedObject, IConnectionProtocol, IResumableProtocol)
+  { Asks a WRAPPED protocol whether its TLS handshake is still in flight.
+
+    WHY AN INTERFACE AND NOT A CAST. `FProtocols[I] as TTlsProtocol` is not
+    legal Pascal here: an interface has no static relationship to its
+    implementor, so the cast is rejected. One Supports call is the idiom this
+    seam already uses (IResumableProtocol, IHttpHooks) and it costs one query
+    per slot per sweep. A protocol that does not implement this is not TLS. }
+  ITlsHandshakeProbe = interface
+    ['{A7E4C21B-58D3-4B96-9C0F-2D6E8A1B4C73}']
+    function HandshakePending: Boolean;
+  end;
+
+  TTlsProtocol = class(TInterfacedObject, IConnectionProtocol, IResumableProtocol,
+    ITlsHandshakeProbe)
   private
     FInner: IConnectionProtocol;
     FTls: ITlsMemorySession;
@@ -80,6 +93,10 @@ type
       inner protocol answers on resume is encrypted and handed out here. A
       wrapper whose inner cannot resume answers paContinue - nothing to say. }
     function OnResume: TProtocolAction;
+    { ITlsHandshakeProbe: True while the handshake is still in flight, so the
+      reactor's sweep can apply the handshake deadline without knowing what a
+      TTlsProtocol is. }
+    function HandshakePending: Boolean;
     function TakeOutput: TSlice;
     procedure OnClosed;
     function TakeUpgrade: IConnectionProtocol;
@@ -357,6 +374,17 @@ end;
 
 function TTlsProtocol.TakeOutput: TSlice;
 begin
+  { PULL THE INNER PROTOCOL WHEN OUR BUFFER IS EMPTY. OnData already does this
+    during a read, but a STREAMED body is pulled by the reactor's write path:
+    after the first flush it calls TakeOutput again, and with no readable event
+    there is no OnData to trigger the next chunk. Without this the body stopped
+    after the head - measured as 0 of 9000 bytes over TLS. }
+  if (FOutLen = 0) and (FState in [tlsWrappedReady, tlsWrappedHandshake]) and
+     (not FUpgradeReady) then
+  begin
+    PushInnerOutput;
+    CollectCiphertext;
+  end;
   if FOutLen = 0 then
     Exit(SliceEmpty);
   { Move the accumulated ciphertext into the HANDED buffer: the slice stays
@@ -434,6 +462,11 @@ end;
 function TTlsProtocol.IsLongLived: Boolean;
 begin
   Result := FInnerLongLived;
+end;
+
+function TTlsProtocol.HandshakePending: Boolean;
+begin
+  Result := FState = tlsWrappedHandshake;
 end;
 
 end.

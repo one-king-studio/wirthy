@@ -29,8 +29,8 @@ uses
   NetBufferPool, NetAsyncBridge, AsyncBase, AsyncScheduler, ServerWorkPool,
   Arena, HttpResponse, HttpLifecycle, HttpRouter, HttpContext,
   ContainerRegistry, NetTls, HttpMiddleware, NetProtocol, NetOutbound, NetListen,
-  NetTlsCert, NetReactorCore, HttpRespond, HttpRequestState, HttpDispatch,
-  HttpProtocol,
+  NetTlsCert, NetTlsProtocol, NetReactorCore, HttpRespond, HttpRequestState,
+  HttpDispatch, HttpProtocol,
   LogCore, LogFacade,
   EventBus, EventIpc;
 
@@ -1204,6 +1204,7 @@ var
   I: Integer;
   Now64: Int64;
   P: PConnection;
+  Probe: ITlsHandshakeProbe;
 begin
   Now64 := Int64(GetTickCount64);
   for I := 0 to ConnectionCount - 1 do
@@ -1223,9 +1224,15 @@ begin
 
       HandshakeDeadlineMs is 0 for a plaintext connection and is cleared when the
       handshake completes, so this is one comparison on a path that is already
-      walking every slot. }
+      walking every slot.
+
+      WHETHER A HANDSHAKE IS IN FLIGHT IS THE WRAPPER'S ANSWER, not a field on
+      the connection: the TLS decorator owns the state machine now, and an
+      interface-to-class cast is not legal Pascal. One Supports per slot per
+      sweep. }
     if (HttpFor(P)^.HandshakeDeadlineMs <> 0) and
-       (HttpFor(P)^.TlsState = tlsHandshake) and
+       Supports(FProtocols[I], ITlsHandshakeProbe, Probe) and
+       Probe.HandshakePending and
        (Now64 - HttpFor(P)^.HandshakeDeadlineMs > FHandshakeTimeoutMs) then
     begin
       CloseConnection(I);
@@ -1906,12 +1913,12 @@ begin
     Hooks.ApplyDispatch(FDispatcher, FRequestState);
   end;
 
-  { TLS FIRST, before any byte is read. StartTls may close the connection
-    itself, in which case State is already ccFree and the core will not re-arm
-    it. }
-  StartTls(Slot);
-  if AConn^.State = ccFree then
-    Exit;
+  { TLS WRAPS THE PROTOCOL. Phase 4: no session table, no fd-driven handshake
+    and no TLS branch in the I/O helpers - a decorator that encrypts what the
+    inner protocol produces. The wrapper is created AFTER the inner one, so the
+    handshake begins on the first readable event like any other protocol. }
+  if FTlsEnabled then
+    FProtocols[Slot] := TTlsProtocol.Create(FTlsCred, FProtocols[Slot]);
 
   if Assigned(FOnConn) then
     FOnConn(True);
