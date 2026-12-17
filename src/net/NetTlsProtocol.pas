@@ -339,7 +339,16 @@ begin
       Exit(FState = tlsWrappedClosed);
     if FUpgradeReady then
       Exit(True);
-  until (FOutLen = Before) and (AAction <> paRespond);
+    { PROGRESS IS NEW CIPHERTEXT: if FOutLen did not grow, this pass produced
+      nothing to send and there is nothing left to do.
+
+      The old condition also required `AAction <> paRespond`, which is FALSE
+      after the inner protocol has answered - so the loop ran to its 64-lap
+      guard on EVERY request. That is the TLS throughput regression the full
+      bench found (TLS cost -17.8% on the pre-Phase-4 baseline, -40.6% after
+      the decorator): ~62 wasted mbedtls_ssl_read calls per request. It was
+      always there, but only --ws connections paid it before Phase 4. }
+  until FOutLen = Before;
   if not FUpgradeReady then
     AAction := paContinue;
 end;
