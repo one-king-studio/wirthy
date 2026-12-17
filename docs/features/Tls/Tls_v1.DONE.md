@@ -211,7 +211,10 @@ has needed it.
       file's PLAINTEXT on the wire after a valid handshake. It now falls back to
       read + `ConnSend` through a 16 KiB bounce buffer when `TlsState <> tlsPlain`.
       Zero-copy and end-to-end encryption are mutually exclusive — that copy is
-      the price.
+      the price. **SUPERSEDED by `Http_As_Protocol`:** there is no `sendfile` path
+      and no `FTlsFileBuf` any more — a file is a bounded-buffer producer
+      (`HttpFileBody.TFileBody`) that works identically under TLS and plaintext,
+      and the TLS branch of the file path is gone with `ConnSend`'s TLS code.
 - [x] **Client mode refuses instead of failing oddly.** `CaPem` is accepted but
       never passed to `conf_ca_chain`, so `VERIFY_REQUIRED` would validate the
       server against an EMPTY chain and every connection would fail — looking like

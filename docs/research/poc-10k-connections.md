@@ -2,6 +2,13 @@
 
 # POC result: 10,000 concurrent connections on one thread
 
+> **DATED SNAPSHOT.** Its tables are left as measured. The `/static … sendfile`
+> rows describe a mechanism that no longer exists: a file is a bounded-buffer
+> producer (`HttpFileBody.TFileBody`) since `Http_As_Protocol`, for plaintext and
+> TLS alike. Current figures: `docs/research/benchmarks.md`
+> ("Last full re-measure: 2026-12-17"): 10,000 connections on one thread at
+> **31.3 MB** peak RSS, 0 failures.
+
 Measured on Linux x86-64, FPC 3.3.1, single-threaded reactor
 (`src/server/ServerHttpReactor.pas`), epoll driver, `Redis`-free, no async
 framework. Client: `examples/loadgen.pas`, one OS thread per connection

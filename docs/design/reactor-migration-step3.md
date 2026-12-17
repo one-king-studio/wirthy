@@ -6,6 +6,12 @@ the *traps* below are what made it possible — a later migration of another
 protocol, or a re-derivation of this one, should follow it rather than rediscover
 them.
 
+> **LATER (2026-12-17, `Http_As_Protocol`):** the plan below names `FTlsSessions`,
+> `StartTls`, `CloseTls` and `ConnRecv`/`ConnSend`'s TLS branches — all of those
+> were DELETED when TLS became a decorator around the protocol (Phase 4). Read
+> this as the historical plan that got the loop extracted, not as a description of
+> today's TLS wiring.
+
 ## Why it had to be all-or-nothing
 
 `TReactor.Run` waits on `FMultiplexer`; `TReactorCore.Run` waits on its own

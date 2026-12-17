@@ -26,6 +26,29 @@ logging −22.9% (floor −4.3%). **The extraction is throughput-neutral**; the
 tables below are not rewritten for it, because a second 1 s pass that matches the
 first to within its own noise is the result, not a new record.
 
+**Last full re-measure: 2026-12-17**, `make bench` at **SCALE=1** (5 s per
+measurement, `build/bench/full-2026-12-17-final.txt`), after `Http_As_Protocol`
+closed out: one HTTP path (every connection is a `THttpProtocol`) and TLS as a
+decorator around it. All eight phases passed. **The figures below are not
+rewritten** — this is a snapshot, and the per-run document supersedes nothing —
+but three things changed and are recorded here because they are corrections, not
+noise:
+
+- **TLS cost per request reads −16.6% here** (plain 84,660 → tls 70,611), not the
+  −28.5% in the table below. Two bugs were found by this re-measure and fixed:
+  `TTlsProtocol.Pump` spun to its 64-lap guard on every request (`699f52c`), and
+  the pull loop's 16-iteration cap dropped write interest with a body still
+  pending (`e898189`, which was `/static` 1 MiB reading **0 req/s** — it now
+  reads 1,244 / 2,294 / 4,585 at 1/2/4 workers).
+- **`/static` is no longer sendfile.** The file hook serves through a bounded
+  buffer (`src/http/HttpFileBody.pas`, `TFileBody`), so the `/static` rows are
+  buffered too and the `sendfile` column label in the table below is stale. The
+  zero-copy 1 MiB claim ("5.30 GB/s, flat ~5.6 MB RSS") no longer describes the
+  code: `/static` 1 MiB is now 1,244 req/s at 5.98 MB peak (1 worker), 4,585 at
+  4 workers (4.81 GB/s) — the copy is CPU work, so it now scales with workers.
+- **The `--ws` seam entry is historical.** `ProtocolFactory` is no longer the
+  opt-in to a second path; there is only one path.
+
 
 ## How to run it
 

@@ -62,7 +62,7 @@ Every figure has a `make bench` phase that reproduces it — see
 | --- | --- |
 | **Reactor core** — accept, slots, epoll/poll, protocol seam | ✔ |
 | **HTTP** — parser, router (104 ns/match, flat to 10k routes), middleware, lifecycle | ✔ |
-| **TLS** — mbedTLS, non-blocking handshake, no sendfile under TLS (by design) | ✔ |
+| **TLS** — mbedTLS, wrapped around the protocol as a decorator; every body goes through a bounded buffer, so nothing bypasses encryption | ✔ |
 | **WebSocket** — RFC 6455, Autobahn-clean | ✔ |
 | **Clustering** — `SO_REUSEPORT`, supervisor-as-reactor, worker restarts | ✔ |
 | **Serialization** — `TValue` with RESP3 and JSON codecs | ✔ |
@@ -147,8 +147,9 @@ begin
 end;
 ```
 
-Streamed bodies, `sendfile` for static files and an offload hook for work that
-must not block the loop are in [`docs/features/`](docs/features/).
+Streamed bodies, static files served through a bounded buffer (no `sendfile`)
+and an offload hook for work that must not block the loop are in
+[`docs/features/`](docs/features/).
 
 ---
 

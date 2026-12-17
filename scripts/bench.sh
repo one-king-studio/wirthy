@@ -1,5 +1,5 @@
 #!/bin/sh
-# bench.sh — comprehensive throughput benchmark: plaintext, buffered, sendfile.
+# bench.sh — comprehensive throughput benchmark: plaintext and buffered bodies.
 #
 # Usage: scripts/bench.sh [port] [duration_seconds]
 #
@@ -8,11 +8,15 @@
 #   1. REQUEST RATE. Small responses over keep-alive. This is where the reactor
 #      and the parser are the cost. Use /health (constant) and /probe (echoes).
 #
-#   2. FILE SERVING. A buffered body (/big) against a zero-copy one (/static).
-#      Same bytes out, different path through the kernel. /big copies them into
-#      the write buffer; /static hands the fd to sendfile so the body never
-#      enters process memory. The interesting column here is BYTES/s, not
-#      requests/s, because the response size dominates.
+#   2. FILE SERVING. Two body shapes at matched sizes: /big is generated into
+#      the write buffer, /static is read from a file through a bounded buffer
+#      (`HttpFileBody.TFileBody`). NEITHER is sendfile any more - the file hook
+#      became a bounded-buffer producer when HTTP became a protocol, because a
+#      protocol hands out bytes and kernel-to-socket copy is unreachable from
+#      it. The rows are still labelled by the old mechanism in the table below;
+#      the labels are kept so runs stay comparable, not because the mechanism
+#      survives. The interesting column here is BYTES/s, not requests/s,
+#      because the response size dominates.
 #
 # CLIENT CHOICE. `wrk` when installed, `ab` otherwise. wrk is multi-threaded and
 # therefore the more trustworthy figure; ab is single-threaded and becomes the
@@ -43,9 +47,9 @@ SIZES="1024 65536 1048576"
 # BENCH_TLS=1 runs the WHOLE endpoint table over TLS instead of plaintext. This
 # is not a nice-to-have: without it TLS had only ever been measured on /health,
 # so the per-endpoint cost was unknown - and /static is the row that matters
-# most, because sendfile CANNOT work under TLS. The kernel moves those bytes
-# without userspace involvement, so they cannot be encrypted; the honest
-# expectation is that /static collapses toward the /big (buffered) path.
+# most. Both file paths go through a bounded buffer now, so TLS and plaintext
+# pay the same copy; the comparison is still worth making because it prices
+# the encrypt/decrypt on top.
 if [ "${BENCH_TLS:-0}" = 1 ]; then
   SCHEME=https
   TLSFLAG=--tls-self-signed
@@ -89,8 +93,10 @@ fi
 [ -x "$SERVER" ] || { echo "no $SERVER — run 'make server' first" >&2; exit 1; }
 
 # --- one static file per size, on a REAL filesystem -------------------------
-# NOT tmpfs: sendfile from tmpfs is a memcpy and measures nothing. /tmp is tmpfs
-# on this machine, so prefer the build tree (real disk, and gitignored).
+# NOT tmpfs: a page-cache-resident file on tmpfs measures memcpy and nothing
+# about the disk path (/tmp is tmpfs on this machine), so prefer the build tree
+# (real disk, and gitignored). The file is read through a bounded buffer, so
+# this row prices the read+copy, not a zero-copy sendfile that no longer exists.
 mkdir -p build/bench
 for SZ in $SIZES; do
   F="build/bench/static-$SZ.bin"
@@ -290,9 +296,12 @@ run_one "/probe (echo)"         "$SCHEME://127.0.0.1:$PORT/probe"  50
 # just the router. wrk only does GET, hence the Lua script.
 run_one "/json (POST, codec)" "$SCHEME://127.0.0.1:$PORT/json" 50 scripts/post_json.lua
 
-# --- 2. file serving: buffered vs zero-copy, matched sizes ------------------
-# /big builds the body into the write buffer. /static sendfile()s it.
-# At 1 KiB the difference is noise; at 1 MiB it is the whole point.
+# --- 2. file serving: two body shapes, matched sizes ------------------------
+# /big builds the body into the write buffer. /static reads it from a file
+# through a bounded buffer (`TFileBody`). The row label still says "sendfile"
+# so runs stay comparable; the mechanism has not been sendfile since the file
+# hook became a producer. At 1 KiB the difference is noise; at 1 MiB it is the
+# whole point.
 for SZ in $SIZES; do
   run_one "/big   ${SZ}B buffered" "$SCHEME://127.0.0.1:$PORT/big?n=$SZ" 50
 done
@@ -320,15 +329,16 @@ for SZ in $SIZES; do
   done
   [ "$READY" = 1 ] || { echo "/static ${SZ}B: server never became ready" >&2; continue; }
 
-  run_one "/static ${SZ}B sendfile" "$SCHEME://127.0.0.1:$PORT/static" 50
+  run_one "/static ${SZ}B file" "$SCHEME://127.0.0.1:$PORT/static" 50
 done
 
 echo
 echo "Read it like this:"
 echo "  - REQ/s is the reactor. /health vs /probe shows what parsing costs."
 echo "  - BYTES/s is the file path. Compare /big and /static at the SAME size:"
-echo "    equal BYTES/s with sendfile means zero copies bought no throughput -"
-echo "    which is expected on a loopback, where the kernel copy is cheap."
+echo "    /big generates into the write buffer, /static reads a file through a"
+echo "    bounded buffer (TFileBody) - neither is sendfile any more, so the two"
+echo "    rows differ by the read+copy, not by zero-copy."
 echo "  - Three memory columns, because one is not enough:"
 echo "      PEAK_KB     sampled every 50 ms during the run (may step over a spike)"
 echo "      HWM_KB      kernel high-water mark, cannot miss a transient"

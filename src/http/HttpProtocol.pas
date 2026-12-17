@@ -7,13 +7,14 @@ unit HttpProtocol;
   back an action; everything above it (`src/http`'s parser and response) never
   learns a descriptor exists.
 
-  PHASE 2 (docs/features/Http_As_Protocol/): the DISPATCH CASCADE moved in here.
-  The built-in path used to be the only one with a router, middleware, a request
-  lifecycle and request scopes - `THttpDispatcher` owned all of it and this
-  adapter answered from a bare handler. Now this unit OWNS a `THttpDispatcher`
-  and a `TRequestState`, so a routed route, a middleware link, a lifecycle
-  observer and a streamed body all behave on the protocol path exactly as they
-  did on the built-in one.
+  THIS IS THE ONLY HTTP PATH. `Http_As_Protocol` finished: `CoreOnAccept`
+  creates a `THttpProtocol` for every connection (the app's factory, else
+  `MakeHttpProtocol`), so there is no built-in byte path left in the reactor.
+  The dispatch cascade - router, middleware, lifecycle, streaming - lives here.
+  The protocol ADOPTS the reactor's shared `THttpDispatcher` and
+  `TRequestState` (`IHttpHooks.ApplyDispatch`): one of each serves every
+  connection on the thread, which is what gives the protocol path the router,
+  middleware chain, observer and container the reactor was configured with.
 
   SERIALISATION IS STILL THE ONE SERIALISER. `HttpRespond.BuildResponseFromTo`
   writes through a `TResponseSink`; the sink here APPENDS to FOutput rather than
@@ -27,10 +28,13 @@ unit HttpProtocol;
   nowhere to park: the seam has no wake path, so the connection simply waits for
   the next readable event. Stated rather than hidden.
 
-  THE THREE HOOKS ARE NOT HERE. `Offload`, `Outbound` and `FileHook` are reactor
-  machinery (a work pool, `FCore.SubmitOutbound`, sendfile in the write path) and
-  `TProtocolAction` has no value that means "park me; something will wake me".
-  They stay in the reactor until the seam grows one. }
+  THE THREE HOOKS ARE HERE (Phase 2c). `Offload`, `Outbound` and `FileHook` are
+  POLICY and live on the protocol; the loop's machinery behind them is reached
+  through `IProtocolHost` (`ParkOnWork`, `ParkOnOutbound`, `TakeParked`) when a
+  hook claims a request. The protocol parks (`paPark`) and answers on resume
+  through `IResumableProtocol.OnResume`. A file is served INLINE through a
+  bounded buffer (`HttpFileBody.TFileBody`) - it never parks, because a
+  protocol hands out bytes and kernel-to-socket copy is unreachable from it. }
 
 {$mode delphi}{$H+}
 

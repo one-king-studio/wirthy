@@ -81,6 +81,11 @@ The response path copies the whole body into ONE pooled buffer capped at
 file handler needs `sendfile`, not a buffer. Recorded as a distinct issue: it is a
 *buffering* decision, not the *blocking* one under test.
 
+**LATER (2026-12-17):** the cap and the truncation are gone — a file is streamed
+through a bounded buffer (`HttpFileBody.TFileBody`, one 16 KiB chunk per read),
+so a large file never needs one big buffer. `sendfile` is no longer used: a
+protocol hands out bytes, and kernel-to-socket copy is unreachable from it.
+
 ---
 
 # After the offload pool: 254 rps -> 107,667 rps under the same blocking load

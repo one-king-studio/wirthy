@@ -50,7 +50,7 @@ Every row is a requirement on **our** code. `Test` is a fpcunit method in
 | --- | --- | --- |
 | D1 | Application bytes survive the round trip in both directions | `TNetTlsTest.DataSurvivesTheRoundTrip` |
 | D2 | A connection mid-handshake never answers HTTP in the clear: a plaintext request to a TLS port gets no HTTP bytes | `TTlsReactorTest.PlaintextOnATlsPortNeverGetsAnHttpResponse`, with `ATlsClientOnTheSameServerIsServed` as the positive control |
-| D3 | A file served over TLS arrives **byte-identical** and its plaintext is **not readable on the socket** (the observable consequence of never using `sendfile` there) | `TTlsReactorTest.AFileServedOverTlsArrivesIntactAndEncrypted`, `FileBodyIsNotReadableOnTheTlsSocket`; positive control `AFileServedInPlaintextIsVisibleOnTheWire` |
+| D3 | A file served over TLS arrives **byte-identical** and its plaintext is **not readable on the socket** (the observable consequence of the body passing through the TLS session rather than bypassing it) | `TTlsReactorTest.AFileServedOverTlsArrivesIntactAndEncrypted`, `FileBodyIsNotReadableOnTheTlsSocket`; positive control `AFileServedInPlaintextIsVisibleOnTheWire` |
 | D4 | A plaintext connection still flushes its response (the over-broad guard bug) | `THttpReactorTest.ServesTwoRequestsOnOneConnection` |
 | D5 | A request pipelined straight after the handshake is served, rather than sitting in the session's buffer forever | `TTlsReactorTest.ARequestPipelinedAfterTheHandshakeIsServed` — **asserts the observable property only; it does NOT exercise the drain** (see below) |
 
@@ -76,6 +76,10 @@ all three data-path rows are written.
   inverting the TLS file-fallback condition to use `sendfile` under TLS fails
   both D3 tests — the body arrives empty and the marker appears on the socket.
   The plaintext positive control proves the marker IS visible without TLS.
+  **Since `Http_As_Protocol` there is no `sendfile` path at all** — a file is a
+  bounded-buffer producer (`TFileBody`) for plaintext and TLS alike, so the
+  premise is now "the body goes through the session", not "sendfile is avoided".
+  The two tests assert exactly that and still pass.
 
 - **D5 asserts the property but NOT the drain, and this is established by
   mutation, not assumed.** `ARequestPipelinedAfterTheHandshakeIsServed` passes

@@ -286,6 +286,14 @@ type
     { And the same for a static file: served through a bounded buffer by the
       protocol, with Content-Length rather than chunked framing. }
     procedure AStaticFileIsServedOnTheProtocolPath;
+    { A body BIGGER THAN THE PULL-LOOP CAP. The reactor pulls output in a
+      bounded loop (16 iterations per turn) so a chatty producer cannot
+      monopolise the loop - and when the cap is hit it must re-arm write
+      interest, because there is no readable event to come back for. Without
+      that, a 1 MiB static file answered 200 and hung after 245,760 bytes
+      (head + 15 chunks). The 64-100 KiB files the other tests use sit UNDER
+      the cap and could not catch it. }
+    procedure AStaticFileLargerThanThePullCapIsDelivered;
     procedure StreamsAChunkedBody;
     procedure StreamedBodyIsComplete;
     procedure LifecycleObservesAServedRequest;
@@ -1701,6 +1709,47 @@ begin
     end;
   finally
     Maker.Free;
+  end;
+end;
+
+procedure THttpReactorTest.AStaticFileLargerThanThePullCapIsDelivered;
+var
+  Path: string;
+  F: TFileStream;
+  Body, Got: AnsiString;
+  HdrEnd: Integer;
+begin
+  { 1 MiB: 64 chunks of 16 KiB, four times the pull loop's 16-chunk cap. The
+    other static tests use 64-100 KiB, which is UNDER the cap and passed even
+    while the bug was live. }
+  Path := IncludeTrailingPathDelimiter(GetTempDir(False)) +
+    'wirthy-static-1m.bin';
+  Body := StringOfChar('C', 1024 * 1024);
+  F := TFileStream.Create(Path, fmCreate);
+  try
+    F.WriteBuffer(Body[1], Length(Body));
+  finally
+    F.Free;
+  end;
+
+  StartServer;
+  try
+    FHandler.StaticPath := Path;
+    Got := Exchange('GET /static HTTP/1.1'#13#10'Host: t'#13#10#13#10,
+      Length(Body) + 512);
+    AssertTrue('status 200, got: [' + Copy(Got, 1, 40) + ']',
+      Pos('HTTP/1.1 200', Got) = 1);
+    AssertTrue('Content-Length is the file size',
+      Pos('Content-Length: ' + IntToStr(Length(Body)), Got) > 0);
+    HdrEnd := Pos(#13#10#13#10, Got);
+    AssertTrue('header terminator found', HdrEnd > 0);
+    { THE ASSERTION THAT MATTERS: the WHOLE body. Hitting the cap without
+      re-arming write interest left 245,760 of 1,048,576 bytes. }
+    AssertEquals('the whole 1 MiB body arrived',
+      Length(Body), Length(Got) - (HdrEnd + 3));
+  finally
+    StopServer;
+    DeleteFile(Path);
   end;
 end;
 

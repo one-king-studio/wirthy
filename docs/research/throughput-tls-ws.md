@@ -1,5 +1,13 @@
 # Throughput: plain, TLS, and with the WebSocket protocol seam
 
+> **SUPERSEDED (2026-12-17, `Http_As_Protocol`).** This is a dated snapshot and
+> its tables are left as measured. The three rows it compares no longer exist:
+> there is **one HTTP path** (every connection is a `THttpProtocol`), so "plain
+> (built-in byte path)" and "`--ws` (protocol seam on)" are the same code now,
+> and `--ws` is no longer the opt-in to a second path. Current figures:
+> `docs/research/benchmarks.md` ("Last full re-measure: 2026-12-17") — TLS cost
+> **−16.6%** (plain 84,660 → tls 70,611) after two decorator bugs were fixed.
+
 Release build, `ab -k -n 60000 -c 50` on `/health`, three runs each, same machine,
 nothing else running. TLS and WebSocket are **runtime flags**, so this compares
 one binary rather than three builds.
