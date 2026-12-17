@@ -53,6 +53,14 @@ type
     procedure HelloThreeSwitchesToResp3MapsAndHelloTwoSwitchesBack;
     procedure HelloWithAnUnknownVersionIsNoProto;
     procedure InfoReportsTheSections;
+    { Batch 3: the fatal paths, the caps and the buffer shrink. }
+    procedure AMalformedFrameRepliesAndCloses;
+    procedure AnOversizedInputRepliesAndCloses;
+    procedure ANonStringArgumentRepliesAndCloses;
+    procedure AnEmptyCommandRepliesAndCloses;
+    procedure APipelineIsBoundedAtSixtyFourPerTurn;
+    procedure OutputIsCappedAndTheRestStaysBuffered;
+    procedure BuffersShrinkBackAfterUse;
   end;
 
 implementation
@@ -367,6 +375,142 @@ begin
   { An unknown section yields an empty bulk string, not an error. }
   AssertEquals('an unknown section is empty', '$0'#13#10#13#10,
     Send(Cmd(['INFO', 'nonsense'])));
+end;
+
+procedure TCacheProtocolTest.AMalformedFrameRepliesAndCloses;
+var
+  Act: TProtocolAction;
+begin
+  Act := ActionOf('*+bogus'#13#10);
+  AssertEquals('closes', Ord(paClose), Ord(Act));
+  AssertEquals('with a protocol error', Ord(cfBadFrame), Ord(FProto.LastFatal));
+  AssertTrue('and said so', Pos('-ERR Protocol error:', Send('')) = 1);
+end;
+
+procedure TCacheProtocolTest.AnOversizedInputRepliesAndCloses;
+var
+  P: TCacheProtocol;
+  Cfg: TCacheProtocolConfig;
+  Big: AnsiString;
+  Act: TProtocolAction;
+  OutSlice: TSlice;
+begin
+  Cfg := DefaultCacheProtocolConfig(FStore);
+  Cfg.MaxBufferedCommandBytes := 64;
+  P := TCacheProtocol.Create(FStore, Cfg, nil, 0);
+  try
+    SetLength(Big, 200);
+    FillChar(Big[1], 200, Ord('a'));
+    Act := P.OnData(SliceOf(@Big[1], 200));
+    AssertEquals('closes', Ord(paClose), Ord(Act));
+    AssertEquals('as input too large', Ord(cfInputTooLarge), Ord(P.LastFatal));
+    OutSlice := P.TakeOutput;
+    AssertTrue('with the reply',
+      Pos('-ERR Protocol error: request too large', string(SliceText(OutSlice))) = 1);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.ANonStringArgumentRepliesAndCloses;
+var
+  Act: TProtocolAction;
+begin
+  { A command whose argument is an integer, not a string: not framing the
+    protocol, so it closes. }
+  Act := ActionOf('*2'#13#10'$4'#13#10'PING'#13#10':42'#13#10);
+  AssertEquals('closes', Ord(paClose), Ord(Act));
+end;
+
+procedure TCacheProtocolTest.AnEmptyCommandRepliesAndCloses;
+var
+  Act: TProtocolAction;
+begin
+  Act := ActionOf('*0'#13#10);
+  AssertEquals('closes', Ord(paClose), Ord(Act));
+  AssertEquals('as an empty command', Ord(cfEmptyCommand), Ord(FProto.LastFatal));
+end;
+
+procedure TCacheProtocolTest.APipelineIsBoundedAtSixtyFourPerTurn;
+var
+  Wire, Got: AnsiString;
+  I, Pings: Integer;
+  Act: TProtocolAction;
+  OutSlice: TSlice;
+begin
+  { 65 pings in one send: the first call answers 64, the empty-slice drain
+    answers the last (P2 is what makes the drain happen). }
+  Wire := '';
+  for I := 1 to 65 do
+    Wire := Wire + Cmd(['PING']);
+  Act := FProto.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+  AssertEquals('respond', Ord(paRespond), Ord(Act));
+  OutSlice := FProto.TakeOutput;
+  Got := AnsiString(SliceText(OutSlice));
+  Pings := 0;
+  I := 1;
+  while I + 6 <= Length(Got) do
+  begin
+    if Copy(Got, I, 7) = '+PONG'#13#10 then
+      Inc(Pings);
+    Inc(I, 7);
+  end;
+  AssertEquals('64 replies in the first call', 64, Pings);
+  { One PING command is 14 bytes: *1\r\n$4\r\nPING\r\n }
+  AssertEquals('one ping left buffered', 14, FProto.PendingInputBytes);
+
+  Act := FProto.OnData(SliceEmpty);
+  OutSlice := FProto.TakeOutput;
+  AssertEquals('the drain answers the last', '+PONG'#13#10, SliceText(OutSlice));
+  AssertEquals('and nothing is left', 0, FProto.PendingInputBytes);
+end;
+
+procedure TCacheProtocolTest.OutputIsCappedAndTheRestStaysBuffered;
+var
+  P: TCacheProtocol;
+  Cfg: TCacheProtocolConfig;
+  Wire: AnsiString;
+  I: Integer;
+  OutSlice: TSlice;
+begin
+  Cfg := DefaultCacheProtocolConfig(FStore);
+  Cfg.MaxOutputBytes := 64;
+  P := TCacheProtocol.Create(FStore, Cfg, nil, 0);
+  try
+    Wire := '';
+    for I := 1 to 20 do
+      Wire := Wire + Cmd(['PING']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    OutSlice := P.TakeOutput;
+    AssertTrue('the first take is within the cap', OutSlice.Len <= 64);
+    AssertTrue('and the rest is still buffered', P.PendingInputBytes > 0);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.BuffersShrinkBackAfterUse;
+var
+  P: TCacheProtocol;
+  Cfg: TCacheProtocolConfig;
+  Big: AnsiString;
+  Wire: AnsiString;
+begin
+  Cfg := DefaultCacheProtocolConfig(FStore);
+  P := TCacheProtocol.Create(FStore, Cfg, nil, 0);
+  try
+    SetLength(Big, 20000);
+    FillChar(Big[1], 20000, Ord('x'));
+    Wire := '*3'#13#10'$3'#13#10'SET'#13#10'$1'#13#10'k'#13#10'$20000'#13#10 + Big + #13#10;
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    P.TakeOutput;
+    { The next call with nothing new: the drained input is released. }
+    P.OnData(SliceEmpty);
+    P.TakeOutput;
+    AssertEquals('the pending input is empty', 0, P.PendingInputBytes);
+  finally
+    P.Free;
+  end;
 end;
 
 initialization

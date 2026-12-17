@@ -89,6 +89,7 @@ type
     FVersion: TRespVersion;
     FClosed: Boolean;
     FLastFatal: TCacheFatalKind;
+    FInputPeak: Integer;
     function DecodeLimits: TDecodeLimits;
     procedure AppendBytes(const AData: Pointer; ALen: PtrUInt);
     function Encode(const AReply: TSerializable): Boolean;
@@ -200,6 +201,8 @@ begin
   Old := Length(FInput);
   SetLength(FInput, Old + Integer(ALen));
   Move(AData^, FInput[Old + 1], ALen);
+  if Length(FInput) > FInputPeak then
+    FInputPeak := Length(FInput);
 end;
 
 function TCacheProtocol.ReplySimple(const AMessage: string): TSerializable;
@@ -773,47 +776,80 @@ begin
   if FClosed then
     Exit(paClose);
 
-  if AIncoming.Len > 0 then
-  begin
-    AppendBytes(AIncoming.P, AIncoming.Len);
-    if PtrUInt(Length(FInput)) > FConfig.MaxBufferedCommandBytes then
-      Exit(Fatal('ERR Protocol error: request too large', cfInputTooLarge));
-  end;
-
-  Act := paContinue;
-  Served := 0;
-  while (Served < CacheMaxCommandsPerTurn) and (Length(FInput) > 0) do
-  begin
-    FArena.Reset;
-    Res := DecodeResp3(SliceOf(PAnsiChar(FInput), PtrUInt(Length(FInput))),
-      @FArena, DecodeLimits, Value, Consumed, Err);
-    if Res = drNeedMore then
-      Break;
-    if Res = drError then
-      Exit(Fatal('ERR Protocol error: ' + Sanitise(Err.Detail), cfBadFrame));
-    if (Value.Kind <> vkArray) or (Value.Total = 0) then
-      Exit(Fatal('ERR Protocol error: empty command', cfEmptyCommand));
-
-    Reply := HandleCommand(Value);
-    if not Encode(Reply) then
-      Exit(Fatal('ERR Protocol error: command too large', cfArenaExhausted));
-    if Consumed > 0 then
-      Delete(FInput, 1, Consumed);
-    Inc(Served);
-    if FClosed then
+  { NOTHING RAISES PAST THE SEAM. The decode, dispatch and encode are wrapped;
+    EArenaExhausted is caught FIRST because it is the one expected failure of a
+    fixed arena, and everything else is the internal-error last resort. }
+  try
+    if AIncoming.Len > 0 then
     begin
-      Act := paClose;
-      Break;
+      AppendBytes(AIncoming.P, AIncoming.Len);
+      if PtrUInt(Length(FInput)) > FConfig.MaxBufferedCommandBytes then
+        Exit(Fatal('ERR Protocol error: request too large', cfInputTooLarge));
     end;
-    Act := paRespond;
+
+    Act := paContinue;
+    Served := 0;
+    while (Served < CacheMaxCommandsPerTurn) and (Length(FInput) > 0) do
+    begin
+      { ONE REPLY MUST FIT THE OUTPUT CAP. If the pending reply already fills
+        it, stop here: the rest of the input stays buffered and drains on the
+        next turn (the seam calls OnData again after the write completes). }
+      if FOutLen >= FConfig.MaxOutputBytes then
+      begin
+        Act := paRespond;
+        Break;
+      end;
+
+      FArena.Reset;
+      Res := DecodeResp3(SliceOf(PAnsiChar(FInput), PtrUInt(Length(FInput))),
+        @FArena, DecodeLimits, Value, Consumed, Err);
+      if Res = drNeedMore then
+        Break;
+      if Res = drError then
+        Exit(Fatal('ERR Protocol error: ' + Sanitise(Err.Detail), cfBadFrame));
+      if (Value.Kind <> vkArray) or (Value.Total = 0) then
+        Exit(Fatal('ERR Protocol error: empty command', cfEmptyCommand));
+
+      Reply := HandleCommand(Value);
+      if not Encode(Reply) then
+        Exit(Fatal('ERR Protocol error: command too large', cfArenaExhausted));
+      if Consumed > 0 then
+        Delete(FInput, 1, Consumed);
+      Inc(Served);
+      if FClosed then
+      begin
+        Act := paClose;
+        Break;
+      end;
+      Act := paRespond;
+    end;
+    { THE INPUT DRAINED EMPTY: release a large buffer rather than hold it. A
+      single huge command must not leave the connection holding its bytes.
+      Length reflects USED bytes, not capacity, so the peak is tracked. }
+    if (Length(FInput) = 0) and (FInputPeak > Integer(FConfig.RetainBytes)) then
+    begin
+      FInput := '';
+      FInputPeak := 0;
+    end;
+    Result := Act;
+  except
+    on E: EArenaExhausted do
+      Result := Fatal('ERR Protocol error: command too large', cfArenaExhausted);
+    on E: Exception do
+      Result := Fatal('ERR internal error', cfInternal);
   end;
-  Result := Act;
 end;
 
 function TCacheProtocol.TakeOutput: TSlice;
 begin
   if FOutLen = 0 then
+  begin
+    { AN IDLE CONNECTION MUST NOT HOLD THE 64 KiB IT ONCE NEEDED. The output is
+      empty, so anything above the retain threshold goes. }
+    if Length(FOut) > Integer(FConfig.RetainBytes) then
+      FOut := '';
     Exit(SliceEmpty);
+  end;
   Result := SliceOf(PAnsiChar(FOut), FOutLen);
   { CLEAR THE LENGTH, KEEP THE CAPACITY: the slice above stays valid until the
     next TakeOutput, which is the seam's rule. }
