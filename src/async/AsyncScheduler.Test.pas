@@ -1,4 +1,4 @@
-unit TestAsyncScheduler;
+unit AsyncScheduler.Test;
 { Tests for the Async Core scheduler (docs/features/Async_Core). }
 
 {$mode delphi}{$H+}

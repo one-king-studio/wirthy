@@ -1,4 +1,4 @@
-unit TestAsyncFuture;
+unit AsyncFuture.Test;
 { Tests for TFuture<T> (docs/features/Async_Core). }
 
 {$mode delphi}{$H+}

@@ -91,7 +91,7 @@ LIBDIRS := $(SRC)/async $(SRC)/support $(SRC)/net $(SRC)/container $(SRC)/config
            $(SRC)/view $(SRC)/http $(SRC)/server
 
 FU       := $(addprefix -Fu,$(LIBDIRS))
-FU_TESTS := $(FU) -Fu$(TESTS) -Fu$(EXAMPLES) -Fu$(SRC)/async/tests
+FU_TESTS := $(FU) -Fu$(TESTS) -Fu$(EXAMPLES)
 
 # mbedTLS static archives. Fetched, not committed (deps/ is gitignored), so the
 # library path is added ONLY when it exists - a checkout without `make tls-deps`
@@ -101,15 +101,14 @@ ifneq ($(wildcard $(MBEDTLS_DIR)),)
 TLS_LDFLAGS := -Fl$(MBEDTLS_DIR)
 endif
 
-ASYNC_SRCS := $(wildcard $(SRC)/async/*.pas)
-ASYNC_TEST_SRCS := $(wildcard $(SRC)/async/tests/*.pas)
+ASYNC_SRCS := $(filter-out %.Test.pas,$(wildcard $(SRC)/async/*.pas))
 # Unit tests are COLOCATED: src/support/Arena.pas has src/support/Arena.Test.pas
-# beside it (a dotted unit name, which FPC accepts). LIB_SRCS is the server's
-# dependency list, so the .Test.pas files are filtered out of it; TEST_SRCS is
-# what the test binary depends on, so they live there instead.
+# beside it, and src/async/AsyncFuture.pas has AsyncFuture.Test.pas (a dotted
+# unit name, which FPC accepts). LIB_SRCS is the server's dependency list, so the
+# .Test.pas files are filtered out of it; TEST_SRCS is what the test binary
+# depends on, so they live there instead.
 LIB_SRCS   := $(filter-out %.Test.pas,$(wildcard $(SRC)/*/*.pas))
-TEST_SRCS  := $(wildcard $(TESTS)/*.pas) $(wildcard $(SRC)/async/tests/*.pas) \
-              $(wildcard $(SRC)/*/*.Test.pas)
+TEST_SRCS  := $(wildcard $(TESTS)/*.pas) $(wildcard $(SRC)/*/*.Test.pas)
 
 SUITE  ?=
 TARGET ?= test

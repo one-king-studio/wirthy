@@ -1,4 +1,4 @@
-unit TestAsyncTimers;
+unit AsyncTimers.Test;
 { Tests for the virtual clock and the timer schedulers (docs/features/Async_Core). }
 
 {$mode delphi}{$H+}

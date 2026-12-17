@@ -1,4 +1,4 @@
-unit TestAsyncSubject;
+unit AsyncSubject.Test;
 { Tests for the subjects (docs/features/Async_Core). }
 
 {$mode delphi}{$H+}

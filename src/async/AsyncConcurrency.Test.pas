@@ -1,4 +1,4 @@
-unit TestAsyncConcurrency;
+unit AsyncConcurrency.Test;
 { Tests for the executor scheduler and the concurrency operators
   (docs/features/Async_Core). Threads are joined on shutdown; Drain waits for
   quiescence, so the tests are deterministic without sleeps.

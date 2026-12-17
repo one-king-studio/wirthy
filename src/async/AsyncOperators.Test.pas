@@ -1,4 +1,4 @@
-unit TestAsyncOperators;
+unit AsyncOperators.Test;
 { Tests for the operators (docs/features/Async_Core). Each operator is checked
   against a source of known values: the expected notification sequence and
   whether it completed.

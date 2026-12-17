@@ -35,11 +35,14 @@ uses
   TestNetWebSocketClient, TestNetWebSocketCompliance, TestHttpInterop,
   TestTcpConnect, TestHttpClient, TestHttpExchange, TestHttpClientTls,
   TestNetTlsCert,
-  { The Async Core's OWN suites. These cover the 11,000 lines we depend on most,
-    which were previously verified only indirectly through code that wraps them. }
-  TestAsyncScheduler, TestAsyncFuture, TestAsyncQueue, TestAsyncTimers,
-  TestAsyncObservable, TestAsyncSubject, TestAsyncOperators, TestAsyncTime,
-  TestAsyncContext, TestAsyncConcurrency, TestAsyncParity,
+  { The Async Core's OWN suites, colocated beside their units (dotted names).
+    They cover the 11,000 lines we depend on most, which were previously
+    verified only indirectly through code that wraps them. TestAsyncParity is
+    the library-wide sweep, so it stays in tests/. }
+  AsyncScheduler.Test, AsyncFuture.Test, AsyncQueue.Test, AsyncTimers.Test,
+  AsyncObservable.Test, AsyncSubject.Test, AsyncOperators.Test, AsyncTime.Test,
+  AsyncContext.Test, AsyncConcurrency.Test,
+  TestAsyncParity,
   TestArchitecture;
 
 var

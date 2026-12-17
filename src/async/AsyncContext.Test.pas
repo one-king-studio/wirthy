@@ -1,4 +1,4 @@
-unit TestAsyncContext;
+unit AsyncContext.Test;
 { Tests for the continuation-scoped context (docs/features/Async_Core). }
 
 {$mode delphi}{$H+}

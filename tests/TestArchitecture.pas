@@ -66,8 +66,7 @@ end;
 { Unit tests are COLOCATED beside the unit they test: `src/support/Arena.Test.pas`
   next to `Arena.pas`, with a dotted unit name. They are TEST code, not library
   code: they use fpcunit, they may use anything the library itself may use, and
-  the one-way rule is about the shipped units. So they are skipped here - the
-  same way `src/async/tests/` is (that directory is not globbed at all). }
+  the one-way rule is about the shipped units. So they are skipped here. }
 function IsTestUnit(const AFileName: string): Boolean;
 begin
   Result := False;

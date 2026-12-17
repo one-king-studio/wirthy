@@ -1,4 +1,4 @@
-unit TestAsyncObservable;
+unit AsyncObservable.Test;
 { Tests for TObservable<T> and the subscriber contract (docs/features/Async_Core). }
 
 {$mode delphi}{$H+}

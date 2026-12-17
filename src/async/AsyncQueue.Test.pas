@@ -1,4 +1,4 @@
-unit TestAsyncQueue;
+unit AsyncQueue.Test;
 { Tests for TBoundedQueue<T> (docs/features/Async_Core). }
 
 {$mode delphi}{$H+}

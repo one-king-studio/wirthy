@@ -1,4 +1,4 @@
-unit TestAsyncTime;
+unit AsyncTime.Test;
 { Tests for the time-based operators (docs/features/Async_Core). A
   TVirtualScheduler drives time, so there are no sleeps: Advance moves the clock
   and runs whatever became due.
