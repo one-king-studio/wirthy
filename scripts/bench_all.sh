@@ -162,16 +162,29 @@ fi
 # The claim that needed a client sharing no code with the server: python's
 # asyncio + OpenSSL. Held idle and ramped, because an unramped burst is bounded
 # by handshake CPU rather than by capacity (see tls-instant-vs-ramped.md).
+#
+# THE RAMP IS 30 s, NOT 10, AND THAT IS THE DOCUMENTED ARITHMETIC. One worker
+# completes ~338 TLS handshakes/s, so 10,000 of them take ~30 s of wall time.
+# Ramping over 10 s asks for 1,000/s - three times the service rate - so the
+# tail waits ~30 s and the 10 s HandshakeTimeoutMs kills it. Measured:
+#
+#   ramp 10 s, 1 worker  -> 8,831-9,847 established, 153-1,169 deadline kills
+#   ramp 30 s, 1 worker  -> 10,000 established, 0 failures, p99 690 ms
+#   ramp 10 s, 4 workers -> 10,000 established, 0 failures, p99 286 ms
+#
+# A 30 s ramp keeps the "one thread" claim intact. The alternative remedy from
+# tls-instant-vs-ramped.md - four workers - is what the worker-scaling phase
+# measures; this phase stays single-threaded on purpose.
 if command -v python3 >/dev/null 2>&1; then
   tls_10k() {
     kill_strays
-    setsid nohup "$SERVER" --port "$PORT" --tls-self-signed --once-ms 60000 \
+    setsid nohup "$SERVER" --port "$PORT" --tls-self-signed --once-ms 90000 \
       >build/bench/tls10k.log 2>&1 </dev/null &
     i=0; while [ $i -lt 100 ]; do
       curl -sk -m 1 -o /dev/null "https://127.0.0.1:$PORT/health" 2>/dev/null && break
       i=$((i + 1)); sleep 0.1 2>/dev/null || sleep 1
     done
-    python3 scripts/tlsload.py "$PORT" 10000 --ramp 10 --hold "$HOLD" --proc wirthy-server
+    python3 scripts/tlsload.py "$PORT" 10000 --ramp 30 --hold "$HOLD" --proc wirthy-server
   }
   phase "TLS at 10k connections (tlsload.py)" tls_10k
 else
