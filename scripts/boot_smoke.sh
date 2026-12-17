@@ -30,10 +30,16 @@ fi
 
 LOG=$(mktemp)
 OUT=$(mktemp)
+# Set later by the TLS block; empty until then, and rm -f on an empty string
+# would be an error, so the guard is `${TLSLOG:-}`.
+TLSLOG=
+TLSOUT=
 cleanup() {
   [ -n "${PID:-}" ] && kill "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
   rm -f "$LOG" "$OUT"
+  [ -n "${TLSLOG:-}" ] && rm -f "$TLSLOG"
+  [ -n "${TLSOUT:-}" ] && rm -f "$TLSOUT"
 }
 trap cleanup EXIT
 
@@ -154,8 +160,6 @@ done
 wait "$PID" || { echo "boot-smoke: server exited non-zero" >&2; cat "$LOG" >&2; exit 1; }
 PID=
 
-echo "boot-smoke ok (workers=$WORKERS, /health 200 twice, /json and /config.toml wired, clean exit)"
-
 # STDERR MUST BE CLEAN OF CRASH SIGNATURES. A stack trace or an unhandled
 # exception on the way out is exactly the regression this catches (the logging
 # boot path used to raise an unhandled exception on a bad --log-level).
@@ -164,3 +168,63 @@ if grep -qiE "unhandled exception|stack trace|Runtime error" "$LOG" 2>/dev/null;
   cat "$LOG" >&2
   exit 1
 fi
+
+# ---- TLS, end to end, with a self-signed certificate -----------------------
+#
+# THE POINT: after Phase 4 TLS is a DECORATOR around the protocol, so this
+# proves the wrapped path serves a request - and that the flag the operator
+# types works against the real binary. The certificate is generated at boot
+# (ephemeral), so curl needs -k: this checks the WIRING, not the trust chain.
+#
+# A DIFFERENT PORT: the plaintext server above bound $PORT, and this second
+# process must not collide with it even if the first has not fully exited.
+TLSPORT=$((PORT + 1))
+TLSLOG=$(mktemp)
+TLSOUT=$(mktemp)
+"$SERVER" --port "$TLSPORT" --workers "$WORKERS" --tls-self-signed \
+  --once-ms 2000 >"$TLSOUT" 2>"$TLSLOG" &
+PID=$!
+
+i=0
+while [ $i -lt 100 ]; do
+  if grep -q "listening on port" "$TLSOUT" 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 "$PID" 2>/dev/null; then
+    echo "boot-smoke: TLS server exited without listening" >&2
+    cat "$TLSOUT" "$TLSLOG" >&2
+    exit 1
+  fi
+  i=$((i + 1))
+  sleep 0.05 2>/dev/null || sleep 1
+done
+
+# -k: the certificate is self-signed and ephemeral, so it cannot be pinned.
+TLSCode=$(curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:$TLSPORT/health" \
+  --max-time 5 || echo 000)
+if [ "$TLSCode" != "200" ]; then
+  echo "boot-smoke: https /health returned $TLSCode, expected 200" >&2
+  cat "$TLSOUT" "$TLSLOG" >&2
+  exit 1
+fi
+
+i=0
+while kill -0 "$PID" 2>/dev/null; do
+  if [ $i -ge 120 ]; then
+    echo "boot-smoke: TLS server did not exit within 6s of --once-ms" >&2
+    cat "$TLSOUT" "$TLSLOG" >&2
+    exit 1
+  fi
+  i=$((i + 1))
+  sleep 0.05 2>/dev/null || sleep 1
+done
+wait "$PID" || { echo "boot-smoke: TLS server exited non-zero" >&2; cat "$TLSLOG" >&2; exit 1; }
+PID=
+if grep -qiE "unhandled exception|stack trace|Runtime error" "$TLSLOG" 2>/dev/null; then
+  echo "boot-smoke: a crash signature appeared on the TLS server's stderr" >&2
+  cat "$TLSLOG" >&2
+  exit 1
+fi
+rm -f "$TLSLOG" "$TLSOUT"
+
+echo "boot-smoke ok (workers=$WORKERS, /health 200 twice, /json and /config.toml wired, https 200, clean exit)"
