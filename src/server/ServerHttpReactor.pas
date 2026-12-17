@@ -938,6 +938,18 @@ begin
     Inc(Tries);
   until Tries >= 16;
 
+  { THE CAP MEANS "MORE MAY BE PENDING", NOT "DONE". A 1 MiB file is 64 chunks
+    of 16 KiB, and without re-arming write interest here the connection dropped
+    back to READ interest with most of the body unsent - and no readable event
+    ever comes. Measured as /static 1 MiB answering 200 and then hanging after
+    245,760 of 1,048,576 bytes (head + 15 chunks: exactly the cap). }
+  if Tries >= 16 then
+  begin
+    P^.State := csWriting;
+    FCore.WantWrite(P);
+    Exit;
+  end;
+
   { CLOSE AFTER THE LAST BYTE IS FLUSHED. QueueProtocolOutput records the
     protocol's paClose decision in CloseAfterWrite, and without this check the
     connection would flush a "Connection: close" response and stay open for the
@@ -1143,7 +1155,18 @@ begin
       Inc(Tries);
     end;
 
-    if (Act = paClose) or (Tries >= 16) then
+    { THE CAP MEANS "MORE MAY BE PENDING", NOT "DONE". Falling through with
+      bytes still to send would drop the connection to READ interest and wait
+      for an event that never comes - the same defect as in
+      DriveProtocolWritable. }
+    if Tries >= 16 then
+    begin
+      P^.State := csWriting;
+      FCore.WantWrite(P);
+      Exit;
+    end;
+
+    if Act = paClose then
       Break;
 
     { Nothing more to send: drain what the protocol already has buffered. }
