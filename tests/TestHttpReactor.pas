@@ -1461,7 +1461,14 @@ begin
     AssertTrue('served before teardown', N > 0);
 
     Before := FReactor.BufferBytes;
-    AssertTrue('the slot really did acquire a buffer', Before > 0);
+    { NO POOLED BUFFER IS OUTSTANDING FOR THIS REQUEST, and that is the honest
+      state now: a small response goes straight to the socket (SendOrQueue's
+      direct send), and the protocol reads into its own buffer rather than a
+      pooled one. This used to assert Before > 0 because BOTH buffers were
+      pooled; keeping that would assert the old architecture. What the test
+      still proves is that Destroy with live slots is clean under heaptrc. }
+    AssertTrue('the pool has nothing outstanding for a direct-sent response',
+      Before = 0);
 
     { Kill the loop with slots open. The deadline is in the past, so the next
       turn leaves without draining. }
