@@ -20,6 +20,10 @@ uses
 
 type
   TArchitectureTest = class(TTestCase)
+  protected
+    { The order table is read from wirthy.mk once, so every check below works
+      off the same list the build uses. }
+    procedure SetUp; override;
   published
     { The vendored Async Core stays a leaf: it must never `uses` a wirthy unit. }
     procedure AsyncCoreUsesNothingOfOurs;
@@ -44,19 +48,82 @@ uses
   StrUtils;
 
 const
+  SrcRoot = 'src';
+
+var
   { Dependency order, leaf-most first. Index 0 may use nothing of ours; the
-    last index may use anything above it. Must match AGENTS.md and
-    docs/guidelines/architecture.md.
+    last index may use anything above it.
+
+    READ FROM wirthy.mk, NOT DECLARED HERE. The table used to be a const in
+    this file, and it was one of four copies - this one, the Makefile's, AGENTS.md
+    and docs/guidelines/architecture.md - which drifted: `src/net` was in the
+    first two and missing from both docs, so a reader following the doc hit
+    `NetProtocol` unresolved at once. wirthy.mk's WIRTHY_LIBS is now the only
+    copy; this test enforces the order the build actually uses, and a consumer's
+    closure comes from the same list.
 
     'net' sits directly above 'support': a connection needs an arena and a
     slice, and nothing else. It is below 'http' deliberately - HTTP is a tenant
     of the connection layer, not its landlord (docs/design/connection-layers.md). }
-  LibOrder: array[0..16] of string = (
-    'async', 'support', 'net', 'container', 'config', 'log', 'events', 'cache',
-    'queue', 'storage', 'database', 'validation', 'session', 'auth', 'view',
-    'http', 'server');
+  LibOrder: TStringArray;
 
-  SrcRoot = 'src';
+{ Read WIRTHY_LIBS out of wirthy.mk: the assignment, its backslash
+  continuations, whitespace-separated. A missing or empty table is a failure, not
+  a silent pass - the checks below would otherwise have nothing to check. }
+procedure LoadLibOrder;
+var
+  Lines: TStringList;
+  I, J, Start: Integer;
+  Raw, Joined, Piece: string;
+  Parts: TStringArray;
+begin
+  SetLength(LibOrder, 0);
+  Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile('wirthy.mk');
+    Raw := '';
+    I := 0;
+    while I < Lines.Count do
+    begin
+      if Pos('WIRTHY_LIBS', Lines[I]) = 1 then
+      begin
+        Piece := Trim(StringReplace(Lines[I], 'WIRTHY_LIBS', '', []));
+        if (Length(Piece) >= 2) and (Piece[1] = ':') and (Piece[2] = '=') then
+          Piece := Trim(Copy(Piece, 3, Length(Piece)));
+        { Join backslash continuations. }
+        Raw := Piece;
+        while (I < Lines.Count - 1) and (Length(Raw) > 0)
+          and (Raw[Length(Raw)] = '\') do
+        begin
+          Raw := Trim(Copy(Raw, 1, Length(Raw) - 1));
+          Inc(I);
+          Raw := Trim(Raw + ' ' + Trim(Lines[I]));
+        end;
+        Break;
+      end;
+      Inc(I);
+    end;
+    { Cut an inline comment, if one is ever added to the assignment. }
+    Start := Pos('#', Raw);
+    if Start > 0 then
+      Raw := Copy(Raw, 1, Start - 1);
+    Joined := Trim(Raw);
+    if Joined = '' then
+      raise Exception.Create(
+        'TestArchitecture: wirthy.mk has no WIRTHY_LIBS table - the gate would ' +
+        'pass vacuously');
+    Parts := Joined.Split([' ', #9]);
+    SetLength(LibOrder, 0);
+    for J := 0 to High(Parts) do
+      if Parts[J] <> '' then
+      begin
+        SetLength(LibOrder, Length(LibOrder) + 1);
+        LibOrder[High(LibOrder)] := Parts[J];
+      end;
+  finally
+    Lines.Free;
+  end;
+end;
 
 function IsWordChar(AChar: Char): Boolean;
 begin
@@ -176,26 +243,6 @@ begin
   finally
     Lines.Free;
   end;
-end;
-
-{ A path that exists, given an unprefixed one: `Unit.pas` or `Wirthy.Unit.pas`.
-
-  The units are being renamed into the Wirthy. namespace one library at a time,
-  so a test that hard-codes a path is broken by each rename it has not caught up
-  with yet. This resolves either spelling, which keeps the checks below honest
-  through every batch. }
-function UnitPath(const APath: string): string;
-var
-  Dir, Name: string;
-begin
-  if FileExists(APath) then
-    Exit(APath);
-  Dir := ExtractFilePath(APath);
-  Name := ExtractFileName(APath);
-  Result := Dir + 'Wirthy.' + Name;
-  if FileExists(Result) then
-    Exit;
-  Result := APath;        { neither exists: the caller's own error will say so }
 end;
 
 { The identifiers named by the first `uses` clause after `interface`. }
@@ -341,7 +388,8 @@ begin
           { A unit name is DOTTED now (`Wirthy.Arena`, `Wirthy.Arena.Test`), so
             the dot is part of it. Stopping at the dot read `Wirthy` for every
             one of them - a single shared name, so the index collapsed to one
-            entry and the one-way check would pass vacuously for the whole tree. }
+            entry and every cross-library edge resolved to it. That would have
+            made the one-way check pass vacuously for the whole tree. }
           UnitName := '';
           while (Q <= Length(Text)) and IsWordChar(Text[Q]) do
           begin
@@ -400,6 +448,12 @@ begin
   end;
 end;
 
+procedure TArchitectureTest.SetUp;
+begin
+  inherited SetUp;
+  LoadLibOrder;
+end;
+
 procedure TArchitectureTest.ParserReadsTheKnownUsesClause;
 var
   UsesList: TStringArray;
@@ -409,19 +463,18 @@ begin
   { Version declares `uses SysUtils` only in the implementation, so its
     interface clause is empty - that is the honest expected answer, and it
     proves the parser is not matching the implementation clause. }
-  UsesList := InterfaceUses(UnitPath('src/support/Version.pas'));
+  UsesList := InterfaceUses('src/support/Wirthy.Version.pas');
   AssertEquals('Version has no interface uses', 0, Length(UsesList));
 
   { AsyncTimers really does use AsyncBase, AsyncContext and AsyncScheduler, so
     it proves the parser found a clause and split it. }
-  UsesList := InterfaceUses(UnitPath('src/async/AsyncTimers.pas'));
+  UsesList := InterfaceUses('src/async/Wirthy.AsyncTimers.pas');
   AssertTrue('AsyncTimers has a uses clause', Length(UsesList) > 0);
   Found := False;
   for U in UsesList do
-    if (AnsiCompareText(U, 'AsyncBase') = 0)
-      or (AnsiCompareText(U, 'Wirthy.AsyncBase') = 0) then
+    if AnsiCompareText(U, 'Wirthy.AsyncBase') = 0 then
       Found := True;
-  AssertTrue('AsyncTimers must use AsyncBase', Found);
+  AssertTrue('AsyncTimers must use Wirthy.AsyncBase', Found);
 end;
 
 procedure TArchitectureTest.OrderEndpointsAreAsyncAndServer;

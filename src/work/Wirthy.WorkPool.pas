@@ -1,5 +1,13 @@
-unit Wirthy.ServerWorkPool;
+unit Wirthy.WorkPool;
 { An offload pool for work that MUST block, so the reactor never does.
+
+  PROTOCOL-AGNOSTIC, which is why it lives in its own library (`src/work`, just
+  above `container`) rather than in `src/server`. Its only dependencies are the
+  Async Core and the service container, so a database or a queue driver - neither
+  of which may depend on `src/http` or `src/server` - can reach it. It was
+  `ServerWorkPool` at index 16; moving it here is fix 2 of
+  docs/design/batteries-and-drivers.md. The old name is kept as the topic of the
+  docs that mention it; the unit is `WorkPool`.
 
   WHY THIS EXISTS. Measured: a handler that calls Sleep(50) or does a blocking
   file read drops the whole server from 120,252 rps to 254 — a 473x collapse —

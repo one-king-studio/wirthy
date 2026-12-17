@@ -27,7 +27,7 @@ unit Wirthy.NetAsyncBridge;
        chain resolves to quiescence in one turn rather than one turn per step.
 
   This is deliberately NOT a thread pool. Work that must BLOCK belongs to
-  ServerWorkPool; this is for work that must land back on the loop. }
+  WorkPool; this is for work that must land back on the loop. }
 
 {$mode delphi}{$H+}
 

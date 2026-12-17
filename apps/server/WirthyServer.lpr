@@ -15,7 +15,8 @@ program WirthyServer;
 uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
   SysUtils, Classes, Wirthy.Version, Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpParser,
-  Wirthy.NetMultiplexer, Wirthy.ServerHttpReactor, Wirthy.ServerCluster, Wirthy.ServerWorkPool, Wirthy.HttpResponse,
+  Wirthy.NetMultiplexer, Wirthy.ServerHttpReactor, Wirthy.ServerCluster, Wirthy.ClusterSupervisor,
+  Wirthy.WorkPool, Wirthy.HttpResponse,
   Wirthy.HttpLifecycle, Wirthy.HttpRouter, Wirthy.HttpContext, Wirthy.ContainerRegistry, Wirthy.NetTls,
   Wirthy.HttpProtocol, Wirthy.HttpOutboundExchange, Wirthy.NetOutbound, Wirthy.NetProtocol,
   Wirthy.NetWebSocket, Wirthy.NetWebSocketFrame,

@@ -64,46 +64,34 @@ HEAPTRC   := haltonnotreleased:skipifnoleaks
 # --- Library unit paths -----------------------------------------------------
 #
 # The architecture is a set of extractable libraries, not one pile of units.
-# Each -Fu names a library root; a library may use the ones ABOVE it in this
-# list and nothing below it. That one-way rule is what keeps a module liftable
+# Each -Fu names a library root; a library may use the ones ABOVE it in the
+# order and nothing below it. That one-way rule is what keeps a module liftable
 # into its own package later (see docs/guidelines/architecture.md).
 #
-#   src/async     the Async Core, first-party (see docs/features/Async_Core/)
-#   src/support   leaf helpers: strings, env, ids, clocks, results
-#   src/container dependency injection, the service container
-#   src/config    configuration surface
-#   src/events    dispatch, listeners, the event bus
-#   src/log       structured logging
-#   src/cache     cache store contract
-#   src/queue     job queue and workers
-#   src/storage   filesystem abstraction
-#   src/database  connection, query builder, migrations
-#   src/validation rules and the validator
-#   src/session   session store and lifecycle
-#   src/auth      authentication and guards
-#   src/view      template rendering and view data
-#   src/http      request, response, routing, middleware
-#   src/server    the kernel: accept loop, connection lifecycle, entrypoint
+# THE ORDER LIVES IN wirthy.mk, ONCE. It used to be copied here, in the
+# architecture test, in AGENTS.md and in docs/guidelines/architecture.md - and
+# the copies drifted: `src/net` was in this file and the test but missing from
+# both docs, so a reader following the doc got `NetProtocol` unresolved at once.
+# The Makefile derives its paths from that table; tests/TestArchitecture.pas
+# reads the same table for the gate; the docs point at it.
 #
-LIBDIRS := $(SRC)/async $(SRC)/support $(SRC)/net $(SRC)/container $(SRC)/config \
-           $(SRC)/events $(SRC)/log $(SRC)/cache $(SRC)/queue $(SRC)/storage \
-           $(SRC)/database $(SRC)/validation $(SRC)/session $(SRC)/auth \
-           $(SRC)/view $(SRC)/http $(SRC)/server
+include $(CURDIR)/wirthy.mk
 
-FU       := $(addprefix -Fu,$(LIBDIRS))
+LIBDIRS := $(patsubst %,$(SRC)/%,$(WIRTHY_LIBS))
+
+FU       := $(call wirthy-fu-all)
 FU_TESTS := $(FU) -Fu$(TESTS) -Fu$(EXAMPLES)
 
 # mbedTLS static archives. Fetched, not committed (deps/ is gitignored), so the
-# library path is added ONLY when it exists - a checkout without `make tls-deps`
-# must still build the plaintext server. NetTls is the only unit that needs it.
-MBEDTLS_DIR := deps/mbedtls-3.6.7/library
-ifneq ($(wildcard $(MBEDTLS_DIR)),)
-TLS_LDFLAGS := -Fl$(MBEDTLS_DIR)
-endif
+# library path comes from wirthy.mk, which adds it ONLY when it exists - a
+# checkout without `make tls-deps` must still build the plaintext server. NetTls
+# is the only unit that needs it.
+MBEDTLS_DIR := $(WIRTHY_MBEDTLS_DIR)
+TLS_LDFLAGS := $(WIRTHY_TLS_LDFLAGS)
 
 ASYNC_SRCS := $(filter-out %.Test.pas,$(wildcard $(SRC)/async/*.pas))
-# Unit tests are COLOCATED: src/support/Wirthy.Arena.pas has src/support/Wirthy.Arena.Test.pas
-# beside it, and src/async/Wirthy.AsyncFuture.pas has AsyncFuture.Test.pas (a dotted
+# Unit tests are COLOCATED: src/support/Arena.pas has src/support/Arena.Test.pas
+# beside it, and src/async/AsyncFuture.pas has AsyncFuture.Test.pas (a dotted
 # unit name, which FPC accepts). LIB_SRCS is the server's dependency list, so the
 # .Test.pas files are filtered out of it; TEST_SRCS is what the test binary
 # depends on, so they live there instead.

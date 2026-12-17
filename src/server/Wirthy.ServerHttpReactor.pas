@@ -26,7 +26,7 @@ interface
 
 uses
   SysUtils, BaseUnix, Sockets, Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpParser, Wirthy.NetMultiplexer,
-  Wirthy.NetBufferPool, Wirthy.NetAsyncBridge, Wirthy.AsyncBase, Wirthy.AsyncScheduler, Wirthy.ServerWorkPool,
+  Wirthy.NetBufferPool, Wirthy.NetAsyncBridge, Wirthy.AsyncBase, Wirthy.AsyncScheduler, Wirthy.WorkPool,
   Wirthy.Arena, Wirthy.HttpResponse, Wirthy.HttpLifecycle, Wirthy.HttpRouter, Wirthy.HttpContext,
   Wirthy.ContainerRegistry, Wirthy.NetTls, Wirthy.HttpMiddleware, Wirthy.NetProtocol, Wirthy.NetOutbound, Wirthy.NetListen,
   Wirthy.NetTlsCert, Wirthy.NetTlsProtocol, Wirthy.NetReactorCore, Wirthy.HttpRespond, Wirthy.HttpRequestState,
