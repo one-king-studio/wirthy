@@ -12,8 +12,7 @@ unit TestHttpRespond;
   - a response over HttpMaxResponseBytes is refused BEFORE any buffer is taken;
   - a producer response yields HEADERS ONLY and reports StreamBody, which is the
     branch that was wrong once (a 200 with a Content-Length and no body);
-  - ResetResponseState clears the pending-response fields and leaves FileFd,
-    which the next request would otherwise truncate mid-stream. }
+  - ResetResponseState clears the pending-response fields. }
 
 {$mode delphi}{$H+}
 
@@ -52,7 +51,7 @@ type
     procedure WriteCapacityNormalisesTheSign;
     procedure AProducerYieldsHeadersOnly;
     procedure AFixedResponseCarriesHeadAndBody;
-    procedure ResetClearsThePendingResponseButNotFileFd;
+    procedure ResetClearsThePendingResponse;
     { THE SINK: the serialiser writes to any sink, so a protocol with no
       connection can receive the same wire bytes. }
     procedure ASinkOtherThanTheConnectionGetsTheSameBytes;
@@ -267,15 +266,12 @@ begin
   Resp.ReleaseBody;
 end;
 
-procedure THttpRespondTest.ResetClearsThePendingResponseButNotFileFd;
+procedure THttpRespondTest.ResetClearsThePendingResponse;
 begin
   FConn.WriteLen := 123;
   FHttp.CloseAfterWrite := True;
   FHttp.StreamBody := True;
   FHttp.StreamDone := True;
-  FHttp.FileFd := 42;
-  FHttp.FileOffset := 7;
-  FHttp.FileRemaining := 99;
 
   ResetResponseState(@FConn, @FHttp);
 
@@ -283,13 +279,6 @@ begin
   AssertFalse('CloseAfterWrite cleared', FHttp.CloseAfterWrite);
   AssertFalse('StreamBody cleared', FHttp.StreamBody);
   AssertFalse('StreamDone cleared', FHttp.StreamDone);
-
-  { FileFd is left ALONE on purpose: a descriptor still open belongs to a stream
-    that has not finished, and closing it here would truncate a body already
-    promised to the client. }
-  AssertEquals('FileFd untouched', 42, FHttp.FileFd);
-  AssertEquals('FileOffset untouched', Int64(7), FHttp.FileOffset);
-  AssertEquals('FileRemaining untouched', Int64(99), FHttp.FileRemaining);
 end;
 
 { A trivial sink: a plain dynamic array in the caller's own record. Proves the

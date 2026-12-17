@@ -668,8 +668,6 @@ begin
   SetLength(FParkedReady, ConnectionCount);
   for I := 0 to ConnectionCount - 1 do
   begin
-    { fd 0 is STDIN: a zeroed FileFd would mean "stream standard input". }
-    FHttp[I].FileFd := -1;
     FStreamModes[I] := bmEmpty;
     FStreamProducers[I] := nil;
     FParkedStatus[I] := 0;
@@ -1869,9 +1867,6 @@ begin
     TCP_NODELAY from Config, assigned the slot and adopted the record. What is
     left is HTTP's: the per-slot state, the protocol, and TLS. }
   FHttp[Slot] := Default(TConnHttpState);
-  { -1, not 0. fd 0 is STDIN, and a zeroed FileFd would mean "stream standard
-    input". }
-  FHttp[Slot].FileFd := -1;
   FHttp[Slot].LastActiveMs := Int64(GetTickCount64);
   { The handshake budget starts HERE, at accept, and is never refreshed: a TLS
     connection gets a fixed window to become usable. 0 means TLS is off, so the
@@ -1942,11 +1937,7 @@ begin
   if (Slot < 0) or (Slot >= ConnectionCount) then
     Exit;
 
-  { CAUTION, and it has bitten before: fd 0 is STDIN. }
-  if FHttp[Slot].FileFd >= 0 then
-    fpClose(FHttp[Slot].FileFd);
   FHttp[Slot] := Default(TConnHttpState);
-  FHttp[Slot].FileFd := -1;
 
   { The parallel arrays are released AS A SET. A connection that dies mid-stream
     leaves bmStreaming in a slot about to be recycled, and the next occupant

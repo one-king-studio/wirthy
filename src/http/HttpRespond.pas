@@ -385,10 +385,6 @@ begin
     AHttp^.StreamBody := False;
     AHttp^.StreamDone := False;
   end;
-  { FileFd is left alone on purpose: it is set to -1 in ReleaseSlot and on
-    accept, and a descriptor still open here belongs to a stream that has not
-    finished - closing it out from under OnWritable would truncate a body
-    already promised to the client. }
 end;
 
 end.

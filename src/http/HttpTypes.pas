@@ -152,16 +152,6 @@ type
   TConnHttpState = record
     { TLS state. Plain enum; the session itself lives elsewhere. }
     TlsState: TTlsConnState;
-    { Zero-copy file streaming. When FileFd >= 0 the headers have been built into
-      the write buffer and the BODY comes straight from this descriptor via
-      sendfile, so a large static file never enters process memory.
-
-      MUST be initialised to -1 on accept and on release: FillChar leaves 0, and
-      fd 0 is STDIN. A default of 0 here would quietly stream from the process's
-      standard input, which is the kind of bug that looks like a hang. }
-    FileFd: Integer;
-    FileOffset: Int64;
-    FileRemaining: Int64;
     { A streamed body: the producer is pulled by OnWritable, one bounded chunk at
       a time. StreamDone flips when it reports bsDone so the terminator is sent
       exactly once. }
