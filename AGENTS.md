@@ -140,32 +140,25 @@ them extractable:
 > A library may use the libraries **above it** in the list below, and nothing
 > below it.
 
+**The list lives in `wirthy.mk`, not here.** `WIRTHY_LIBS` is the one copy;
+`tests/TestArchitecture.pas` reads it for the gate and `LIBDIRS` in the Makefile
+derives from it. This block used to repeat the ladder and had drifted: it was
+missing `src/net` entirely, so a reader following it added `-Fu …/src/http` and
+hit `NetProtocol` at once.
+
 ```
-    src/async      (first-party, leaf-most — uses nothing of ours)
-    src/support    leaf helpers
-    src/net        the reactor core (TReactorCore, IConnectionProtocol)
-    src/container  dependency injection
-    src/config
-    src/log        → depends on async, container, config
-    src/events     → depends on support, log
-    src/cache
-    src/queue      → depends on events, log
-    src/storage
-    src/database   → depends on log
-    src/validation
-    src/session
-    src/auth
-    src/view
-    src/http       → request/response/routing; depends on support, net, container
-    src/server     → the HTTP server app; depends on http, container, log, config
+    src/async · support · net · container · work · config · log · events ·
+    cluster · cache · queue · validation · storage · database · session ·
+    auth · view · http · server
 ```
+
+`docs/guidelines/architecture.md` explains each entry and the edges it may have;
+the order itself is only in `wirthy.mk`.
 
 **The plan this order serves** is `docs/design/batteries-and-drivers.md`: the
 **core framework libraries** are cache, queue, cluster and validation (they plug
-into the reactor); everything else is a **driver**. That plan adds `src/work`
-and `src/cluster` to this ladder and moves `validation` up above `support` — the
-table here is updated when those land, and `LibOrder` in
-`tests/TestArchitecture.pas` is the source of truth.
+into the reactor); everything else is a **driver**. The order is the build order
+of that plan.
 
 This is enforced by the build: each is a separate `-Fu` root, and
 `docs/guidelines/architecture.md` names the allowed edges. It is checked by a

@@ -37,7 +37,10 @@ type
   TMaker = class
   public
     App: TApp;
-    function MakeOne: IConnectionProtocol;
+    { TProtocolFactory: the loop hands the protocol its own surface and this
+      connection's slot, and the factory binds them on. }
+    function MakeOne(AHost: IProtocolHost;
+      ASlot: Integer): IConnectionProtocol;
   end;
 
 function TApp.Simple(const ARequest: TRequest;
@@ -114,12 +117,15 @@ begin
   Result := True;
 end;
 
-function TMaker.MakeOne: IConnectionProtocol;
+function TMaker.MakeOne(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
 var
   P: THttpProtocol;
 begin
   P := THttpProtocol.Create(DefaultParseLimits, App.Handle);
   P.OnWebSocket := App.Ready;
+  P.Host := AHost;
+  P.Slot := ASlot;
   Result := P;
 end;
 

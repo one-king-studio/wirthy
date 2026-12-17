@@ -43,7 +43,10 @@ type
 
 var
   GFile: string;
-  GBus: TWorkerBus;
+  { IBus, not TWorkerBus: at `--workers 1` the supervisor hands the hook a LOCAL
+    bus with no fd, and the example has to work at both worker counts. Subscribe
+    and Publish are on IBus. }
+  GBus: IBus;
   GListener: TListener;
 
 procedure TListener.OnEvent(const AEvent: TBusEvent);
@@ -81,12 +84,16 @@ end;
 
 { THE BUS HOOK: runs in EACH worker after its bus exists and before its reactor
   runs. This is the only point at which a worker can subscribe - TReactorConfigure
-  fires earlier, before the bus is created. }
-procedure OnBus(ABus: TWorkerBus);
+  fires earlier, before the bus is created.
+
+  IBus, not TWorkerBus: the supervisor already sent the hello itself before
+  calling this hook, and TWorkerBus.Subscribe re-announces when a subscription
+  arrives after the hello - so the hook only subscribes. SendHello is not on
+  IBus at all, because a local bus has nobody to announce to. }
+procedure OnBus(ABus: IBus);
 begin
   GBus := ABus;
   ABus.Subscribe('probe', GListener.OnEvent);
-  ABus.SendHello;
 end;
 
 var

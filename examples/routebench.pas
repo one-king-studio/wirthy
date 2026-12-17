@@ -12,17 +12,21 @@ program routebench;
 
 uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
-  SysUtils, Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpResponse, Wirthy.HttpRouter;
+  SysUtils, Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpResponse, Wirthy.HttpContext,
+  Wirthy.HttpRouter;
 
 type
   TNoop = class
   public
+    { TRouteAction takes the request context: that is what lets a routed handler
+      use DI and the matched path params. This benchmark never runs it, but the
+      route table's type is the 3-argument one. }
     function Serve(const ARequest: TRequest;
-      var AResponse: TResponse): Boolean;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
   end;
 
 function TNoop.Serve(const ARequest: TRequest;
-  var AResponse: TResponse): Boolean;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
 begin
   Result := True;
 end;

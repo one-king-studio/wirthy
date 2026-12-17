@@ -117,6 +117,18 @@ type
   function ValueDouble(AD: Double): TSerializable;
   { Copies AData into the arena: the source may be freed or reused afterwards. }
   function ValueBytes(AArena: PArena; AData: PByte; ALen: PtrUInt): TSerializable;
+  { A NON-COPYING view of caller-owned bytes.
+
+    The same record with Data pointing at AData and no arena touched at all -
+    which is what lets a cache GET hit answer without memcpy'ing every value: a
+    32 KiB value would otherwise be 32 KiB of copy per read, the single most
+    expensive thing the hot path could do. The encoder only READS Data/DataLen
+    and ValueAppend copies the record BY VALUE, so nothing here owns the memory.
+
+    LIFETIME IS THE CALLER'S: the value must not outlive AData. The store's
+    guarantee is exactly that - its bytes live until the next mutation, and the
+    driver encodes within the same call. }
+  function ValueBytesView(AData: PByte; ALen: PtrUInt): TSerializable;
   function ValueBytesOf(AArena: PArena; const AText: AnsiString): TSerializable;
   { A plain `string` is UTF-8 in this build, so this is a byte copy. }
   function ValueString(AArena: PArena; const AText: string): TSerializable;
@@ -251,6 +263,22 @@ end;
 function ValueBytes(AArena: PArena; AData: PByte; ALen: PtrUInt): TSerializable;
 begin
   Result := ValueKindOf(AArena, vkBytes, AData, ALen);
+end;
+
+function ValueBytesView(AData: PByte; ALen: PtrUInt): TSerializable;
+begin
+  { NO ARENA, NO ALLOCATION. The record points straight at the caller's bytes.
+    Everything that reads a bytes value (the encoder, IsBytes, DataLen) only
+    reads through the pointer, so a view is indistinguishable from a copy except
+    that it is cheaper - and that its lifetime is the caller's, which is stated
+    on the declaration. }
+  FillChar(Result, SizeOf(Result), 0);
+  Result.Kind := vkBytes;
+  Result.DataLen := ALen;
+  if ALen = 0 then
+    Result.Data := nil      { same convention as ValueKindOf for zero bytes }
+  else
+    Result.Data := AData;
 end;
 
 function ValueBytesOf(AArena: PArena; const AText: AnsiString): TSerializable;

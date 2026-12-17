@@ -12,33 +12,43 @@ rule:
 > below it. `src/async` is leaf-most and uses nothing of ours; `src/server` is
 > top-most and may use anything.
 
+**The order itself is in `wirthy.mk`, as `WIRTHY_LIBS`, and nowhere else.** It
+is the build's `LIBDIRS`, the gate's table (`tests/TestArchitecture.pas` reads
+it), and a consumer's closure source. Do not copy it into prose — three copies
+is how `src/net` came to be missing from this document while the build and the
+gate both had it.
+
 ```
     src/async      Async Core (first-party)   uses: nothing of ours
-    src/support    leaf helpers               uses: async? (no — see below)
+    src/support    leaf helpers               uses: nothing of ours
     src/net        the reactor core           uses: async, support
     src/container  DI / service container     uses: support
+    src/work       offload pool               uses: async, container
     src/config     configuration              uses: support
     src/log        structured logging         uses: async, container, config
     src/events     event bus (local + IPC)    uses: support, log
+    src/cluster    process supervisor         uses: net, events, log
     src/cache      cache contract             uses: support, log
     src/queue      jobs and workers           uses: support, log, events
+    src/validation rules, validator           uses: support
     src/storage    filesystem abstraction     uses: support, log
     src/database   connection, query, migrate uses: support, log, storage
-    src/validation rules, validator           uses: support
     src/session    session store              uses: support, storage
     src/auth       authentication, guards     uses: support, session
     src/view       template rendering         uses: support
     src/http       request/response/routing   uses: support, net, container, log
-    src/server     the HTTP server app        uses: http, container, log, config
+    src/server     the HTTP server app        uses: http, cluster, log, config
 ```
 
 **This ladder is the plan's shape** — see `docs/design/batteries-and-drivers.md`.
 The core framework libraries are **cache, queue, cluster and validation** (they
-plug into the reactor); everything else is a **driver**. That plan adds two
-entries to the ladder (`src/work` above `container`, `src/cluster` above
-`events`) and moves `validation` up beside `support`; the table above is updated
-when those moves land, and `LibOrder` in `tests/TestArchitecture.pas` is the
-source of truth.
+plug into the reactor); everything else is a **driver**. `src/cluster` sits BELOW
+`src/http` deliberately: the topology (fork, bus pairs, shared listener, reap) is
+protocol-agnostic and the HTTP reactor is only one worker it can host. `src/work`
+is above `container` because its only dependencies are the Async Core and the
+service container — a driver that may not touch `src/http` can still offload
+blocking work. `src/validation` is pure over the serializer, so it sits above
+`storage`/`database` where nothing can tempt it into a database dependency.
 
 **`src/events` is a BUS, not a Laravel dispatcher.** It is an event bus with a
 buffer, owned by the main process: the main process and every worker can publish

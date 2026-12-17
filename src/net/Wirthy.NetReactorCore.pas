@@ -65,6 +65,14 @@ const
   { Their tag range, above every outbound tag so the four ranges stay disjoint. }
   CoreExternalTagBase = PtrUInt($20000);
 
+  { How many empty-slice drain passes one connection may take in a single write
+    turn. The seam says a protocol may be asked again with no new bytes to flush
+    what it already holds (OnData's contract), so the core does that once the
+    write drains - but a protocol that always reports "more to send" would
+    otherwise spin the loop for ever. Bounded, the way src/server's own drain
+    loop is bounded at the same number. }
+  CoreProtocolDrainCap = 16;
+
 type
   { Forward: the refuse hook takes the core, so the class must be visible first. }
   TReactorCore = class;
@@ -93,6 +101,19 @@ type
     WriteDirect: Boolean;
     { True while parked on an outbound call. }
     WaitingOutbound: Boolean;
+    { THE PROTOCOL ASKED TO CLOSE, AND THERE WAS OUTPUT TO FLUSH FIRST.
+
+      paClose means "flush whatever is pending, then close" (Wirthy.NetProtocol).
+      DriveProtocol takes the output before it reaches `case Action of paClose`,
+      so when a protocol answers AND closes in one turn - QUIT, or a fatal
+      protocol error - the decision used to be dropped on the floor and the
+      socket stayed open after the reply. This remembers it until the write
+      drains, and DriveProtocolWritable acts on it there.
+
+      src/server carries its own copy of this (CloseAfterWrite) because it had
+      to work around the missing one; that copy is now redundant and can be
+      deleted by whoever owns that file. }
+    PendingClose: Boolean;
     { This connection's index in the table. STORED, not derived: the app's
       callbacks are handed a PCoreConnection, and it must be able to key its own
       slot-indexed parallel arrays without every seam growing a second
@@ -132,6 +153,16 @@ type
       on this project. 0 means "resume next turn", which is only safe when
       something else certainly freed a descriptor. }
     AcceptRetryMs: Int64;
+    { WHICH ADDRESS THE LISTENER BINDS. '' is today's behaviour: :: with the
+      IPv4 fallback, i.e. every interface. A literal such as '127.0.0.1' binds
+      exactly that address and does NOT fall back - a server that silently
+      served 0.0.0.0 because loopback was refused would be an exposure rather
+      than a fallback.
+
+      This exists for anything with no authentication in front of it: the cache
+      binds loopback by default, and before this the core had no way to say so.
+      src/http is untouched because its BindHost is '' (see NetListen). }
+    BindHost: string;
   end;
 
   { The app drives this connection's I/O itself. Called on a readable (or
@@ -338,6 +369,9 @@ begin
   Config.ReserveFd := True;
   Config.TcpNoDelay := False;
   Config.AcceptRetryMs := 0;
+  { Empty: every interface, exactly as before this field existed. A managed
+    field needs the explicit assignment - the record is not zero-filled. }
+  Config.BindHost := '';
   FListenFamily := lfIPv4Only;
   for I := 0 to CoreMaxExternal - 1 do
     FExtFds[I] := -1;
@@ -535,7 +569,10 @@ var
 begin
   Result := False;
   FLastError := '';
-  FListenFd := ListenOnPort(Word(FPort), Bound, Config.AcceptBacklog, Fam, Err);
+  { BindHost '' is every interface (the dual-stack path); a literal binds exactly
+    that address. See TCoreConfig.BindHost. }
+  FListenFd := ListenOnHost(Word(FPort), Config.BindHost, Config.AcceptBacklog,
+    Bound, Fam, Err);
   if FListenFd < 0 then
   begin
     { HANDED UP, NOT PRINTED. src/net is index 2 and src/log is index 5, so a
@@ -611,6 +648,7 @@ begin
   FConns[ASlot].WriteCap := 0;
   FConns[ASlot].WriteDirect := False;
   FConns[ASlot].WaitingOutbound := False;
+  FConns[ASlot].PendingClose := False;
   FConns[ASlot].State := ccFree;
   FConns[ASlot].Fd := -1;
   FProtocols[ASlot] := nil;
@@ -870,6 +908,14 @@ begin
       CloseSlot(ASlot);
       Exit;
     end;
+    { REMEMBER THE DECISION. This is the path that used to drop it: with output
+      queued we return before the `case Action` below, so a protocol that
+      answers AND closes in one turn - QUIT, a fatal protocol error - would see
+      its bytes flushed and the socket left open. paClose is documented as
+      "flush whatever is pending, then close", so record it and let
+      DriveProtocolWritable act on it once the write drains. }
+    if Action = paClose then
+      P^.PendingClose := True;
     P^.State := ccWriting;
     FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
     Exit;
@@ -895,40 +941,114 @@ var
   P: PCoreConnection;
   Sent: Integer;
   OutSlice: TSlice;
+  Action: TProtocolAction;
+  Tries: Integer;
 begin
   P := @FConns[ASlot];
-  while P^.WriteLen > 0 do
+  Tries := 0;
+  while True do
   begin
-    Sent := fpSend(P^.Fd, P^.WriteBuf, P^.WriteLen, 0);
-    if Sent < 0 then
-      Exit;   { would-block }
-    if Sent = 0 then
+    while P^.WriteLen > 0 do
+    begin
+      Sent := fpSend(P^.Fd, P^.WriteBuf, P^.WriteLen, 0);
+      if Sent < 0 then
+        Exit;   { would-block }
+      if Sent = 0 then
+      begin
+        CloseSlot(ASlot);
+        Exit;
+      end;
+      if Sent < P^.WriteLen then
+        Move((P^.WriteBuf + Sent)^, P^.WriteBuf^, P^.WriteLen - Sent);
+      Dec(P^.WriteLen, Sent);
+    end;
+
+    if FProtocols[ASlot] = nil then
     begin
       CloseSlot(ASlot);
       Exit;
     end;
-    if Sent < P^.WriteLen then
-      Move((P^.WriteBuf + Sent)^, P^.WriteBuf^, P^.WriteLen - Sent);
-    Dec(P^.WriteLen, Sent);
-  end;
 
-  if FProtocols[ASlot] = nil then
-  begin
-    CloseSlot(ASlot);
-    Exit;
-  end;
+    OutSlice := FProtocols[ASlot].TakeOutput;
+    if OutSlice.Len > 0 then
+    begin
+      if not QueueOutput(ASlot, OutSlice) then
+      begin
+        CloseSlot(ASlot);
+        Exit;
+      end;
+      P^.State := ccWriting;
+      FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+      Exit;
+    end;
 
-  OutSlice := FProtocols[ASlot].TakeOutput;
-  if OutSlice.Len > 0 then
-  begin
-    if not QueueOutput(ASlot, OutSlice) then
+    { EVERYTHING IS FLUSHED. If the protocol asked to close while there was still
+      output pending, this is the moment: the bytes are on the wire and the next
+      thing the peer should see is EOF. Honouring it here rather than in
+      DriveProtocol is what makes reply-then-close work - see PendingClose. }
+    if P^.PendingClose then
     begin
       CloseSlot(ASlot);
       Exit;
     end;
-    P^.State := ccWriting;
-    FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
-    Exit;
+
+    { THE EMPTY-SLICE DRAIN. The seam promises OnData "may be called repeatedly
+      without new bytes arriving when the reactor has buffered data to drain",
+      so once the write is out the core asks the protocol again with an empty
+      slice - which is what lets a pipelined batch that arrived in ONE recv get
+      every reply it is owed. Without this a client that sent everything it
+      meant to send reads the first reply and waits for a readable event that
+      can never come: a stalled pipeline, not a slow one.
+
+      BOUNDED, because a protocol that keeps saying "more to send" would
+      otherwise spin the loop. At the cap the connection goes back to write
+      interest so the next event continues the drain rather than losing it. }
+    if Tries >= CoreProtocolDrainCap then
+    begin
+      P^.State := ccWriting;
+      FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+      Exit;
+    end;
+    Inc(Tries);
+    Action := FProtocols[ASlot].OnData(SliceEmpty);
+    case Action of
+      paContinue:
+        Break;
+      paRespond:
+        ;   { loop round: the TakeOutput above will queue whatever it produced }
+      paClose:
+        begin
+          { Reply-then-close FROM THE DRAIN: the reply, if there is one, still
+            goes out first - the same rule PendingClose applies to the read path. }
+          OutSlice := FProtocols[ASlot].TakeOutput;
+          if OutSlice.Len > 0 then
+          begin
+            if not QueueOutput(ASlot, OutSlice) then
+            begin
+              CloseSlot(ASlot);
+              Exit;
+            end;
+            P^.PendingClose := True;
+            P^.State := ccWriting;
+            FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+            Exit;
+          end;
+          CloseSlot(ASlot);
+          Exit;
+        end;
+      paUpgrade:
+        begin
+          OutSlice := FProtocols[ASlot].TakeOutput;
+          SwapProtocol(ASlot, OutSlice);
+          Exit;
+        end;
+      paPark:
+        begin
+          P^.State := ccWaiting;
+          FMultiplexer.Unwatch(P^.Fd);
+          Exit;
+        end;
+    end;
   end;
 
   P^.State := ccReading;

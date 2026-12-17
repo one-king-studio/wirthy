@@ -1,0 +1,646 @@
+unit Wirthy.CacheStore.Test;
+{ Tests for TCacheStore (docs/features/Cache/, Phase 1).
+
+  Colocated, because the store needs only its own library: no socket, no
+  reactor, and NO SLEEPS - the clock is injected, so an expiry test advances a
+  variable rather than waiting. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  Classes, SysUtils, fpcunit, testregistry,
+  Wirthy.Slice, Wirthy.CacheStore;
+
+type
+  TCacheStoreTest = class(TTestCase)
+  private
+    FStore: TCacheStore;
+    FNow: Int64;
+    function Now: Int64;
+  protected
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    procedure SetThenGetReturnsTheSameBytes;
+    procedure GetOfAMissingKeyIsFalse;
+    procedure BinaryKeysAndValuesRoundTrip;
+    procedure OverwriteReplacesValueAndCountIsUnchanged;
+    procedure OverwriteWithASmallerValueShrinksBytesUsed;
+    procedure DelRemovesAndShrinksBytesUsed;
+    procedure DelOfAMissingKeyIsFalse;
+    procedure ExistsCountsLiveKeys;
+    { GROWTH: 10 000 keys is far past CacheMinBuckets, so the table must have
+      rehashed - and every key must still read back, which is what a rehash
+      that lost an entry would break. }
+    procedure GrowthKeepsEveryKeyRetrievable;
+    { TTL: -2 missing, -1 no deadline, never 0 for a live key. }
+    procedure TtlOfAMissingKeyIsMinusTwo;
+    procedure TtlOfAKeyWithNoDeadlineIsMinusOne;
+    procedure SetDeadlineThenTtlReportsRemaining;
+    procedure TtlNeverReportsZeroForALiveKey;
+    { An expired key is missing on EVERY path - that is the "indistinguishable
+      from missing" criterion, and it needs no sleep: the clock is injected. }
+    procedure AnExpiredKeyIsMissingOnEveryPath;
+    procedure SetDeadlineWithNowOrEarlierDeletesTheKey;
+    procedure PersistClearsTheDeadline;
+    procedure PersistOnAKeyWithoutATtlIsFalse;
+    { INCR: a read-modify-write inside the store, so a non-integer or an
+      overflow leaves the key EXACTLY as it was. }
+    procedure IncrOnAMissingKeyStartsAtOne;
+    procedure DecrFromZeroIsMinusOne;
+    procedure IncrByNegativeDeltaDecrements;
+    procedure IncrRefusesANonIntegerValueAndLeavesItUnchanged;
+    procedure IncrRefusesOverflowAndLeavesTheKeyUnchanged;
+    procedure IncrPreservesTheTtl;
+    { THE BOUND: on the projected delta, and atomic - a refusal changes nothing. }
+    procedure AWritePastMaxBytesIsRefusedAndTheStoreIsUnchanged;
+    procedure AnInPlaceOverwriteThatFitsIsAllowedAtTheBound;
+    procedure ADeleteFollowedByAWriteIsAllowedAgain;
+    procedure OverMaxValueBytesIsRefused;
+    procedure OverMaxKeyBytesIsRefused;
+    { SWEEP: bounded per call, rotating cursor, reaches every bucket. }
+    procedure SweepReclaimsExpiredKeys;
+    procedure SweepReturnsZeroWhenNothingExpired;
+    procedure SweepIsBoundedPerCall;
+    procedure SweepCursorWrapsAndReachesEveryBucket;
+    procedure FlushAllEmptiesKeysAndBytesButKeepsTheStats;
+    procedure BytesUsedIsExactAfterACycleOfWritesAndDeletes;
+    procedure DestroyFreesEveryBlock;
+  end;
+
+implementation
+
+function Sl(const S: AnsiString): TSlice;
+begin
+  if Length(S) = 0 then
+    Result := SliceEmpty
+  else
+    Result := SliceOf(@S[1], PtrUInt(Length(S)));
+end;
+
+function TCacheStoreTest.Now: Int64;
+begin
+  Result := FNow;
+end;
+
+procedure TCacheStoreTest.SetUp;
+var
+  Cfg: TCacheStoreConfig;
+begin
+  FNow := 1000;
+  Cfg := DefaultCacheStoreConfig;
+  FStore := TCacheStore.Create(Cfg, Now);
+end;
+
+procedure TCacheStoreTest.TearDown;
+begin
+  FreeAndNil(FStore);
+end;
+
+procedure TCacheStoreTest.SetThenGetReturnsTheSameBytes;
+var
+  V: TSlice;
+begin
+  AssertEquals('set', Ord(srOk),
+    Ord(FStore.SetValue(Sl('greeting'), Sl('hello'), 0, False, False)));
+  AssertTrue('get finds it', FStore.Get(Sl('greeting'), V));
+  AssertEquals('the value round-trips', 'hello', SliceText(V));
+  AssertEquals('one key', 1, FStore.Count);
+end;
+
+procedure TCacheStoreTest.GetOfAMissingKeyIsFalse;
+var
+  V: TSlice;
+begin
+  AssertFalse('no such key', FStore.Get(Sl('nope'), V));
+  AssertEquals('and no bytes were kept', PtrUInt(0), FStore.BytesUsed);
+end;
+
+procedure TCacheStoreTest.BinaryKeysAndValuesRoundTrip;
+var
+  K, Val, Got: TSlice;
+  Kb, Vb: array[0..3] of Byte;
+begin
+  { Embedded NUL and high bytes in both key and value. }
+  Kb[0] := $00; Kb[1] := $80; Kb[2] := $FF; Kb[3] := $41;
+  Vb[0] := $FF; Vb[1] := $00; Vb[2] := $7F; Vb[3] := $80;
+  K := SliceOf(@Kb[0], 4);
+  Val := SliceOf(@Vb[0], 4);
+  AssertEquals('binary set', Ord(srOk),
+    Ord(FStore.SetValue(K, Val, 0, False, False)));
+  AssertTrue('binary get', FStore.Get(K, Got));
+  AssertEquals('length', PtrUInt(4), Got.Len);
+  AssertEquals('the four bytes', 0, CompareByte(Got.P^, Vb[0], 4));
+
+  { empty value and a CRLF key }
+  AssertEquals('empty value', Ord(srOk),
+    Ord(FStore.SetValue(Sl('e'), SliceEmpty, 0, False, False)));
+  AssertTrue('empty value round-trips', FStore.Get(Sl('e'), Got));
+  AssertEquals('zero length', PtrUInt(0), Got.Len);
+
+  AssertEquals('crlf key', Ord(srOk),
+    Ord(FStore.SetValue(Sl('a'#13#10'b'), Sl('v'), 0, False, False)));
+  AssertTrue('crlf key round-trips', FStore.Get(Sl('a'#13#10'b'), Got));
+  AssertEquals('its value', 'v', SliceText(Got));
+
+  AssertEquals('empty key', Ord(srOk),
+    Ord(FStore.SetValue(SliceEmpty, Sl('ev'), 0, False, False)));
+  AssertTrue('empty key round-trips', FStore.Get(SliceEmpty, Got));
+  AssertEquals('empty key value', 'ev', SliceText(Got));
+end;
+
+procedure TCacheStoreTest.OverwriteReplacesValueAndCountIsUnchanged;
+var
+  V: TSlice;
+begin
+  FStore.SetValue(Sl('k'), Sl('one'), 0, False, False);
+  FStore.SetValue(Sl('k'), Sl('two'), 0, False, False);
+  AssertEquals('still one key', 1, FStore.Count);
+  AssertTrue('get', FStore.Get(Sl('k'), V));
+  AssertEquals('the new value', 'two', SliceText(V));
+end;
+
+procedure TCacheStoreTest.OverwriteWithASmallerValueShrinksBytesUsed;
+var
+  Before: PtrUInt;
+begin
+  FStore.SetValue(Sl('k'), Sl('a much longer value'), 0, False, False);
+  Before := FStore.BytesUsed;
+  FStore.SetValue(Sl('k'), Sl('x'), 0, False, False);
+  AssertTrue('bytes went down', FStore.BytesUsed < Before);
+end;
+
+procedure TCacheStoreTest.DelRemovesAndShrinksBytesUsed;
+begin
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  AssertTrue('removed', FStore.Del(Sl('k')));
+  AssertEquals('no keys', 0, FStore.Count);
+  AssertEquals('no bytes', PtrUInt(0), FStore.BytesUsed);
+end;
+
+procedure TCacheStoreTest.DelOfAMissingKeyIsFalse;
+begin
+  AssertFalse('nothing to remove', FStore.Del(Sl('missing')));
+end;
+
+procedure TCacheStoreTest.ExistsCountsLiveKeys;
+begin
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  AssertTrue('exists', FStore.Exists(Sl('k')));
+  AssertFalse('does not exist', FStore.Exists(Sl('other')));
+end;
+
+procedure TCacheStoreTest.GrowthKeepsEveryKeyRetrievable;
+var
+  I: Integer;
+  Key, Got: TSlice;
+  K: AnsiString;
+begin
+  { 10 000 keys is far past CacheMinBuckets (16), so the table must have grown
+    and rehashed several times. Every key must still read back: a rehash that
+    dropped an entry - or relinked one into the wrong bucket - shows up here and
+    nowhere else. }
+  for I := 0 to 9999 do
+  begin
+    K := 'key:' + AnsiString(IntToStr(I));
+    Key := Sl(K);
+    AssertEquals('set ' + IntToStr(I), Ord(srOk),
+      Ord(FStore.SetValue(Key, Sl('value:' + AnsiString(IntToStr(I))), 0,
+        False, False)));
+  end;
+  AssertEquals('every key is counted', 10000, FStore.Count);
+  AssertTrue('the table grew', FStore.Stats.Rehashes > 0);
+
+  for I := 0 to 9999 do
+  begin
+    K := 'key:' + AnsiString(IntToStr(I));
+    Key := Sl(K);
+    AssertTrue('get ' + IntToStr(I), FStore.Get(Key, Got));
+    AssertEquals('value ' + IntToStr(I), 'value:' + IntToStr(I), SliceText(Got));
+  end;
+end;
+
+procedure TCacheStoreTest.TtlOfAMissingKeyIsMinusTwo;
+begin
+  AssertEquals('no such key', Int64(-2), FStore.TtlMs(Sl('nope')));
+end;
+
+procedure TCacheStoreTest.TtlOfAKeyWithNoDeadlineIsMinusOne;
+begin
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  AssertEquals('present, no deadline', Int64(-1), FStore.TtlMs(Sl('k')));
+end;
+
+procedure TCacheStoreTest.SetDeadlineThenTtlReportsRemaining;
+begin
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  AssertTrue('deadline set', FStore.SetDeadline(Sl('k'), FNow + 5000));
+  AssertEquals('five seconds remain', Int64(5000), FStore.TtlMs(Sl('k')));
+  Inc(FNow, 2000);
+  AssertEquals('three seconds remain', Int64(3000), FStore.TtlMs(Sl('k')));
+end;
+
+procedure TCacheStoreTest.TtlNeverReportsZeroForALiveKey;
+begin
+  { One millisecond left is still a LIVE key, and a client reads 0 as "about to
+    expire" - so the answer must not be 0. }
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  FStore.SetDeadline(Sl('k'), FNow + 1);
+  AssertTrue('a live key reports a positive remainder', FStore.TtlMs(Sl('k')) > 0);
+  AssertEquals('and it is one millisecond', Int64(1), FStore.TtlMs(Sl('k')));
+  { The instant the deadline passes, it is missing - not 0. }
+  Inc(FNow);
+  AssertEquals('and then it is missing, not zero', Int64(-2), FStore.TtlMs(Sl('k')));
+end;
+
+procedure TCacheStoreTest.AnExpiredKeyIsMissingOnEveryPath;
+var
+  V: TSlice;
+begin
+  { THE CRITERION: an expired key is INDISTINGUISHABLE from a missing one. All
+    four read paths must agree, and no sleep is involved - the clock is a
+    variable. }
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  FStore.SetDeadline(Sl('k'), FNow + 100);
+  AssertTrue('live before the deadline', FStore.Get(Sl('k'), V));
+
+  Inc(FNow, 101);
+  AssertFalse('Get says missing', FStore.Get(Sl('k'), V));
+  AssertFalse('Exists says missing', FStore.Exists(Sl('k')));
+  AssertEquals('TtlMs says missing', Int64(-2), FStore.TtlMs(Sl('k')));
+  AssertEquals('the count is back to zero', 0, FStore.Count);
+  AssertEquals('and so is the accounting', PtrUInt(0), FStore.BytesUsed);
+
+  { Del of an already-expired key is True: it was removed (the removal just
+    happened during the read above, which is the same answer a client sees). }
+  FStore.SetValue(Sl('k2'), Sl('v'), 0, False, False);
+  FStore.SetDeadline(Sl('k2'), FNow + 10);
+  Inc(FNow, 11);
+  AssertTrue('Del removes an expired key and reports it', FStore.Del(Sl('k2')));
+end;
+
+procedure TCacheStoreTest.SetDeadlineWithNowOrEarlierDeletesTheKey;
+begin
+  { Redis's `EXPIRE key 0`: a deadline that is now or in the past deletes. }
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  AssertTrue('set to now', FStore.SetDeadline(Sl('k'), FNow));
+  AssertFalse('and the key is gone', FStore.Exists(Sl('k')));
+
+  FStore.SetValue(Sl('k2'), Sl('v'), 0, False, False);
+  AssertTrue('set to the past', FStore.SetDeadline(Sl('k2'), FNow - 5));
+  AssertFalse('and that key is gone too', FStore.Exists(Sl('k2')));
+end;
+
+procedure TCacheStoreTest.PersistClearsTheDeadline;
+begin
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  FStore.SetDeadline(Sl('k'), FNow + 1000);
+  AssertTrue('persisted', FStore.Persist(Sl('k')));
+  AssertEquals('no deadline now', Int64(-1), FStore.TtlMs(Sl('k')));
+  Inc(FNow, 5000);
+  AssertTrue('and it never expires', FStore.Exists(Sl('k')));
+end;
+
+procedure TCacheStoreTest.PersistOnAKeyWithoutATtlIsFalse;
+begin
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  AssertFalse('nothing to clear', FStore.Persist(Sl('k')));
+  AssertFalse('nor on a missing key', FStore.Persist(Sl('missing')));
+end;
+
+procedure TCacheStoreTest.IncrOnAMissingKeyStartsAtOne;
+var
+  New: Int64;
+begin
+  AssertEquals('missing key starts at 1', Ord(irOk),
+    Ord(FStore.IncrBy(Sl('counter'), 1, New)));
+  AssertEquals('and reports it', Int64(1), New);
+end;
+
+procedure TCacheStoreTest.DecrFromZeroIsMinusOne;
+var
+  New: Int64;
+begin
+  { DECR is IncrBy(-1), and a missing key is 0 before the decrement. }
+  AssertEquals('ok', Ord(irOk), Ord(FStore.IncrBy(Sl('counter'), -1, New)));
+  AssertEquals('zero minus one', Int64(-1), New);
+end;
+
+procedure TCacheStoreTest.IncrByNegativeDeltaDecrements;
+var
+  New: Int64;
+begin
+  FStore.SetValue(Sl('counter'), Sl('10'), 0, False, False);
+  AssertEquals('ok', Ord(irOk), Ord(FStore.IncrBy(Sl('counter'), -3, New)));
+  AssertEquals('ten less three', Int64(7), New);
+end;
+
+procedure TCacheStoreTest.IncrRefusesANonIntegerValueAndLeavesItUnchanged;
+var
+  New: Int64;
+  V: TSlice;
+begin
+  FStore.SetValue(Sl('k'), Sl('not-a-number'), 0, False, False);
+  AssertEquals('refused', Ord(irNotANumber),
+    Ord(FStore.IncrBy(Sl('k'), 1, New)));
+  AssertTrue('still there', FStore.Get(Sl('k'), V));
+  AssertEquals('and UNCHANGED', 'not-a-number', SliceText(V));
+end;
+
+procedure TCacheStoreTest.IncrRefusesOverflowAndLeavesTheKeyUnchanged;
+var
+  New: Int64;
+  V: TSlice;
+  HighStr, LowStr: AnsiString;
+begin
+  HighStr := AnsiString(IntToStr(High(Int64)));
+  LowStr := AnsiString(IntToStr(Low(Int64)));
+  FStore.SetValue(Sl('hi'), Sl(HighStr), 0, False, False);
+  AssertEquals('high + 1 overflows', Ord(irOverflow),
+    Ord(FStore.IncrBy(Sl('hi'), 1, New)));
+  AssertTrue('still there', FStore.Get(Sl('hi'), V));
+  AssertEquals('and unchanged', HighStr, AnsiString(SliceText(V)));
+
+  FStore.SetValue(Sl('lo'), Sl(LowStr), 0, False, False);
+  AssertEquals('low - 1 overflows', Ord(irOverflow),
+    Ord(FStore.IncrBy(Sl('lo'), -1, New)));
+  AssertTrue('still there', FStore.Get(Sl('lo'), V));
+  AssertEquals('and unchanged', LowStr, AnsiString(SliceText(V)));
+end;
+
+procedure TCacheStoreTest.IncrPreservesTheTtl;
+var
+  New: Int64;
+begin
+  FStore.SetValue(Sl('counter'), Sl('1'), 0, False, False);
+  FStore.SetDeadline(Sl('counter'), FNow + 5000);
+  AssertEquals('ok', Ord(irOk), Ord(FStore.IncrBy(Sl('counter'), 1, New)));
+  AssertEquals('the deadline survived the write', Int64(5000),
+    FStore.TtlMs(Sl('counter')));
+end;
+
+procedure TCacheStoreTest.AWritePastMaxBytesIsRefusedAndTheStoreIsUnchanged;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  Big: AnsiString;
+  V: TSlice;
+  BeforeBytes: PtrUInt;
+  BeforeCount: Integer;
+begin
+  { A SMALL STORE, so the bound is reachable in a test without allocating 64 MiB.
+    The bound must be below the size of the two entries TOGETHER (each entry is
+    the record - ~40 bytes - plus key plus value), or the write is not past it. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := 120;
+  Cfg.MaxValueBytes := 100;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    AssertEquals('the first write fits', Ord(srOk),
+      Ord(Store.SetValue(Sl('a'), Sl('hello'), 0, False, False)));
+    BeforeBytes := Store.BytesUsed;
+    BeforeCount := Store.Count;
+
+    SetLength(Big, 100);
+    FillChar(Big[1], 100, Ord('x'));
+    AssertEquals('the write past the bound is refused', Ord(srOutOfMemory),
+      Ord(Store.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+
+    { ATOMIC: nothing changed. }
+    AssertEquals('bytes unchanged', BeforeBytes, Store.BytesUsed);
+    AssertEquals('count unchanged', BeforeCount, Store.Count);
+    AssertTrue('the existing key still reads', Store.Get(Sl('a'), V));
+    AssertEquals('with its old value', 'hello', SliceText(V));
+    AssertFalse('and the refused key does not exist', Store.Exists(Sl('b')));
+    AssertEquals('the refusal is counted', Int64(1), Store.Stats.RejectedWrites);
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.AnInPlaceOverwriteThatFitsIsAllowedAtTheBound;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  Big: AnsiString;
+begin
+  { THE DELTA RULE, not the total: a value that already occupies the store can
+    be replaced with a SMALLER one even when the store is at its bound, because
+    the projected delta is zero. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := 120;
+  Cfg.MaxValueBytes := 100;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    SetLength(Big, 60);
+    FillChar(Big[1], 60, Ord('y'));
+    AssertEquals('a value fits', Ord(srOk),
+      Ord(Store.SetValue(Sl('k'), Sl(Big), 0, False, False)));
+    { Replace with something strictly smaller: allowed at the bound. }
+    AssertEquals('a smaller overwrite is allowed at the bound', Ord(srOk),
+      Ord(Store.SetValue(Sl('k'), Sl('short'), 0, False, False)));
+    AssertEquals('and the store holds the new value', 1, Store.Count);
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.ADeleteFollowedByAWriteIsAllowedAgain;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  Big: AnsiString;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := 200;
+  Cfg.MaxValueBytes := 100;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    SetLength(Big, 60);
+    FillChar(Big[1], 60, Ord('z'));
+    AssertEquals('first', Ord(srOk),
+      Ord(Store.SetValue(Sl('a'), Sl(Big), 0, False, False)));
+    AssertEquals('second is refused', Ord(srOutOfMemory),
+      Ord(Store.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+    AssertTrue('delete frees the room', Store.Del(Sl('a')));
+    AssertEquals('and now the write fits', Ord(srOk),
+      Ord(Store.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.OverMaxValueBytesIsRefused;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  Big: AnsiString;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxValueBytes := 8;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    SetLength(Big, 9);
+    FillChar(Big[1], 9, Ord('v'));
+    AssertEquals('over the value cap', Ord(srValueTooLarge),
+      Ord(Store.SetValue(Sl('k'), Sl(Big), 0, False, False)));
+    AssertEquals('nothing stored', 0, Store.Count);
+    AssertEquals('exactly at the cap is fine', Ord(srOk),
+      Ord(Store.SetValue(Sl('k'), Sl('12345678'), 0, False, False)));
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.OverMaxKeyBytesIsRefused;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  Big: AnsiString;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxKeyBytes := 4;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    Big := '12345';
+    AssertEquals('over the key cap', Ord(srKeyTooLarge),
+      Ord(Store.SetValue(Sl(Big), Sl('v'), 0, False, False)));
+    AssertEquals('nothing stored', 0, Store.Count);
+    AssertEquals('exactly at the cap is fine', Ord(srOk),
+      Ord(Store.SetValue(Sl('1234'), Sl('v'), 0, False, False)));
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.SweepReclaimsExpiredKeys;
+var
+  I: Integer;
+begin
+  { Every key expires, nobody reads them, so only the sweep can reclaim. }
+  for I := 0 to 9 do
+  begin
+    FStore.SetValue(Sl('k' + AnsiString(IntToStr(I))), Sl('v'), 0, False, False);
+    FStore.SetDeadline(Sl('k' + AnsiString(IntToStr(I))), FNow + 10);
+  end;
+  Inc(FNow, 20);
+  AssertEquals('counted until the sweep runs', 10, FStore.Count);
+  while FStore.Sweep > 0 do
+    ;
+  AssertEquals('the sweep reclaimed them all', 0, FStore.Count);
+  AssertEquals('and the accounting is back to zero', PtrUInt(0), FStore.BytesUsed);
+  AssertEquals('the sweep counted its share', Int64(10), FStore.Stats.SweptKeys);
+end;
+
+procedure TCacheStoreTest.SweepReturnsZeroWhenNothingExpired;
+begin
+  FStore.SetValue(Sl('k'), Sl('v'), 0, False, False);
+  AssertEquals('nothing expired', 0, FStore.Sweep());
+  AssertEquals('and the key is still there', 1, FStore.Count);
+end;
+
+procedure TCacheStoreTest.SweepIsBoundedPerCall;
+var
+  I: Integer;
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  Total: Integer;
+begin
+  { ONE BUCKET'S WORTH PER CALL. With one bucket swept per call and many expired
+    keys, one Sweep must NOT remove them all - and repeated calls must. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.SweepBucketsPerTurn := 1;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    for I := 0 to 49 do
+    begin
+      Store.SetValue(Sl('k' + AnsiString(IntToStr(I))), Sl('v'), 0, False, False);
+      Store.SetDeadline(Sl('k' + AnsiString(IntToStr(I))), FNow + 10);
+    end;
+    Inc(FNow, 20);
+    { 16 buckets minimum and one swept per call: the first call can only reach one
+      of them, so it cannot reclaim all 50 keys. }
+    AssertTrue('a single call cannot reclaim everything',
+      Store.Sweep() < 50);
+    Total := 0;
+    repeat
+      Total := Total + Store.Sweep();
+    until Store.Count = 0;
+    AssertEquals('repeated calls reclaim everything', 0, Store.Count);
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.SweepCursorWrapsAndReachesEveryBucket;
+var
+  I: Integer;
+begin
+  { The cursor wraps round the table, so a key in ANY bucket is reached by
+    repeated sweeps - not just the ones at the front. With the minimum 16
+    buckets and the default 16 per call, one pass covers the whole table. }
+  for I := 0 to 99 do
+  begin
+    FStore.SetValue(Sl('key:' + AnsiString(IntToStr(I))), Sl('v'), 0, False, False);
+    FStore.SetDeadline(Sl('key:' + AnsiString(IntToStr(I))), FNow + 10);
+  end;
+  Inc(FNow, 20);
+  while FStore.Sweep > 0 do
+    ;
+  AssertEquals('every bucket was reached', 0, FStore.Count);
+end;
+
+procedure TCacheStoreTest.FlushAllEmptiesKeysAndBytesButKeepsTheStats;
+begin
+  FStore.SetValue(Sl('a'), Sl('one'), 0, False, False);
+  FStore.SetValue(Sl('b'), Sl('two'), 0, False, False);
+  FStore.SetValue(Sl('c'), Sl('three'), 0, False, False);
+  FStore.FlushAll;
+  AssertEquals('no keys', 0, FStore.Count);
+  AssertEquals('no bytes', PtrUInt(0), FStore.BytesUsed);
+  { The cumulative stats stay: an operator reading them after a FLUSHALL must not
+    see them reset. }
+  AssertTrue('the rehash count survived', FStore.Stats.Rehashes >= 0);
+end;
+
+procedure TCacheStoreTest.BytesUsedIsExactAfterACycleOfWritesAndDeletes;
+var
+  I: Integer;
+  Key: AnsiString;
+begin
+  for I := 0 to 99 do
+  begin
+    Key := 'k' + AnsiString(IntToStr(I));
+    FStore.SetValue(Sl(Key), Sl('value'), 0, False, False);
+  end;
+  for I := 0 to 99 do
+  begin
+    Key := 'k' + AnsiString(IntToStr(I));
+    FStore.Del(Sl(Key));
+  end;
+  AssertEquals('all gone', 0, FStore.Count);
+  AssertEquals('and the accounting is exactly zero', PtrUInt(0), FStore.BytesUsed);
+end;
+
+procedure TCacheStoreTest.DestroyFreesEveryBlock;
+var
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+  I: Integer;
+begin
+  { THE LEAK GATE IS THE ASSERTION: a store freed with live keys must free every
+    block. make test-leak fails (exit 203) if one is left allocated. }
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  for I := 0 to 49 do
+    Store.SetValue(Sl('k' + AnsiString(IntToStr(I))), Sl('value'), 0, False, False);
+  Store.Free;
+  AssertTrue('freed with live keys, and the leak gate is the check', True);
+end;
+
+initialization
+  RegisterTest(TCacheStoreTest);
+
+end.

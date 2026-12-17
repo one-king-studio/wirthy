@@ -20,8 +20,10 @@ uses
     tests, with a dotted unit name. A single-library test lives here. }
   Wirthy.Version.Test, Wirthy.Arena.Test, Wirthy.Slice.Test, Wirthy.Serializable.Test,
   Wirthy.Resp.Test, Wirthy.Json.Test, Wirthy.Toml.Test,
+  Wirthy.CacheStore.Test,
   Wirthy.HttpTypes.Test, Wirthy.HttpParser.Test, Wirthy.HttpProtocol.Test,
-  Wirthy.NetBufferPool.Test, Wirthy.NetAsyncBridge.Test, Wirthy.HttpResponse.Test, Wirthy.HttpRespond.Test,
+  Wirthy.NetBufferPool.Test, Wirthy.NetAsyncBridge.Test, Wirthy.NetListen.Test,
+  Wirthy.HttpResponse.Test, Wirthy.HttpRespond.Test,
   Wirthy.HttpRequestState.Test, Wirthy.HttpLifecycle.Test, Wirthy.HttpRouter.Test,
   Wirthy.ContainerRegistry.Test, Wirthy.NetTls.Test, Wirthy.NetTlsProtocol.Test,
   Wirthy.LogCore.Test, Wirthy.LogFacade.Test, Wirthy.EventWire.Test, Wirthy.EventBus.Test, Wirthy.EventIpc.Test,

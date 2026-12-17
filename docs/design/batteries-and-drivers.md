@@ -31,59 +31,70 @@ in the enforced order, and `TReactorCore` (`src/net`) is already protocol-agnost
 (1,234 lines, uses only async + support) — a cache or a queue driver is just
 another `IConnectionProtocol` on the seam or an `IOutboundCall`.
 
-What does **not** fit yet, in the order it must be fixed:
+What did **not** fit, in the order it was fixed — **all four are done**:
 
-1. **The cluster is HTTP-bound.** `src/server/Wirthy.ServerCluster.pas` (759 lines) is
-   generic topology wrapped around `TReactor` / `TReactorSettings`; its worker is
-   built with `TReactor.Create(FPort, FSettings.Handler)`. A cache or queue
-   deployment cannot use it without depending on `http`. **Lift the fork / bus /
-   shared-listener / reap half into its own library below `http`** (`src/cluster`),
-   with the worker supplied by a hook — the same decorator move `TTlsProtocol`
-   made.
-2. **`ServerWorkPool` is protocol-agnostic at index 16.** It uses only `Async*` and
-   `ContainerRegistry`, but lives in `src/server`. A database or queue driver
-   cannot reach it. **Move it to `src/work`** just above `container` (its real
-   dependency band).
-3. **`validation` sits at 11, behind `storage` and `database`.** "Pure, over the
-   serializer" means `support` is its only dependency. **Move it up**, immediately
-   above `support`, so the order cannot tempt it into a database dependency.
-4. **The documented ladder omits `src/net`.** `AGENTS.md` and
-   `docs/guidelines/architecture.md` both list 16 libraries; the enforced
-   `LibOrder` and the Makefile list 17. A reader following the doc adds
-   `-Fu …/src/http` and hits `NetProtocol` at once. Make the table
-   **single-source** (`wirthy.mk`, below) so there is one list, not three.
+1. ~~**The cluster is HTTP-bound.**~~ `src/cluster/Wirthy.ClusterSupervisor.pas` now
+   holds fork / bus pairs / shared listener / reap, with the worker behind
+   `IClusterWorker` and an abstract `CreateWorker`. `src/server/Wirthy.ServerCluster.pas`
+   is the HTTP binding only (`THttpClusterWorker` wrapping `TReactor`), so a
+   cache or queue deployment clusters without `src/http`.
+2. ~~**`ServerWorkPool` is protocol-agnostic at index 16.**~~ It is now
+   `src/work/Wirthy.WorkPool.pas` (unit `WorkPool`), just above `container`. Verified by
+   compiling it with only `async`/`support`/`net`/`container` on the `-Fu` path.
+3. ~~**`validation` sits at 11, behind `storage` and `database`.**~~ Moved up
+   above `storage`/`database`; still a `.gitkeep` slot, as are the other empty
+   libraries.
+4. ~~**The documented ladder omits `src/net`.**~~ `wirthy.mk`'s `WIRTHY_LIBS` is
+   now the only copy of the order. `LIBDIRS` derives from it, and
+   `tests/TestArchitecture.pas` **reads** it rather than declaring its own — the
+   gate fails if the table and the tree disagree (checked by removing `work` from
+   the table and watching `LibOrderMatchesTheDirectories` fail).
 
-## Target order
+## The order
 
 ```
-async · support · net · container · work(NEW) · config · log · events ·
-cluster(NEW) · cache · queue · validation(MOVED UP) · storage · database ·
-session · auth · view · http · server
+async · support · net · container · work · config · log · events · cluster ·
+cache · queue · validation · storage · database · session · auth · view ·
+http · server
 ```
 
-Enforced automatically by `TestArchitecture` once the `LibOrder` array and the
-Makefile's `LIBDIRS` change together.
+`WIRTHY_LIBS` in `wirthy.mk` is the source of truth; this list is a copy for
+reading. `TestArchitecture` enforces it.
 
 ## The `Wirthy.` namespace and `wirthy.mk`
 
-Vendoring as a submodule needs two consumer-facing things that do not exist yet:
+Vendoring as a submodule needs two consumer-facing things:
 
 - **`Wirthy.` unit names** (`Wirthy.Arena`, `Wirthy.HttpProtocol`, …) so a
   consumer's own `Version.pas` cannot silently shadow ours (FPC resolves a
-  `uses` name first-match-wins over `-Fu` paths and does not report it). Dotted
-  unit names are already proven in this tree (colocated `*.Test.pas`).
-- **`wirthy.mk`** at the repo root: `WIRTHY_DIR`, a `wirthy-fu` closure over the
-  one-way table, and `WIRTHY_TLS_LDFLAGS` (mbedTLS lives in gitignored `deps/`).
+  `uses` name first-match-wins over `-Fu` paths and does not report it). **Done**:
+  all 64 shipped units and their 44 colocated tests are `Wirthy.<Unit>.pas`
+  (tests `Wirthy.<Unit>.Test.pas`), every `uses` clause rewritten, and the
+  architecture parser's `IsWordChar` fixed to read dotted names (it stopped at
+  `.`, which would have read every unit as `Wirthy` and made the one-way check
+  pass vacuously — verified it still fails on an injected upward edge).
+
+  Two notes for anyone repeating it: the trailing segment does NOT qualify
+  (`Arena.Hello` no longer resolves once the unit is `Wirthy.Arena`, so genuine
+  unit-qualified references were rewritten too — 10 of them, found by compiling
+  and reading the compiler's `Identifier not found`), while `Arena.Init(...)`
+  in the app is a local `TArena` VARIABLE and must be left alone. A regex cannot
+  tell those apart, so the qualifier repair is compiler-driven.
+- **`wirthy.mk`** at the repo root: **done** — `WIRTHY_DIR` (derived from the
+  file's own location, so any submodule path works), `WIRTHY_LIBS`,
+  `$(call wirthy-fu,http log)` for the closure, `wirthy-fu-all`, and
+  `WIRTHY_TLS_LDFLAGS` (added only when `deps/mbedtls-*` exists).
 
 A consumer writes `include $(WIRTHY_DIR)/wirthy.mk` and picks the libraries it
 wants; the closure comes from the same table the gate enforces.
 
 ## Order of work
 
-1. Lift the cluster down to `src/cluster` (worker hook) — the only blocker.
-2. Move `ServerWorkPool` → `src/work`; move `validation` above `support`.
-3. `wirthy.mk` + single-source library table (fixes the missing `net` in the docs).
-4. The `Wirthy.` rename.
+1. ~~Lift the cluster down to `src/cluster` (worker hook).~~ **Done.**
+2. ~~Move `ServerWorkPool` → `src/work`; move `validation` above `storage`.~~
+   **Done.**
+3. ~~`wirthy.mk` + single-source library table.~~ **Done.**
+4. ~~The `Wirthy.` rename.~~ **Done.**
 5. **The cache** — the first non-HTTP protocol on the seam. It proves the split:
    if the cache needs anything from `http` to run, the structure is wrong.
 

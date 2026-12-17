@@ -14,7 +14,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  Wirthy.Arena, Wirthy.Serializable;
+  Wirthy.Arena, Wirthy.Serializable, Wirthy.Resp;
 
 type
   TSerializableTest = class(TTestCase)
@@ -38,6 +38,9 @@ type
 
     { Strings copy into the arena. }
     procedure BytesAreCopiedIntoTheArena;
+    { P4: a NON-COPYING view of caller-owned bytes - the arena must not grow, and
+      the bytes must still encode correctly. }
+    procedure ValueBytesViewDoesNotAllocate;
     procedure EmptyStringIsNotNil;
     procedure EmbeddedNULSurvives;
     procedure VerbatimKeepsItsFormatTag;
@@ -183,6 +186,35 @@ begin
   AssertEquals('length', PtrUInt(4), V.DataLen);
   AssertEquals('byte 0 copied', 1, V.Data[0]);
   AssertEquals('byte 1 copied', 2, V.Data[1]);
+end;
+
+procedure TSerializableTest.ValueBytesViewDoesNotAllocate;
+var
+  Src: array[0..3] of Byte = (1, 2, 3, 4);
+  View, Copied: TSerializable;
+  UsedBefore: PtrUInt;
+  BufA, BufB: array[0..63] of Byte;
+  WA, WB: PtrUInt;
+  Err: TCodecError;
+  Opts: TEncodeOptions;
+begin
+  UsedBefore := FArena.Used;
+  View := ValueBytesView(@Src[0], 4);
+  { THE POINT: a GET hit must not memcpy its value, so the arena must not move. }
+  AssertEquals('the arena did not grow', UsedBefore, FArena.Used);
+  AssertEquals('length', PtrUInt(4), View.DataLen);
+  AssertEquals('kind is bytes', Ord(vkBytes), Ord(View.Kind));
+  AssertTrue('points at the caller''s bytes, not a copy', View.Data = @Src[0]);
+
+  { And it is a real value: the encoder reads the view exactly as it reads a copy,
+    byte for byte. The lifetime rule is the caller's - the view must not outlive
+    Src - which is why the encode happens right here. }
+  Opts := DefaultEncodeOptions;
+  AssertTrue('the view encodes', RespEncode(View, Opts, @BufA[0], SizeOf(BufA), WA, Err));
+  Copied := ValueBytes(@FArena, @Src[0], 4);
+  AssertTrue('the copy encodes', RespEncode(Copied, Opts, @BufB[0], SizeOf(BufB), WB, Err));
+  AssertEquals('same length', WB, WA);
+  AssertEquals('same bytes', 0, CompareByte(BufA, BufB, WA));
 end;
 
 procedure TSerializableTest.EmptyStringIsNotNil;

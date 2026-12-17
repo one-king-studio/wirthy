@@ -38,8 +38,54 @@ type
   end;
 
   { Closes the connection as soon as it receives anything. Proves the core honours
-    paClose. }
+    paClose - BUT ONLY WHEN THERE IS NOTHING TO SEND, which is why the gap this
+    suite used to have was invisible: TakeOutput is empty here. }
   TCloseProtocol = class(TInterfacedObject, IConnectionProtocol)
+  public
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+  end;
+
+  { ANSWERS AND CLOSES IN THE SAME TURN - the case TCloseProtocol cannot reach.
+
+    This is what QUIT is, and what a fatal protocol error is: reply, then close.
+    TReactorCore.DriveProtocol takes the output, queues it, and RETURNS before
+    the `case Action of ... paClose`, so unless the core remembers the decision
+    the peer gets its reply and the socket stays open. The seam already promises
+    the behaviour (Wirthy.NetProtocol.pas: paClose = "flush whatever is pending,
+    then close"), so this is the core being held to its own contract. }
+  TReplyThenCloseProtocol = class(TInterfacedObject, IConnectionProtocol)
+  private
+    FTaken: Boolean;
+  public
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+  end;
+
+  { ANSWERS ONE COMMAND PER OnData CALL.
+
+    The seam already says OnData "may be called repeatedly without new bytes
+    arriving when the reactor has buffered data to drain". This fixture is what
+    makes that promise matter: a client that pipelines two commands in ONE send
+    reads them all in a single recv, the first OnData answers only the first, and
+    the second reply can only appear if the core calls OnData again once the
+    write has drained. Without that call the second reply waits for a readable
+    event that will never come - the client sent everything it was going to send.
+
+    Same shape as TCloseProtocol's blind spot: it works, and proves nothing,
+    until there are two things to drain. }
+  TDripProtocol = class(TInterfacedObject, IConnectionProtocol)
+  private
+    { Commands received but not yet answered, one per OnData. }
+    FPending: Integer;
+    FOut: AnsiString;
+    FTaken: Boolean;
   public
     function OnData(const AIncoming: TSlice): TProtocolAction;
     function TakeOutput: TSlice;
@@ -52,6 +98,9 @@ type
   public
     function MakeEcho(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
     function MakeClose(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
+    function MakeReplyClose(AHost: IProtocolHost;
+      ASlot: Integer): IConnectionProtocol;
+    function MakeDrip(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
   end;
 
   TCoreRunner = class(TThread)
@@ -109,6 +158,13 @@ type
     procedure ManyConnectionsAreServedConcurrently;
     { paClose is honoured: the core closes the slot. }
     procedure AProtocolThatClosesIsHonoured;
+    { paClose WITH output queued in the same turn: the bytes must arrive and
+      THEN the EOF. Fails today - DriveProtocol returns at the non-empty output
+      and never reaches the `case Action of paClose`. }
+    procedure ReplyThenCloseIsHonoured;
+    { The seam promises OnData may be called repeatedly with no new bytes. A
+      pipelined pair in ONE send needs the second call to be answered. }
+    procedure AProtocolIsDrainedAfterItsOutputFlushes;
     { The core starts with no HTTP reference at all - asserted by this unit not
       using any HTTP unit, so the compile itself is the check. }
     procedure TheCoreCarriesNoHttpDependency;
@@ -120,6 +176,9 @@ type
     procedure AConnectionWithNoProtocolIsDrivenByTheApp;
     { OnTurn returning False ends the loop - how an app stops its own core. }
     procedure OnTurnFalseEndsTheLoop;
+    { BindHost reaches the listener: '127.0.0.1' binds loopback only, not the
+      wildcard. Capability P3 of the cache feature, proven at the core level. }
+    procedure BindHostBindsThatAddressOnly;
   end;
 
 implementation
@@ -128,17 +187,20 @@ implementation
 
 function TEchoProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
 begin
+  { THE SEAM CONTRACT: OnData "may be called repeatedly without new bytes
+    arriving when the reactor has buffered data to drain - so an implementation
+    must tolerate an empty slice and report paContinue rather than assume
+    progress." This fixture used to answer an empty slice with 'echo:', which
+    was invisible until the core started draining: the peer then received
+    'echo:hello' followed by a spurious 'echo:'. }
+  if AIncoming.Len = 0 then
+    Exit(paContinue);
   { New output supersedes the old: the core has had its chance at the previous
     slice, and these are new bytes. }
   FTaken := False;
-  if AIncoming.Len > 0 then
-  begin
-    SetLength(FOut, 5 + Integer(AIncoming.Len));
-    Move(PAnsiChar('echo:')^, FOut[1], 5);
-    Move(AIncoming.P^, FOut[6], AIncoming.Len);
-  end
-  else
-    FOut := 'echo:';
+  SetLength(FOut, 5 + Integer(AIncoming.Len));
+  Move(PAnsiChar('echo:')^, FOut[1], 5);
+  Move(AIncoming.P^, FOut[6], AIncoming.Len);
   Result := paRespond;
 end;
 
@@ -198,6 +260,97 @@ end;
 function TCloseProtocol.IsLongLived: Boolean;
 begin
   Result := False;
+end;
+
+{ ---- reply-then-close protocol ---- }
+
+function TReplyThenCloseProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  { One reply, then close. The bytes are ANSWERED - the client must see them
+    before the EOF, which is the entire point of this fixture. }
+  FTaken := False;
+  Result := paClose;
+end;
+
+function TReplyThenCloseProtocol.TakeOutput: TSlice;
+begin
+  if FTaken then
+    Exit(SliceEmpty);
+  FTaken := True;
+  Result := SliceOf(PAnsiChar('+OK'#13#10), 5);
+end;
+
+procedure TReplyThenCloseProtocol.OnClosed;
+begin
+end;
+
+function TReplyThenCloseProtocol.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TReplyThenCloseProtocol.IsLongLived: Boolean;
+begin
+  Result := False;
+end;
+
+function TCoreMaker.MakeReplyClose(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
+begin
+  Result := TReplyThenCloseProtocol.Create;
+end;
+
+{ ---- drip protocol: one reply per OnData call ---- }
+
+function TDripProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  { Every byte that arrives is one command. They are ANSWERED ONE PER CALL, so
+    a client that pipelines N commands in a single send needs N calls to get N
+    replies - which is exactly the promise the seam makes about repeated
+    OnData and exactly what the core does not do yet. }
+  if AIncoming.Len > 0 then
+    Inc(FPending, Integer(AIncoming.Len));
+  FTaken := False;
+  Result := paContinue;
+  if FPending > 0 then
+  begin
+    Dec(FPending);
+    FOut := 'x';
+    Result := paRespond;
+  end
+  else
+    { NOTHING TO ANSWER. The seam says a protocol must tolerate an empty slice
+      and report paContinue - a stale FOut here would be re-emitted on every
+      drain pass until the cap ran out. }
+    FOut := '';
+end;
+
+function TDripProtocol.TakeOutput: TSlice;
+begin
+  if FTaken or (Length(FOut) = 0) then
+    Exit(SliceEmpty);
+  FTaken := True;
+  Result := SliceOf(PAnsiChar(FOut), PtrUInt(Length(FOut)));
+end;
+
+procedure TDripProtocol.OnClosed;
+begin
+end;
+
+function TDripProtocol.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TDripProtocol.IsLongLived: Boolean;
+begin
+  Result := False;
+end;
+
+function TCoreMaker.MakeDrip(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
+begin
+  Result := TDripProtocol.Create;
 end;
 
 function TCoreMaker.MakeEcho(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
@@ -452,6 +605,96 @@ begin
   end;
 end;
 
+procedure TNetReactorCoreTest.ReplyThenCloseIsHonoured;
+var
+  Fd: Integer;
+  Buf: array[0..255] of Byte;
+  N: Integer;
+  Got: AnsiString;
+  Fds: array[0..0] of TPollFd;
+  Deadline: Int64;
+  SawEof: Boolean;
+  Wire: AnsiString;
+begin
+  { THE REPLY-THEN-CLOSE CASE. TCloseProtocol returns an EMPTY TakeOutput, so it
+    exercises the one path where the core does reach `case Action of paClose`.
+    A protocol that answers AND closes - QUIT, or a fatal protocol error - takes
+    the non-empty path, where DriveProtocol queues the bytes, sets ccWriting and
+    returns BEFORE the case. Nothing remembers the decision, so the socket stays
+    open after the reply.
+
+    Asserted as: the reply bytes arrive, and an explicit recv of 0 (EOF) follows.
+    A timeout is NOT an EOF - without separating the two this test would pass on
+    the bug it exists to catch. }
+  Start(FMaker.MakeReplyClose);
+  try
+    Fd := Connect;
+    AssertTrue('connected', Fd >= 0);
+    try
+      Wire := 'x';
+      AssertTrue('sent', fpSend(Fd, @Wire[1], Length(Wire), 0) = Length(Wire));
+      Got := '';
+      SawEof := False;
+      Deadline := Int64(GetTickCount64) + 2000;
+      while Int64(GetTickCount64) < Deadline do
+      begin
+        Fds[0].fd := Fd;
+        Fds[0].events := POLLIN;
+        Fds[0].revents := 0;
+        if FpPoll(@Fds[0], 1, 20) <= 0 then
+          Continue;
+        N := fpRecv(Fd, @Buf[0], SizeOf(Buf), 0);
+        if N = 0 then
+        begin
+          SawEof := True;
+          Break;
+        end;
+        if N < 0 then
+          Continue;
+        SetLength(Got, Length(Got) + N);
+        Move(Buf[0], Got[Length(Got) - N + 1], N);
+      end;
+      AssertEquals('the reply arrived before the close', '+OK'#13#10, Got);
+      AssertTrue('and then the core closed the connection', SawEof);
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    Stop;
+  end;
+end;
+
+procedure TNetReactorCoreTest.AProtocolIsDrainedAfterItsOutputFlushes;
+var
+  Fd: Integer;
+  Got: string;
+begin
+  { TWO COMMANDS IN ONE SEND. The client sends 'ab' in a single write, so the
+    core reads both in one recv and calls OnData once - and TDripProtocol
+    answers one command per call. The second reply can only appear if the core
+    calls OnData again with an empty slice once the write has drained, which is
+    exactly what the seam promises ("may be called repeatedly without new bytes
+    arriving when the reactor has buffered data to drain") and what the core
+    does not do yet.
+
+    Without the drain the client gets 'x' and then waits for a readable event
+    that will never come, because it has already sent everything it intended to
+    send. That is a stalled pipeline, not a slow one. }
+  Start(FMaker.MakeDrip);
+  try
+    Fd := Connect;
+    AssertTrue('connected', Fd >= 0);
+    try
+      Got := Exchange(Fd, 'ab', 2, 2000);
+      AssertEquals('both pipelined commands were answered', 'xx', Got);
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    Stop;
+  end;
+end;
+
 procedure TNetReactorCoreTest.TheCoreCarriesNoHttpDependency;
 begin
   { This unit compiles without HttpTypes or HttpParser in its uses clause. That is
@@ -557,6 +800,32 @@ begin
   finally
     Stop;
     Drv.Free;
+  end;
+end;
+
+procedure TNetReactorCoreTest.BindHostBindsThatAddressOnly;
+var
+  Core: TReactorCore;
+  A4: TInetSockAddr;
+  Len: TSockLen;
+begin
+  { NO THREAD AND NO PROTOCOL: this is about which address the listener is
+    bound to, so it is checked straight off the descriptor. A wildcard bind -
+    the only thing the core could do before BindHost existed - reports 0.0.0.0
+    here, and is reachable from every interface. }
+  Core := TReactorCore.Create(0);
+  try
+    Core.Config.BindHost := '127.0.0.1';
+    AssertTrue('bound: ' + Core.LastError, Core.Listen);
+    AssertTrue('a listener exists', Core.ListenFdOf >= 0);
+    FillChar(A4, SizeOf(A4), 0);
+    Len := SizeOf(A4);
+    AssertEquals('named the socket', 0, fpGetSockName(Core.ListenFdOf, @A4, @Len));
+    AssertEquals('bound to 127.0.0.1, not the wildcard', LongWord($7F000001),
+      ntohl(A4.sin_addr.s_addr));
+    AssertTrue('the port reads back', Core.BoundPort > 0);
+  finally
+    Core.Free;
   end;
 end;
 

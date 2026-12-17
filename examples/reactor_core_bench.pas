@@ -37,7 +37,11 @@ type
   TMaker = class
   public
     Handler: THealthHandler;
-    function MakeOne: IConnectionProtocol;
+    { TProtocolFactory: the loop hands the protocol its own surface and this
+      connection's slot, and the factory binds them on - a protocol that parks
+      names its slot back to the host through them. }
+    function MakeOne(AHost: IProtocolHost;
+      ASlot: Integer): IConnectionProtocol;
   end;
 
 function THealthHandler.Handle(const ARequest: TRequest;
@@ -51,9 +55,15 @@ begin
   Result := True;
 end;
 
-function TMaker.MakeOne: IConnectionProtocol;
+function TMaker.MakeOne(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
+var
+  P: THttpProtocol;
 begin
-  Result := THttpProtocol.Create(DefaultParseLimits, Handler.Handle);
+  P := THttpProtocol.Create(DefaultParseLimits, Handler.Handle);
+  P.Host := AHost;
+  P.Slot := ASlot;
+  Result := P;
 end;
 
 var
