@@ -934,8 +934,11 @@ begin
       begin
         case AValue.Kind of
           vkSimpleString:
-            if AOpts.Version = rv3 then
             begin
+              { + and - are RESP2 AND RESP3 - they are the two simple kinds'
+                native form in both. Degrading them to bulk strings under RESP2
+                (as this used to) made PING answer $4 PONG and an error answer a
+                bulk string, which no RESP2 client reads as an error. }
               Head := '+' ;
               Result := PutText(ABuf, ACap, AAt, Head);
               if Result and (AValue.DataLen > 0) then
@@ -948,7 +951,6 @@ begin
               Exit;
             end;
           vkSimpleError:
-            if AOpts.Version = rv3 then
             begin
               Result := PutText(ABuf, ACap, AAt, '-');
               if Result and (AValue.DataLen > 0) then
