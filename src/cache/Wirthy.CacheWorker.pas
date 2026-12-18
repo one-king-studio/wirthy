@@ -34,6 +34,7 @@ type
       keyspace-notification feature has somewhere to attach. }
     FBus: IBus;
     FBoundPort: Integer;
+    FBindHost: string;
     FDeadlineMs: Int64;
     FStopping: Boolean;
     function OnTurn: Boolean;
@@ -51,6 +52,10 @@ type
       and for the same reason: an unbounded run hangs the gate. }
     property DeadlineMs: Int64 read FDeadlineMs write FDeadlineMs;
     property Store: TCacheStore read FStore;
+    { WHICH ADDRESS THE LISTENER BINDS. Loopback by default - v1 has no auth, so
+      the bind address IS the control (SPEC decision 12). Set it to '' to expose
+      the cache on every interface, deliberately. }
+    property BindHost: string read FBindHost write FBindHost;
   end;
 
   { The supervisor that builds one. CreateWorker is the seam; this override is
@@ -78,6 +83,12 @@ begin
   PCfg := DefaultCacheProtocolConfig(FStore);
   FMaker := TCacheMaker.Create(FStore, PCfg);
   FCore := TReactorCore.Create(APort);
+  { LOOPBACK BY DEFAULT. v1 has no authentication, so the bind address is the
+    control: a cache that came up on every interface by default would be
+    exposed to the network from the moment it started. Exposing it takes an
+    explicit BindHost := ''. }
+  FBindHost := '127.0.0.1';
+  FCore.Config.BindHost := FBindHost;
   { THE SEAM: every connection is a TCacheProtocol. }
   FCore.ProtocolFactory := FMaker.MakeOne;
   FCore.OnTurn := OnTurn;

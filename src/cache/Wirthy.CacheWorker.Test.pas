@@ -20,6 +20,8 @@ type
     procedure ListenBindsAnEphemeralPortAndReportsIt;
     procedure AttachLocalBusIsAcceptedAndRunStopsOnTheDeadline;
     procedure AdoptListenerTakesAnExistingDescriptor;
+    { v1 has no auth, so the bind address IS the control: loopback by default. }
+    procedure BindsLoopbackByDefault;
   end;
 
 implementation
@@ -83,6 +85,28 @@ begin
   try
     AssertTrue('adopted the descriptor', W.AdoptListener(Fd));
     AssertEquals('and reports its port', Bound, W.BoundPort);
+  finally
+    W.Stop;
+    W.Free;
+  end;
+end;
+
+procedure TCacheWorkerTest.BindsLoopbackByDefault;
+var
+  W: TCacheWorker;
+  Cfg: TCacheStoreConfig;
+begin
+  { SPEC decision 12: the cache binds LOOPBACK by default and exposing it takes
+    an explicit setting. A wildcard bind would be reachable from every
+    interface from the moment the process started; the net-level assertion that
+    the socket really is bound to 127.0.0.1 is
+    TNetReactorCoreTest.BindHostBindsThatAddressOnly. }
+  Cfg := DefaultCacheStoreConfig;
+  W := TCacheWorker.Create(0, Cfg);
+  try
+    AssertEquals('loopback is the default', '127.0.0.1', W.BindHost);
+    AssertTrue('listens on it', W.Listen);
+    AssertTrue('an ephemeral port was assigned', W.BoundPort > 0);
   finally
     W.Stop;
     W.Free;
