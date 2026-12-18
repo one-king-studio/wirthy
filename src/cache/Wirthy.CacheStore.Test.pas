@@ -88,6 +88,18 @@ type
     procedure DestroyReleasesItsBytesBackToTheBudget;
     procedure AStoreWithNoBudgetCountsItsOwnBytes;
     procedure AStoreAttachedToABudgetReportsTheBudgetsBytes;
+    { EVICTION, AS A WATERFALL: a write that would pass the bound evicts from
+      itself first, and only if that is still not enough does it set
+      TrimRequested and refuse. LastUsed buys a sampled LRU. }
+    procedure AWriteThatNeedsRoomEvictsTheLeastRecentlyUsedKey;
+    procedure EvictionReclaimsAnExpiredKeyBeforeALiveOne;
+    procedure TheKeyBeingWrittenIsNeverEvicted;
+    procedure AWriteTooLargeEvenAfterEvictingIsRefusedAndSetsTheTrimFlag;
+    procedure ARefusalThatCannotBeHelpedLeavesTheStoreUnchanged;
+    procedure TrimEvictsUntilUnderTheLowWaterMark;
+    procedure TrimIsBoundedPerCall;
+    procedure TrimDoesNothingWhenTheFlagIsNotSet;
+    procedure AGetRefreshesTheEvictionOrder;
   end;
 
 implementation
@@ -473,6 +485,11 @@ var
   Store: TCacheStore;
   Big: AnsiString;
 begin
+  { A DELETE FREES THE ROOM - and after the eviction waterfall that is what a
+    delete is FOR: the write fits without anyone evicting, so a client that
+    deletes deliberately keeps the keys it meant to keep. (Before the waterfall
+    this test asserted the write was REFUSED; it now evicts instead, which is
+    `AWriteThatNeedsRoomEvictsTheLeastRecentlyUsedKey`'s subject.) }
   Cfg := DefaultCacheStoreConfig;
   Cfg.MaxBytes := 200;
   Cfg.MaxValueBytes := 100;
@@ -482,11 +499,11 @@ begin
     FillChar(Big[1], 60, Ord('z'));
     AssertEquals('first', Ord(srOk),
       Ord(Store.SetValue(Sl('a'), Sl(Big), 0, False, False)));
-    AssertEquals('second is refused', Ord(srOutOfMemory),
-      Ord(Store.SetValue(Sl('b'), Sl(Big), 0, False, False)));
     AssertTrue('delete frees the room', Store.Del(Sl('a')));
     AssertEquals('and now the write fits', Ord(srOk),
       Ord(Store.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+    AssertEquals('with nothing evicted, because a delete made the room',
+      Int64(0), Store.Stats.EvictedKeys);
   finally
     Store.Free;
   end;
@@ -1014,6 +1031,305 @@ begin
     end;
   finally
     Budget.Free;
+  end;
+end;
+
+function EntryBytes(const AKey, AValue: AnsiString): PtrUInt;
+begin
+  { One entry is the record, then the key bytes, then the value bytes. Used
+    instead of a literal so a record that grows does not silently break the
+    byte arithmetic these tests depend on. }
+  Result := SizeOf(TCacheEntry) + PtrUInt(Length(AKey)) + PtrUInt(Length(AValue));
+end;
+
+function MakeValue(ALen: Integer; ACh: AnsiChar): AnsiString;
+begin
+  SetLength(Result, ALen);
+  if ALen > 0 then
+    FillChar(Result[1], ALen, Ord(ACh));
+end;
+
+procedure TCacheStoreTest.AWriteThatNeedsRoomEvictsTheLeastRecentlyUsedKey;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  V: TSlice;
+begin
+  { THE WATERFALL, STEP 1: a write that would pass the bound evicts from
+    ITSELF, synchronously, with no IPC. Two entries fit here and three do not,
+    so the third write must evict the oldest-written key rather than refuse. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := PtrUInt(EntryBytes('k1', 'v') * 2) + 8;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    AssertEquals('k1', Ord(srOk),
+      Ord(Store.SetValue(Sl('k1'), Sl('v'), 0, False, False)));
+    Inc(FNow, 10);
+    AssertEquals('k2', Ord(srOk),
+      Ord(Store.SetValue(Sl('k2'), Sl('v'), 0, False, False)));
+    Inc(FNow, 10);
+    AssertEquals('k3 evicts the oldest rather than being refused', Ord(srOk),
+      Ord(Store.SetValue(Sl('k3'), Sl('v'), 0, False, False)));
+    AssertEquals('still two keys', 2, Store.Count);
+    AssertFalse('the oldest-written key is the one that went', Store.Exists(Sl('k1')));
+    AssertTrue('the newer key stayed', Store.Exists(Sl('k2')));
+    AssertTrue('and the write happened', Store.Get(Sl('k3'), V));
+    AssertEquals('an eviction is counted', Int64(1), Store.Stats.EvictedKeys);
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.EvictionReclaimsAnExpiredKeyBeforeALiveOne;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+begin
+  { THE RULE "expired keys first". An expired key is already unreachable, so
+    evicting it costs a client nothing - unlike evicting a live one. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := PtrUInt(EntryBytes('k1', 'v') * 2) + 8;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    AssertEquals('k1', Ord(srOk),
+      Ord(Store.SetValue(Sl('k1'), Sl('v'), 0, False, False)));
+    Store.SetDeadline(Sl('k1'), FNow + 10);
+    Inc(FNow, 10);
+    AssertEquals('k2', Ord(srOk),
+      Ord(Store.SetValue(Sl('k2'), Sl('v'), 0, False, False)));
+    Inc(FNow, 10);
+    { k1 is expired but the sweep has not reached it: the write must reclaim it
+      before it considers the LIVE k2. }
+    AssertEquals('k3 fits', Ord(srOk),
+      Ord(Store.SetValue(Sl('k3'), Sl('v'), 0, False, False)));
+    AssertTrue('the live key survived', Store.Exists(Sl('k2')));
+    AssertFalse('the expired one went', Store.Exists(Sl('k1')));
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.TheKeyBeingWrittenIsNeverEvicted;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  V: TSlice;
+  NewVal: AnsiString;
+begin
+  { THE RULE "never evict the key being written". k1 is the OLDEST key here, so
+    a naive LRU would pick it - and the write would then destroy the very entry
+    it was asked to replace. k2 is the right victim. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := PtrUInt(EntryBytes('k1', 'v') * 2) + 8;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    AssertEquals('k1', Ord(srOk),
+      Ord(Store.SetValue(Sl('k1'), Sl('v'), 0, False, False)));
+    Inc(FNow, 10);
+    AssertEquals('k2', Ord(srOk),
+      Ord(Store.SetValue(Sl('k2'), Sl('v'), 0, False, False)));
+    Inc(FNow, 10);
+    { Grow k1 so the write needs room. k1 is the oldest by LastUsed AND the key
+      being written: it must survive, and k2 is evicted to make the room. }
+    NewVal := MakeValue(12, 'x');
+    AssertEquals('the grow succeeds', Ord(srOk),
+      Ord(Store.SetValue(Sl('k1'), Sl(NewVal), 0, False, True)));
+    AssertTrue('the key being written is still there', Store.Get(Sl('k1'), V));
+    AssertEquals('with its new value', NewVal, AnsiString(SliceText(V)));
+    AssertFalse('and its sibling was the one evicted', Store.Exists(Sl('k2')));
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.AWriteTooLargeEvenAfterEvictingIsRefusedAndSetsTheTrimFlag;
+var
+  Cfg: TCacheStoreConfig;
+  Budget: TCacheBudget;
+  A, B: TCacheStore;
+  Big: AnsiString;
+begin
+  { THE WATERFALL, STEP 2: local eviction was not enough. The budget is shared,
+    so the bytes are held by a SIBLING that this store cannot evict - it sets
+    TrimRequested for the next turn and refuses, leaving the store unchanged. }
+  Budget := TCacheBudget.Create(EntryBytes('a', MakeValue(100, 'x')) + 8);
+  try
+    Cfg := DefaultCacheStoreConfig;
+    Cfg.MaxValueBytes := 200;
+    Cfg.Budget := Budget;
+    A := TCacheStore.Create(Cfg, Now);
+    B := TCacheStore.Create(Cfg, Now);
+    try
+      Big := MakeValue(100, 'x');
+      AssertEquals('A takes the budget', Ord(srOk),
+        Ord(A.SetValue(Sl('a'), Sl(Big), 0, False, False)));
+      AssertEquals('B cannot fit and has nothing of its own to evict',
+        Ord(srOutOfMemory),
+        Ord(B.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+      AssertTrue('so B asks every worker to trim on the next turn',
+        Budget.TrimRequested);
+      AssertEquals('and B still holds nothing', 0, B.Count);
+    finally
+      A.Free;
+      B.Free;
+    end;
+  finally
+    Budget.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.ARefusalThatCannotBeHelpedLeavesTheStoreUnchanged;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  Big: AnsiString;
+  V: TSlice;
+  BeforeBytes: PtrUInt;
+begin
+  { A WRITE THAT CAN NEVER FIT is refused WITHOUT evicting: the value alone is
+    larger than the whole budget, so destroying resident keys could not make it
+    succeed. Refusing to try is the honest answer, and the store is byte-for-
+    byte unchanged. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := 120;
+  Cfg.MaxValueBytes := 200;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    AssertEquals('a small key fits', Ord(srOk),
+      Ord(Store.SetValue(Sl('a'), Sl('hello'), 0, False, False)));
+    BeforeBytes := Store.BytesUsed;
+    Big := MakeValue(110, 'z');
+    AssertEquals('an impossible write is refused', Ord(srOutOfMemory),
+      Ord(Store.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+    AssertEquals('nothing was evicted', 1, Store.Count);
+    AssertEquals('bytes unchanged', BeforeBytes, Store.BytesUsed);
+    AssertTrue('and the resident key still reads', Store.Get(Sl('a'), V));
+    AssertEquals('the refusal is counted', Int64(1), Store.Stats.RejectedWrites);
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.TrimEvictsUntilUnderTheLowWaterMark;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  I: Integer;
+  Key: AnsiString;
+  High: PtrUInt;
+begin
+  { THE WATERFALL, STEP 3: every worker's OnTurn calls Trim while the flag is
+    set, and it evicts its own LRU until BytesUsed is back under the LOW-WATER
+    mark (90% of MaxBytes) - then clears the flag. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := 4096;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    for I := 0 to 199 do
+    begin
+      Key := 'k' + AnsiString(IntToStr(I));
+      Store.SetValue(Sl(Key), Sl(MakeValue(10, 'v')), 0, False, False);
+      Inc(FNow, 1);
+    end;
+    High := Store.BytesUsed;
+    AssertTrue('the store is over the low-water mark', High > 4096 * 9 div 10);
+    Store.Budget.TrimRequested := True;
+    AssertTrue('trim evicted something', Store.Trim > 0);
+    AssertTrue('and it stopped under the low-water mark',
+      Store.BytesUsed <= PtrUInt(4096 * 9 div 10));
+    AssertFalse('then cleared the flag', Store.Budget.TrimRequested);
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.TrimIsBoundedPerCall;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  I, Removed: Integer;
+  Key: AnsiString;
+begin
+  { A TURN NEVER STALLS: one Trim call evicts at most a bounded batch, and
+    repeated calls get there. The flag stays set until the mark is reached.
+
+    400 entries of a 10-byte value are ~24.7 KiB (the record is 48 bytes), so a
+    25 KiB bound puts the store over the 90% low-water mark (22.5 KiB) by ~2.2
+    KiB - more than one 16-entry batch can clear, which is what makes "still
+    over after one call" assertable. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := 25000;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    for I := 0 to 399 do
+    begin
+      Key := 'k' + AnsiString(IntToStr(I));
+      Store.SetValue(Sl(Key), Sl(MakeValue(10, 'v')), 0, False, False);
+      Inc(FNow, 1);
+    end;
+    AssertTrue('the store is over the low-water mark',
+      Store.BytesUsed > PtrUInt(Cfg.MaxBytes div 10 * 9));
+    Store.Budget.TrimRequested := True;
+    Removed := Store.Trim;
+    AssertTrue('one call removed a bounded batch, not everything',
+      (Removed > 0) and (Removed <= CacheTrimBatchEntries));
+    AssertTrue('and the flag is still set while over the mark',
+      Store.Budget.TrimRequested);
+    repeat
+      Removed := Store.Trim;
+    until (Removed = 0) or (not Store.Budget.TrimRequested);
+    AssertTrue('repeated turns get it under the mark',
+      Store.BytesUsed <= PtrUInt(Cfg.MaxBytes div 10 * 9));
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.TrimDoesNothingWhenTheFlagIsNotSet;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+begin
+  { Trim is a turn hook that runs on EVERY turn, so the common case is "no
+    pressure" and it must be a cheap no-op that evicts nothing. }
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    Store.SetValue(Sl('a'), Sl('one'), 0, False, False);
+    Store.SetValue(Sl('b'), Sl('two'), 0, False, False);
+    AssertEquals('nothing to do', 0, Store.Trim());
+    AssertEquals('and nothing was touched', 2, Store.Count);
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.AGetRefreshesTheEvictionOrder;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  V: TSlice;
+begin
+  { LastUsed buys the SAMPLED LRU: a key that was read is not the oldest, even
+    if it was written first. Without the refresh, k1 would be evicted. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := PtrUInt(EntryBytes('k1', 'v') * 2) + 8;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    AssertEquals('k1', Ord(srOk),
+      Ord(Store.SetValue(Sl('k1'), Sl('v'), 0, False, False)));
+    Inc(FNow, 10);
+    AssertEquals('k2', Ord(srOk),
+      Ord(Store.SetValue(Sl('k2'), Sl('v'), 0, False, False)));
+    Inc(FNow, 10);
+    AssertTrue('k1 is read', Store.Get(Sl('k1'), V));
+    Inc(FNow, 10);
+    AssertEquals('k3 evicts the least recently USED', Ord(srOk),
+      Ord(Store.SetValue(Sl('k3'), Sl('v'), 0, False, False)));
+    AssertTrue('the read key survived', Store.Exists(Sl('k1')));
+    AssertFalse('the unread one went', Store.Exists(Sl('k2')));
+  finally
+    Store.Free;
   end;
 end;
 

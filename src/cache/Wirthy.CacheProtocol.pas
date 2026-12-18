@@ -412,6 +412,7 @@ begin
     Add('keyspace_hits', AnsiString(IntToStr(FStore.Stats.KeyspaceHits)));
     Add('keyspace_misses', AnsiString(IntToStr(FStore.Stats.KeyspaceMisses)));
     Add('expired_keys', AnsiString(IntToStr(FStore.Stats.ExpiredKeys)));
+    Add('evicted_keys', AnsiString(IntToStr(FStore.Stats.EvictedKeys)));
     Add('rejected_writes', AnsiString(IntToStr(FStore.Stats.RejectedWrites)));
   end;
   if Want('keyspace') then

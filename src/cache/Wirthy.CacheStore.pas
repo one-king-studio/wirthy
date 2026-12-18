@@ -42,6 +42,18 @@ const
   { Load factor as a shift: grow when Count > Buckets * 3 div 4. }
   CacheGrowNumerator = 3;
   CacheGrowDenominator = 4;
+  { HOW MANY ENTRIES to look at when picking an eviction victim. A SAMPLED LRU:
+    exact LRU needs a linked list maintained on every access, which costs a
+    write per GET; sampling a few and taking the oldest is Redis's compromise
+    and is close enough for a cache. }
+  CacheEvictSampleCount = 8;
+  { How many of our own keys one Trim call may evict. The flag stays set until
+    the low-water mark is reached, so a big overshoot takes several turns rather
+    than stalling one. }
+  CacheTrimBatchEntries = 16;
+  { A ceiling on the local eviction a single write may do before it gives up and
+    refuses, so a pathological store cannot turn one SET into an O(n) walk. }
+  CacheEvictMaxAttempts = 64;
 
 type
   { MONOTONIC MILLISECONDS, and injectable. Not a wall clock: a TTL must not be
@@ -66,11 +78,15 @@ type
     deployment is the same code path with nobody else to notice. }
   TCacheBudget = class
   private
-    { The shared block. FMaxBytes is NOT in it: the bound is fixed at creation,
-      before the fork, and is the same number in every worker by construction. }
+    { The shared block: TWO Int64s. [0] is BytesUsed, [1] is TrimRequested - the
+      waterfall's flag. FMaxBytes is NOT in the block: the bound is fixed at
+      creation, before the fork, and is the same number in every worker by
+      construction. }
     FBlock: Pointer;
     FMaxBytes: Int64;
     function GetBytesUsed: Int64;
+    function GetTrimRequested: Boolean;
+    procedure SetTrimRequested(AValue: Boolean);
   public
     constructor Create(AMaxBytes: Int64);
     destructor Destroy; override;
@@ -83,6 +99,15 @@ type
 
     property BytesUsed: Int64 read GetBytesUsed;
     property MaxBytes: Int64 read FMaxBytes;
+    { THE WATERFALL'S FLAG, in the same shared block so every worker sees it: a
+      write that could not fit even after evicting locally sets it, and each
+      worker's OnTurn trims its own LRU until the counter is under the low-water
+      mark. Only the FIRST setter's flag matters, so an exchange is enough. }
+    property TrimRequested: Boolean read GetTrimRequested
+      write SetTrimRequested;
+    { 90% of MaxBytes: the mark trim evicts down TO. Not 100% - a trim that
+      stopped exactly at the bound would re-trigger on the next write. }
+    function LowWaterBytes: Int64;
   end;
 
   { A store with NO BOUND IS NOT A CONFIGURATION. A zero field takes the
@@ -134,6 +159,8 @@ type
     SweptKeys: Int64;          { the sweep's share of ExpiredKeys }
     RejectedWrites: Int64;     { srOutOfMemory refusals }
     Rehashes: Int64;
+    EvictedKeys: Int64;        { dropped for room, NOT expired - see the
+                                 waterfall in the SPEC }
   end;
 
   { ONE ENTRY, as a single block: this record, then the key bytes, then the value
@@ -150,6 +177,11 @@ type
     ValueLen: PtrUInt;
     { Absolute monotonic ms; 0 means no deadline. }
     ExpireAt: Int64;
+    { A TICK, not a timestamp: the store's own access counter, bumped on every
+      Get and every write. Only its ORDER matters - the eviction sampler takes
+      the smallest one - so it needs no clock and cannot tie two accesses in the
+      same millisecond. 8 bytes per entry is the price of the sampled LRU. }
+    LastUsed: Int64;
   end;
 
   { THE STORE. One instance per reactor thread, shared by every connection on
@@ -174,6 +206,13 @@ type
     FSweepCursor: Integer;
     FClock: TCacheClockMs;
     FStats: TCacheStats;
+    { THE ACCESS TICK the sampled LRU orders by. A store-local counter, not a
+      clock: it cannot tie two accesses in the same millisecond and it costs one
+      increment. }
+    FTick: Int64;
+    { WHERE THE SAMPLER READS NEXT. A rotating cursor rather than a table scan,
+      so picking a victim is O(CacheEvictSampleCount) however big the table is. }
+    FEvictCursor: Integer;
     function GetBytesUsed: PtrUInt;
     function GetMaxBytes: PtrUInt;
     { Reserve ABytes against the shared budget, keeping FMyBytes in step. False
@@ -181,6 +220,27 @@ type
     function Take(ABytes: Int64): Boolean;
     { Release ABytes back to the budget, and out of this store's share. }
     procedure Give(ABytes: Int64);
+    { SAMPLED LRU: the oldest of at most CacheEvictSampleCount candidates,
+      never the key being written (AExclude). Nil when there is nothing to
+      evict. An expired candidate is preferred over a live one, because
+      reclaiming a dead key costs a client nothing. }
+    function PickVictim(AExclude: PCacheEntry; out ABucket: Integer;
+      out APrev: PCacheEntry; out AExpired: Boolean): PCacheEntry;
+    { Remove one victim and count it: EXPIRED when its deadline had passed,
+      EVICTED otherwise. False when this store holds no evictable entry. }
+    function EvictOne(AExclude: PCacheEntry): Boolean;
+    { THE WATERFALL, STEP 1: make room for ANeed by evicting this store's own
+      LRU. Bounded per call. False when it could not - and then TrimRequested
+      is set so every worker's OnTurn trims. }
+    function EvictForRoom(ANeed: Int64; AExclude: PCacheEntry): Boolean;
+    { Reserve ANeed, running the waterfall when it does not fit: evict from
+      itself first, then set TrimRequested and refuse. True when the reservation
+      succeeded. A write that could not fit an EMPTY cache is refused without
+      evicting anything - destroying resident keys for it would be pure loss. }
+    function ReserveForWrite(ANeed: Int64; AExclude: PCacheEntry): Boolean;
+    { Bump the entry's access tick. Cheap on purpose: one increment, which is
+      what makes a sampled LRU affordable where a linked list would not be. }
+    procedure Touch(AEntry: PCacheEntry);
     function HashOf(const AKey: TSlice): QWord;
     function FindEntry(const AKey: TSlice; AHash: QWord;
       out ABucket: Integer; out APrev: PCacheEntry): PCacheEntry;
@@ -231,6 +291,13 @@ type
       cursor. Returns how many keys were removed. Called once per turn; O(1)
       amortised, bounded worst case. }
     function Sweep: Integer; virtual;
+
+    { THE WATERFALL, STEP 3, and a per-turn hook like Sweep: when the budget's
+      TrimRequested flag is set, evict a BOUNDED BATCH from this store's own
+      sampled LRU until BytesUsed is back under the low-water mark, then clear
+      the flag. Returns how many keys it removed - 0 for the common case where
+      nobody is over budget, and that costs one flag read. }
+    function Trim: Integer; virtual;
 
     { Drop every key and the byte accounting, keeping the bucket array and the
       cumulative stats. }
@@ -310,9 +377,11 @@ begin
     raise Exception.Create('TCacheBudget: mmap failed: errno ' +
       IntToStr(fpgeterrno));
   {$else}
-  GetMem(FBlock, SizeOf(Int64));
+  GetMem(FBlock, SizeOf(Int64) * 2);
   {$endif}
+  { The mmap is already zeroed; the heap fallback is not. }
   PInt64(FBlock)^ := 0;
+  PInt64(PByte(FBlock) + SizeOf(Int64))^ := 0;
 end;
 
 destructor TCacheBudget.Destroy;
@@ -332,6 +401,32 @@ end;
 function TCacheBudget.GetBytesUsed: Int64;
 begin
   Result := PInt64(FBlock)^;
+end;
+
+function TCacheBudget.GetTrimRequested: Boolean;
+begin
+  Result := PInt64(PByte(FBlock) + SizeOf(Int64))^ <> 0;
+end;
+
+procedure TCacheBudget.SetTrimRequested(AValue: Boolean);
+var
+  V: Int64;
+begin
+  { An EXCHANGE, not a plain store: every worker sets and clears this flag, and
+    a torn or lost update would either strand a trim request or clear one that
+    another worker had just raised. }
+  if AValue then
+    V := 1
+  else
+    V := 0;
+  InterLockedExchange64(PInt64(PByte(FBlock) + SizeOf(Int64))^, V);
+end;
+
+function TCacheBudget.LowWaterBytes: Int64;
+begin
+  { 90% of MaxBytes. Integer arithmetic so the mark is exact and there is no
+    float in the store. }
+  Result := FMaxBytes div 10 * 9;
 end;
 
 function TCacheBudget.Reserve(AProjectedDelta: Int64): Boolean;
@@ -431,6 +526,8 @@ begin
   SetLength(FBuckets, FBucketCount);
   FCount := 0;
   FSweepCursor := 0;
+  FTick := 0;
+  FEvictCursor := 0;
 end;
 
 destructor TCacheStore.Destroy;
@@ -631,6 +728,194 @@ begin
   Result := NowMs() + AFromNowMs;
 end;
 
+procedure TCacheStore.Touch(AEntry: PCacheEntry);
+begin
+  { ONE INCREMENT. This is the whole cost of the sampled LRU on the read path -
+    which is why it is affordable where a doubly-linked list would not be. }
+  Inc(FTick);
+  AEntry^.LastUsed := FTick;
+end;
+
+function TCacheStore.PickVictim(AExclude: PCacheEntry; out ABucket: Integer;
+  out APrev: PCacheEntry; out AExpired: Boolean): PCacheEntry;
+var
+  Checked, Walked, I, Bucket: Integer;
+  Now_: Int64;
+  E, Prev, Best, BestPrev: PCacheEntry;
+  BestBucket: Integer;
+  BestExpired, Take: Boolean;
+begin
+  { SAMPLED LRU: the smallest LastUsed of at most CacheEvictSampleCount
+    entries, and an EXPIRED candidate beats any live one - it is already
+    unreachable, so reclaiming it costs a client nothing.
+
+    IT SAMPLES ENTRIES, NOT BUCKET HEADS. The first version took the head of
+    each sampled bucket, which finds NOTHING in a sparse table: three keys in a
+    sixteen-bucket table are not in the eight-bucket window, so a write that
+    needed room could not find a victim and was refused with the store nearly
+    empty. The walk now follows chains from a rotating bucket cursor until it
+    has examined CacheEvictSampleCount entries, so it always finds a candidate
+    when there is one - and the entry cap is what keeps it O(1) in the table
+    size, not the bucket count. }
+  Result := nil;
+  ABucket := 0;
+  APrev := nil;
+  AExpired := False;
+  if FBucketCount = 0 then
+    Exit;
+  Now_ := NowMs();
+  Best := nil;
+  BestPrev := nil;
+  BestBucket := 0;
+  BestExpired := False;
+  Checked := 0;                 { entries examined }
+  Walked := 0;                  { buckets visited - bounds an empty table }
+  Bucket := FEvictCursor;
+  while (Checked < CacheEvictSampleCount) and (Walked < FBucketCount) do
+  begin
+    Prev := nil;
+    E := FBuckets[Bucket];
+    while (E <> nil) and (Checked < CacheEvictSampleCount) do
+    begin
+      if E = AExclude then
+      begin
+        { The key being written is never a candidate: skip it but keep looking,
+          because the sample has to be able to find SOMEONE. }
+        Prev := E;
+        E := E^.Next;
+        Continue;
+      end;
+      Inc(Checked);
+      I := Ord((E^.ExpireAt <> 0) and (Now_ >= E^.ExpireAt));
+      if Best = nil then
+        Take := True
+      else if I = 1 then
+        Take := not BestExpired
+      else
+        Take := (not BestExpired) and (E^.LastUsed < Best^.LastUsed);
+      if Take then
+      begin
+        Best := E;
+        BestPrev := Prev;
+        BestBucket := Bucket;
+        BestExpired := I = 1;
+      end;
+      Prev := E;
+      E := E^.Next;
+    end;
+    Bucket := (Bucket + 1) mod FBucketCount;
+    Inc(Walked);
+  end;
+  FEvictCursor := (FEvictCursor + 1) mod FBucketCount;
+  if Best <> nil then
+  begin
+    Result := Best;
+    ABucket := BestBucket;
+    APrev := BestPrev;
+    AExpired := BestExpired;
+  end;
+end;
+
+function TCacheStore.EvictOne(AExclude: PCacheEntry): Boolean;
+var
+  Bucket: Integer;
+  Prev, E: PCacheEntry;
+  Expired: Boolean;
+begin
+  E := PickVictim(AExclude, Bucket, Prev, Expired);
+  if E = nil then
+    Exit(False);
+  { An expired victim was already dead as far as any reader is concerned, so it
+    counts as ExpiredKeys (the sweep's own counter) and NOT as an eviction -
+    the operator should not see a cache evicting keys nobody asked it to. }
+  RemoveEntry(Bucket, Prev, E, Expired);
+  if not Expired then
+    Inc(FStats.EvictedKeys);
+  Result := True;
+end;
+
+function TCacheStore.EvictForRoom(ANeed: Int64; AExclude: PCacheEntry): Boolean;
+var
+  Attempts: Integer;
+begin
+  { THE WATERFALL, STEP 1: evict from ITSELF, synchronously, with no IPC. That
+    alone covers the common case - a worker's own older keys are the likeliest
+    source of the room a write needs. Bounded: a pathological store cannot turn
+    one SET into an unbounded walk. }
+  Attempts := 0;
+  while (FBudget.BytesUsed + ANeed > FBudget.MaxBytes)
+    and (Attempts < CacheEvictMaxAttempts) do
+  begin
+    if not EvictOne(AExclude) then
+      Break;
+    Inc(Attempts);
+  end;
+  Result := FBudget.BytesUsed + ANeed <= FBudget.MaxBytes;
+end;
+
+function TCacheStore.ReserveForWrite(ANeed: Int64; AExclude: PCacheEntry): Boolean;
+begin
+  if ANeed <= 0 then
+    Exit(Take(ANeed));
+
+  if Take(ANeed) then
+    Exit(True);
+
+  { A WRITE THAT COULD NEVER FIT, whatever anyone evicts: the value alone is
+    larger than the whole budget. Refusing WITHOUT evicting is the honest
+    answer - destroying resident keys could not have made it succeed. }
+  if ANeed > FBudget.MaxBytes then
+  begin
+    Inc(FStats.RejectedWrites);
+    Exit(False);
+  end;
+
+  { THE WATERFALL, STEP 1: evict from OURSELVES first, synchronously, no IPC.
+    One victim at a time, retrying the reservation after each, so a write that
+    needs only a little room does not clear out the whole store. }
+  while EvictOne(AExclude) do
+    if Take(ANeed) then
+      Exit(True);
+
+  { STEP 2: local eviction was not enough - a SIBLING is holding the bytes, and
+    this store cannot evict them. Raise the flag in the shared block so every
+    worker trims its own LRU on its next turn, and refuse. The store is left
+    unchanged: the write did not half-apply. }
+  FBudget.TrimRequested := True;
+  Inc(FStats.RejectedWrites);
+  Result := False;
+end;
+
+function TCacheStore.Trim: Integer;
+var
+  Attempts: Integer;
+begin
+  { THE WATERFALL, STEP 3, and a per-turn hook: the common case is "nobody is
+    over budget", which costs one flag read and no walking at all. }
+  Result := 0;
+  if FBudget = nil then
+    Exit;
+  if not FBudget.TrimRequested then
+    Exit;
+  Attempts := 0;
+  while (FBudget.BytesUsed > FBudget.LowWaterBytes)
+    and (Attempts < CacheTrimBatchEntries) do
+  begin
+    if not EvictOne(nil) then
+      Break;
+    Inc(Result);
+    Inc(Attempts);
+  end;
+  { CLEAR ONLY WHEN THE MARK IS REACHED. If the batch ran out while still over
+    it, the flag stays set and the next turn continues - otherwise a trim would
+    stop short with nobody to resume it. A worker that has nothing left to
+    evict while a SIBLING still holds the bytes does not spin: EvictOne returns
+    False at once, so its turns cost one flag read and one empty check until the
+    sibling's turn gets the counter under the mark and clears the flag. }
+  if FBudget.BytesUsed <= FBudget.LowWaterBytes then
+    FBudget.TrimRequested := False;
+end;
+
 function TCacheStore.Get(const AKey: TSlice; out AValue: TSlice): Boolean;
 var
   Hash: QWord;
@@ -648,6 +933,9 @@ begin
     RemoveEntry(Bucket, Prev, E, True);
     Exit;
   end;
+  { A HIT REFRESHES THE EVICTION ORDER: that is what makes it LRU rather than
+    FIFO, and it costs one increment. }
+  Touch(E);
   AValue := EntryValue(E);
   Result := True;
 end;
@@ -692,13 +980,19 @@ begin
       Delta := Delta - EntryBlock(SizeOf(TCacheEntry), E^.KeyLen, E^.ValueLen)
     else
       Delta := 0;
-    { RESERVE FIRST: the delta is taken atomically, so two workers cannot both
-      see room for the same last byte. A refusal rolls it back inside Take. }
-    if not Take(Int64(Delta)) then
-    begin
-      Inc(FStats.RejectedWrites);
+    { RESERVE FIRST, RUNNING THE WATERFALL IF IT DOES NOT FIT: the delta is
+      taken atomically, and if it is refused the store evicts its own LRU to
+      make room before refusing outright. A refusal leaves nothing changed. }
+    if not ReserveForWrite(Int64(Delta), E) then
       Exit(srOutOfMemory);
-    end;
+    { EVICTION MAY HAVE RELINKED THIS BUCKET: the Prev recorded by the
+      FindEntry above can point at a block that was just freed. Re-find so the
+      relink below is onto a live neighbour. E itself is never a victim - it is
+      the key being written - so it is still here. }
+    if Delta > 0 then
+      E := FindEntry(AKey, Hash, Bucket, Prev);
+    if E = nil then
+      Exit(srNotSet);       { unreachable: the written key is never evicted }
 
     Same := (E^.ValueLen = AValue.Len) and (AValue.Len > 0)
       and (CompareByte(EntryValue(E).P^, AValue.P^, AValue.Len) = 0);
@@ -752,11 +1046,12 @@ begin
     Exit(srNotSet);
 
   Logical := EntryBlock(SizeOf(TCacheEntry), AKey.Len, AValue.Len);
-  if not Take(Int64(Logical)) then
-  begin
-    Inc(FStats.RejectedWrites);
+  { THE WATERFALL ON A NEW KEY: there is no key being written to exclude, so
+    any resident entry may be the victim. Note `Bucket` is used AFTER this call
+    to prepend the new block, and eviction may have emptied this bucket's head -
+    that is fine, FBuckets[Bucket] is re-read below, never cached. }
+  if not ReserveForWrite(Int64(Logical), nil) then
     Exit(srOutOfMemory);
-  end;
 
   Block := GetMem(Logical);
   FillChar(Block^, SizeOf(TCacheEntry), 0);
@@ -764,6 +1059,7 @@ begin
   Block^.KeyLen := AKey.Len;
   Block^.ValueLen := AValue.Len;
   Block^.ExpireAt := AExpireAtMs;
+  Touch(Block);
   if AKey.Len > 0 then
     Move(AKey.P^, (PByte(Block) + SizeOf(TCacheEntry))^, AKey.Len);
   if AValue.Len > 0 then

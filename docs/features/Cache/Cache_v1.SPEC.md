@@ -858,7 +858,9 @@ and its errors; anything not in the table does not exist.
   Fields: `wirthy_version` (`Wirthy.Version.WirthyVersion`), `proto`
   (the connection's negotiated version), `used_memory_bytes`, `maxmemory_bytes`,
   `keys`, `expires`, `total_commands_processed`, `keyspace_hits`,
-  `keyspace_misses`, `expired_keys`, `rejected_writes`. **`redis_version` is not
+  `keyspace_misses`, `expired_keys`, `evicted_keys`, `rejected_writes`.
+  `evicted_keys` counts keys dropped **for room** (the waterfall) and not keys
+  reclaimed by expiry, which are `expired_keys`. **`redis_version` is not
   reported** — see *Settled decisions*. **No key name and no value ever appears.**
 - **`HELLO`** with no argument reports the current version and changes nothing;
   `HELLO 2` and `HELLO 3` set it, and **the reply to `HELLO` is encoded in the

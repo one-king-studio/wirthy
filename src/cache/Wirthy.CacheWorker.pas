@@ -133,6 +133,12 @@ begin
     cursor), so a turn never stalls. }
   if FStore <> nil then
     FStore.Sweep;
+  { THE WATERFALL'S THIRD STEP: when a write could not fit even after evicting
+    locally, it raised the shared TrimRequested flag and refused. Every worker's
+    turn sees that flag and trims its OWN sampled LRU until the counter is back
+    under the low-water mark. One flag read when nobody is over budget. }
+  if FStore <> nil then
+    FStore.Trim;
   { The bounded-run deadline, the same knob the HTTP cluster has. }
   if (FDeadlineMs > 0) and (Int64(GetTickCount64) >= FDeadlineMs) then
     Exit(False);
