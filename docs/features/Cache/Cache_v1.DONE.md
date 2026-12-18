@@ -406,12 +406,33 @@ amended in place rather than forked.
       within ~5% of even. `CacheOwnerOf` takes the top *k* bits for a
       power-of-two count and `mod` otherwise. Both are public because a client
       computes the same answer; the vectors are pinned by a test.
-      **NOT DONE: routing a misrouted command.** The SPEC's "client-side
-      sharding removes the question" does not hold under `SO_REUSEPORT` — every
-      worker binds the SAME port (so a client has no per-worker address), a
-      worker cannot name its own shard (`CreateWorker` takes no index), and
-      `MOVED` would be a 21st error string on a closed surface. Open question
-      on the board. The hash is the half that sharding rests on and it is done.
+
+      **DECIDED (2026-12-18): client-side sharding, one port per worker.**
+      Benchmarked (`examples/cache_direct_bench.pas`,
+      `examples/shard_pool_bench.pas`; the peek+hash cost in
+      `examples/shard_peek_bench.pas`; loopback, 64 clients, 2 s, O2):
+
+      | shape | depth 1 (sync) | depth 16 (pipelined) |
+      | --- | --- | --- |
+      | **direct, 8 workers** | **348k cmd/s** | **2.08M** |
+      | direct, 4 workers | 269k | 1.37M |
+      | router pool 4 x 8 | 190k | 1.15M |
+      | router pool 8 x 8 | 237k | 1.12M |
+      | router pool 1 x 8 | 68k | — |
+
+      Direct wins at every point, scales with the worker count (the pool does
+      not — a router is a second thread of work per command, ~10 µs at depth
+      1), and is the leanest: no extra process, no K x M mesh, no per-client
+      reorder buffer, no second copy of each frame. The reasoning and the
+      rejected alternatives are in SPEC § *Sharding* 1.
+
+      **STILL TO BUILD:** a port per worker. The supervisor gives every worker
+      the SAME port under `SO_REUSEPORT`; direct needs `port = base + index`
+      (or a distinct `BindHost`), and `CreateWorker` takes no index —
+      `FWorkerIndex` is set in the child but private, so the index must reach
+      the seam. And one small decision: what a misrouted key answers
+      (`MOVED <owner> <host>:<port>` is the cheap net — one hash, 111 ns, no
+      IPC; a multi-key command spanning owners is a `CROSSSLOT`-style refusal).
 - [x] **Shared budget** — one global atomic `BytesUsed` in a small
       `MAP_SHARED` block created before the fork, checked against ONE
       `MaxBytes`; reserve-then-commit (`InterlockedExchangeAdd`, roll back on

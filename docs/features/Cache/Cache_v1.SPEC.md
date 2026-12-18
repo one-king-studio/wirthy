@@ -468,6 +468,42 @@ connects to the right worker, memcached style — removes the question entirely.
 Multi-key commands (`EXISTS a b`, `DEL a b`) span shards and need a fan-out or
 a per-node semantic (`DBSIZE` is per-node, as in Redis Cluster).
 
+**DECIDED: client-side sharding with a port per worker.** Measured against the
+alternatives, and the measurement made the choice (2026-12-18, loopback, 64
+clients, 2 s, O2):
+
+| shape | depth 1 (sync client) | depth 16 (pipelined) |
+| --- | --- | --- |
+| **direct, 8 workers (client hashes, own port per worker)** | **348k cmd/s** | **2.08M** |
+| direct, 4 workers | 269k | 1.37M |
+| router pool, 4 routers x 8 workers | 190k | 1.15M |
+| router pool, 8 routers x 8 workers | 237k | 1.12M |
+| router pool, 1 router x 8 workers | 68k | — |
+
+Direct wins at every point and scales with the worker count; the router pool
+does not (a router is a second thread of work per command, ~10 µs at depth 1),
+and it needs K x M peer links plus a per-client reorder buffer. It is also the
+leanest: no extra process, no mesh, no second copy of every frame.
+
+What it requires:
+
+- **A port per worker.** The supervisor currently gives every worker the SAME
+  port under `SO_REUSEPORT`; direct needs `port = base + index` (or a distinct
+  `BindHost` — loopback `127.0.0.(1+index)` gives 254 addresses on one port).
+  `CreateWorker` takes no index today; `FWorkerIndex` is set in the child but
+  private, so the index must reach the seam.
+- **The client hashes.** `CacheKeyHash` + `CacheOwnerOf` are public and pinned
+  by a test — that is the whole contract, and it is why both are public.
+- **A misrouted key**: `MOVED <owner> <host>:<port>` is the cheap safety net
+  (one hash, 111 ns, no IPC) and lets a wrong client self-correct; a multi-key
+  command spanning owners is a `CROSSSLOT`-style refusal, not a fan-out.
+
+Rejected, with the reason: a **router pool** (measured above — slower and
+heavier than direct, and its capacity is a separate thing to scale);
+**forwarding between workers** (a mesh of N(N-1)/2 links and a reorder buffer
+per client for pipelined traffic); **proxying every command** (copies every
+payload and puts a parser on the request path).
+
 #### 2. Memory: per-worker heap, one shared budget
 
 **No shared mapping.** Since only the owner reads a key, there is nothing to
