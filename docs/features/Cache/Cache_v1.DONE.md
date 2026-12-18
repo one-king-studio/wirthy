@@ -273,21 +273,79 @@ The cache needs nothing from `src/http`.
 Serialization SPEC's degradation table does not list them. Fixed in the
 encoder; seven driver tests were red on it first.
 
+## Measured (2026-12-18)
+
+`examples/cache_bench.pas` — loopback, ONE connection, ONE worker, a blocking
+socket client on the other end (`build/cachebin/cache_bench 3`, three runs):
+
+| Target (SPEC) | Measured | Verdict |
+| --- | --- | --- |
+| unpipelined >= 100,000 commands/s | **29,600–30,500** | **not met** — see below |
+| pipelined (64 per batch) >= 500,000 | **723,000–760,000** | **met** |
+| GET 1 KiB hit p99 < 20 µs | **42–52 µs** over a socket | **not met** over a socket |
+
+**Why the unpipelined number is what it is — the floor, not the cache.** A bare
+loopback TCP echo with NO reactor and NO cache (a thread blocked in `fpRecv`,
+answering with `fpSend`) measures **34,804 round trips/s = 28.7 µs per round
+trip** on this machine. A 100,000/s unpipelined target is 10 µs per round trip,
+which the loopback path cannot do at all here. The cache's 29,600/s is **~85%
+of that floor**: the cost is the syscall round trip, not the code between.
+
+**The latency target, measured the way the SPEC states it** ("excluding client
+cost"): a GET hit on a 1 KiB value through `OnData` + `TakeOutput` with no
+socket measures **p50 970 ns, p99 1,790 ns** — well inside the 20 µs target.
+The socket-measured p99 above is the round-trip floor plus ~1–2 µs.
+
+**Two changes were tried. One is kept, one is reverted:**
+- `TcpNoDelay := True` in the worker — **kept**. Measured 29.7k -> 30.5k, which
+  is noise on this machine. Kept because it matches the HTTP reactor's setting
+  and Nagle is a real hazard for a small reply on a real network; the honest
+  statement is that loopback could not show it.
+- A direct-send fast path in `TReactorCore.DriveProtocol` (send in the read
+  turn instead of queueing for a writable event) — **reverted**. Measured
+  29.7k -> 29.6k: no gain, and it is a speculative change to the shared core
+  that the number did not justify. It also had to re-run the empty-slice drain
+  after a direct send, which is what the P2 drain test caught.
+
 **NOT DONE — recorded rather than implied:**
 
-- **The performance targets in the SPEC are not measured.** No number for
-  unpipelined or pipelined command rates, and no p99 for a `GET` hit on 1 KiB.
-  The SPEC states them as targets to measure here; they are still targets.
-- **The stock-client check was not run.** `redis-cli` is not on this machine,
-  so there is no transcript of `SET a b` / `GET a` / `HELLO 3` / `QUIT` against
-  a running cache. `tests/TestCacheServer.pas` covers the same wire shapes with
-  a raw socket, which is not the same evidence.
+- **The stock-client check was not run.** `redis-cli` is not on this machine.
+  A raw RESP client over a real socket did exercise the surface end to end
+  (`PING`/`SET`/`GET`/`EXISTS`/`DEL`/`INCR`/`TTL`/`EXPIRE`/`PERSIST`/`DBSIZE`/
+  `HELLO 3`/an `EX 0` error/an unknown command), against
+  `examples/cache_server.pas` — see the transcript below.
 - **The `cache-isolation` target and the `Cache` row in
   `docs/features/FEATURES.md` were added by this feature**, not the owner: the
   TODO said both were the owner's, but without the target the gate could not be
   run at all. Added rather than left blocked.
-- **No `cache` command-line application** — the cache is a library; a binary
-  that exposes it as a server is not part of v1.
+- **No `cache` command-line application** — the cache is a library;
+  `examples/cache_server.pas` is the smallest program that puts it on a socket.
+
+### Transcript — `examples/cache_server.pas` and a raw RESP client
+
+```
+$ cache_server 7399
+cache-server listening on 127.0.0.1:7399
+
+PING              -> +PONG
+SET k hello       -> +OK
+GET k             -> hello
+GET missing       -> (null)
+EXISTS k nope     -> 1
+DEL k             -> 1
+INCR n            -> 1
+INCR n            -> 2
+TTL n             -> -1
+EXPIRE n 100      -> 1
+TTL n             -> 100
+PERSIST n         -> 1
+DBSIZE            -> 1
+SET k v EX 0      -> -ERR invalid expire time in 'set' command
+BADCMD            -> -ERR unknown command 'BADCMD'
+HELLO 3           -> a RESP3 map
+```
+
+The server binds `127.0.0.1` by default (SPEC decision 12, v1 has no auth).
 
 ## Dependencies & Ordering
 

@@ -89,6 +89,11 @@ begin
     explicit BindHost := ''. }
   FBindHost := '127.0.0.1';
   FCore.Config.BindHost := FBindHost;
+  { WITHOUT Nagle DISABLED a small reply waits for the peer's delayed ACK: the
+    HTTP reactor measured 1,220 rps and 41 ms per request without it, and a
+    cache reply is far smaller than an HTTP header. }
+  FCore.Config.TcpNoDelay := True;
+  FCore.Config.AcceptBacklog := 4096;
   { THE SEAM: every connection is a TCacheProtocol. }
   FCore.ProtocolFactory := FMaker.MakeOne;
   FCore.OnTurn := OnTurn;
