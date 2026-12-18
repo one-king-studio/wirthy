@@ -78,6 +78,16 @@ type
     procedure CacheOwnerOfIsDeterministicForAKeyAndCount;
     procedure CacheOwnerOfSpreadsKeysAcrossWorkers;
     procedure AStoreStillRoundTripsEveryKeyWithTheWideHash;
+    { THE SHARED BUDGET: one bound for the whole instance, not one per worker.
+      N workers used to mean N x MaxBytes, because every worker was handed the
+      same config and each counted its own bytes. }
+    procedure ASharedBudgetIsOneBoundAcrossStores;
+    procedure ARefusedWriteRollsTheBudgetBack;
+    procedure AReleaseMakesRoomForTheOtherStore;
+    procedure FlushAllReleasesOnlyItsOwnBytes;
+    procedure DestroyReleasesItsBytesBackToTheBudget;
+    procedure AStoreWithNoBudgetCountsItsOwnBytes;
+    procedure AStoreAttachedToABudgetReportsTheBudgetsBytes;
   end;
 
 implementation
@@ -766,6 +776,244 @@ begin
     AssertEquals('all present', 500, Store.Count);
   finally
     Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.ASharedBudgetIsOneBoundAcrossStores;
+var
+  Cfg: TCacheStoreConfig;
+  Budget: TCacheBudget;
+  A, B: TCacheStore;
+  Big: AnsiString;
+  OneEntry: PtrUInt;
+begin
+  { THE BUG THIS FIXES: TCacheClusterSupervisor.CreateWorker hands every worker
+    the same FStoreConfig, and each store counted its own bytes - so N workers
+    meant N x MaxBytes, not one bound for the instance. Here two stores share
+    ONE budget and the second store is refused against it: that is what "one
+    bound" means. }
+  Budget := TCacheBudget.Create(120);
+  try
+    Cfg := DefaultCacheStoreConfig;
+    Cfg.MaxBytes := 120;
+    Cfg.MaxValueBytes := 100;
+    Cfg.Budget := Budget;
+    A := TCacheStore.Create(Cfg, Now);
+    B := TCacheStore.Create(Cfg, Now);
+    try
+      AssertEquals('first store writes', Ord(srOk),
+        Ord(A.SetValue(Sl('a'), Sl('hello'), 0, False, False)));
+      OneEntry := SizeOf(TCacheEntry) + 1 + 5;
+      AssertEquals('and the shared counter shows it', Int64(OneEntry),
+        Budget.BytesUsed);
+      AssertEquals('which is what A reports', Int64(OneEntry),
+        Int64(A.BytesUsed));
+      SetLength(Big, 100);
+      FillChar(Big[1], 100, Ord('x'));
+      AssertEquals('second store is refused against the SAME bound',
+        Ord(srOutOfMemory),
+        Ord(B.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+      AssertEquals('the refusal changed nothing', Int64(OneEntry),
+        Budget.BytesUsed);
+    finally
+      A.Free;
+      B.Free;
+    end;
+  finally
+    Budget.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.ARefusedWriteRollsTheBudgetBack;
+var
+  Cfg: TCacheStoreConfig;
+  Budget: TCacheBudget;
+  S: TCacheStore;
+  Big: AnsiString;
+  Before: Int64;
+begin
+  { RESERVE-THEN-COMMIT: the counter is added first and rolled back on refusal.
+    A refusal that leaked its reservation would shrink the cache on every failed
+    write until nothing fit. }
+  Budget := TCacheBudget.Create(120);
+  try
+    Cfg := DefaultCacheStoreConfig;
+    Cfg.MaxValueBytes := 100;
+    Cfg.Budget := Budget;
+    S := TCacheStore.Create(Cfg, Now);
+    try
+      AssertEquals('one write fits', Ord(srOk),
+        Ord(S.SetValue(Sl('a'), Sl('hello'), 0, False, False)));
+      Before := Budget.BytesUsed;
+      SetLength(Big, 100);
+      FillChar(Big[1], 100, Ord('y'));
+      AssertEquals('refused', Ord(srOutOfMemory),
+        Ord(S.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+      AssertEquals('the reservation was rolled back', Before, Budget.BytesUsed);
+      AssertEquals('and the store''s own accounting is unchanged too', Before,
+        Int64(S.BytesUsed));
+    finally
+      S.Free;
+    end;
+  finally
+    Budget.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.AReleaseMakesRoomForTheOtherStore;
+var
+  Cfg: TCacheStoreConfig;
+  Budget: TCacheBudget;
+  A, B: TCacheStore;
+  Big: AnsiString;
+begin
+  { A free subtracts: the room one store releases is the room the other gets
+    back. Without it a delete in one worker would never help its siblings.
+
+    The budget is 200 and one entry is 40 + 1 + 100 = 141 bytes, so exactly one
+    fits - the second is refused until the first is deleted. }
+  Budget := TCacheBudget.Create(200);
+  try
+    Cfg := DefaultCacheStoreConfig;
+    Cfg.MaxBytes := 200;
+    Cfg.MaxValueBytes := 100;
+    Cfg.Budget := Budget;
+    A := TCacheStore.Create(Cfg, Now);
+    B := TCacheStore.Create(Cfg, Now);
+    try
+      SetLength(Big, 100);
+      FillChar(Big[1], 100, Ord('z'));
+      AssertEquals('A writes', Ord(srOk),
+        Ord(A.SetValue(Sl('a'), Sl(Big), 0, False, False)));
+      AssertEquals('B is refused while A holds the budget', Ord(srOutOfMemory),
+        Ord(B.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+      AssertTrue('A deletes', A.Del(Sl('a')));
+      AssertEquals('and now B fits', Ord(srOk),
+        Ord(B.SetValue(Sl('b'), Sl(Big), 0, False, False)));
+    finally
+      A.Free;
+      B.Free;
+    end;
+  finally
+    Budget.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.FlushAllReleasesOnlyItsOwnBytes;
+var
+  Cfg: TCacheStoreConfig;
+  Budget: TCacheBudget;
+  A, B: TCacheStore;
+  OneEntry: PtrUInt;
+begin
+  { FLUSHALL releases what THIS store contributed, not the whole counter: a
+    flush in one worker must not erase a sibling's accounting. Both entries here
+    are the same size, so the total afterwards is exactly one entry. }
+  Budget := TCacheBudget.Create(0);
+  try
+    Cfg := DefaultCacheStoreConfig;
+    Cfg.Budget := Budget;
+    A := TCacheStore.Create(Cfg, Now);
+    B := TCacheStore.Create(Cfg, Now);
+    try
+      A.SetValue(Sl('a'), Sl('one'), 0, False, False);
+      B.SetValue(Sl('b'), Sl('two'), 0, False, False);
+      OneEntry := SizeOf(TCacheEntry) + 1 + 3;
+      AssertEquals('both counted', Int64(OneEntry) * 2, Budget.BytesUsed);
+      A.FlushAll;
+      AssertEquals('only A''s bytes went', Int64(OneEntry), Budget.BytesUsed);
+      AssertEquals('and B''s key still reads', 1, B.Count);
+      AssertEquals('the same total is what both stores report', Int64(OneEntry),
+        Int64(A.BytesUsed));
+    finally
+      A.Free;
+      B.Free;
+    end;
+  finally
+    Budget.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.DestroyReleasesItsBytesBackToTheBudget;
+var
+  Cfg: TCacheStoreConfig;
+  Budget: TCacheBudget;
+  A, B: TCacheStore;
+  OneEntry: PtrUInt;
+begin
+  { A worker that exits must hand its bytes back, or the counter leaks upward
+    until every sibling is refused at a bound nobody is using. }
+  Budget := TCacheBudget.Create(0);
+  try
+    Cfg := DefaultCacheStoreConfig;
+    Cfg.Budget := Budget;
+    A := TCacheStore.Create(Cfg, Now);
+    B := TCacheStore.Create(Cfg, Now);
+    try
+      A.SetValue(Sl('a'), Sl('one'), 0, False, False);
+      B.SetValue(Sl('b'), Sl('two'), 0, False, False);
+      OneEntry := SizeOf(TCacheEntry) + 1 + 3;
+      AssertEquals('both counted', Int64(OneEntry) * 2, Budget.BytesUsed);
+      A.Free;
+      A := nil;
+      AssertEquals('A''s bytes returned on destroy', Int64(OneEntry),
+        Budget.BytesUsed);
+    finally
+      A.Free;
+      B.Free;
+    end;
+  finally
+    Budget.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.AStoreWithNoBudgetCountsItsOwnBytes;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+begin
+  { The default config has no shared budget: the store makes its own, so a
+    single-worker deployment pays nothing for the sharing machinery and the
+    existing byte-accounting tests are unchanged. }
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    Store.SetValue(Sl('a'), Sl('hello'), 0, False, False);
+    AssertEquals('its own bytes', PtrUInt(SizeOf(TCacheEntry) + 1 + 5),
+      Store.BytesUsed);
+    AssertEquals('and one bound', PtrUInt(CacheDefaultMaxBytes), Store.MaxBytes);
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheStoreTest.AStoreAttachedToABudgetReportsTheBudgetsBytes;
+var
+  Cfg: TCacheStoreConfig;
+  Budget: TCacheBudget;
+  A, B: TCacheStore;
+begin
+  { BytesUsed is the number checked against MaxBytes - so with a shared budget
+    it is the BUDGET's counter, which is also what INFO must report. }
+  Budget := TCacheBudget.Create(4096);
+  try
+    Cfg := DefaultCacheStoreConfig;
+    Cfg.Budget := Budget;
+    A := TCacheStore.Create(Cfg, Now);
+    B := TCacheStore.Create(Cfg, Now);
+    try
+      A.SetValue(Sl('a'), Sl('one'), 0, False, False);
+      AssertEquals('A sees its own write', Budget.BytesUsed, Int64(A.BytesUsed));
+      B.SetValue(Sl('b'), Sl('two'), 0, False, False);
+      AssertEquals('A sees B''s write too, because the bound is shared',
+        Budget.BytesUsed, Int64(A.BytesUsed));
+      AssertEquals('and the bound is the budget''s', PtrUInt(4096), A.MaxBytes);
+    finally
+      A.Free;
+      B.Free;
+    end;
+  finally
+    Budget.Free;
   end;
 end;
 

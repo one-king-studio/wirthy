@@ -23,7 +23,7 @@ unit Wirthy.CacheStore;
 interface
 
 uses
-  SysUtils, Wirthy.Slice;
+  {$ifdef unix}BaseUnix,{$endif} SysUtils, Wirthy.Slice;
 
 const
   { 64 MiB. Sized for an in-process cache in front of a database, not for a
@@ -49,6 +49,42 @@ type
     key must not sleep. }
   TCacheClockMs = function: Int64 of object;
 
+  { THE SHARED BUDGET. ONE byte counter for the whole instance, checked against
+    ONE MaxBytes, in a small MAP_SHARED block created BEFORE the fork so every
+    worker's child inherits the same memory.
+
+    WHY IT IS SHARED and the store's heap is not: only the owner reads a key, so
+    nothing about a key needs sharing. The BUDGET is the one number every worker
+    must agree on - and splitting MaxBytes N ways is the wrong answer, because a
+    worker holding a few large values runs out while its siblings sit empty.
+
+    RESERVE-THEN-COMMIT: the write adds its projected delta first, and if that
+    takes the total past MaxBytes it adds it back and refuses. The reservation is
+    atomic, so two workers cannot both see room for the same last byte.
+
+    A store with no budget in its config makes its own, so a single-worker
+    deployment is the same code path with nobody else to notice. }
+  TCacheBudget = class
+  private
+    { The shared block. FMaxBytes is NOT in it: the bound is fixed at creation,
+      before the fork, and is the same number in every worker by construction. }
+    FBlock: Pointer;
+    FMaxBytes: Int64;
+    function GetBytesUsed: Int64;
+  public
+    constructor Create(AMaxBytes: Int64);
+    destructor Destroy; override;
+
+    { Reserve AProjectedDelta. False when that would pass MaxBytes - and the
+      counter is left EXACTLY as it was. }
+    function Reserve(AProjectedDelta: Int64): Boolean;
+    { Give AReleasedDelta back. A no-op for a non-positive delta. }
+    procedure Release(AReleasedDelta: Int64);
+
+    property BytesUsed: Int64 read GetBytesUsed;
+    property MaxBytes: Int64 read FMaxBytes;
+  end;
+
   { A store with NO BOUND IS NOT A CONFIGURATION. A zero field takes the
     default; there is no way to say "unlimited". }
   TCacheStoreConfig = record
@@ -56,6 +92,10 @@ type
     MaxValueBytes: PtrUInt;
     MaxKeyBytes: PtrUInt;
     SweepBucketsPerTurn: Integer;
+    { NIL means this store makes its own budget (single worker). Set by a
+      supervisor that created one BEFORE the fork so every worker checks the
+      same counter against the same bound. NOT owned by the store. }
+    Budget: TCacheBudget;
   end;
 
   { Why a write did not happen. srNotSet is NX/XX declining - NOT an error, and
@@ -119,14 +159,28 @@ type
     FBuckets: array of PCacheEntry;
     FBucketCount: Integer;
     FCount: Integer;
-    FBytesUsed: PtrUInt;
-    FMaxBytes: PtrUInt;
+    { THE BUDGET: shared across workers, or this store's own when the config
+      named none. FOwnsBudget is true in the second case, and then Destroy frees
+      it - the store that made it is the store that cleans it up. }
+    FBudget: TCacheBudget;
+    FOwnsBudget: Boolean;
+    { THIS STORE'S contribution, for the release a FlushAll or Destroy must do:
+      the shared counter holds every worker's bytes, and a flush must give back
+      only its own. }
+    FMyBytes: Int64;
     FMaxValueBytes: PtrUInt;
     FMaxKeyBytes: PtrUInt;
     FSweepBucketsPerTurn: Integer;
     FSweepCursor: Integer;
     FClock: TCacheClockMs;
     FStats: TCacheStats;
+    function GetBytesUsed: PtrUInt;
+    function GetMaxBytes: PtrUInt;
+    { Reserve ABytes against the shared budget, keeping FMyBytes in step. False
+      when it would pass the bound - and then nothing was reserved. }
+    function Take(ABytes: Int64): Boolean;
+    { Release ABytes back to the budget, and out of this store's share. }
+    procedure Give(ABytes: Int64);
     function HashOf(const AKey: TSlice): QWord;
     function FindEntry(const AKey: TSlice; AHash: QWord;
       out ABucket: Integer; out APrev: PCacheEntry): PCacheEntry;
@@ -188,9 +242,14 @@ type
     function ExpireAtMs(AFromNowMs: Int64): Int64;
 
     property Count: Integer read FCount;
-    property BytesUsed: PtrUInt read FBytesUsed;
-    property MaxBytes: PtrUInt read FMaxBytes;
+    { The BUDGET's counter, which is what the bound is checked against - so in
+      a cluster every worker reports the instance's usage, not its own slice. }
+    property BytesUsed: PtrUInt read GetBytesUsed;
+    property MaxBytes: PtrUInt read GetMaxBytes;
     property Stats: TCacheStats read FStats;
+    { The budget this store accounts against, so a deployment can inspect or
+      share it. Nil never. }
+    property Budget: TCacheBudget read FBudget;
   end;
 
 function DefaultCacheStoreConfig: TCacheStoreConfig;
@@ -228,6 +287,80 @@ function CacheOwnerOf(AHash: QWord; AWorkerCount: Integer): Integer;
 
 implementation
 
+{ ---- TCacheBudget -------------------------------------------------------
+
+  ONE Int64 in an anonymous MAP_SHARED block. Anonymous because there is nothing
+  to name and nothing to clean up: the mapping dies with the last worker, and the
+  kernel zeroes it. Shared because every worker's child inherits the same page
+  across the fork - which is the whole point.
+
+  The counter is only ever moved by an interlocked add. That is what lets two
+  workers race for the last byte and have exactly one of them win. }
+
+constructor TCacheBudget.Create(AMaxBytes: Int64);
+begin
+  inherited Create;
+  if AMaxBytes <= 0 then
+    AMaxBytes := CacheDefaultMaxBytes;
+  FMaxBytes := AMaxBytes;
+  {$ifdef unix}
+  FBlock := fpmmap(nil, 4096, PROT_READ or PROT_WRITE,
+    MAP_SHARED or MAP_ANONYMOUS, -1, 0);
+  if FBlock = MAP_FAILED then
+    raise Exception.Create('TCacheBudget: mmap failed: errno ' +
+      IntToStr(fpgeterrno));
+  {$else}
+  GetMem(FBlock, SizeOf(Int64));
+  {$endif}
+  PInt64(FBlock)^ := 0;
+end;
+
+destructor TCacheBudget.Destroy;
+begin
+  if FBlock <> nil then
+  begin
+    {$ifdef unix}
+    fpMunmap(FBlock, 4096);
+    {$else}
+    FreeMem(FBlock);
+    {$endif}
+    FBlock := nil;
+  end;
+  inherited;
+end;
+
+function TCacheBudget.GetBytesUsed: Int64;
+begin
+  Result := PInt64(FBlock)^;
+end;
+
+function TCacheBudget.Reserve(AProjectedDelta: Int64): Boolean;
+var
+  NewTotal: Int64;
+begin
+  if AProjectedDelta <= 0 then
+    Exit(True);
+  { THE ATOMIC STEP. InterlockedExchangeAdd returns the value BEFORE the add, so
+    NewTotal is this caller's own view of the total after its reservation. }
+  NewTotal := InterLockedExchangeAdd64(PInt64(FBlock)^, AProjectedDelta)
+    + AProjectedDelta;
+  if NewTotal > FMaxBytes then
+  begin
+    { ROLLED BACK: a refusal must leave the counter exactly as it was, or every
+      failed write would shrink the cache a little more. }
+    InterLockedExchangeAdd64(PInt64(FBlock)^, -AProjectedDelta);
+    Exit(False);
+  end;
+  Result := True;
+end;
+
+procedure TCacheBudget.Release(AReleasedDelta: Int64);
+begin
+  if AReleasedDelta <= 0 then
+    Exit;
+  InterLockedExchangeAdd64(PInt64(FBlock)^, -AReleasedDelta);
+end;
+
 function EntryBlock(ABytes: PtrUInt; AKeyLen, AValueLen: PtrUInt): PtrUInt; inline;
 begin
   { The whole block's LOGICAL size. BytesUsed accounts this, not the physical
@@ -255,15 +388,35 @@ begin
   Result.MaxValueBytes := CacheDefaultMaxValueBytes;
   Result.MaxKeyBytes := CacheDefaultMaxKeyBytes;
   Result.SweepBucketsPerTurn := CacheDefaultSweepBucketsPerTurn;
+  Result.Budget := nil;
 end;
 
 constructor TCacheStore.Create(const AConfig: TCacheStoreConfig;
   AClock: TCacheClockMs);
+var
+  MaxB: PtrUInt;
 begin
   inherited Create;
-  FMaxBytes := AConfig.MaxBytes;
-  if FMaxBytes = 0 then
-    FMaxBytes := CacheDefaultMaxBytes;
+  MaxB := AConfig.MaxBytes;
+  if MaxB = 0 then
+    MaxB := CacheDefaultMaxBytes;
+  { THE BUDGET: the deployment's when it made one before the fork, otherwise a
+    private one so a single store is the same code with nobody else to notice.
+
+    THE BUDGET'S BOUND WINS, and the store never writes to it: the block is
+    shared across the fork, so a worker that "corrected" the bound would be
+    disagreeing with its siblings about a number that must be one number. }
+  if AConfig.Budget <> nil then
+  begin
+    FBudget := AConfig.Budget;
+    FOwnsBudget := False;
+  end
+  else
+  begin
+    FBudget := TCacheBudget.Create(Int64(MaxB));
+    FOwnsBudget := True;
+  end;
+  FMyBytes := 0;
   FMaxValueBytes := AConfig.MaxValueBytes;
   if FMaxValueBytes = 0 then
     FMaxValueBytes := CacheDefaultMaxValueBytes;
@@ -277,7 +430,6 @@ begin
   FBucketCount := CacheMinBuckets;
   SetLength(FBuckets, FBucketCount);
   FCount := 0;
-  FBytesUsed := 0;
   FSweepCursor := 0;
 end;
 
@@ -297,7 +449,41 @@ begin
     end;
   end;
   SetLength(FBuckets, 0);
+  { HAND THE BYTES BACK: a worker that exits must not leave its share on the
+    counter, or every sibling is refused at a bound nobody is using. }
+  if FBudget <> nil then
+  begin
+    FBudget.Release(FMyBytes);
+    FMyBytes := 0;
+    if FOwnsBudget then
+      FreeAndNil(FBudget);
+  end;
   inherited;
+end;
+
+function TCacheStore.GetBytesUsed: PtrUInt;
+begin
+  Result := PtrUInt(FBudget.BytesUsed);
+end;
+
+function TCacheStore.GetMaxBytes: PtrUInt;
+begin
+  Result := PtrUInt(FBudget.MaxBytes);
+end;
+
+function TCacheStore.Take(ABytes: Int64): Boolean;
+begin
+  Result := FBudget.Reserve(ABytes);
+  if Result then
+    Inc(FMyBytes, ABytes);
+end;
+
+procedure TCacheStore.Give(ABytes: Int64);
+begin
+  if ABytes <= 0 then
+    Exit;
+  FBudget.Release(ABytes);
+  Dec(FMyBytes, ABytes);
 end;
 
 {$PUSH}{$Q-}{$R-}
@@ -401,7 +587,7 @@ begin
   else
     APrev^.Next := AEntry^.Next;
   Dec(FCount);
-  Dec(FBytesUsed, EntryBlock(SizeOf(TCacheEntry), AEntry^.KeyLen, AEntry^.ValueLen));
+  Give(Int64(EntryBlock(SizeOf(TCacheEntry), AEntry^.KeyLen, AEntry^.ValueLen)));
   if ACountExpired then
     Inc(FStats.ExpiredKeys);
   FreeMem(AEntry);
@@ -506,7 +692,9 @@ begin
       Delta := Delta - EntryBlock(SizeOf(TCacheEntry), E^.KeyLen, E^.ValueLen)
     else
       Delta := 0;
-    if (FBytesUsed + Delta > FMaxBytes) then
+    { RESERVE FIRST: the delta is taken atomically, so two workers cannot both
+      see room for the same last byte. A refusal rolls it back inside Take. }
+    if not Take(Int64(Delta)) then
     begin
       Inc(FStats.RejectedWrites);
       Exit(srOutOfMemory);
@@ -516,24 +704,29 @@ begin
       and (CompareByte(EntryValue(E).P^, AValue.P^, AValue.Len) = 0);
     if Same then
     begin
-      { Byte-for-byte identical replacement: no allocation, no copy. }
+      { Byte-for-byte identical replacement: no allocation, no copy, and the
+        reservation made above is handed straight back - nothing changed. }
+      Give(Int64(Delta));
       E^.ExpireAt := AExpireAtMs;
       Exit(srOk);
     end;
 
     if AValue.Len <= E^.ValueLen then
     begin
-      { IN PLACE: the block is already big enough. }
+      { IN PLACE: the block is already big enough. Delta is zero here (the new
+        value is not longer), and the shrink is released. }
       if AValue.Len > 0 then
         Move(AValue.P^, EntryValue(E).P^, AValue.Len);
-      Dec(FBytesUsed, E^.ValueLen - AValue.Len);
+      Give(Int64(E^.ValueLen - AValue.Len));
       E^.ValueLen := AValue.Len;
       E^.ExpireAt := AExpireAtMs;
       Exit(srOk);
     end;
 
-    { A longer value: a fresh block, because one block per entry is the shape. }
-    Dec(FBytesUsed, EntryBlock(SizeOf(TCacheEntry), E^.KeyLen, E^.ValueLen));
+    { A LONGER value: a fresh block, because one block per entry is the shape.
+      The delta was reserved above, so the counter already carries the net
+      change: the old block's bytes are NOT released separately, or the
+      difference would be counted twice. }
     Block := GetMem(Logical);
     FillChar(Block^, SizeOf(TCacheEntry), 0);
     Block^.Next := E^.Next;
@@ -550,7 +743,6 @@ begin
       FBuckets[Bucket] := Block
     else
       Prev^.Next := Block;
-    Inc(FBytesUsed, Logical);
     FreeMem(E);
     Exit(srOk);
   end;
@@ -560,7 +752,7 @@ begin
     Exit(srNotSet);
 
   Logical := EntryBlock(SizeOf(TCacheEntry), AKey.Len, AValue.Len);
-  if FBytesUsed + Logical > FMaxBytes then
+  if not Take(Int64(Logical)) then
   begin
     Inc(FStats.RejectedWrites);
     Exit(srOutOfMemory);
@@ -580,7 +772,6 @@ begin
   Block^.Next := FBuckets[Bucket];
   FBuckets[Bucket] := Block;
   Inc(FCount);
-  Inc(FBytesUsed, Logical);
   if FCount > FBucketCount * CacheGrowNumerator div CacheGrowDenominator then
     Grow;
   Result := srOk;
@@ -874,7 +1065,7 @@ begin
         else
           Prev^.Next := Next;
         Dec(FCount);
-        Dec(FBytesUsed, EntryBlock(SizeOf(TCacheEntry), E^.KeyLen, E^.ValueLen));
+        Give(Int64(EntryBlock(SizeOf(TCacheEntry), E^.KeyLen, E^.ValueLen)));
         Inc(FStats.ExpiredKeys);
         Inc(FStats.SweptKeys);
         FreeMem(E);
@@ -897,7 +1088,10 @@ begin
   { Keys and the byte accounting go; the bucket ARRAY stays (it is the shape the
     table has grown into, and re-growing it on the next write would be pointless),
     and the cumulative stats stay - an operator reading RejectedWrites after a
-    FLUSHALL must not see them reset. }
+    FLUSHALL must not see them reset.
+
+    ONLY THIS STORE'S SHARE is released: the counter is shared with its
+    siblings, so zeroing it would erase their accounting. }
   for I := 0 to FBucketCount - 1 do
   begin
     E := FBuckets[I];
@@ -910,7 +1104,8 @@ begin
     FBuckets[I] := nil;
   end;
   FCount := 0;
-  FBytesUsed := 0;
+  Give(FMyBytes);
+  FMyBytes := 0;
   FSweepCursor := 0;
 end;
 

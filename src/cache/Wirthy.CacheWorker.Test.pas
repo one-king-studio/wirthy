@@ -11,8 +11,8 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  Wirthy.NetListen, Wirthy.EventBus, Wirthy.CacheStore, Wirthy.CacheProtocol,
-  Wirthy.CacheWorker;
+  Wirthy.Slice, Wirthy.NetListen, Wirthy.EventBus, Wirthy.CacheStore,
+  Wirthy.CacheProtocol, Wirthy.CacheWorker;
 
 type
   TCacheWorkerTest = class(TTestCase)
@@ -22,6 +22,12 @@ type
     procedure AdoptListenerTakesAnExistingDescriptor;
     { v1 has no auth, so the bind address IS the control: loopback by default. }
     procedure BindsLoopbackByDefault;
+    { THE SHARED BUDGET. N workers used to mean N x MaxBytes, because
+      CreateWorker handed every worker the same config and each counted its own
+      bytes. The supervisor now makes ONE budget before the fork, and every
+      worker accounts against it. }
+    procedure TheSupervisorCreatesOneBudgetBeforeTheFork;
+    procedure EveryWorkerTheSupervisorBuildsSharesThatBudget;
   end;
 
 implementation
@@ -110,6 +116,72 @@ begin
   finally
     W.Stop;
     W.Free;
+  end;
+end;
+
+procedure TCacheWorkerTest.TheSupervisorCreatesOneBudgetBeforeTheFork;
+var
+  Cfg: TCacheStoreConfig;
+  Sup: TCacheClusterSupervisor;
+begin
+  { THE BUG: CreateWorker handed every worker the same FStoreConfig, and each
+    store counted its own bytes - so N workers meant N x MaxBytes. The
+    supervisor now makes ONE budget in its constructor, which is BEFORE the fork
+    (TClusterSupervisor.Run forks later), so every child inherits the same
+    shared page. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := 4096;
+  Sup := TCacheClusterSupervisor.Create(0, 4, Cfg);
+  try
+    AssertTrue('the supervisor made a budget', Sup.Budget <> nil);
+    AssertEquals('with the configured bound', Int64(4096), Sup.Budget.MaxBytes);
+    AssertEquals('and nothing counted yet', Int64(0), Sup.Budget.BytesUsed);
+  finally
+    Sup.Free;
+  end;
+end;
+
+procedure TCacheWorkerTest.EveryWorkerTheSupervisorBuildsSharesThatBudget;
+var
+  Cfg: TCacheStoreConfig;
+  Sup: TCacheClusterSupervisor;
+  W1, W2: TCacheWorker;
+  Key, Val: AnsiString;
+begin
+  { TWO WORKERS, ONE BOUND. BuildWorker is the fork-free seam: it builds the
+    worker the child would build, so the budget wiring is assertable without a
+    fork (a forked test hangs the runner). Both workers' stores must point at
+    the supervisor's ONE budget, and a write through one must be visible in the
+    other's accounting - which is what one bound means. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxBytes := 64 * 1024;
+  Sup := TCacheClusterSupervisor.Create(0, 2, Cfg);
+  try
+    Key := 'k';
+    Val := 'hello';
+    W1 := Sup.BuildWorker;
+    W2 := Sup.BuildWorker;
+    try
+      AssertTrue('worker 1 has a store', W1.Store <> nil);
+      AssertTrue('worker 2 has a store', W2.Store <> nil);
+      AssertTrue('and both point at the supervisor''s budget',
+        (W1.Store.Budget = Sup.Budget) and (W2.Store.Budget = Sup.Budget));
+      AssertEquals('both report the ONE bound', PtrUInt(64 * 1024),
+        W1.Store.MaxBytes);
+      { ONE WRITE, BOTH SEE IT: the counter is shared, so worker 2's view of
+        BytesUsed moves when worker 1 writes. }
+      W1.Store.SetValue(SliceOf(@Key[1], 1), SliceOf(@Val[1], 5), 0,
+        False, False);
+      AssertTrue('one write is counted once, not once per worker',
+        Sup.Budget.BytesUsed > 0);
+      AssertEquals('and both stores report the same usage',
+        W1.Store.BytesUsed, W2.Store.BytesUsed);
+    finally
+      W1.Free;
+      W2.Free;
+    end;
+  finally
+    Sup.Free;
   end;
 end;
 

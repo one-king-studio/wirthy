@@ -63,8 +63,21 @@ type
   TCacheClusterSupervisor = class(TClusterSupervisor)
   private
     FStoreConfig: TCacheStoreConfig;
+    { ONE BUDGET FOR THE WHOLE INSTANCE, created in the constructor - which is
+      BEFORE the fork, and that is load-bearing: a budget created in the child
+      would be a different block in every worker, which is the N x MaxBytes bug
+      this exists to fix. }
+    FBudget: TCacheBudget;
+    { True when THIS supervisor made the budget (so it frees it); false when the
+      config supplied it and the caller owns it. }
+    FOwnsBudget: Boolean;
   public
     constructor Create(APort, AWorkers: Integer; const AStoreConfig: TCacheStoreConfig);
+    destructor Destroy; override;
+    { THE SEAM, exposed so the budget wiring can be ASSERTED without forking: a
+      forked test hangs the runner (see TClusterSupervisor's own note). }
+    function BuildWorker: TCacheWorker;
+    property Budget: TCacheBudget read FBudget;
   protected
     function CreateWorker: IClusterWorker; override;
   end;
@@ -164,14 +177,49 @@ end;
 
 constructor TCacheClusterSupervisor.Create(APort, AWorkers: Integer;
   const AStoreConfig: TCacheStoreConfig);
+var
+  MaxB: Int64;
 begin
   inherited Create(APort, AWorkers);
   FStoreConfig := AStoreConfig;
+  { ONE BUDGET, MADE HERE AND NOT IN THE CHILD. The constructor runs before
+    TClusterSupervisor.Run forks, so every child inherits the SAME shared page -
+    which is what makes one MaxBytes mean one bound for the whole instance
+    instead of N x MaxBytes, the bug this replaces.
+
+    A deployment that already made a budget keeps it: the config wins, so a test
+    or an embedding application can drive the counter directly. }
+  if AStoreConfig.Budget <> nil then
+  begin
+    FBudget := AStoreConfig.Budget;
+    FOwnsBudget := False;
+    Exit;
+  end;
+  MaxB := Int64(AStoreConfig.MaxBytes);
+  if MaxB <= 0 then
+    MaxB := CacheDefaultMaxBytes;
+  FBudget := TCacheBudget.Create(MaxB);
+  FOwnsBudget := True;
+  FStoreConfig.Budget := FBudget;
+end;
+
+destructor TCacheClusterSupervisor.Destroy;
+begin
+  { The budget outlives every worker and is freed by the supervisor that made
+    it. A budget the config supplied belongs to whoever supplied it. }
+  if FOwnsBudget then
+    FreeAndNil(FBudget);
+  inherited;
+end;
+
+function TCacheClusterSupervisor.BuildWorker: TCacheWorker;
+begin
+  Result := TCacheWorker.Create(FPort, FStoreConfig);
 end;
 
 function TCacheClusterSupervisor.CreateWorker: IClusterWorker;
 begin
-  Result := TCacheWorker.Create(FPort, FStoreConfig);
+  Result := BuildWorker;
 end;
 
 end.
