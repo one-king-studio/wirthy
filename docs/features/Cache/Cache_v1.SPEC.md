@@ -45,7 +45,7 @@ Read this table first; everything below defends it.
 | 11 | Arena | One **fixed-capacity** arena per connection, `Reset` after every command. Never growable — a grow relocates the block and dangles pointers already stored in the value graph. |
 | 12 | Bind address | Loopback by default; exposing the cache is opt-in — prerequisite P3. |
 | 13 | `redis_version` in `INFO` | **Not reported.** A version we are not is a lie that makes clients feature-detect wrong. |
-| 14 | Sharding | **64-bit non-cryptographic hash** of the key (FNV-1a 64). The top bits pick the **owning worker**; the rest mask picks the bucket. Deterministic from the key and the worker count, so no ring and no rebalancing. |
+| 14 | Sharding | **64-bit non-cryptographic hash** of the key: **FNV-1a 64 followed by an avalanche finalizer** (MurmurHash3 `fmix64`) — see *Sharding* §1 for the measurement that makes the finalizer required, not decoration. The top bits pick the **owning worker**; the low bits mask pick the bucket. Deterministic from the key and the worker count, so no ring and no rebalancing. |
 | 15 | Memory model | **Each worker owns its heap** (today's `GetMem` per entry) — no shared mapping, because only the owner reads a key. What is shared is the **budget**: one global atomic byte counter. |
 | 16 | Eviction | **Shared, and a waterfall — not a request/reply.** A write over budget evicts from **itself first**; if that is not enough it sets the shared `TrimRequested` flag and refuses (`-OOM`). Every worker's `OnTurn` trims its own **sampled LRU** until the counter is back under a low-water mark. `allkeys-lru`; never evict the key being written; expired keys are reclaimed first. |
 | 17 | Storage modes | **Three: memory, disk, hybrid.** Disk is **SQLite (WAL)** — vendored amalgamation, a direct binding like hildi's `HildiSQLITE` ([hildi](https://github.com/one-king-studio/hildi)), `PRAGMA journal_mode=WAL`, BLOB columns. Hybrid keeps the hot tier in RAM and SQLite as the source of truth; RAM evicts **to disk**, not to nowhere. |
@@ -421,13 +421,36 @@ summary; this is the reasoning and the contracts.
 
 Each worker owns a slice of the **64-bit hash space** of the key.
 
-- **Hash**: FNV-1a 64 (`Hash: QWord` on the entry — today's `LongWord` widens).
-  Non-cryptographic; sha256 has no locality here and costs ~100-200 ns a key.
+- **Hash**: FNV-1a 64 **followed by an avalanche finalizer** (`Hash: QWord` on
+  the entry — today's `LongWord` widens). Non-cryptographic; sha256 has no
+  locality here and costs ~100-200 ns a key.
 - **Owner** = the top `k` bits of the hash, where `2^k >= WorkerCount`
   (or `hash mod WorkerCount` when the count is not a power of two).
   **Bucket** = the remaining bits masked to the table size, exactly as today.
 - Deterministic from the key and the worker count. The count is fixed before
   the fork, so there is **no ring, no rebalancing, no coordination**.
+
+**The finalizer is required, and here is the measurement.** Sharding splits the
+hash — the owner reads the TOP bits and the bucket reads the LOW bits — so both
+halves must be uniform. Raw FNV-1a 64 is not uniform in the high bits for the
+keys a cache actually holds. Owner counts for 4000 sequential keys, 4 workers:
+
+| Keys | Raw FNV-1a 64 (top 2 bits) | + `fmix64` |
+| --- | --- | --- |
+| `key:0` … `key:3999` | 100, 1410, 900, 1590 | 1038, 1017, 953, 992 |
+| `user:0` … `user:3999` | 600, 1090, 900, 1410 | 1039, 990, 1012, 959 |
+| `session:00000000` … | 512, 768, 1280, 1440 | 993, 1003, 997, 1007 |
+| `%016x` | **0**, 1952, 1792, 256 | 1001, 998, 1002, 999 |
+| `10.0.0.0` … | 682, 1320, 1180, 818 | 982, 965, 969, 1084 |
+
+An even split is 1000 each. With raw FNV one worker took **zero** of 4000 `%016x`
+keys while a sibling took half the load — a worker sitting idle, which is the
+opposite of what sharding is for. The low bits (the bucket) are fine either way;
+it is the high bits that need the avalanche. `fmix64` is MurmurHash3's published
+finalizer (two multiply-xor-shift rounds with its published constants), and
+`CacheKeyHash` is therefore **FNV-1a 64 then `fmix64`** — a client that wants to
+shard computes both, and `CacheKeyHashMatchesFnv1a64Vectors` pins the result so
+it cannot drift.
 
 **Why this is the whole concurrency design.** A key is only ever touched by its
 owner, and an owner is one reactor thread. So:

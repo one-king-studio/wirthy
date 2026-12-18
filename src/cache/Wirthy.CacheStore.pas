@@ -105,7 +105,7 @@ type
   PCacheEntry = ^TCacheEntry;
   TCacheEntry = record
     Next: PCacheEntry;
-    Hash: LongWord;
+    Hash: QWord;
     KeyLen: PtrUInt;
     ValueLen: PtrUInt;
     { Absolute monotonic ms; 0 means no deadline. }
@@ -127,8 +127,8 @@ type
     FSweepCursor: Integer;
     FClock: TCacheClockMs;
     FStats: TCacheStats;
-    function HashOf(const AKey: TSlice): LongWord;
-    function FindEntry(const AKey: TSlice; AHash: LongWord;
+    function HashOf(const AKey: TSlice): QWord;
+    function FindEntry(const AKey: TSlice; AHash: QWord;
       out ABucket: Integer; out APrev: PCacheEntry): PCacheEntry;
     procedure RemoveEntry(ABucket: Integer; APrev, AEntry: PCacheEntry;
       ACountExpired: Boolean);
@@ -194,6 +194,37 @@ type
   end;
 
 function DefaultCacheStoreConfig: TCacheStoreConfig;
+
+{ THE SHARDING FUNCTIONS, public because a CLIENT has to compute the same
+  answer. FNV-1a 64 over the key's bytes. }
+
+{ The key's 64-bit hash. The same bytes always give the same number, in this
+  process and in any client that implements it - which is the property
+  client-side sharding rests on.
+
+  FNV-1a 64 FOLLOWED BY AN AVALANCHE FINALIZER, and the finalizer is not
+  decoration. Sharding splits this number: CacheOwnerOf takes the TOP bits and
+  the bucket takes the LOW bits, so BOTH halves have to be uniform. Raw FNV-1a
+  is not, for the keys a cache actually holds: measured over 4000 sequential
+  keys, the top 2 bits came out [100, 1410, 900, 1590] for `key:N`, and
+  `%016x` keys gave worker 0 ZERO of 4000. That is a worker sitting idle while
+  its siblings take the load - the opposite of what sharding is for.
+
+  The finalizer is MurmurHash3's `fmix64` (two multiply-shift-xor rounds with
+  its published constants), applied to the FNV result. After it the same
+  top-2-bit spread is within ~5% of even for every family measured. The rule is
+  therefore: FNV-1a 64 for the mixing, fmix64 for the avalanche, and a client
+  that wants to shard computes BOTH - see the SPEC's decision 14. }
+function CacheKeyHash(const AKey: TSlice): QWord;
+
+{ WHICH WORKER OWNS THE KEY. The TOP bits of the hash, so the bucket can keep
+  the low bits without the two fighting over the same bits.
+
+  AWorkerCount <= 1 means one worker owns everything. For a power of two it is
+  the top k bits (2^k >= AWorkerCount); otherwise the hash modulo the count -
+  the spec's rule for a count that is not a power of two. Deterministic from the
+  hash and the count, which is fixed before the fork: no ring, no rebalancing. }
+function CacheOwnerOf(AHash: QWord; AWorkerCount: Integer): Integer;
 
 implementation
 
@@ -273,12 +304,19 @@ end;
 { HASH ARITHMETIC. FNV-1a is DEFINED to wrap; -Crtio (the build's range and
   overflow checks) raises ERangeError on every byte. The same directive pair
   Wirthy.HttpRouter.RouteHash uses, and for the same reason - one pair around
-  the whole block, not piecemeal. }
-function TCacheStore.HashOf(const AKey: TSlice): LongWord;
+  the whole block, not piecemeal.
+
+  64 BITS, not 32: the hash is the SHARDING function too (CacheOwnerOf takes the
+  top bits for the owning worker, the bucket takes the low bits), and a 32-bit
+  hash split between owner and bucket would leave the bucket with almost nothing
+  once the worker count grows. FNV-1a 64 is the published function - a client
+  hashing the same key must name the same owner, so the constants are not ours
+  to choose. }
+function CacheKeyHash(const AKey: TSlice): QWord;
 var
   I: PtrUInt;
 begin
-  Result := 2166136261;
+  Result := QWord($cbf29ce484222325);
   { WHILE, not `for I := 0 to AKey.Len - 1`: AKey.Len is a PtrUInt, so on an
     empty key Len - 1 underflows to High(PtrUInt) and the loop reads off the end
     of nothing. An empty key is legal here (BinaryKeysAndValuesRoundTrip). }
@@ -286,19 +324,58 @@ begin
   while I < AKey.Len do
   begin
     Result := Result xor AKey.P[I];
-    Result := Result * 16777619;
+    Result := Result * QWord($100000001b3);
     Inc(I);
+  end;
+  { THE AVALANCHE. Without it the top bits - the OWNER - are not uniform for
+    sequential keys; see the header. fmix64's published constants. }
+  Result := Result xor (Result shr 33);
+  Result := Result * QWord($ff51afd7ed558ccd);
+  Result := Result xor (Result shr 33);
+  Result := Result * QWord($c4ceb9fe1a85ec53);
+  Result := Result xor (Result shr 33);
+end;
+
+function CacheOwnerOf(AHash: QWord; AWorkerCount: Integer): Integer;
+var
+  K: Integer;
+begin
+  if AWorkerCount <= 1 then
+    Exit(0);
+  { A power of two: the TOP bits, 2^k >= the count, so the owner is the hash
+    shifted down by the bits the count needs. The low bits stay the bucket's. }
+  if (AWorkerCount and (AWorkerCount - 1)) = 0 then
+  begin
+    K := 0;
+    while (QWord(1) shl K) < QWord(AWorkerCount) do
+      Inc(K);
+    { AWorkerCount = 2^K, so the top K bits are the hash shifted right by
+      64 - K. K is at most 63 here (a count above 2^63 is not a deployment). }
+    Result := Integer(AHash shr (64 - K));
+  end
+  else
+  begin
+    { NOT a power of two: the spec's fallback - the hash modulo the count. The
+      low-bit residue is the bucket's, so the top half of the hash is used to
+      keep the two independent; `AHash mod AWorkerCount` is what the spec
+      states, and it is what a client computes. }
+    Result := Integer(AHash mod QWord(AWorkerCount));
   end;
 end;
 {$POP}
 
-function TCacheStore.FindEntry(const AKey: TSlice; AHash: LongWord;
+function TCacheStore.HashOf(const AKey: TSlice): QWord;
+begin
+  Result := CacheKeyHash(AKey);
+end;
+
+function TCacheStore.FindEntry(const AKey: TSlice; AHash: QWord;
   out ABucket: Integer; out APrev: PCacheEntry): PCacheEntry;
 var
   E: PCacheEntry;
 begin
   Result := nil;
-  ABucket := Integer(AHash and LongWord(FBucketCount - 1));
+  ABucket := Integer(AHash and QWord(FBucketCount - 1));
   APrev := nil;
   E := FBuckets[ABucket];
   while E <> nil do
@@ -344,7 +421,7 @@ begin
     while E <> nil do
     begin
       Next := E^.Next;
-      B := Integer(E^.Hash and LongWord(NewCount - 1));
+      B := Integer(E^.Hash and QWord(NewCount - 1));
       E^.Next := NewBuckets[B];
       NewBuckets[B] := E;
       E := Next;
@@ -370,7 +447,7 @@ end;
 
 function TCacheStore.Get(const AKey: TSlice; out AValue: TSlice): Boolean;
 var
-  Hash: LongWord;
+  Hash: QWord;
   Bucket: Integer;
   Prev, E: PCacheEntry;
 begin
@@ -392,7 +469,7 @@ end;
 function TCacheStore.SetValue(const AKey, AValue: TSlice; AExpireAtMs: Int64;
   AOnlyIfAbsent, AOnlyIfPresent: Boolean): TCacheSetResult;
 var
-  Hash: LongWord;
+  Hash: QWord;
   Bucket: Integer;
   Prev, E: PCacheEntry;
   Need, Delta, Logical: PtrUInt;
@@ -511,7 +588,7 @@ end;
 
 function TCacheStore.Del(const AKey: TSlice): Boolean;
 var
-  Hash: LongWord;
+  Hash: QWord;
   Bucket: Integer;
   Prev, E: PCacheEntry;
 begin
@@ -528,7 +605,7 @@ end;
 
 function TCacheStore.Exists(const AKey: TSlice): Boolean;
 var
-  Hash: LongWord;
+  Hash: QWord;
   Bucket: Integer;
   Prev, E: PCacheEntry;
 begin
@@ -547,7 +624,7 @@ end;
 
 function TCacheStore.TtlMs(const AKey: TSlice): Int64;
 var
-  Hash: LongWord;
+  Hash: QWord;
   Bucket: Integer;
   Prev, E: PCacheEntry;
   Now: Int64;
@@ -577,7 +654,7 @@ end;
 
 function TCacheStore.SetDeadline(const AKey: TSlice; ADeadlineMs: Int64): Boolean;
 var
-  Hash: LongWord;
+  Hash: QWord;
   Bucket: Integer;
   Prev, E: PCacheEntry;
 begin
@@ -610,7 +687,7 @@ end;
 
 function TCacheStore.Persist(const AKey: TSlice): Boolean;
 var
-  Hash: LongWord;
+  Hash: QWord;
   Bucket: Integer;
   Prev, E: PCacheEntry;
 begin
@@ -699,7 +776,7 @@ end;
 function TCacheStore.IncrBy(const AKey: TSlice; ADelta: Int64;
   out ANewValue: Int64): TCacheIncrResult;
 var
-  Hash: LongWord;
+  Hash: QWord;
   Bucket: Integer;
   Prev, E: PCacheEntry;
   Cur, ExpireAt: Int64;

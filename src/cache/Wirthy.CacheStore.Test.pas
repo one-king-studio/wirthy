@@ -68,6 +68,16 @@ type
     procedure FlushAllEmptiesKeysAndBytesButKeepsTheStats;
     procedure BytesUsedIsExactAfterACycleOfWritesAndDeletes;
     procedure DestroyFreesEveryBlock;
+    { SHARDING: FNV-1a 64, and an owner named by the TOP bits of the hash.
+      Deterministic from the key and the worker count - no ring, no
+      rebalancing - so these are pure functions a client and a server agree on
+      without exchanging anything. }
+    procedure CacheKeyHashMatchesFnv1a64Vectors;
+    procedure CacheOwnerOfIsAlwaysInRange;
+    procedure CacheOwnerOfUsesTheTopBitsForAPowerOfTwoCount;
+    procedure CacheOwnerOfIsDeterministicForAKeyAndCount;
+    procedure CacheOwnerOfSpreadsKeysAcrossWorkers;
+    procedure AStoreStillRoundTripsEveryKeyWithTheWideHash;
   end;
 
 implementation
@@ -638,6 +648,125 @@ begin
     Store.SetValue(Sl('k' + AnsiString(IntToStr(I))), Sl('value'), 0, False, False);
   Store.Free;
   AssertTrue('freed with live keys, and the leak gate is the check', True);
+end;
+
+procedure TCacheStoreTest.CacheKeyHashMatchesFnv1a64Vectors;
+begin
+  { PINNED VALUES: FNV-1a 64 over the bytes, then MurmurHash3's fmix64
+    avalanche. A hash that is off by one constant still "works" while making
+    every client that hashes the same key pick a different shard, so the
+    numbers are fixed here. The fmix64 step is not optional - see
+    CacheOwnerOfSpreadsKeysAcrossWorkers for the measurement that requires it. }
+  AssertEquals('empty', QWord($efd01f60ba992926), CacheKeyHash(Sl('')));
+  AssertEquals('a', QWord($82a2a958a9bece5b), CacheKeyHash(Sl('a')));
+  AssertEquals('foobar', QWord($2c22194922d1672b), CacheKeyHash(Sl('foobar')));
+  AssertEquals('key:0', QWord($4ff2ec70d4f843ed), CacheKeyHash(Sl('key:0')));
+  AssertEquals('greeting', QWord($151fd25d2d4fb978), CacheKeyHash(Sl('greeting')));
+end;
+
+procedure TCacheStoreTest.CacheOwnerOfIsAlwaysInRange;
+var
+  Count, I: Integer;
+  H: QWord;
+begin
+  for Count := 1 to 17 do
+    for I := 0 to 63 do
+    begin
+      H := QWord(I) * QWord($0101010101010101);
+      AssertTrue('owner in range for count ' + IntToStr(Count),
+        (CacheOwnerOf(H, Count) >= 0) and (CacheOwnerOf(H, Count) < Count));
+    end;
+end;
+
+procedure TCacheStoreTest.CacheOwnerOfUsesTheTopBitsForAPowerOfTwoCount;
+begin
+  { The spec's rule: owner = the TOP k bits, 2^k >= WorkerCount. With 4 workers
+    that is the top 2 bits, so a hash with the top bits 01 is worker 1 and one
+    with 11 is worker 3 - NOT the low bits, which is the bucket's half of the
+    hash. }
+  AssertEquals('top bits 00 -> 0', 0, CacheOwnerOf(QWord($0000000000000001), 4));
+  AssertEquals('top bits 01 -> 1', 1, CacheOwnerOf(QWord($4000000000000000), 4));
+  AssertEquals('top bits 10 -> 2', 2, CacheOwnerOf(QWord($8000000000000000), 4));
+  AssertEquals('top bits 11 -> 3', 3, CacheOwnerOf(QWord($C000000000000000), 4));
+  { The low bits do not move it: these two differ only below the top 2. }
+  AssertEquals('low bits are the bucket''s, not the owner''s', 1,
+    CacheOwnerOf(QWord($40000000000000FF), 4));
+  { One worker owns everything, whatever the hash. }
+  AssertEquals('a single worker owns every key', 0,
+    CacheOwnerOf(QWord($FFFFFFFFFFFFFFFF), 1));
+end;
+
+procedure TCacheStoreTest.CacheOwnerOfIsDeterministicForAKeyAndCount;
+var
+  H1, H2: QWord;
+  I: Integer;
+begin
+  { No ring and no rebalancing: the SAME key and the SAME count always give the
+    same owner, in this process and in the client that hashed it. }
+  H1 := CacheKeyHash(Sl('session:7f3a'));
+  H2 := CacheKeyHash(Sl('session:7f3a'));
+  AssertEquals('the hash is a function of the bytes', H1, H2);
+  for I := 1 to 16 do
+    AssertEquals('stable at count ' + IntToStr(I),
+      CacheOwnerOf(H1, I), CacheOwnerOf(H2, I));
+end;
+
+procedure TCacheStoreTest.CacheOwnerOfSpreadsKeysAcrossWorkers;
+const
+  Keys = 2000;
+  Workers = 4;
+var
+  I, Owner: Integer;
+  Counts: array[0..Workers - 1] of Integer;
+  Key: AnsiString;
+begin
+  for I := 0 to Workers - 1 do
+    Counts[I] := 0;
+  for I := 0 to Keys - 1 do
+  begin
+    Key := 'key:' + AnsiString(IntToStr(I));
+    Owner := CacheOwnerOf(CacheKeyHash(Sl(Key)), Workers);
+    Inc(Counts[Owner]);
+  end;
+  { A loose floor, not a uniformity proof: a hash that ignored its input, or
+    used only the low bits, would pile every key on one worker. Each worker must
+    get a real share (>= 10% where the even split is 25%). }
+  for I := 0 to Workers - 1 do
+    AssertTrue('worker ' + IntToStr(I) + ' got ' + IntToStr(Counts[I]) +
+      ' of ' + IntToStr(Keys), Counts[I] > Keys div 10);
+end;
+
+procedure TCacheStoreTest.AStoreStillRoundTripsEveryKeyWithTheWideHash;
+var
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+  I: Integer;
+  V: TSlice;
+  Key: AnsiString;
+begin
+  { The bucket is the LOW bits of the hash, so widening the hash to 64 bits must
+    not disturb the table: these keys collide in the low bits of a 16-bucket
+    table (same residue) but differ above, and every one must read back. }
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    for I := 0 to 499 do
+    begin
+      Key := 'wide:' + AnsiString(IntToStr(I));
+      AssertEquals('set ' + Key, Ord(srOk),
+        Ord(Store.SetValue(Sl(Key), Sl('v' + AnsiString(IntToStr(I))), 0,
+          False, False)));
+    end;
+    for I := 0 to 499 do
+    begin
+      Key := 'wide:' + AnsiString(IntToStr(I));
+      AssertTrue('get ' + Key, Store.Get(Sl(Key), V));
+      AssertEquals('value ' + Key, 'v' + AnsiString(IntToStr(I)), SliceText(V));
+    end;
+    AssertEquals('all present', 500, Store.Count);
+  finally
+    Store.Free;
+  end;
 end;
 
 initialization
