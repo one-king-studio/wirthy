@@ -787,16 +787,29 @@ var
   Opts: TEncodeOptions;
   Written: PtrUInt;
   Err: TCodecError;
-  Cap: PtrUInt;
+  Room, Cap: PtrUInt;
   I: Integer;
 begin
   Opts := DefaultEncodeOptions;
   Opts.Version := FVersion;
-  for I := 0 to 15 do
+
+  { GROW TO FIT, DO NOT ALLOCATE THE CAP. This used to SetLength(FOut,
+    FOutLen + (MaxOutputBytes - FOutLen)) - the WHOLE remaining output cap, on
+    every reply. That was survivable at 256 KiB only because the test that
+    noticed was a single connection; once MaxOutputBytes became MaxValueBytes +
+    overhead (1 MiB, decision 6) it was a megabyte allocated for a 5-byte
+    "+OK", and the cache ran 4x slower under 64 concurrent connections. }
+  Room := FConfig.MaxOutputBytes - FOutLen;
+  if Room = 0 then
+    Exit(False);
+
+  { A TYPICAL REPLY IS A HANDFUL OF BYTES. The cap exists for the largest
+    possible GET, not for the common case, so start small and double. }
+  Cap := 256;
+  if Cap > Room then
+    Cap := Room;
+  for I := 0 to 24 do
   begin
-    Cap := FConfig.MaxOutputBytes - FOutLen;
-    if Cap = 0 then
-      Break;
     SetLength(FOut, Integer(FOutLen + Cap));
     if RespEncode(AReply, Opts, PByte(@FOut[FOutLen + 1]), Cap, Written, Err) then
     begin
@@ -805,18 +818,15 @@ begin
         pending reply bytes. Capacity above that is the retain question, handled
         when the output is taken. }
       SetLength(FOut, Integer(FOutLen));
-      Result := True;
-      Exit;
+      Exit(True);
     end;
-    { The codec leaves the buffer untouched on failure; a zero Cap means the
-      reply will not fit at all. }
-    if Written = 0 then
-    begin
-      { Nothing can be written into the remaining cap: report the failure so the
-        caller can close rather than silently drop a reply. }
+    { The codec leaves the buffer untouched on failure, so retrying with a
+      bigger buffer is safe. }
+    if Cap >= Room then
       Break;
-    end;
-    Break;
+    Cap := Cap * 2;
+    if Cap > Room then
+      Cap := Room;
   end;
   Result := False;
 end;
