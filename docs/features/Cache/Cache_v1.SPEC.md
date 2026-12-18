@@ -36,15 +36,21 @@ Read this table first; everything below defends it.
 | 2 | Data type | **Byte strings only.** Keys and values are `TSlice` — binary-safe, no encoding, no NUL termination. |
 | 3 | Store shape | One open-chained hash table. Each entry is **one `GetMem` block** (record + key bytes + value bytes). |
 | 4 | Expiry | Absolute **monotonic milliseconds** from an injected clock. Lazy on every read path, plus a **bounded rotating sweep** of buckets per turn. No thread, no timer wheel. |
-| 5 | Bound | `MaxBytes` (default 64 MiB) enforced by **refusal** on the projected delta. Store unchanged on refusal. No eviction. |
-| 6 | Value/key limits | `MaxValueBytes` default **32 KiB**, `MaxKeyBytes` default **512 B**. The input buffer cap is **derived** from `MaxValueBytes`, not independent. |
-| 7 | Threading | **Everything on the reactor thread.** No lock, no critical section, no second thread in `src/cache`. |
+| 5 | Bound | `MaxBytes` (default 64 MiB) **shared by every worker**, enforced by an atomic reserve-then-commit on the projected delta. When the global budget is full, eviction runs (see 14-16) and a write that still cannot fit is refused with `-OOM` — store unchanged on refusal. |
+| 6 | Value/key limits | `MaxKeyBytes` default **512 B**. Values up to **1 MiB** in memory; **larger values are a SQLite BLOB** (see 17). The input buffer cap stays derived from the largest in-memory value — it is *not* sized for BLOBs, which stream. |
+| 7 | Threading | **One reactor thread per worker, and one worker per key.** A key's hash fixes its owning worker, so every key is single-threaded: no lock, no critical section, and `INCR` is atomic because nobody else touches that key. A lock in `src/cache` is still a spec violation. |
 | 8 | Reply version | A new connection speaks **RESP2**; `HELLO 3` switches it to RESP3; `HELLO 2` switches back. |
 | 9 | Reply-then-close | The driver returns `paClose` with pending output and relies on **`TReactorCore` honouring it** — a named prerequisite (P1). |
 | 10 | Pipelining | At most **64 commands per `OnData`** and one output cap per turn; the remainder stays buffered and drains on the next `OnData(SliceEmpty)` — prerequisite P2. |
 | 11 | Arena | One **fixed-capacity** arena per connection, `Reset` after every command. Never growable — a grow relocates the block and dangles pointers already stored in the value graph. |
 | 12 | Bind address | Loopback by default; exposing the cache is opt-in — prerequisite P3. |
 | 13 | `redis_version` in `INFO` | **Not reported.** A version we are not is a lie that makes clients feature-detect wrong. |
+| 14 | Sharding | **64-bit non-cryptographic hash** of the key (FNV-1a 64). The top bits pick the **owning worker**; the rest mask picks the bucket. Deterministic from the key and the worker count, so no ring and no rebalancing. |
+| 15 | Memory model | **Each worker owns its heap** (today's `GetMem` per entry) — no shared mapping, because only the owner reads a key. What is shared is the **budget**: one global atomic byte counter. |
+| 16 | Eviction | **Shared, and a waterfall — not a request/reply.** A write over budget evicts from **itself first**; if that is not enough it sets the shared `TrimRequested` flag and refuses (`-OOM`). Every worker's `OnTurn` trims its own **sampled LRU** until the counter is back under a low-water mark. `allkeys-lru`; never evict the key being written; expired keys are reclaimed first. |
+| 17 | Storage modes | **Three: memory, disk, hybrid.** Disk is **SQLite (WAL)** — vendored amalgamation, a direct binding like hildi's `HildiSQLITE`, `PRAGMA journal_mode=WAL`, BLOB columns. Hybrid keeps the hot tier in RAM and SQLite as the source of truth; RAM evicts **to disk**, not to nowhere. |
+| 18 | Big values | A value over the in-memory cap is stored as a **SQLite BLOB** and is **streamed**, never decoded into the per-connection arena. The arena stays small. |
+| 19 | Queue | **Not part of the cache.** `src/queue` is a separate library above `cache`; the cache stays best-effort and evictable, the queue owns durability and ack/redelivery. |
 
 ## Requirements
 
@@ -403,6 +409,166 @@ type
     function CreateWorker: IClusterWorker; override;
   end;
 ```
+
+### Scaling and storage — the v1 shape after the design review
+
+This section is the agreed direction for the parts of v1 that are **not yet
+built**: sharding across workers, a shared budget, eviction, big values, and
+the disk/hybrid storage modes. Decisions 14-19 in the table above are the
+summary; this is the reasoning and the contracts.
+
+#### 1. Sharding: one owner per key
+
+Each worker owns a slice of the **64-bit hash space** of the key.
+
+- **Hash**: FNV-1a 64 (`Hash: QWord` on the entry — today's `LongWord` widens).
+  Non-cryptographic; sha256 has no locality here and costs ~100-200 ns a key.
+- **Owner** = the top `k` bits of the hash, where `2^k >= WorkerCount`
+  (or `hash mod WorkerCount` when the count is not a power of two).
+  **Bucket** = the remaining bits masked to the table size, exactly as today.
+- Deterministic from the key and the worker count. The count is fixed before
+  the fork, so there is **no ring, no rebalancing, no coordination**.
+
+**Why this is the whole concurrency design.** A key is only ever touched by its
+owner, and an owner is one reactor thread. So:
+
+- no locks, no critical sections, no atomics on the table;
+- `INCR` is atomic **because it is one thread doing read-modify-write** with
+  nobody else in that key — the reason sharding was chosen over shared reads;
+- a reader can never see a torn value, because no other worker reads that key.
+
+**A misrouted command** (a client on worker A touching a key owned by B) is
+either forwarded or redirected. Client-side sharding — the client hashes and
+connects to the right worker, memcached style — removes the question entirely.
+Multi-key commands (`EXISTS a b`, `DEL a b`) span shards and need a fan-out or
+a per-node semantic (`DBSIZE` is per-node, as in Redis Cluster).
+
+#### 2. Memory: per-worker heap, one shared budget
+
+**No shared mapping.** Since only the owner reads a key, there is nothing to
+share; a `MAP_SHARED` arena would add fixed offsets, seqlocks and deferred
+frees to serve reads nobody performs. Each worker keeps its own heap (today's
+one `GetMem` block per entry).
+
+**The budget is shared.** Splitting `MaxBytes` N ways is the wrong answer: a
+worker holding a few large values runs out while the others sit empty. So
+
+- one **global atomic byte counter** (`BytesUsed`, `Int64`, in a small
+  `MAP_SHARED` block created before the fork), checked against **one**
+  `MaxBytes` for the whole instance;
+- the write path is **reserve-then-commit**: `InterlockedExchangeAdd` the
+  projected delta; if the result exceeds `MaxBytes`, add it back and refuse;
+  a free subtracts;
+- this also fixes what is wrong today: `TCacheClusterSupervisor.CreateWorker`
+  hands every worker the same `FStoreConfig`, so N workers currently mean
+  **N x MaxBytes**, not one bound.
+
+Known cost, stated: with per-worker heaps the counter is **logical**. A worker
+that evicts returns the block to its own allocator, not the OS, so RSS can sit
+above `MaxBytes` by per-worker fragmentation. Acceptable for a cache; the fix
+if it ever matters is a trim, or mmap'ing large values so a free `munmap`s.
+
+#### 3. Eviction: shared, as a waterfall
+
+Eviction is everyone's job, because the budget is everyone's. It is **not** a
+request/reply over the bus: `src/events` is at-most-once and non-blocking, a
+reply that is dropped stalls a write, and the driver is deliberately stateless
+(no `IResumableProtocol`, no parked connection). The cheap mechanism is a flag
+in the same shared block as the counter:
+
+1. a write that would exceed `MaxBytes` **evicts from itself first** —
+   synchronous, local, no IPC. That alone covers the common case;
+2. if that is still not enough, it sets **`TrimRequested`** and refuses
+   (`-OOM`), store unchanged;
+3. **every worker's `OnTurn`** (already called once per loop iteration) sees the
+   flag and evicts a bounded batch from its own LRU, until `BytesUsed` is back
+   under a **low-water mark** (90% of `MaxBytes`), then clears the flag.
+
+Single-worker mode is the same code with nobody else to notice — which is the
+point of "including itself". Latency is bounded by the turn (the loop waits up
+to 100 ms), the same guarantee the TTL sweep already gives.
+
+**`LastUsed`** — one `Int64` tick on the entry, set on `Get` — buys a
+**sampled LRU**: sample a few entries, evict the oldest. Cheaper than a linked
+list on every access; Redis's compromise. Policy starts at **`allkeys-lru`**;
+`volatile-lru` (only keys with a TTL) is one check away. Two rules: **never
+evict the key being written**, and **reclaim expired keys first** (the sweep
+already finds them).
+
+A write that still cannot fit is `-OOM`, as today. If a real workload shows
+that refusal is wrong, the upgrade path is a request/reply protocol with a
+parked connection — deliberately not built first.
+
+#### 4. Big values: 1 MiB in memory, larger is a BLOB
+
+The 32 KiB cap is load-bearing for **per-connection memory**: each
+`TCacheProtocol` owns a **fixed** arena sized from the largest command, and the
+decoded `SET` value lives in it. Raising the cap naively raises that per
+connection.
+
+- **in memory**: raise `MaxValueBytes` to **1 MiB**, and derive
+  `MaxBufferedCommandBytes` and `MaxOutputBytes` from it. (Today
+  `MaxBufferedCommandBytes` is hard-coded to `1024 + 32 KiB` regardless — a
+  real divergence, and a big `SET` is refused as "request too large" before
+  the store sees it.) The arena must grow between commands — safe, because it
+  is `Reset` after every command and nothing points into it — or be replaced
+  by a slice into `FInput`.
+- **larger**: a value over the cap is a **SQLite BLOB** (see below), **streamed**
+  and never decoded into the arena. This is what keeps the arena small.
+
+#### 5. Storage modes: memory, disk, hybrid
+
+| Mode | RAM | Disk | Notes |
+| --- | --- | --- | --- |
+| **memory** | the store | — | today's implementation; sharded, with eviction |
+| **disk** | — | **SQLite (WAL)** | durable; one writer, many concurrent readers |
+| **hybrid** | hot tier (bounded) | SQLite, source of truth | RAM evicts **to disk**; a miss promotes |
+
+**Disk is SQLite, and the reference is hildi** (`~/Code/hildi`):
+
+- a **vendored amalgamation** (`deps/sqlite3/`, pinned + SHA-checked, fetched by
+  a script), compiled to a **static archive** and linked — no system library,
+  no SQLDB, no `dlopen`;
+- a **direct binding** of `external 'sqlite3'` functions — `HildiSQLITE.pas`
+  is ~100 lines and already written;
+- **`PRAGMA journal_mode=WAL`** set after open (outside a transaction, or
+  SQLite refuses it), plus `busy_timeout` and `foreign_keys=ON`;
+- **BLOB columns** for values (`sqlite3_bind_blob`/`sqlite3_column_blob`), as
+  hildi's `HildiBlobs` does for images; content-addressing is optional;
+- **`PRAGMA user_version`** + a migrations unit, hildi's schema discipline;
+- the store file chmod 0600 (`ChmodOwnerOnly`).
+
+**WAL is the concurrency model**: one writer, many concurrent readers, no
+blocking between them — which is the "1 write worker, N readers" shape, from
+the engine rather than from us.
+
+**Hybrid** — RAM is a cache of SQLite rows. `GET`: RAM → miss → SQLite (its
+page cache is usually warm) → promote. `SET`: write SQLite, put in RAM. When
+RAM fills, an LRU eviction **drops it from RAM, not from the world** — this is
+where the current "refuse, because evicted to where?" finally has an answer.
+
+**TTLs** are already absolute monotonic ms; the deadline is recorded in the
+durable record too. **fsync** policy is a setting (every write vs group commit);
+`write()` alone survives a process crash but not a power cut.
+
+#### 6. Not in the cache: the queue
+
+A message queue is **`src/queue`** (index 10, above `cache`) — a separate
+library, already slotted in `wirthy.mk` and planned in `ROADMAP.md` as
+"reactor-pluggable: jobs, workers, retries, delayed dispatch".
+
+It is a different **guarantee class**: a queue needs ack/visibility-timeout,
+redelivery, durability before ack, delayed retry and dead-letter — a state
+machine the cache does not have — and the cache's own policy (evictable,
+best-effort) actively fights a queue (losing a queued job is data loss, not a
+cache miss). So the cache stays what it is; the queue **uses** it (a hot head
+in memory) and owns the guarantees.
+
+The metal already gives the queue most of what it needs: **blocking pop is a
+reactor park** (`paPark` + `IResumableProtocol`, as `src/server` parks on
+offload and outbound calls), atomic per-key ops come from the sharded owner
+model, and durability from the SQLite/WAL work above. `Events` is the
+fan-out side (at-most-once); a work queue is the other shape.
 
 ### Prerequisites — the four things that are not the cache's to write
 

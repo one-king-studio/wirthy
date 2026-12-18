@@ -1,0 +1,63 @@
+# Implementation Plan: Queue v1
+
+**Related Specification:** `Queue_v1.SPEC.md`
+**Related Feature:** [FEATURE.md](FEATURE.md)
+
+**Status:** not started. Design agreed; no code yet.
+
+## Overview
+
+Three units in dependency order, each testable before the next: the store (a
+SQLite-backed job log, no socket), the driver (bytes over the seam, with the
+park-based blocking pop), then the worker (the reactor deployment).
+
+**Prerequisite:** the cache's **disk mode** (`Cache_v1.SPEC.md` § *Scaling and
+storage*): the vendored SQLite amalgamation, the direct `sqlite3` binding and
+`PRAGMA journal_mode=WAL`. The queue reuses all three — build them once, in the
+cache, before this.
+
+## Implementation Tasks
+
+### Phase 0: Prerequisites
+
+- [ ] **Build the disk tier once** (cache's SQLite work): vendored
+      amalgamation + static archive + direct binding, `PRAGMA journal_mode=WAL`
+- [ ] **Confirm `paPark`/`IResumableProtocol`** is usable from a non-HTTP
+      protocol (the cache's worker already runs on the core; the queue's driver
+      will be the first to park)
+
+### Phase 1: The store — `Wirthy.QueueStore`, no socket
+
+- [ ] **Test**: `PushThenPopReturnsTheJob`
+- [ ] **Test**: `PopOnAnEmptyQueueIsEmpty`
+- [ ] **Test**: `FifoOrderWithinAQueue`
+- [ ] **Test**: `AnUnackedJobReturnsAfterItsLeaseExpires` — the visibility
+      timeout
+- [ ] **Test**: `AckRemovesTheJob`
+- [ ] **Test**: `NackWithADueTimeDelaysTheJob`
+- [ ] **Test**: `MaxAttemptsDeadLettersTheJob`
+- [ ] **Test**: `ReopenKeepsUnackedJobsAndForgetsAckedOnes` — durability
+- [ ] **Test**: `MaxPendingRefusesRatherThanGrowing`
+- [ ] **Implement**: the schema (`jobs` table + the ready index), the store
+
+### Phase 2: The driver — `Wirthy.QueueDriver`, bytes in and out
+
+- [ ] **Test**: `PushAndPopRoundTrip`
+- [ ] **Test**: `ABlockingPopParksAndResumesOnEnqueue` — the park seam
+- [ ] **Test**: `ABlockingPopTimesOut`
+- [ ] **Implement**: the command surface and the park/resume path
+
+### Phase 3: The worker and the gate
+
+- [ ] **Test**: one socket-level test — enqueue from one client, pop from another
+- [ ] **Create** `examples/queue_standalone.pas` and an isolation gate
+      (`$(call wirthy-fu,queue)` only — no http)
+
+## Dependencies & Ordering
+
+- The cache's disk mode (SQLite/WAL/binding) **before** Phase 1.
+- `paPark`/`IResumableProtocol` (already in `src/net`) **before** Phase 2.
+
+## Not this feature's to edit
+
+- `docs/features/FEATURES.md` — the `Queue` row is the owner's.

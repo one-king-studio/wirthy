@@ -380,6 +380,46 @@ The server binds `127.0.0.1` by default (SPEC decision 12, v1 has no auth).
 5. The driver: errors, caps, per-turn limits
 6. The worker, then the socket test, then the gate
 
+## Designed, not yet built
+
+The v1 implementation is complete and gated (see *Outcome* and *Measured*).
+What follows is the **agreed design for the next pieces of v1** — sharding,
+shared budget, eviction, big values, and the disk/hybrid storage modes. The
+authority is `Cache_v1.SPEC.md` § *Scaling and storage* and its decisions
+14-19; this is the checklist form, so the reasoning stays there and the work
+stays here.
+
+**No V2.** None of this has shipped to anyone, so it is still v1 — the SPEC was
+amended in place rather than forked.
+
+- [ ] **Sharding** — widen the hash to FNV-1a 64 (`Hash: QWord`); owner = the
+      top bits of the hash (worker count is fixed before the fork), bucket =
+      the rest. One worker per key: no locks, `INCR` atomic by construction.
+      Client-side sharding is the routing answer (hash and connect to the
+      owner); a misrouted command is forwarded or redirected.
+- [ ] **Shared budget** — one global atomic `BytesUsed` in a small
+      `MAP_SHARED` block created before the fork, checked against ONE
+      `MaxBytes`; reserve-then-commit (`InterlockedExchangeAdd`, roll back on
+      refusal). This also fixes today's N x MaxBytes bug:
+      `TCacheClusterSupervisor.CreateWorker` gives every worker the same
+      `FStoreConfig`.
+- [ ] **Eviction, as a waterfall** — over budget: evict from itself first, then
+      set `TrimRequested` and refuse (`-OOM`); every worker's `OnTurn` trims its
+      own **sampled LRU** (`LastUsed` tick on the entry) until the counter is
+      back under the low-water mark (90%). `allkeys-lru`; never evict the key
+      being written; reclaim expired keys first.
+- [ ] **Big values** — raise the in-memory cap to 1 MiB and derive
+      `MaxBufferedCommandBytes` from it (today it is hard-coded to
+      `1024 + 32 KiB`, a real divergence); larger values are a SQLite BLOB,
+      streamed, never decoded into the arena.
+- [ ] **Disk mode** — SQLite: vendored amalgamation + static archive + direct
+      binding (hildi's `HildiSQLITE` is the reference), `PRAGMA
+      journal_mode=WAL`, BLOB columns, `user_version` migrations, chmod 0600.
+- [ ] **Hybrid mode** — RAM is a cache of SQLite rows; a SET writes SQLite and
+      RAM; an LRU eviction drops it from RAM, not from the world.
+- [ ] **Not the cache: the queue** — `src/queue`, its own feature. See
+      `docs/features/Queue/`.
+
 ## Files to Create/Modify
 
 ### New Files
