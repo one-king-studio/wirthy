@@ -23,17 +23,21 @@ uses
   Wirthy.NetProtocol, Wirthy.CacheStore, Wirthy.Version;
 
 const
-  { The reply buffer is NOT the input cap. A single reply is at most
-    MaxValueBytes + a small header, and this must stay strictly larger than
-    that - asserted at construction, because an output cap below the largest
-    possible reply is an unreportable bug. }
-  CacheDefaultMaxOutputBytes = 256 * 1024;
+  { THE OUTPUT CAP IS NOT A CONSTANT ANY MORE: it is DERIVED from the store's
+    MaxValueBytes by DefaultCacheProtocolConfig, because a single reply is at
+    most MaxValueBytes + a small header. A constant would either be too small
+    for a 1 MiB value (the bug this fixes) or too big for a small cap. }
   { Commands served per OnData call before the reactor is handed control back.
     Bounds a pipelining client's share of a turn. }
   CacheMaxCommandsPerTurn = 64;
   { Shell of a command: `*N`, `$len` per argument, CRLFs, the verb. A 5-argument
     SET with a max-value payload is ~= MaxValueBytes + 64 bytes. }
   CacheCommandOverhead = 1024;
+  { The arena's FLOOR, for a connection that has not yet sent a big command.
+    The arena is sized from the command in hand, not from the value cap: a
+    connection idle at a 1 MiB cap must not hold 1 MiB of arena, which is the
+    per-connection cost the SPEC warns about. }
+  CacheArenaFloorBytes = 8 * 1024;
   { A buffer that is empty and above this is released at the end of the turn, so
     an idle connection does not hold the 64 KiB it once needed. }
   CacheRetainBytes = 4096;
@@ -92,6 +96,11 @@ type
     FInputPeak: Integer;
     function DecodeLimits: TDecodeLimits;
     procedure AppendBytes(const AData: Pointer; ALen: PtrUInt);
+    { Make the arena big enough for the command that is about to be decoded.
+      Called BETWEEN commands, right after Reset - which is the only safe place,
+      because a relocation would dangle every pointer already in a value graph
+      (TArena.Base says so). }
+    procedure EnsureArenaFor(ANeed: PtrUInt);
     function Encode(const AReply: TSerializable): Boolean;
     function HandleCommand(const AArgv: TSerializable): TSerializable;
     function HandleHello: TSerializable;
@@ -125,6 +134,10 @@ type
     { Bytes handed out of the per-connection arena since the last Reset. A GET
       hit must not grow it (that is what ValueBytesView is for). }
     function ArenaUsed: PtrUInt;
+    { The arena's CURRENT size. An idle connection's must stay at the floor: the
+      cap is a 1 MiB value and an arena that size per connection is the cost
+      decision 18 says must not be paid. }
+    function ArenaCapacity: PtrUInt;
   end;
 
   { THE FACTORY. TProtocolFactory is `of object`, so it must be a method of
@@ -143,16 +156,21 @@ type
 implementation
 
 function DefaultCacheProtocolConfig(AStore: TCacheStore): TCacheProtocolConfig;
+var
+  MaxValue: PtrUInt;
 begin
   Result.Store := AStore;
-  { DERIVED, so an output cap below the largest possible reply is unreachable
-    through the default constructor. A 5-argument SET plus its shell is the
-    largest command a conforming client sends. }
-  Result.MaxBufferedCommandBytes := AStore.MaxBytes * 0 +
-    CacheCommandOverhead + 32 * 1024;
+  { DERIVED FROM THE STORE'S VALUE CAP, both caps. Previously this was
+    hard-coded to 1024 + 32 KiB whatever the store allowed, so a SET bigger than
+    that was refused as "request too large" BEFORE the store ever saw it - a
+    real divergence from decision 6. A 5-argument SET with a max-value payload
+    is MaxValueBytes + a small shell, which is what these allow for. }
   if AStore <> nil then
-    Result.MaxBufferedCommandBytes := CacheCommandOverhead + 32 * 1024;
-  Result.MaxOutputBytes := CacheDefaultMaxOutputBytes;
+    MaxValue := AStore.MaxValueBytes
+  else
+    MaxValue := CacheDefaultMaxValueBytes;
+  Result.MaxBufferedCommandBytes := MaxValue + CacheCommandOverhead;
+  Result.MaxOutputBytes := MaxValue + CacheCommandOverhead;
   Result.RetainBytes := CacheRetainBytes;
 end;
 
@@ -167,9 +185,12 @@ begin
   FInput := '';
   FOut := '';
   FOutLen := 0;
-  { A FIXED arena, never growable: a grow relocates the block and dangles the
-    pointers already stored in the value graph. }
-  FArena.Init(Int64(FConfig.MaxBufferedCommandBytes) + CacheCommandOverhead, False);
+  { THE ARENA STARTS AT A FLOOR, NOT AT THE COMMAND CAP. The cap is a 1 MiB
+    value, and a per-connection arena of that size for every IDLE connection is
+    the cost the SPEC's decision 18 warns about. It is grown by EnsureArenaFor
+    when a command actually needs the room - between commands, where a
+    relocation cannot dangle anything. }
+  FArena.Init(CacheArenaFloorBytes, False);
   { A NEW CONNECTION SPEAKS RESP2: that is what a redis client assumes before
     HELLO. }
   FVersion := rv2;
@@ -198,6 +219,34 @@ end;
 function TCacheProtocol.ArenaUsed: PtrUInt;
 begin
   Result := FArena.Used;
+end;
+
+function TCacheProtocol.ArenaCapacity: PtrUInt;
+begin
+  Result := FArena.Capacity;
+end;
+
+procedure TCacheProtocol.EnsureArenaFor(ANeed: PtrUInt);
+var
+  NewCap: PtrUInt;
+begin
+  { THE ARENA IS SIZED FOR THE COMMAND IN HAND, not for the value cap. Between
+    commands the arena has just been Reset (Used = 0) and nothing points into
+    it, so re-Init is safe - which is what makes a 1 MiB value affordable
+    without every idle connection holding 1 MiB of arena.
+
+    It doubles from the floor rather than jumping straight to ANeed, so a
+    connection that sends one 100 KiB value and then only small commands does
+    not sit on a 1 MiB block forever. Cap at the command cap. }
+  if ANeed <= FArena.Capacity then
+    Exit;
+  NewCap := FArena.Capacity;
+  while NewCap < ANeed do
+    NewCap := NewCap * 2;
+  if NewCap > FConfig.MaxBufferedCommandBytes + CacheCommandOverhead then
+    NewCap := FConfig.MaxBufferedCommandBytes + CacheCommandOverhead;
+  FArena.Done;
+  FArena.Init(Int64(NewCap), False);
 end;
 
 procedure TCacheProtocol.AppendBytes(const AData: Pointer; ALen: PtrUInt);
@@ -810,6 +859,11 @@ begin
       end;
 
       FArena.Reset;
+      { SIZE THE ARENA FOR THE BYTES WE ACTUALLY HAVE, not for the cap: the
+        decode copies each bulk payload into the arena, so an unbuffered 1 MiB
+        SET needs a 1 MiB arena - but a connection whose pending input is 32
+        bytes needs only the floor. }
+      EnsureArenaFor(PtrUInt(Length(FInput)));
       Res := DecodeResp3(SliceOf(PAnsiChar(FInput), PtrUInt(Length(FInput))),
         @FArena, DecodeLimits, Value, Consumed, Err);
       if Res = drNeedMore then

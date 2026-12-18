@@ -29,9 +29,10 @@ const
   { 64 MiB. Sized for an in-process cache in front of a database, not for a
     dataset. An operator raises it; nothing can unbound it. }
   CacheDefaultMaxBytes = 64 * 1024 * 1024;
-  { 32 KiB. A session, a rendered fragment or a page of JSON - and the number
-    the input-buffer cap is derived from. }
-  CacheDefaultMaxValueBytes = 32 * 1024;
+  { 1 MiB. A session, a rendered fragment, a page of JSON, a small image - and
+    the number the protocol's input/output caps are DERIVED from (SPEC decision
+    6 and 18). Larger values are a SQLite BLOB, streamed, never in the arena. }
+  CacheDefaultMaxValueBytes = 1024 * 1024;
   CacheDefaultMaxKeyBytes = 512;
   { Buckets checked for expiry per Sweep call. 16 of a 4096-bucket table is a
     1/256 pass per turn: a key is reclaimed within a few hundred turns of
@@ -313,6 +314,10 @@ type
       a cluster every worker reports the instance's usage, not its own slice. }
     property BytesUsed: PtrUInt read GetBytesUsed;
     property MaxBytes: PtrUInt read GetMaxBytes;
+    { The largest value this store will keep in memory. The protocol DERIVES its
+      input and output caps from this, so a configured cap cannot leave the
+      driver smaller than the store it feeds. }
+    property MaxValueBytes: PtrUInt read FMaxValueBytes;
     property Stats: TCacheStats read FStats;
     { The budget this store accounts against, so a deployment can inspect or
       share it. Nil never. }

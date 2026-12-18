@@ -75,6 +75,15 @@ type
     procedure CommandsPerTurnIsResetBetweenCalls;
     procedure IsLongLivedIsTrue;
     procedure TakeUpgradeIsNil;
+    { BIG VALUES: the caps are DERIVED from the store's MaxValueBytes, and the
+      arena is sized from the command cap - which is the per-connection cost the
+      SPEC says must not be paid by an idle connection. }
+    procedure MaxBufferedCommandBytesIsDerivedFromMaxValueBytes;
+    procedure MaxOutputBytesFitsASetAtTheValueCap;
+    procedure ASetAtTheValueCapRoundTrips;
+    procedure ACommandOverTheCapIsRefusedAsRequestTooLarge;
+    procedure AnIdleConnectionDoesNotHoldTheMaximumArena;
+    procedure TheArenaGrowsOnlyWhenACommandNeedsIt;
   end;
 
 implementation
@@ -650,6 +659,154 @@ procedure TCacheProtocolTest.TakeUpgradeIsNil;
 begin
   { The cache never upgrades to another protocol. }
   AssertTrue('no upgrade', FProto.TakeUpgrade = nil);
+end;
+
+procedure TCacheProtocolTest.MaxBufferedCommandBytesIsDerivedFromMaxValueBytes;
+var
+  Cfg: TCacheStoreConfig;
+  Store: TCacheStore;
+  P: TCacheProtocolConfig;
+begin
+  { THE DIVERGENCE THIS FIXES: MaxBufferedCommandBytes was hard-coded to
+    CacheCommandOverhead + 32 KiB no matter what MaxValueBytes was, so a SET
+    bigger than that was refused as "request too large" before the store ever
+    saw it. It is now DERIVED. }
+  Cfg := DefaultCacheStoreConfig;
+  Cfg.MaxValueBytes := 4096;
+  Store := TCacheStore.Create(Cfg, Now);
+  try
+    P := DefaultCacheProtocolConfig(Store);
+    AssertEquals('input cap follows the value cap', PtrUInt(4096) +
+      CacheCommandOverhead, P.MaxBufferedCommandBytes);
+    AssertEquals('and so does the output cap',
+      PtrUInt(4096) + CacheCommandOverhead, P.MaxOutputBytes);
+  finally
+    Store.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.MaxOutputBytesFitsASetAtTheValueCap;
+var
+  P: TCacheProtocolConfig;
+begin
+  { The SPEC's invariant: an output cap below the largest possible reply is an
+    unreportable bug. A GET of a max-size value is that reply. }
+  P := DefaultCacheProtocolConfig(FStore);
+  AssertTrue('the output cap fits a max-size value plus its header: ' +
+    IntToStr(P.MaxOutputBytes), P.MaxOutputBytes > FStore.MaxValueBytes);
+  AssertTrue('and so does the input cap',
+    P.MaxBufferedCommandBytes > FStore.MaxValueBytes);
+end;
+
+procedure TCacheProtocolTest.ASetAtTheValueCapRoundTrips;
+var
+  Big: AnsiString;
+  Wire: AnsiString;
+  Got: AnsiString;
+begin
+  { A value AT the 1 MiB cap must be storable and readable - the criterion that
+    the buffer caps were derived from the store's cap and not the other way
+    round. Uses a smaller cap here so the test does not allocate 1 MiB. }
+  FreeAndNil(FProto);
+  FreeAndNil(FStore);
+  with DefaultCacheStoreConfig do
+  begin
+    MaxValueBytes := 64 * 1024;
+  end;
+  SetUp;
+  SetLength(Big, 64 * 1024);
+  FillChar(Big[1], 64 * 1024, Ord('v'));
+  AssertEquals('the SET fits', '+OK'#13#10, Send(Cmd(['SET', 'big', Big])));
+  Wire := Cmd(['GET', 'big']);
+  FProto.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+  Got := AnsiString(SliceText(FProto.TakeOutput));
+  AssertTrue('the GET returns the whole value (got ' + IntToStr(Length(Got)) +
+    ' bytes)', Length(Got) >= Length(Big));
+end;
+
+procedure TCacheProtocolTest.ACommandOverTheCapIsRefusedAsRequestTooLarge;
+var
+  P: TCacheProtocol;
+  Cfg: TCacheProtocolConfig;
+  Big: AnsiString;
+  Act: TProtocolAction;
+  OutSlice: TSlice;
+begin
+  { The input cap is still a hard bound: a frame past it is a protocol error and
+    a close, not an allocation. }
+  Cfg := DefaultCacheProtocolConfig(FStore);
+  Cfg.MaxBufferedCommandBytes := 64;
+  P := TCacheProtocol.Create(FStore, Cfg, nil, 0);
+  try
+    SetLength(Big, 200);
+    FillChar(Big[1], 200, Ord('a'));
+    Act := P.OnData(SliceOf(@Big[1], 200));
+    AssertEquals('closes', Ord(paClose), Ord(Act));
+    AssertEquals('as input too large', Ord(cfInputTooLarge), Ord(P.LastFatal));
+    OutSlice := P.TakeOutput;
+    AssertTrue('with the reply',
+      Pos('-ERR Protocol error: request too large',
+        string(SliceText(OutSlice))) = 1);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.AnIdleConnectionDoesNotHoldTheMaximumArena;
+var
+  P: TCacheProtocol;
+  Cfg: TCacheProtocolConfig;
+  CmdWire: AnsiString;
+begin
+  { THE PER-CONNECTION COST. The value cap is 1 MiB, so an arena sized from it
+    would be 1 MiB per connection - idle ones included. The arena starts at a
+    floor and grows only for a command that needs it. }
+  Cfg := DefaultCacheProtocolConfig(FStore);
+  P := TCacheProtocol.Create(FStore, Cfg, nil, 0);
+  try
+    AssertEquals('a fresh connection holds the floor', PtrUInt(CacheArenaFloorBytes),
+      P.ArenaCapacity);
+    AssertTrue('which is far below the 1 MiB value cap',
+      P.ArenaCapacity < FStore.MaxValueBytes);
+    CmdWire := Cmd(['SET', 'k', 'hello']);
+    P.OnData(SliceOf(@CmdWire[1], PtrUInt(Length(CmdWire))));
+    P.TakeOutput;
+    AssertTrue('and a small command did not grow it to the cap',
+      P.ArenaCapacity < FStore.MaxValueBytes);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.TheArenaGrowsOnlyWhenACommandNeedsIt;
+var
+  P: TCacheProtocol;
+  Cfg: TCacheProtocolConfig;
+  Big: AnsiString;
+  Wire: AnsiString;
+  Floor: PtrUInt;
+begin
+  { A BIG COMMAND DOES GROW IT - the other half of the contract: without this
+    a 1 MiB value would hit the fixed arena and close the connection with
+    "command too large". }
+  SetLength(Big, 20000);
+  FillChar(Big[1], 20000, Ord('x'));
+  Wire := Cmd(['SET', 'big', Big]);
+
+  Cfg := DefaultCacheProtocolConfig(FStore);
+  P := TCacheProtocol.Create(FStore, Cfg, nil, 0);
+  try
+    Floor := P.ArenaCapacity;
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertEquals('the big SET succeeded', '+OK'#13#10,
+      AnsiString(SliceText(P.TakeOutput)));
+    AssertTrue('and the arena grew to hold it: ' + IntToStr(P.ArenaCapacity) +
+      ' vs ' + IntToStr(Floor), P.ArenaCapacity > Floor);
+    AssertTrue('but not past the command cap',
+      P.ArenaCapacity <= Cfg.MaxBufferedCommandBytes + CacheCommandOverhead);
+  finally
+    P.Free;
+  end;
 end;
 
 initialization

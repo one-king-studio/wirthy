@@ -392,26 +392,51 @@ stays here.
 **No V2.** None of this has shipped to anyone, so it is still v1 — the SPEC was
 amended in place rather than forked.
 
-- [ ] **Sharding** — widen the hash to FNV-1a 64 (`Hash: QWord`); owner = the
+- [~] **Sharding** — widen the hash to FNV-1a 64 (`Hash: QWord`); owner = the
       top bits of the hash (worker count is fixed before the fork), bucket =
       the rest. One worker per key: no locks, `INCR` atomic by construction.
       Client-side sharding is the routing answer (hash and connect to the
       owner); a misrouted command is forwarded or redirected.
-- [ ] **Shared budget** — one global atomic `BytesUsed` in a small
+
+      **DONE: the hash and the owner function** (`10c3422`). `CacheKeyHash` is
+      FNV-1a 64 **followed by MurmurHash3's `fmix64`** — the finalizer is
+      required, not decoration: raw FNV-1a 64's TOP bits are non-uniform for
+      sequential keys (4000 `%016x` keys gave owner counts `[0, 1952, 1792,
+      256]`, so worker 0 got none), and fmix64 brings every family measured to
+      within ~5% of even. `CacheOwnerOf` takes the top *k* bits for a
+      power-of-two count and `mod` otherwise. Both are public because a client
+      computes the same answer; the vectors are pinned by a test.
+      **NOT DONE: routing a misrouted command.** The SPEC's "client-side
+      sharding removes the question" does not hold under `SO_REUSEPORT` — every
+      worker binds the SAME port (so a client has no per-worker address), a
+      worker cannot name its own shard (`CreateWorker` takes no index), and
+      `MOVED` would be a 21st error string on a closed surface. Open question
+      on the board. The hash is the half that sharding rests on and it is done.
+- [x] **Shared budget** — one global atomic `BytesUsed` in a small
       `MAP_SHARED` block created before the fork, checked against ONE
       `MaxBytes`; reserve-then-commit (`InterlockedExchangeAdd`, roll back on
       refusal). This also fixes today's N x MaxBytes bug:
       `TCacheClusterSupervisor.CreateWorker` gives every worker the same
-      `FStoreConfig`.
-- [ ] **Eviction, as a waterfall** — over budget: evict from itself first, then
+      `FStoreConfig`. (`c298e40`; `TCacheBudget`; the supervisor creates it in
+      its constructor, before the fork.)
+- [x] **Eviction, as a waterfall** — over budget: evict from itself first, then
       set `TrimRequested` and refuse (`-OOM`); every worker's `OnTurn` trims its
       own **sampled LRU** (`LastUsed` tick on the entry) until the counter is
       back under the low-water mark (90%). `allkeys-lru`; never evict the key
-      being written; reclaim expired keys first.
-- [ ] **Big values** — raise the in-memory cap to 1 MiB and derive
+      being written; reclaim expired keys first. (`f46d7d3`; `evicted_keys` in
+      `INFO`.)
+- [~] **Big values** — raise the in-memory cap to 1 MiB and derive
       `MaxBufferedCommandBytes` from it (today it is hard-coded to
       `1024 + 32 KiB`, a real divergence); larger values are a SQLite BLOB,
       streamed, never decoded into the arena.
+
+      **DONE: the 1 MiB cap and the derivation.** `CacheDefaultMaxValueBytes`
+      is 1 MiB; `MaxBufferedCommandBytes` and `MaxOutputBytes` are both
+      `MaxValueBytes + CacheCommandOverhead`; the arena starts at an 8 KiB
+      floor and doubles to the command in hand (`EnsureArenaFor`) so an idle
+      connection does not hold 1 MiB.
+      **NOT DONE: the BLOB path for a value over the cap** — that is the disk
+      mode, below.
 - [ ] **Disk mode** — SQLite: vendored amalgamation + static archive + direct
       binding ([hildi](https://github.com/one-king-studio/hildi) — `HildiSQLITE` is the reference), `PRAGMA
       journal_mode=WAL`, BLOB columns, `user_version` migrations, chmod 0600.

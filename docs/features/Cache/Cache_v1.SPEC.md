@@ -120,9 +120,10 @@ const
   { 64 MiB. Sized for an in-process cache in front of a database, not for a
     dataset. An operator raises it; nothing can unbound it. }
   CacheDefaultMaxBytes = 64 * 1024 * 1024;
-  { 32 KiB. A session, a rendered fragment or a page of JSON - and the number
-    the input-buffer cap is derived from. }
-  CacheDefaultMaxValueBytes = 32 * 1024;
+  { 1 MiB. A session, a rendered fragment, a page of JSON, a small image - and
+    the number the protocol's input and output caps are DERIVED from (decisions
+    6 and 18). Larger values are a SQLite BLOB, streamed, never in the arena. }
+  CacheDefaultMaxValueBytes = 1024 * 1024;
   CacheDefaultMaxKeyBytes = 512;
   { Buckets checked for expiry per Sweep call. 16 of a 4096-bucket table is a
     1/256 pass per turn: a key is reclaimed within a few hundred turns of
@@ -271,11 +272,12 @@ uses
   Wirthy.NetProtocol, Wirthy.CacheStore;
 
 const
-  { The reply buffer is NOT the input cap. A single reply is at most
-    MaxValueBytes + a small header, and this must stay strictly larger than
-    that - asserted at construction, because an output cap below the largest
-    possible reply is an unreportable bug. }
-  CacheDefaultMaxOutputBytes = 256 * 1024;
+  { THE OUTPUT CAP IS DERIVED, not a constant: `MaxOutputBytes` and
+    `MaxBufferedCommandBytes` are both set to `MaxValueBytes +
+    CacheCommandOverhead` by DefaultCacheProtocolConfig, because a single reply
+    is at most MaxValueBytes + a small header. A constant would either be too
+    small for a 1 MiB value (the bug that was fixed) or too big for a store
+    configured with a small cap. }
   { Commands served per OnData call before the reactor is handed control back.
     Bounds a pipelining client's share of a turn. }
   CacheMaxCommandsPerTurn = 64;
@@ -524,20 +526,22 @@ parked connection — deliberately not built first.
 
 #### 4. Big values: 1 MiB in memory, larger is a BLOB
 
-The 32 KiB cap is load-bearing for **per-connection memory**: each
-`TCacheProtocol` owns a **fixed** arena sized from the largest command, and the
-decoded `SET` value lives in it. Raising the cap naively raises that per
-connection.
+**BUILT.** The in-memory cap is **1 MiB** (`CacheDefaultMaxValueBytes`), and
+`MaxBufferedCommandBytes` and `MaxOutputBytes` are **derived** from it
+(`MaxValueBytes + CacheCommandOverhead`). They were hard-coded to
+`1024 + 32 KiB` and `256 KiB` regardless, which was a real divergence: a `SET`
+bigger than 32 KiB was refused as "request too large" before the store saw it.
 
-- **in memory**: raise `MaxValueBytes` to **1 MiB**, and derive
-  `MaxBufferedCommandBytes` and `MaxOutputBytes` from it. (Today
-  `MaxBufferedCommandBytes` is hard-coded to `1024 + 32 KiB` regardless — a
-  real divergence, and a big `SET` is refused as "request too large" before
-  the store sees it.) The arena must grow between commands — safe, because it
-  is `Reset` after every command and nothing points into it — or be replaced
-  by a slice into `FInput`.
-- **larger**: a value over the cap is a **SQLite BLOB** (see below), **streamed**
-  and never decoded into the arena. This is what keeps the arena small.
+The cap is load-bearing for **per-connection memory**, so the arena does NOT
+grow to the cap: it starts at `CacheArenaFloorBytes` (8 KiB) and
+`EnsureArenaFor` doubles it to the command in hand, between commands — safe
+because the arena is `Reset` after every command and nothing points into it.
+An idle connection therefore holds 8 KiB, not 1 MiB.
+`AnIdleConnectionDoesNotHoldTheMaximumArena` is the test that pins it.
+
+- **larger than the cap**: a value over the cap is a **SQLite BLOB** (see
+  below), **streamed** and never decoded into the arena. This is what keeps the
+  arena small. (Not built — see the DONE.)
 
 #### 5. Storage modes: memory, disk, hybrid
 
