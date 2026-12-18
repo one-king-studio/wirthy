@@ -232,7 +232,7 @@ test-leak: $(DEBUG_BIN)/wirthy-tests-leak
 # The isolation gate for the Async Core: this program uses ONLY the
 # async units, with no other library root on the search path. If Async ever
 # grows a dependency on the framework, this target stops compiling — which is
-# what keeps the library extractable. Same gate hildi used.
+# what keeps the library extractable. Same gate [hildi](https://github.com/one-king-studio/hildi) used.
 async-isolation: $(ASYNC_SRCS) $(EXAMPLES)/async_standalone.pas
 > @mkdir -p $(DEBUG_BIN) $(ISOLUNITS)
 > $(FPC) $(FPCARGS) $(DEBUG) -Fu$(SRC)/async -FU$(ISOLUNITS) -FE$(DEBUG_BIN) \

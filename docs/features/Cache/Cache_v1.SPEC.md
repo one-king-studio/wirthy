@@ -48,7 +48,7 @@ Read this table first; everything below defends it.
 | 14 | Sharding | **64-bit non-cryptographic hash** of the key (FNV-1a 64). The top bits pick the **owning worker**; the rest mask picks the bucket. Deterministic from the key and the worker count, so no ring and no rebalancing. |
 | 15 | Memory model | **Each worker owns its heap** (today's `GetMem` per entry) — no shared mapping, because only the owner reads a key. What is shared is the **budget**: one global atomic byte counter. |
 | 16 | Eviction | **Shared, and a waterfall — not a request/reply.** A write over budget evicts from **itself first**; if that is not enough it sets the shared `TrimRequested` flag and refuses (`-OOM`). Every worker's `OnTurn` trims its own **sampled LRU** until the counter is back under a low-water mark. `allkeys-lru`; never evict the key being written; expired keys are reclaimed first. |
-| 17 | Storage modes | **Three: memory, disk, hybrid.** Disk is **SQLite (WAL)** — vendored amalgamation, a direct binding like hildi's `HildiSQLITE`, `PRAGMA journal_mode=WAL`, BLOB columns. Hybrid keeps the hot tier in RAM and SQLite as the source of truth; RAM evicts **to disk**, not to nowhere. |
+| 17 | Storage modes | **Three: memory, disk, hybrid.** Disk is **SQLite (WAL)** — vendored amalgamation, a direct binding like hildi's `HildiSQLITE` ([hildi](https://github.com/one-king-studio/hildi)), `PRAGMA journal_mode=WAL`, BLOB columns. Hybrid keeps the hot tier in RAM and SQLite as the source of truth; RAM evicts **to disk**, not to nowhere. |
 | 18 | Big values | A value over the in-memory cap is stored as a **SQLite BLOB** and is **streamed**, never decoded into the per-connection arena. The arena stays small. |
 | 19 | Queue | **Not part of the cache.** `src/queue` is a separate library above `cache`; the cache stays best-effort and evictable, the queue owns durability and ack/redelivery. |
 
@@ -524,7 +524,7 @@ connection.
 | **disk** | — | **SQLite (WAL)** | durable; one writer, many concurrent readers |
 | **hybrid** | hot tier (bounded) | SQLite, source of truth | RAM evicts **to disk**; a miss promotes |
 
-**Disk is SQLite, and the reference is hildi** (`~/Code/hildi`):
+**Disk is SQLite, and the reference is [hildi](https://github.com/one-king-studio/hildi)**:
 
 - a **vendored amalgamation** (`deps/sqlite3/`, pinned + SHA-checked, fetched by
   a script), compiled to a **static archive** and linked — no system library,
@@ -534,8 +534,8 @@ connection.
 - **`PRAGMA journal_mode=WAL`** set after open (outside a transaction, or
   SQLite refuses it), plus `busy_timeout` and `foreign_keys=ON`;
 - **BLOB columns** for values (`sqlite3_bind_blob`/`sqlite3_column_blob`), as
-  hildi's `HildiBlobs` does for images; content-addressing is optional;
-- **`PRAGMA user_version`** + a migrations unit, hildi's schema discipline;
+  [hildi](https://github.com/one-king-studio/hildi)'s `HildiBlobs` does for images; content-addressing is optional;
+- **`PRAGMA user_version`** + a migrations unit, [hildi](https://github.com/one-king-studio/hildi)'s schema discipline;
 - the store file chmod 0600 (`ChmodOwnerOnly`).
 
 **WAL is the concurrency model**: one writer, many concurrent readers, no

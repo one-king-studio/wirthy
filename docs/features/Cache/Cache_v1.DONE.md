@@ -413,7 +413,7 @@ amended in place rather than forked.
       `1024 + 32 KiB`, a real divergence); larger values are a SQLite BLOB,
       streamed, never decoded into the arena.
 - [ ] **Disk mode** — SQLite: vendored amalgamation + static archive + direct
-      binding (hildi's `HildiSQLITE` is the reference), `PRAGMA
+      binding ([hildi](https://github.com/one-king-studio/hildi) — `HildiSQLITE` is the reference), `PRAGMA
       journal_mode=WAL`, BLOB columns, `user_version` migrations, chmod 0600.
 - [ ] **Hybrid mode** — RAM is a cache of SQLite rows; a SET writes SQLite and
       RAM; an LRU eviction drops it from RAM, not from the world.

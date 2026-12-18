@@ -83,7 +83,7 @@ a single headline figure.
 
 ## Caveats worth stating
 
-- **Background load was not zero.** This machine runs other work (`hildi`,
+- **Background load was not zero.** This machine runs other work ([hildi](https://github.com/one-king-studio/hildi),
   `pipewire`); load average sat between 3.6 and 5.8 across runs. Even the clean
   runs therefore carry variance that a dedicated host would not.
 - **6 workers has the widest spread** (266k–347k across three runs). With 6

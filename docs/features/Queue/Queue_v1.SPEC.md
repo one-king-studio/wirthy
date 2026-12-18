@@ -102,7 +102,7 @@ few more cache commands":
 
 The same shape as the cache's disk mode (`Cache_v1.SPEC.md` § *Scaling and
 storage*): a **vendored SQLite** amalgamation, static archive, direct binding
-(hildi's `HildiSQLITE` is the reference), `PRAGMA journal_mode=WAL`, a schema
+([hildi](https://github.com/one-king-studio/hildi) — `HildiSQLITE` is the reference), `PRAGMA journal_mode=WAL`, a schema
 under `PRAGMA user_version`. One illustrative schema:
 
 ```sql
