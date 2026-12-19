@@ -283,6 +283,74 @@ bus logic runs.
 A **floor**, not a ceiling: the server sits at 36% of one core and the client is
 the limit. See `websocket-throughput.md`.
 
+## The cache against Redis, Go+Redis and Node+Redis (2026-12-19)
+
+A separate comparison, not part of `make bench`: Redis 8.12.2, Go 1.27.5 and
+Node v24.23.0 on the same 12-core machine, loopback, `wrk -t2 -c50 -d3s`, a
+1 KiB body. Ours is the `wirthy-server` `/cache?n=1024` route (in-process
+`TCacheStore`); the others are a minimal HTTP handler doing one Redis `GET` of
+the same 1 KiB value over a persistent pooled connection (hand-written RESP —
+no `go-redis`/`redis` npm package, no pipelining).
+
+**Ours is single-threaded per worker; Go defaults to one OS thread per CPU.**
+
+| stack | `/health` | `/cache` 1 KiB | p50 at /cache | PEAK RSS | SETTLED RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **ours, 1 worker** (1 thread, in-process) | 85.3k | **80.7k** | 623 µs | **17.9 MB** | 15.4 MB |
+| **ours, 4 workers** (supervisor + 4) | ~198k | **200.9k** | — | 29.2 MB | 26.7 MB |
+| **Go, `GOMAXPROCS=1`** (1 thread) | 61.2k | 34.1k | — | — | — |
+| **Go, default (12 threads)** | 160.7k | 77.6k | 547 µs | 30.0 MB | 26.9 MB |
+| **Node, default (1 thread)** | 50.5k | 43.8k | 1.07 ms | 103.7 MB | 101.5 MB |
+| Redis 8.12.2 on 6399 (server side) | — | — | — | 10.2 MB | 10.2 MB |
+
+So Go+Redis totals **40.2 MB** and Node+Redis **113.9 MB**, against ours at
+**17.9 MB** for the whole stack.
+
+**Single-threaded, ours is faster at both routes** — 85.3k vs 61.2k at `/health`
+(1.4×) and 80.7k vs 34.1k at `/cache` (**2.4×**). The earlier "Go's HTTP is 1.8×
+faster" impression came from Go using all 12 cores against our one.
+
+**The cache access, isolated by the `/health` → `/cache` delta**:
++0.7 µs ours (in-process), **+13.0 µs** Go+Redis (the loopback round trip), ~+3 µs
+Node (async overlap — not a true service-time delta).
+
+**Redis is the ceiling once Go touches it.** Go 1 → 12 threads lifts `/health`
+2.6× (61.2k → 160.7k) but `/cache` only 2.3× (34.1k → 77.6k), because
+`redis-benchmark` itself measures 93.4k ops/s unpipelined at 64 clients — Redis
+is saturated. Ours at 4 workers (200.9k) is **2.6× Go+Redis's best**. Our one
+worker (80.7k) already matches Go+Redis's best (77.6k).
+
+### The cache as a RESP service, against Redis itself
+
+`redis-benchmark` vs `examples/cache_direct_bench.pas`, 64 clients, loopback:
+
+| | Redis 8.12.2 (1 process) | ours, 1 worker | ours, 8 workers |
+| --- | ---: | ---: | ---: |
+| unpipelined (−P 1), SET | **93.4k** | 83.8k | **341.8k** |
+| unpipelined, GET | 93.5k | — | — |
+| pipelined (−P 16), SET | **900k** | 383k | **2.04M** |
+| pipelined, GET | 1.17M | — | — |
+
+Per core Redis is ~11% faster unpipelined and **2.3× faster pipelined** (its
+hand-rolled parser against our general `TSerializable` codec). The decomposed
+decode cost: `DecodeResp3` 670–840 ns (a **fixed per-command cost**, not per
+byte — a 4096-byte value decodes in the same time as a 1-byte one), of which
+`ReadLine`'s CRLF scan is 11 ns; `TCacheStore.SetValue` 70 ns; `RespEncode +OK`
+130 ns. We answer by scaling out (8 workers 2.04M pipelined) rather than by
+per-core speed.
+
+**Redis is the wrong service to try to beat**, and the architecture's real
+advantage is different: an in-process `TCacheStore.Get` is **64 ns** against
+the **28.7 µs** loopback round trip a separate cache service costs (measured
+in `poc-10k-connections.md`'s floor test), i.e. the hop is 2.5× the whole
+request it serves.
+
+**Caveats for this section:** single runs, ±5%; the Go/Node handlers are minimal
+hand-written RESP over pooled persistent connections; ours serves from an
+in-process store while Go/Node hit a separate Redis (the deployment difference
+being priced); Go used all 12 cores unless `GOMAXPROCS=1` is noted; RSS sampled
+every 50 ms (no kernel HWM column collected).
+
 ## Binary size
 
 Release, `-O2 -CX -XX -Xs`: baseline 129 KB, + mbedTLS 299 KB, minimal reactor
@@ -340,4 +408,5 @@ Related, not benchmark snapshots, and left untouched: `blocking-io.md` (the cost
 of a blocking call on the reactor), `memory-per-connection.md` (the 240 B/conn
 calibration), `event-bus-ceiling.md` and `bus-framing-measured.md` (the bus),
 `number-parsing-cost.md`, `resp-vs-json-measured.md` and `ryu-float-formatting.md`
-(the codec comparisons).
+(the codec comparisons), and `codec-cost-and-asm.md` (the RESP decode's cost
+breakdown and the inline-assembly verdict).
