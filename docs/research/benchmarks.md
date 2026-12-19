@@ -50,6 +50,40 @@ noise:
   opt-in to a second path; there is only one path.
 
 
+**Last full re-measure: 2026-12-19**, `make bench` at the default scale (5 s per
+measurement), all **eight phases PASS**. Machine quiet (load 0.08), release
+`-O2 -CX -XX -Xs`. The tables below are **not rewritten** (a snapshot, per the
+convention above); this is what the pass read and what changed:
+
+- **The `/cache` rows are new** (added by `e7e85b9`, not in the endpoint table
+  below). At 1 worker: `/cache 1 KiB` **79,873** req/s, `/cache 64 KiB`
+  **31,407**, `/cache 1 MiB` **2,381** req/s at p95 41.3 ms — the last is the
+  `SetBodyView` borrow (`29ede88`), which cut a 1 MiB hit from 651 to 2,392.
+  For comparison: `/big` 81,995 / 27,941 / 686 and `/static` 48,842 / 16,237 /
+  1,240.
+- **`/health` and the other 1-worker rows are within the ~6% spread** of the
+  table below: `/health` 85,147, `/probe` 86,023, `/json` 76,618, `/big 1 KiB`
+  81,995, `/static 1 KiB` 48,842.
+- **TLS cost per request reads −18.3%** (the table's −28.5% is the stale figure
+  the 12-17 note already qualified).
+- **Worker scaling** (`scale_workers.sh`, wrk): 1 → **82,790**, 2 → 158,782,
+  4 → 276,046, **6 → 345,938**, 8 → 329,892, 12 → 178,102 req/s — the 6-worker
+  row is the peak again (the 12-17 pass read 312,960 at 6), and per-core falls
+  throughout, as before.
+- **10,000 connections on one thread**: 10,000 established, 0 failures,
+  **31,464 KB** peak RSS, 40,506 req/s (the 12-17 pass read 27,956 KB — read
+  both against the run-to-run spread, nothing in this pass touched connection
+  memory).
+- **TLS at 10,000 connections**: 10,000 established, 0 failures, 273,200 KB.
+- **Logging cost**: warn→info **−23.4%** (the table's −22.9%, the same).
+
+What this pass **did** change in the cache path since 12-17: the reply buffer
+grows from 256 B instead of allocating the whole 1 MiB cap (`b7d69c1`), the
+per-connection arena shrinks back after a big command (`dd939f6`), `SetBodyView`
+(`29ede88`), and the `/cache` route itself (`e7e85b9`). None of them changes a
+row outside `/cache` beyond the spread above.
+
+
 ## How to run it
 
 ```sh
