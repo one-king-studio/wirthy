@@ -235,9 +235,11 @@ begin
     it, so re-Init is safe - which is what makes a 1 MiB value affordable
     without every idle connection holding 1 MiB of arena.
 
-    It doubles from the floor rather than jumping straight to ANeed, so a
-    connection that sends one 100 KiB value and then only small commands does
-    not sit on a 1 MiB block forever. Cap at the command cap. }
+    It doubles from the floor rather than jumping straight to ANeed, and the
+    caller SHRINKS it back to the floor once the pending input no longer needs
+    it (see the OnData loop) - a connection that sends one 100 KiB value and
+    then only small commands must not sit on a grown block forever. Cap at the
+    command cap. }
   if ANeed <= FArena.Capacity then
     Exit;
   NewCap := FArena.Capacity;
@@ -869,6 +871,18 @@ begin
       end;
 
       FArena.Reset;
+      { SHRINK BACK. EnsureArenaFor only ever GROWS, so a connection that sent
+        one big command used to hold the grown arena for the rest of its life -
+        ~1 MiB per connection after a single 1 MiB SET, against a 64 MiB
+        whole-cache bound and a 10,000-connection table. Once the pending input
+        no longer needs more than the floor, re-Init at the floor: safe here
+        because Used = 0 after Reset and nothing points into the arena. }
+      if (FArena.Capacity > CacheArenaFloorBytes)
+        and (PtrUInt(Length(FInput)) <= CacheArenaFloorBytes) then
+      begin
+        FArena.Done;
+        FArena.Init(CacheArenaFloorBytes, False);
+      end;
       { SIZE THE ARENA FOR THE BYTES WE ACTUALLY HAVE, not for the cap: the
         decode copies each bulk payload into the arena, so an unbuffered 1 MiB
         SET needs a 1 MiB arena - but a connection whose pending input is 32

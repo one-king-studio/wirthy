@@ -84,6 +84,10 @@ type
     procedure ACommandOverTheCapIsRefusedAsRequestTooLarge;
     procedure AnIdleConnectionDoesNotHoldTheMaximumArena;
     procedure TheArenaGrowsOnlyWhenACommandNeedsIt;
+    { THE ARENA SHRINKS BACK. EnsureArenaFor only grew: a connection that sent
+      ONE big command held the grown arena for life (~1 MiB per connection after
+      one 1 MiB SET, against a 64 MiB whole-cache bound). }
+    procedure TheArenaShrinksBackAfterABigCommand;
   end;
 
 implementation
@@ -804,6 +808,37 @@ begin
       ' vs ' + IntToStr(Floor), P.ArenaCapacity > Floor);
     AssertTrue('but not past the command cap',
       P.ArenaCapacity <= Cfg.MaxBufferedCommandBytes + CacheCommandOverhead);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.TheArenaShrinksBackAfterABigCommand;
+var
+  P: TCacheProtocol;
+  Cfg: TCacheProtocolConfig;
+  Big, Wire, PingWire: AnsiString;
+  Floor: PtrUInt;
+begin
+  { ONE 1 MiB SET, then small traffic: the arena must come back to the floor. }
+  SetLength(Big, 1024 * 1024);
+  FillChar(Big[1], 1024 * 1024, Ord('v'));
+  Wire := Cmd(['SET', 'big', Big]);
+
+  Cfg := DefaultCacheProtocolConfig(FStore);
+  P := TCacheProtocol.Create(FStore, Cfg, nil, 0);
+  try
+    Floor := P.ArenaCapacity;
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertEquals('the big SET succeeded', '+OK'#13#10,
+      AnsiString(SliceText(P.TakeOutput)));
+    AssertTrue('the arena grew: ' + IntToStr(P.ArenaCapacity),
+      P.ArenaCapacity > Floor);
+    { small commands now - the arena must go back to the floor }
+    PingWire := Cmd(['PING']);
+    P.OnData(SliceOf(@PingWire[1], PtrUInt(Length(PingWire))));
+    P.TakeOutput;
+    AssertEquals('the arena shrank back to the floor', Floor, P.ArenaCapacity);
   finally
     P.Free;
   end;
