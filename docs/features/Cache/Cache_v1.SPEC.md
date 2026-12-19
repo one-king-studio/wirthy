@@ -616,6 +616,32 @@ An idle connection therefore holds 8 KiB, not 1 MiB.
 blocking between them — which is the "1 write worker, N readers" shape, from
 the engine rather than from us.
 
+**DECIDED (2026-12-19): SQLite is imported as a NON-BLOCKING service — reads
+are concurrent, writes are serialized and atomic.** Reference: Cloudflare D1's
+shape (one writer per database, readers don't block).
+
+- **Reads: non-blocking and concurrent.** A SQLite call is still a synchronous
+  call on whichever thread makes it, so a read must NOT run on the reactor
+  thread — it is dispatched to the work pool and the connection parks
+  (`paPark` + `IResumableProtocol`, the seam `src/server` already uses for
+  offload). Under WAL, N readers proceed alongside the writer without blocking
+  each other; reader connections are pooled.
+- **Writes: ATOMIC, with EXCLUSIVE access.** Any statement that writes takes
+  the ONE writer slot — serialized, one write transaction at a time — so a
+  multi-statement write is atomic against every other writer and every reader
+  sees a committed state. This is the guarantee the "one writer" WAL model gives
+  for free and that a pool of write connections would silently lose. Writes are
+  dispatched the same way as reads (work pool + park), never on the reactor
+  thread.
+- **The reactor never blocks on SQLite.** No `sqlite3_step` on the loop thread,
+  ever — the same rule as any blocking call on the reactor
+  (`docs/research/blocking-io.md`). A `busy_timeout` is a last resort for
+  contention, not a licence to block the loop.
+- Consequence for the cache's **disk and hybrid modes**: the store holds a
+  reader pool and one writer; `GET` in disk/hybrid mode is a parked read, `SET`
+  is a parked write on the single writer. The in-memory mode is unchanged (it
+  never touches SQLite).
+
 **Hybrid** — RAM is a cache of SQLite rows. `GET`: RAM → miss → SQLite (its
 page cache is usually warm) → promote. `SET`: write SQLite, put in RAM. When
 RAM fills, an LRU eviction **drops it from RAM, not from the world** — this is
