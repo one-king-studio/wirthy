@@ -1180,6 +1180,16 @@ The plan's stated test of the structure, made mechanical:
 - **Pipelined** (64 per batch): **≥ 500,000 commands/s**.
 - **Latency**: a `GET` hit on a 1 KiB value **< 20 µs** at p99 on the loopback
   harness, excluding client cost.
+
+**Measured (2026-12-18/19; `docs/research/benchmarks.md`, `Cache_v1.DONE.md`).**
+The two single-connection *rate* targets are **not met and cannot be on this
+machine**: 24k–30k cmd/s unpipelined is ~85% of the 28.7 µs loopback round-trip
+floor, and pipelined (64 per batch) is 723k–760k, so that one is met. Across
+clients the cache does 348k unpipelined / 2.04M pipelined on 8 workers; the
+in-process `Get` is 64 ns; the `/cache` HTTP route is 200.9k req/s at 4 workers
+and 2,392 req/s at 1 MiB. Against Redis 8.12.2 it is ~11% slower per core
+unpipelined and 2.3× slower pipelined, and 2.6× faster with 4 workers on one
+box. The decode's cost breakdown is in `docs/research/codec-cost-and-asm.md`.
 - **A `GET` hit allocates nothing** (asserted, not measured — see the
   `AGetHitDoesNotGrowTheArena` test).
 - **Memory**: `BytesUsed` is exact; the bound is hard. The pathological

@@ -309,11 +309,14 @@ The socket-measured p99 above is the round-trip floor plus ~1–2 µs.
 
 **NOT DONE — recorded rather than implied:**
 
-- **The stock-client check was not run.** `redis-cli` is not on this machine.
-  A raw RESP client over a real socket did exercise the surface end to end
-  (`PING`/`SET`/`GET`/`EXISTS`/`DEL`/`INCR`/`TTL`/`EXPIRE`/`PERSIST`/`DBSIZE`/
-  `HELLO 3`/an `EX 0` error/an unknown command), against
-  `examples/cache_server.pas` — see the transcript below.
+- **The stock-client check: DONE 2026-12-19** (`redis-cli` is installed now;
+  it was absent when this feature closed). Against `examples/cache_server.pas`:
+  `PING` → `PONG`, `SET k hello` → `OK`, `GET k` → `hello`, `GET missing` →
+  `(nil)`, `EXISTS k nope` → `1`, `INCR n` → `1` then `2`, `TTL n` → `-1`,
+  `EXPIRE n 100` → `1`, `TTL n` → `100`, `PERSIST n` → `1`, `DBSIZE` → `2`,
+  `SET k2 v EX 0` → the `invalid expire time` error, `BADCMD` → the
+  `unknown command` error. A stock client, not a raw socket. The raw-RESP
+  transcript below is kept.
 - **The `cache-isolation` target and the `Cache` row in
   `docs/features/FEATURES.md` were added by this feature**, not the owner: the
   TODO said both were the owner's, but without the target the gate could not be
