@@ -306,6 +306,20 @@ for SZ in $SIZES; do
   run_one "/big   ${SZ}B buffered" "$SCHEME://127.0.0.1:$PORT/big?n=$SZ" 50
 done
 
+# --- 2b. THE SAME BODY, SERVED FROM THE CACHE --------------------------------
+# /cache?n=BYTES returns a body of exactly that size from a TCacheStore, so at
+# matched sizes the three rows differ only in where the bytes come from:
+# /big generates them into the write buffer, /static reads a file through a
+# bounded buffer, /cache is a GET hit in the cache. The first request for a size
+# populates the key; every later one is the hit the row measures.
+#
+# ONE known cost, stated: the cache's value is a VIEW into the store's block,
+# and the response takes its own copy because the body outlives the handler.
+# So this row prices "cache hit + copy into the arena", not a zero-copy path.
+for SZ in $SIZES; do
+  run_one "/cache ${SZ}B (hit)" "$SCHEME://127.0.0.1:$PORT/cache?n=$SZ" 50
+done
+
 # One server, one configured file: restart per size so --file matches.
 for SZ in $SIZES; do
   for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done

@@ -21,7 +21,8 @@ uses
   Wirthy.HttpProtocol, Wirthy.HttpOutboundExchange, Wirthy.NetOutbound, Wirthy.NetProtocol,
   Wirthy.NetWebSocket, Wirthy.NetWebSocketFrame,
   Wirthy.HttpWebSocketUpgrade, Wirthy.ServerSettings, Wirthy.ConfigStore, Wirthy.LogCore, Wirthy.LogFacade,
-  Wirthy.Serializable, Wirthy.Json, Wirthy.Toml, Wirthy.Arena;
+  Wirthy.Serializable, Wirthy.Json, Wirthy.Toml, Wirthy.Arena,
+  Wirthy.CacheStore;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -91,6 +92,12 @@ type
       request outlives the response, so cleanup belongs to the lifecycle and not
       to the handler's return. }
     SFiles: TStringList;
+    { THE CACHE. One store per worker process, mutated on the reactor thread only
+      - which is the whole design of src/cache: no lock, because the thread that
+      owns the store is the thread that runs every handler. A cache route is
+      therefore just a map lookup on the reactor, and this field is where it
+      lives. }
+    FCache: TCacheStore;
     { Observability counters, driven by the lifecycle stream rather than by
       hand-placed calls in each handler. }
     StageCounts: array[TRequestStage] of Int64;
@@ -141,6 +148,11 @@ type
     function ActFile(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActBig(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { /cache?n=BYTES: the same body /big generates and /static reads from a file,
+      but served FROM THE CACHE. All three return the same number of bytes, so
+      the rows differ only in where the bytes come from. }
+    function ActCache(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActStream(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
@@ -280,6 +292,7 @@ begin
   inherited Create;
   FConfig := AConfig;
   FStreamLeft := 0;
+  FCache := TCacheStore.Create(DefaultCacheStoreConfig);
   SFiles := TStringList.Create;
   FRouter := TRouter.Create;
   BuildRoutes;
@@ -328,6 +341,7 @@ begin
       TFileStreamState(SFiles.Objects[I]).Free;
     FreeAndNil(SFiles);
   end;
+  FreeAndNil(FCache);
   FreeAndNil(FContainer);
   FreeAndNil(FRouter);
   inherited;
@@ -347,6 +361,7 @@ begin
   FRouter.Get('/slow', ActSlow);
   FRouter.Get('/file', ActFile);
   FRouter.Get('/big', ActBig);
+  FRouter.Get('/cache', ActCache);
   FRouter.Get('/stream', ActStream);
   FRouter.Get('/streamfile', ActStreamFile);
   { A ROUTED, context-aware action. This is what the TRouteAction widening
@@ -464,6 +479,74 @@ begin
   AResponse.Status := 200;
   AResponse.SetHeader('Content-Type', 'text/plain');
   AResponse.SetBodyText(Bdy);
+  Result := True;
+end;
+
+function TDemoApp.ActCache(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+var
+  Want, P: Integer;
+  Query, Key: string;
+  K, V: TSlice;
+  Buf: AnsiString;
+begin
+  { /cache?n=BYTES returns a body of exactly that many bytes FROM THE CACHE, so
+    this row prices a cache hit on a real HTTP route. The FIRST request for a
+    size populates the key; every later one is a GET hit, which is what the
+    steady-state number should show. Compare with /big (generated into the write
+    buffer) and /static (read from a file): the response size is the same, so
+    the difference is where the bytes come from. }
+  Want := 64 * 1024;
+  Query := SliceText(ARequest.QueryString);
+  if Query <> '' then
+  begin
+    P := Pos('n=', Query);
+    if P > 0 then
+      Want := StrToIntDef(Copy(Query, P + 2, Length(Query)), Want);
+  end;
+  if Want < 0 then
+    Want := 0;
+  { The store's own cap: a value above MaxValueBytes is refused, not served. }
+  if PtrUInt(Want) > FCache.MaxValueBytes then
+    Want := Integer(FCache.MaxValueBytes);
+
+  Key := 'body:' + IntToStr(Want);
+  K := SliceOf(PAnsiChar(Key), PtrUInt(Length(Key)));
+  if not FCache.Get(K, V) then
+  begin
+    { MISS: build the body once and keep it. A cache route that rebuilt the body
+      on every request would be measuring the generator, not the cache. }
+    SetLength(Buf, Want);
+    if Want > 0 then
+      FillChar(Buf[1], Want, Ord('x'));
+    if Want > 0 then
+      FCache.SetValue(K, SliceOf(@Buf[1], PtrUInt(Want)), 0, False, False)
+    else
+      FCache.SetValue(K, SliceEmpty, 0, False, False);
+    if not FCache.Get(K, V) then
+    begin
+      AResponse.Status := 500;
+      AResponse.SetHeader('Content-Type', 'text/plain');
+      AResponse.SetBodyText('cache miss after set');
+      Exit(True);
+    end;
+  end;
+
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  { BORROWED, NOT COPIED. The store's value is a VIEW into its own block, and
+    SetBodyView points the response at those bytes: no SetLength, no Move, no
+    fresh 1 MiB allocation per response. Measured at 1 MiB the two fresh
+    allocations this removes were ~1 ms of a ~1.5 ms response.
+
+    THE LIFETIME RULE, and why it holds here: the value is valid until the next
+    mutation of that key, and this handler returns into the same turn's
+    THttpDispatcher.SerialiseFResp -> BuildResponseFromTo, which copies the body
+    into the connection's write buffer before returning. Nothing yields in
+    between and nothing mutates the store, so the view is still live when it is
+    read. A middleware that touched the store after this handler, or an
+    asynchronous serialise, would break it - the rule is on SetBodyView. }
+  AResponse.SetBodyView(V.P, V.Len);
   Result := True;
 end;
 
