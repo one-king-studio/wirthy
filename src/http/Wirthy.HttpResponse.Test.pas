@@ -67,6 +67,12 @@ type
     procedure RefusesHeaderAfterBodyStarted;
     procedure RefusesTooManyHeaders;
     procedure ReturnsZeroWhenHeadDoesNotFit;
+    { A BORROWED body: the response points at bytes it does not own, so a
+      cache hit can go out without a copy. The lifetime rule is the caller's. }
+    procedure BodyViewBorrowsTheCallersBytes;
+    procedure BodyViewEmitsContentLengthAndNoChunking;
+    procedure BodyViewIsNotFreedOnRelease;
+    procedure BodyViewReplacesAnOwnedBody;
     { A heap body followed by an arena body used to leave FBodyOwned stuck
       True on arena memory, so ReleaseBody FreeMem'd the arena. }
     procedure HeapBodyThenArenaBodyDoesNotFreeTheArena;
@@ -468,6 +474,68 @@ begin
       Raised := True;
   end;
   AssertTrue('AppendHeader refuses splitting too', Raised);
+end;
+
+procedure THttpResponseTest.BodyViewBorrowsTheCallersBytes;
+var
+  Buf: array[0..15] of Byte;
+  I: Integer;
+begin
+  for I := 0 to High(Buf) do
+    Buf[I] := Ord('a') + I;
+  FResp.SetBodyView(@Buf[0], 16);
+  { NO COPY: the body points AT the caller's bytes, and the length is exact. }
+  AssertTrue('the body points at the caller''s memory',
+    FResp.Body.P = @Buf[0]);
+  AssertEquals('with the caller''s length', PtrUInt(16), FResp.Body.Len);
+  AssertEquals('and a fixed length for framing', Int64(16), FResp.FixedLength);
+end;
+
+procedure THttpResponseTest.BodyViewEmitsContentLengthAndNoChunking;
+var
+  Buf: array[0..3] of Byte;
+begin
+  Buf[0] := Ord('h'); Buf[1] := Ord('i'); Buf[2] := 0; Buf[3] := 0;
+  FResp.SetBodyView(@Buf[0], 2);
+  AssertTrue('Content-Length is the borrowed length',
+    Pos('Content-Length: 2'#13#10, Output) > 0);
+  AssertFalse('and not chunked', Pos('chunked', Output) > 0);
+end;
+
+procedure THttpResponseTest.BodyViewIsNotFreedOnRelease;
+var
+  Mem: PByte;
+begin
+  { THE LEAK/DOUBLE-FREE GUARD: ReleaseBody frees only what the response owns.
+    A borrowed view must leave the caller's memory alone - a FreeMem here would
+    be a crash in the allocator far from the cause. }
+  GetMem(Mem, 8);
+  try
+    Mem^ := Ord('x');
+    FResp.SetBodyView(Mem, 8);
+    FResp.ReleaseBody;
+    AssertEquals('the borrowed byte is untouched after ReleaseBody',
+      Ord('x'), Mem^);
+  finally
+    FreeMem(Mem);
+  end;
+end;
+
+procedure THttpResponseTest.BodyViewReplacesAnOwnedBody;
+var
+  Big: AnsiString;
+  Dst: array[0..7] of Byte;
+begin
+  { A response has ONE body. Setting a view after an OWNED body must release
+    what was owned first, or the heap block leaks. A 200 KiB body exceeds the
+    64 KiB arena, so SetBodyText takes its heap path and FBodyOwned is True. }
+  SetLength(Big, 200 * 1024);
+  FillChar(Big[1], 200 * 1024, Ord('z'));
+  FResp.SetBodyText(Big);
+  FillChar(Dst[0], 8, Ord('q'));
+  FResp.SetBodyView(@Dst[0], 8);
+  AssertTrue('the view replaced the owned body', FResp.Body.P = @Dst[0]);
+  AssertEquals('with the view''s length', PtrUInt(8), FResp.Body.Len);
 end;
 
 procedure THttpResponseTest.HeapBodyThenArenaBodyDoesNotFreeTheArena;

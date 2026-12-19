@@ -129,6 +129,22 @@ type
       Mutually exclusive with Pipe: a response has one body. Falls back to the
       heap when the body does not fit the arena. }
     procedure SetBodyText(const AText: string);
+
+    { A whole body BORROWED from the caller - NO COPY. Sets bmFixed with the
+      exact length and points the body at AData.
+
+      THE LIFETIME RULE IS THE CALLER'S, and it is the reason this exists: the
+      bytes must still be valid when the body is serialised. That is safe for a
+      handler that returns and lets the dispatcher serialise in the same turn
+      (THttpDispatcher.SerialiseFResp -> BuildResponseFromTo copies the body into
+      the connection's write buffer before returning), which is how a cache hit
+      avoids a copy of the value the store already holds.
+
+      A response that already OWNED a body releases it first, so replacing an
+      owned body with a view cannot leak. ReleaseBody does NOT free borrowed
+      memory - FBodyOwned is False. }
+    procedure SetBodyView(AData: PByte; ALen: PtrUInt);
+
     { Free a heap-backed body. MUST be called before Init reuses the record, or
       a body that did not fit the arena leaks. Free on an arena-backed body,
       which is the common case. }
@@ -409,6 +425,24 @@ begin
     path explicitly. }
   if FBody.P = nil then
     FBodyOwned := False;
+  FMode := bmFixed;
+  FFixedLen := Int64(FBody.Len);
+  FChunked := False;
+end;
+
+procedure TResponse.SetBodyView(AData: PByte; ALen: PtrUInt);
+begin
+  FBodyStarted := True;
+  { A response has ONE body: release anything this record owned before taking a
+    borrowed one, or the heap block it owned leaks. An arena-backed body needs
+    nothing (ReleaseBody is a no-op for it). }
+  ReleaseBody;
+  if (AData = nil) or (ALen = 0) then
+    FBody := SliceEmpty
+  else
+    FBody := SliceOf(AData, ALen);
+  { NOT OWNED: the caller's memory. ReleaseBody must leave it alone. }
+  FBodyOwned := False;
   FMode := bmFixed;
   FFixedLen := Int64(FBody.Len);
   FChunked := False;
