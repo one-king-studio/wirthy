@@ -498,6 +498,17 @@ What it requires:
   (one hash, 111 ns, no IPC) and lets a wrong client self-correct; a multi-key
   command spanning owners is a `CROSSSLOT`-style refusal, not a fan-out.
 
+**Pipelining is the CLIENT's job (decided 2026-12-19).** With a port per worker
+and a client that hashes, one pipelined batch can span workers — so the client
+computes each command's owner (`CacheOwnerOf(CacheKeyHash(key), WorkerCount)`)
+and groups the commands that route to the same destination, one connection per
+worker and one batch per connection. The server never reorders across
+connections: there is no cross-worker ordering to preserve and no request IDs
+in RESP, so a client that batches across workers would have to reorder itself.
+Grouping by destination means each worker sees its commands in order, so no
+reorder buffer is needed anywhere. A multi-key command spanning owners stays a
+`CROSSSLOT`-style refusal, not a fan-out.
+
 Rejected, with the reason: a **router pool** (measured above — slower and
 heavier than direct, and its capacity is a separate thing to scale);
 **forwarding between workers** (a mesh of N(N-1)/2 links and a reorder buffer

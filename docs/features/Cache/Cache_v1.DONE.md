@@ -498,9 +498,14 @@ amended in place rather than forked.
       `TCacheClusterSupervisor` chooses `csPerWorkerPort` and builds worker *i*
       at `FPort + i` (`PortOf`). Tested: strategy is per-worker, ports are
       7400…7403 for a base of 7400, and a base of 0 stays ephemeral.
-      **Still open, one small decision:** what a misrouted key answers
-      (`MOVED <owner> <host>:<port>` is the cheap net — one hash, 111 ns, no
-      IPC; a multi-key command spanning owners is a `CROSSSLOT`-style refusal).
+      **DECIDED 2026-12-19:** what a misrouted key answers is a
+      `CROSSSLOT`-style refusal for a multi-key command spanning owners (a
+      fan-out would need the IPC we declined), and **pipelining is the
+      client's job** — it groups commands by destination (one connection and
+      one batch per worker) so no worker sees out-of-order commands and the
+      server needs no reorder buffer. `MOVED <owner> <host>:<port>` remains the
+      cheap optional safety net for a client that mis-hashes (one hash, 111 ns,
+      no IPC), not required for a client that hashes correctly.
 - [x] **Shared budget** — one global atomic `BytesUsed` in a small
       `MAP_SHARED` block created before the fork, checked against ONE
       `MaxBytes`; reserve-then-commit (`InterlockedExchangeAdd`, roll back on
