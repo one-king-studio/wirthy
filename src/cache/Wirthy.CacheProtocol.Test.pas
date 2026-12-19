@@ -88,6 +88,12 @@ type
       ONE big command held the grown arena for life (~1 MiB per connection after
       one 1 MiB SET, against a 64 MiB whole-cache bound). }
     procedure TheArenaShrinksBackAfterABigCommand;
+    { THE REPLY BUFFER IS NOT THE CAP. Encode used to allocate the WHOLE
+      remaining MaxOutputBytes per reply - 1 MiB for a 5-byte "+OK" once the
+      cap became MaxValueBytes + overhead. Nothing behavioural would catch it
+      (the reply is correct either way), so the peak allocation is observable
+      through OutputPeakBytes. }
+    procedure ASmallReplyDoesNotAllocateTheWholeOutputCap;
   end;
 
 implementation
@@ -839,6 +845,28 @@ begin
     P.OnData(SliceOf(@PingWire[1], PtrUInt(Length(PingWire))));
     P.TakeOutput;
     AssertEquals('the arena shrank back to the floor', Floor, P.ArenaCapacity);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.ASmallReplyDoesNotAllocateTheWholeOutputCap;
+var
+  P: TCacheProtocol;
+  Cfg: TCacheProtocolConfig;
+  Wire: AnsiString;
+begin
+  { A 5-byte reply against a 1 MiB cap: the buffer asked for must be a small
+    fraction of the cap, not the cap itself. }
+  Cfg := DefaultCacheProtocolConfig(FStore);
+  P := TCacheProtocol.Create(FStore, Cfg, nil, 0);
+  try
+    Wire := Cmd(['PING']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    P.TakeOutput;
+    AssertTrue('the reply was small, so the buffer it asked for is too: ' +
+      IntToStr(P.OutputPeakBytes) + ' of a ' + IntToStr(Cfg.MaxOutputBytes) +
+      ' cap', P.OutputPeakBytes < Integer(Cfg.MaxOutputBytes) div 8);
   finally
     P.Free;
   end;

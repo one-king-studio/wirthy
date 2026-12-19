@@ -94,6 +94,12 @@ type
     FClosed: Boolean;
     FLastFatal: TCacheFatalKind;
     FInputPeak: Integer;
+    { THE PEAK OUTPUT BUFFER SIZE ASKED FOR, for a test surface. Encode sets
+      SetLength(FOut, FOutLen+Cap) then trims to the written length, so after a
+      reply the capacity is unobservable - and the regression this exists to
+      catch (allocate the WHOLE remaining cap per reply) is a capacity bug that
+      no behavioural test would see. }
+    FOutPeak: Integer;
     function DecodeLimits: TDecodeLimits;
     procedure AppendBytes(const AData: Pointer; ALen: PtrUInt);
     { Make the arena big enough for the command that is about to be decoded.
@@ -131,6 +137,10 @@ type
     property Store: TCacheStore read FStore;
     property LastFatal: TCacheFatalKind read FLastFatal;
     function PendingInputBytes: Integer;
+    { The largest output buffer Encode has asked for, in bytes. A small reply
+      must NOT have asked for the whole MaxOutputBytes cap - the regression it
+      guards against was a 1 MiB allocation for a 5-byte "+OK". }
+    function OutputPeakBytes: Integer;
     { Bytes handed out of the per-connection arena since the last Reset. A GET
       hit must not grow it (that is what ValueBytesView is for). }
     function ArenaUsed: PtrUInt;
@@ -185,6 +195,7 @@ begin
   FInput := '';
   FOut := '';
   FOutLen := 0;
+  FOutPeak := 0;
   { THE ARENA STARTS AT A FLOOR, NOT AT THE COMMAND CAP. The cap is a 1 MiB
     value, and a per-connection arena of that size for every IDLE connection is
     the cost the SPEC's decision 18 warns about. It is grown by EnsureArenaFor
@@ -214,6 +225,11 @@ end;
 function TCacheProtocol.PendingInputBytes: Integer;
 begin
   Result := Length(FInput);
+end;
+
+function TCacheProtocol.OutputPeakBytes: Integer;
+begin
+  Result := FOutPeak;
 end;
 
 function TCacheProtocol.ArenaUsed: PtrUInt;
@@ -813,6 +829,8 @@ begin
   for I := 0 to 24 do
   begin
     SetLength(FOut, Integer(FOutLen + Cap));
+    if Integer(FOutLen + Cap) > FOutPeak then
+      FOutPeak := Integer(FOutLen + Cap);
     if RespEncode(AReply, Opts, PByte(@FOut[FOutLen + 1]), Cap, Written, Err) then
     begin
       Inc(FOutLen, Written);
