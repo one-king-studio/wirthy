@@ -77,6 +77,9 @@ type
     { THE SEAM, exposed so the budget wiring can be ASSERTED without forking: a
       forked test hangs the runner (see TClusterSupervisor's own note). }
     function BuildWorker: TCacheWorker;
+    { Build the worker that would be index AIndex, so a test can bind two of
+      them without forking and assert they listen on distinct ports. }
+    function BuildWorkerAt(AIndex: Integer): TCacheWorker;
     { The port worker AIndex binds: base + index when a base port was given. }
     function PortOf(AIndex: Integer): Integer;
     property Budget: TCacheBudget read FBudget;
@@ -247,7 +250,16 @@ end;
 
 function TCacheClusterSupervisor.BuildWorker: TCacheWorker;
 begin
-  Result := TCacheWorker.Create(PortOf(WorkerIndex), FStoreConfig);
+  Result := BuildWorkerAt(WorkerIndex);
+end;
+
+function TCacheClusterSupervisor.BuildWorkerAt(AIndex: Integer): TCacheWorker;
+begin
+  { THE PORT IS PER WORKER (PortOf), so worker AIndex binds its own address.
+    Exposed so a test can build worker 0 and worker 1 and see them LISTEN on
+    two different ports without forking - a forked fpcunit test hangs the
+    runner (see TestBusCluster). }
+  Result := TCacheWorker.Create(PortOf(AIndex), FStoreConfig);
 end;
 
 function TCacheClusterSupervisor.CreateWorker: IClusterWorker;

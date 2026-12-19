@@ -32,6 +32,10 @@ type
       be able to address one worker - base + index, not one shared address. }
     procedure TheCacheSupervisorChoosesPerWorkerPorts;
     procedure EachWorkerGetsItsOwnPort;
+    { THE LAST MILE: two workers built as worker 0 and worker 1 LISTEN on two
+      distinct ports. No fork (a forked fpcunit test hangs the runner): build
+      both through BuildWorkerAt and bind them for real. }
+    procedure TwoWorkersListenOnDistinctPorts;
   end;
 
 implementation
@@ -225,6 +229,40 @@ begin
   Sup := TCacheClusterSupervisor.Create(0, 2, Cfg);
   try
     AssertEquals('ephemeral stays ephemeral', 0, Sup.PortOf(0));
+  finally
+    Sup.Free;
+  end;
+end;
+
+procedure TCacheWorkerTest.TwoWorkersListenOnDistinctPorts;
+const
+  Base = 17800;
+var
+  Cfg: TCacheStoreConfig;
+  Sup: TCacheClusterSupervisor;
+  W0, W1: TCacheWorker;
+begin
+  { BuildWorkerAt is the fork-free seam: it builds the worker that index would
+    be, so both can be bound for real and their ports asserted. A regression
+    that sent every worker back to one shared port would fail here. }
+  Cfg := DefaultCacheStoreConfig;
+  Sup := TCacheClusterSupervisor.Create(Base, 2, Cfg);
+  try
+    W0 := Sup.BuildWorkerAt(0);
+    W1 := Sup.BuildWorkerAt(1);
+    try
+      AssertTrue('worker 0 listens: ' + IntToStr(Base), W0.Listen);
+      AssertTrue('worker 1 listens: ' + IntToStr(Base + 1), W1.Listen);
+      AssertEquals('worker 0 bound the base port', Base, W0.BoundPort);
+      AssertEquals('worker 1 bound base + 1', Base + 1, W1.BoundPort);
+      AssertTrue('and they are distinct addresses a client can hash between',
+        W0.BoundPort <> W1.BoundPort);
+    finally
+      W0.Stop;
+      W1.Stop;
+      W0.Free;
+      W1.Free;
+    end;
   finally
     Sup.Free;
   end;
