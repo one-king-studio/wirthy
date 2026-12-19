@@ -14,6 +14,8 @@
 .RECIPEPREFIX = >
 
 FPC      ?= fpc
+CC       ?= cc
+AR       ?= ar
 
 # Optional project-local compiler config.
 #
@@ -89,6 +91,16 @@ FU_TESTS := $(FU) -Fu$(TESTS) -Fu$(EXAMPLES)
 MBEDTLS_DIR := $(WIRTHY_MBEDTLS_DIR)
 TLS_LDFLAGS := $(WIRTHY_TLS_LDFLAGS)
 
+# SQLite: the vendored amalgamation, compiled to build/lib/libsqlite3.a by
+# `make libsqlite`. The path comes from wirthy.mk and is added only when the
+# amalgamation is present, so a checkout without it still builds the
+# memory-only cache.
+SQLITE_DIR := $(WIRTHY_SQLITE_DIR)
+SQLITE_LIBDIR := $(WIRTHY_SQLITE_LIBDIR)
+SQLITE_AR := $(SQLITE_LIBDIR)/libsqlite3.a
+SQLITE_LDFLAGS := $(WIRTHY_SQLITE_LDFLAGS)
+SQLITE_CCFLAGS := -O2 -fPIC -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5
+
 ASYNC_SRCS := $(filter-out %.Test.pas,$(wildcard $(SRC)/async/*.pas))
 # Unit tests are COLOCATED: src/support/Arena.pas has src/support/Arena.Test.pas
 # beside it, and src/async/AsyncFuture.pas has AsyncFuture.Test.pas (a dotted
@@ -116,7 +128,7 @@ else
 TESTARGS += --all
 endif
 
-.PHONY: all server test test-leak async-isolation cache-isolation check watch release clean help mem-probe buf-probe poc
+.PHONY: all server test test-leak async-isolation cache-isolation check watch release clean help mem-probe buf-probe poc libsqlite
 
 all: server
 
@@ -174,7 +186,7 @@ log-bench:
 # just the bus.
 bus-cluster: $(EXAMPLES)/bus_cluster.pas
 > @mkdir -p $(RELEASE_BIN) $(RELUNITS)
-> $(FPC) $(FPCARGS) $(RELEASE) $(TLS_LDFLAGS) $(FU) -FU$(RELUNITS) \
+> $(FPC) $(FPCARGS) $(RELEASE) $(TLS_LDFLAGS) $(SQLITE_LDFLAGS) $(FU) -FU$(RELUNITS) \
 >     -FE$(RELEASE_BIN) -o$(RELEASE_BIN)/bus-cluster $(EXAMPLES)/bus_cluster.pas
 > @$(RELEASE_BIN)/bus-cluster 18200 /tmp/bus_cluster.txt 2 3000 & \
 >    sleep 1; curl -s -o /dev/null http://127.0.0.1:18200/publish || true; wait
@@ -202,6 +214,17 @@ poc: server $(DEBUG_BIN)/loadgen
 #
 # SCALE multiplies the per-measurement duration. 1 is about three minutes;
 # `make bench SCALE=0.2` is a quick pass.
+# Build the vendored SQLite static archive; fetches the amalgamation if missing.
+libsqlite: $(SQLITE_AR)
+
+$(SQLITE_AR): $(SQLITE_DIR)/sqlite3.c
+> @mkdir -p $(SQLITE_LIBDIR)
+> $(CC) $(SQLITE_CCFLAGS) -c -o $(SQLITE_LIBDIR)/sqlite3.o $<
+> $(AR) rcs $@ $(SQLITE_LIBDIR)/sqlite3.o
+
+$(SQLITE_DIR)/sqlite3.c:
+> @scripts/fetch-sqlite.sh
+
 bench: release
 > @chmod +x scripts/bench_all.sh scripts/bench.sh scripts/poc.sh \
 >     scripts/scale_workers.sh scripts/logcost.sh
@@ -210,18 +233,18 @@ bench: release
 
 $(DEBUG_BIN)/wirthy-server: $(APPS)/server/WirthyServer.lpr $(LIB_SRCS)
 > @mkdir -p $(DEBUG_BIN) $(DBGUNITS)
-> $(FPC) $(FPCARGS) $(DEBUG) $(TLS_LDFLAGS) $(FU) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
+> $(FPC) $(FPCARGS) $(DEBUG) $(TLS_LDFLAGS) $(SQLITE_LDFLAGS) $(FU) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
 
 server: $(DEBUG_BIN)/wirthy-server
 > @echo "built $(DEBUG_BIN)/wirthy-server"
 
 $(DEBUG_BIN)/wirthy-tests: $(TESTS)/WirthyTests.pas $(TEST_SRCS) $(LIB_SRCS)
 > @mkdir -p $(DEBUG_BIN) $(DBGUNITS)
-> $(FPC) $(FPCARGS) $(DEBUG) $(TLS_LDFLAGS) $(FU_TESTS) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
+> $(FPC) $(FPCARGS) $(DEBUG) $(TLS_LDFLAGS) $(SQLITE_LDFLAGS) $(FU_TESTS) -FU$(DBGUNITS) -FE$(DEBUG_BIN) -o$@ $<
 
 $(DEBUG_BIN)/wirthy-tests-leak: $(TESTS)/WirthyTests.pas $(TEST_SRCS) $(LIB_SRCS)
 > @mkdir -p $(DEBUG_BIN) $(LEAKUNITS)
-> $(FPC) $(FPCARGS) $(LEAKFLAGS) $(TLS_LDFLAGS) $(FU_TESTS) -FU$(LEAKUNITS) -FE$(DEBUG_BIN) -o$@ $<
+> $(FPC) $(FPCARGS) $(LEAKFLAGS) $(TLS_LDFLAGS) $(SQLITE_LDFLAGS) $(FU_TESTS) -FU$(LEAKUNITS) -FE$(DEBUG_BIN) -o$@ $<
 
 test: $(DEBUG_BIN)/wirthy-tests
 > $(DEBUG_BIN)/wirthy-tests $(TESTARGS)
@@ -273,7 +296,7 @@ watch:
 
 $(RELEASE_BIN)/wirthy-server: $(APPS)/server/WirthyServer.lpr $(LIB_SRCS)
 > @mkdir -p $(RELEASE_BIN) $(RELUNITS)
-> $(FPC) $(FPCARGS) $(RELEASE) $(TLS_LDFLAGS) $(FU) -FU$(RELUNITS) -FE$(RELEASE_BIN) -o$@ $<
+> $(FPC) $(FPCARGS) $(RELEASE) $(TLS_LDFLAGS) $(SQLITE_LDFLAGS) $(FU) -FU$(RELUNITS) -FE$(RELEASE_BIN) -o$@ $<
 
 release: $(RELEASE_BIN)/wirthy-server
 > @echo "built $(RELEASE_BIN)/wirthy-server"

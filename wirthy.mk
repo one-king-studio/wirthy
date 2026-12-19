@@ -52,6 +52,21 @@ wirthy-fu = $(foreach lib,$(call wirthy-closure,$(1)),-Fu$(WIRTHY_SRC)/$(lib))
 # consumer that wants the lot (the `server` closure) ends up with.
 wirthy-fu-all = $(foreach lib,$(WIRTHY_LIBS),-Fu$(WIRTHY_SRC)/$(lib))
 
+# --- SQLite ---------------------------------------------------------------
+#
+# The vendored amalgamation is fetched into deps/sqlite3/ by
+# scripts/fetch-sqlite.sh and is NOT committed (deps/ is gitignored). Compiled
+# to build/lib/libsqlite3.a by `make libsqlite`, and the library path is added
+# only when the amalgamation is actually there - a checkout without it must
+# still build the memory-only cache.
+WIRTHY_SQLITE_DIR ?= $(WIRTHY_DIR)/deps/sqlite3
+WIRTHY_SQLITE_LIBDIR ?= $(WIRTHY_DIR)/build/lib
+ifneq ($(wildcard $(WIRTHY_SQLITE_DIR)/sqlite3.c),)
+WIRTHY_SQLITE_LDFLAGS := -Fl$(WIRTHY_SQLITE_LIBDIR)
+else
+WIRTHY_SQLITE_LDFLAGS :=
+endif
+
 # --- TLS ------------------------------------------------------------------
 #
 # mbedTLS is fetched into deps/ by scripts/fetch-tls.sh and is NOT committed, so
