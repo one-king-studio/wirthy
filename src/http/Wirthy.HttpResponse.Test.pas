@@ -67,6 +67,9 @@ type
     procedure RefusesHeaderAfterBodyStarted;
     procedure RefusesTooManyHeaders;
     procedure ReturnsZeroWhenHeadDoesNotFit;
+    { A heap body followed by an arena body used to leave FBodyOwned stuck
+      True on arena memory, so ReleaseBody FreeMem'd the arena. }
+    procedure HeapBodyThenArenaBodyDoesNotFreeTheArena;
   end;
 
 implementation
@@ -465,6 +468,23 @@ begin
       Raised := True;
   end;
   AssertTrue('AppendHeader refuses splitting too', Raised);
+end;
+
+procedure THttpResponseTest.HeapBodyThenArenaBodyDoesNotFreeTheArena;
+var
+  Big, Small: AnsiString;
+begin
+  { THE BUG THIS PINS: SetBodyText took the heap path for a body over the arena
+    (FBodyOwned := True) and the arena path for a small one without clearing
+    it, so ReleaseBody FreeMem'd an arena pointer - an access violation in the
+    allocator far from the cause. Reproduced before the fix. }
+  SetLength(Big, 200 * 1024);
+  FillChar(Big[1], 200 * 1024, Ord('z'));
+  FResp.SetBodyText(Big);
+  Small := 'small';
+  FResp.SetBodyText(Small);
+  FResp.ReleaseBody;
+  AssertEquals('the small body was served', PtrUInt(5), FResp.Body.Len);
 end;
 
 initialization

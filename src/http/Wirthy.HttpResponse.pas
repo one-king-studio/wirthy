@@ -380,6 +380,13 @@ var
   P: PByte;
 begin
   FBodyStarted := True;
+  { A RESPONSE HAS ONE BODY: release whatever this record owned before setting a
+    new one. Without this, a heap body (over the arena) followed by an ARENA
+    body left FBodyOwned True pointing at arena memory, and the next ReleaseBody
+    FreeMem'd the arena - access violation in the allocator, nowhere near the
+    cause. Reproduced: SetBodyText(200 KiB) then SetBodyText('small') then
+    ReleaseBody segfaulted. }
+  ReleaseBody;
   { The arena is sized for HEADERS, not bodies. A body that does not fit is
     copied to the heap rather than raising: a handler setting a 64 KiB body is
     legitimate, and raising here escaped the reactor loop and killed the whole
@@ -398,6 +405,10 @@ begin
     FBody.Len := PtrUInt(Length(AText));
     FBodyOwned := True;
   end;
+  { ReleaseBody above already cleared it; this states the intent for the arena
+    path explicitly. }
+  if FBody.P = nil then
+    FBodyOwned := False;
   FMode := bmFixed;
   FFixedLen := Int64(FBody.Len);
   FChunked := False;
