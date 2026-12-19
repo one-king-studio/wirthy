@@ -12,7 +12,7 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry,
   Wirthy.Slice, Wirthy.NetListen, Wirthy.EventBus, Wirthy.CacheStore,
-  Wirthy.CacheProtocol, Wirthy.CacheWorker;
+  Wirthy.ClusterSupervisor, Wirthy.CacheProtocol, Wirthy.CacheWorker;
 
 type
   TCacheWorkerTest = class(TTestCase)
@@ -28,6 +28,10 @@ type
       worker accounts against it. }
     procedure TheSupervisorCreatesOneBudgetBeforeTheFork;
     procedure EveryWorkerTheSupervisorBuildsSharesThatBudget;
+    { PER-WORKER PORTS: the client hashes the key to find the owner, so it must
+      be able to address one worker - base + index, not one shared address. }
+    procedure TheCacheSupervisorChoosesPerWorkerPorts;
+    procedure EachWorkerGetsItsOwnPort;
   end;
 
 implementation
@@ -180,6 +184,47 @@ begin
       W1.Free;
       W2.Free;
     end;
+  finally
+    Sup.Free;
+  end;
+end;
+
+procedure TCacheWorkerTest.TheCacheSupervisorChoosesPerWorkerPorts;
+var
+  Cfg: TCacheStoreConfig;
+  Sup: TCacheClusterSupervisor;
+begin
+  { NOT SO_REUSEPORT, NOT a shared fd: the sharding contract is that a client
+    that hashes can name a worker. }
+  Cfg := DefaultCacheStoreConfig;
+  Sup := TCacheClusterSupervisor.Create(7400, 4, Cfg);
+  try
+    AssertEquals('per-worker ports', Ord(csPerWorkerPort), Ord(Sup.Strategy));
+  finally
+    Sup.Free;
+  end;
+end;
+
+procedure TCacheWorkerTest.EachWorkerGetsItsOwnPort;
+var
+  Cfg: TCacheStoreConfig;
+  Sup: TCacheClusterSupervisor;
+begin
+  { base + index, so four workers are four addresses a client can hash to. }
+  Cfg := DefaultCacheStoreConfig;
+  Sup := TCacheClusterSupervisor.Create(7400, 4, Cfg);
+  try
+    AssertEquals('worker 0', 7400, Sup.PortOf(0));
+    AssertEquals('worker 1', 7401, Sup.PortOf(1));
+    AssertEquals('worker 2', 7402, Sup.PortOf(2));
+    AssertEquals('worker 3', 7403, Sup.PortOf(3));
+  finally
+    Sup.Free;
+  end;
+  { A base of 0 (let the kernel choose) cannot be offset - it stays 0. }
+  Sup := TCacheClusterSupervisor.Create(0, 2, Cfg);
+  try
+    AssertEquals('ephemeral stays ephemeral', 0, Sup.PortOf(0));
   finally
     Sup.Free;
   end;

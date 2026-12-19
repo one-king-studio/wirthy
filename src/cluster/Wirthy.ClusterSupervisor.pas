@@ -111,7 +111,12 @@ type
   TBusConfigure = procedure(ABus: IBus);
 
   { Chosen per platform; not user-selectable. }
-  TClusterStrategy = (csReusePort, csSharedFd);
+  { csPerWorkerPort: each worker binds its OWN port, base + its index, and the
+    client hashes the key to find the owner (client-side sharding). No
+    SO_REUSEPORT, no shared descriptor - a client that hashes can address one
+    worker directly. For a cache, where the key space is sharded across workers
+    and a client is expected to compute the owner. }
+  TClusterStrategy = (csReusePort, csSharedFd, csPerWorkerPort);
 
   TClusterSupervisor = class
   private
@@ -119,7 +124,6 @@ type
     { App-supplied hook, fired on every worker's bus after it exists. See
       TBusConfigure for why this is not part of the worker's own creation. }
     FBusConfigure: TBusConfigure;
-    FStrategy: TClusterStrategy;
     FSharedFd: Integer;
     FChildren: array of TPid;
     FRestarts: Integer;
@@ -158,6 +162,16 @@ type
   protected
     { The port every worker binds, and the one the shared listener is bound to. }
     FPort: Integer;
+    FStrategy: TClusterStrategy;
+    { WHICH worker this process is, 0-based. Set in the CHILD by SpawnWorker
+      before RunWorker, so a subclass's CreateWorker can compute a per-worker
+      port (csPerWorkerPort: FPort + WorkerIndex). In single-worker mode it is 0. }
+    property WorkerIndex: Integer read FWorkerIndex;
+    property WorkerCount: Integer read FWorkers;
+    { The strategy this deployment uses. Defaults per platform; a subclass may
+      override ChooseStrategy (a cache deployment picks csPerWorkerPort). Called
+      once from the constructor - before any fork. }
+    function ChooseStrategy: TClusterStrategy; virtual;
     { THE SEAM. Build this deployment's worker: called in the CHILD, after the
       fork, so a worker never shares an address space with its siblings.
 
@@ -299,12 +313,17 @@ begin
   {$endif}
 end;
 
+function TClusterSupervisor.ChooseStrategy: TClusterStrategy;
+begin
+  Result := DefaultClusterStrategy;
+end;
+
 constructor TClusterSupervisor.Create(APort, AWorkers: Integer);
 begin
   inherited Create;
   FPort := APort;
   FWorkers := ResolveWorkerCount(AWorkers);
-  FStrategy := DefaultClusterStrategy;
+  FStrategy := ChooseStrategy;
   FSharedFd := -1;
   FChildren := nil;
   FRestarts := 0;

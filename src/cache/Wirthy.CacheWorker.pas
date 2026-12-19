@@ -77,8 +77,15 @@ type
     { THE SEAM, exposed so the budget wiring can be ASSERTED without forking: a
       forked test hangs the runner (see TClusterSupervisor's own note). }
     function BuildWorker: TCacheWorker;
+    { The port worker AIndex binds: base + index when a base port was given. }
+    function PortOf(AIndex: Integer): Integer;
     property Budget: TCacheBudget read FBudget;
   protected
+    { PER-WORKER PORTS. The cache is sharded by key: the client hashes with
+      CacheKeyHash/CacheOwnerOf and must be able to reach the OWNER, so each
+      worker binds base + its index. SO_REUSEPORT would give one address and
+      the kernel's choice - a client could not pick a worker. }
+    function ChooseStrategy: TClusterStrategy; override;
     function CreateWorker: IClusterWorker; override;
   end;
 
@@ -218,9 +225,29 @@ begin
   inherited;
 end;
 
+function TCacheClusterSupervisor.ChooseStrategy: TClusterStrategy;
+begin
+  { ALWAYS per-worker ports, on every platform: the sharding contract is that a
+    client that hashes can name a worker. csReusePort and csSharedFd both mean
+    "one address, the kernel picks" - which is the wrong model for a sharded
+    cache. }
+  Result := csPerWorkerPort;
+end;
+
+function TCacheClusterSupervisor.PortOf(AIndex: Integer): Integer;
+begin
+  { base + index. A port of 0 means "let the kernel choose" and cannot be
+    offset, so a 0 stays 0 for the single-worker case; every other base gets a
+    distinct port per worker. }
+  if FPort <= 0 then
+    Result := FPort
+  else
+    Result := FPort + AIndex;
+end;
+
 function TCacheClusterSupervisor.BuildWorker: TCacheWorker;
 begin
-  Result := TCacheWorker.Create(FPort, FStoreConfig);
+  Result := TCacheWorker.Create(PortOf(WorkerIndex), FStoreConfig);
 end;
 
 function TCacheClusterSupervisor.CreateWorker: IClusterWorker;

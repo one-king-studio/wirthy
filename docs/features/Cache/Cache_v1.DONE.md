@@ -492,11 +492,13 @@ amended in place rather than forked.
       reorder buffer, no second copy of each frame. The reasoning and the
       rejected alternatives are in SPEC § *Sharding* 1.
 
-      **STILL TO BUILD:** a port per worker. The supervisor gives every worker
-      the SAME port under `SO_REUSEPORT`; direct needs `port = base + index`
-      (or a distinct `BindHost`), and `CreateWorker` takes no index —
-      `FWorkerIndex` is set in the child but private, so the index must reach
-      the seam. And one small decision: what a misrouted key answers
+      **BUILT (2026-12-19): a port per worker.** `TClusterStrategy` gained
+      `csPerWorkerPort`, `TClusterSupervisor.ChooseStrategy` is overridable and
+      `WorkerIndex`/`WorkerCount` reach the `CreateWorker` seam;
+      `TCacheClusterSupervisor` chooses `csPerWorkerPort` and builds worker *i*
+      at `FPort + i` (`PortOf`). Tested: strategy is per-worker, ports are
+      7400…7403 for a base of 7400, and a base of 0 stays ephemeral.
+      **Still open, one small decision:** what a misrouted key answers
       (`MOVED <owner> <host>:<port>` is the cheap net — one hash, 111 ns, no
       IPC; a multi-key command spanning owners is a `CROSSSLOT`-style refusal).
 - [x] **Shared budget** — one global atomic `BytesUsed` in a small
