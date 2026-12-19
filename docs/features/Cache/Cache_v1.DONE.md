@@ -321,6 +321,69 @@ The socket-measured p99 above is the round-trip floor plus ~1–2 µs.
 - **No `cache` command-line application** — the cache is a library;
   `examples/cache_server.pas` is the smallest program that puts it on a socket.
 
+### The cache behind an HTTP route — `scripts/bench.sh` `/cache` rows
+
+`apps/server/WirthyServer.lpr` serves `/cache?n=BYTES` from a `TCacheStore`
+(one per worker process, mutated on the reactor thread — the cache's whole
+threading design). It exists to price a **cache hit on a real HTTP route**
+against the two other body sources at matched sizes: `/big` generates the body,
+`/static` reads a file.
+
+Release build, wrk -t2, c=50, 3 s:
+
+| route | REQ/s | BYTES/s | p95 | PEAK_KB |
+| --- | --- | --- | --- | --- |
+| /big 1 KiB | 81.2k | 93.5 MB/s | 1.2 ms | 5,220 |
+| **/cache 1 KiB (hit)** | **81.0k** | **93.3 MB/s** | 1.2 ms | 5,632 |
+| /static 1 KiB file | 46.1k | 53.8 MB/s | 2.1 ms | 5,376 |
+| /big 64 KiB | 29.3k | 1.92 GB/s | 3.4 ms | 8,928 |
+| **/cache 64 KiB (hit)** | **31.0k** | **2.04 GB/s** | 3.2 ms | 8,816 |
+| /static 64 KiB file | 15.7k | 1.03 GB/s | 6.1 ms | 6,116 |
+| /big 1 MiB | 680 | 713 MB/s | 143 ms | 59,052 |
+| **/cache 1 MiB (hit)** | **2,392** | **2.51 GB/s** | 41 ms | 58,196 |
+| /static 1 MiB file | 1,280 | 1.35 GB/s | 47 ms | 6,056 |
+
+**What the rows say.** At 1 KiB the three are the reactor (the body fits the
+arena, so nothing is copied); `/static` is half `/cache` at 64 KiB because it
+pays a file read on top. At 1 MiB the difference is a **copy** — and the cache
+wins (2,392 vs 1,280) only because of the optimisation below.
+
+**The optimisation: a borrowed body, `TResponse.SetBodyView`.** A cache hit's
+value is a VIEW into the store's block (no copy on the GET). `SetBodyView(P,
+Len)` points the response at those bytes instead of `SetBodyText` copying them
+into an arena-or-heap body — and the response is serialised in the same turn
+(`THttpDispatcher.SerialiseFResp` → `BuildResponseFromTo` copies into the
+connection's write buffer before returning), so the borrow is live when it is
+read. Measured, 1 MiB: **651 → 2,392 req/s (3.7×)**, p95 147 → 41 ms. At 1 KiB
+nothing changes: the body already fit the arena.
+
+**The cost it removes is the fresh allocation, not the memset.** Per call at
+1 MiB: `FillChar` 15 µs, `Move` 80 µs, but a *fresh* 1 MiB `SetLength`+`FillChar`
+440 µs and `GetMem(1 MiB)`+`Move`+`FreeMem` 555 µs — the faults on newly mapped
+pages. `/cache` was paying two of those per response (store → string, string →
+body); the borrow removes both.
+
+**What it does NOT remove: the peak memory.** At 1 MiB PEAK_KB is still ~58 MB —
+50 concurrent responses × a 1 MiB connection write buffer. Removing that needs
+`writev`/`sendmsg` (head + store slice as two iovecs) in the reactor's write
+path, plus a view surviving a partial write across turns; **not built**.
+`/static` stays at 6 MB because it streams through a bounded buffer.
+
+**`SetBodyView` is a cache optimisation, not a general pattern.** It needs three
+things at once: bytes that already exist in memory, a body past the arena
+(> 64 KiB), and a synchronous handler (a park/offload resumes in `OnResume`
+where the borrowed owner is gone). Checked against every `SetBodyText` site in
+the tree — `/probe`'s target is borrowable but ~6 bytes (arena path), `/json`
+and `/toml` encode into a local string, `/big` generates, `/static` streams — the
+cache route is the only place it pays. `SetBodyText` stays the default.
+
+**A bug this found and fixed:** `SetBodyText`'s arena path never cleared
+`FBodyOwned`, so a heap body (> arena) followed by a small arena body left the
+flag `True` on arena memory and the next `ReleaseBody` `FreeMem`'d the arena —
+reproduced (`SetBodyText(200 KiB)` → `SetBodyText('small')` → `ReleaseBody`
+segfaulted). Fixed in `SetBodyText` (`ReleaseBody` first); pinned by
+`HeapBodyThenArenaBodyDoesNotFreeTheArena`.
+
 ### Transcript — `examples/cache_server.pas` and a raw RESP client
 
 ```
