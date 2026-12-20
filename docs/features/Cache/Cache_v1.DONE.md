@@ -531,9 +531,26 @@ amended in place rather than forked.
       connection does not hold 1 MiB.
       **NOT DONE: the BLOB path for a value over the cap** — that is the disk
       mode, below.
-- [ ] **Disk mode** — SQLite: vendored amalgamation + static archive + direct
+- [~] **Disk mode** — SQLite: vendored amalgamation + static archive + direct
       binding ([hildi](https://github.com/one-king-studio/hildi) — `HildiSQLITE` is the reference), `PRAGMA
       journal_mode=WAL`, BLOB columns, `user_version` migrations, chmod 0600.
+
+      **BUILT (2026-12-19/20):** `scripts/fetch-sqlite.sh` (3.53.4, checksummed),
+      the `libsqlite` archive rule, `Wirthy.Sqlite` (direct binding) + its linklib
+      directives, `Wirthy.SqliteDb` (`TWirthyDb`: a POOL of readers and ONE
+      serialized writer, `ExecTxn` atomic, WAL on/all-connections, `user_version`
+      v1 = the `kv` table, 0600, parameterised blob Get/Set/Delete),
+      `Wirthy.SqliteJob` (`TSqliteJob`: an offloadable `TWorkJob` for the work
+      pool — the non-blocking bridge's job half), and `Wirthy.CacheDisk`
+      (`TCacheDisk`: the disk-mode store, TTL semantics matching the memory
+      store, injected clock). 15 + 8 + 2 tests. `TWorkJob`/`SubmitJob` added to
+      `src/work` as the generic offload seam.
+      **NOT DONE: the reactor park half of the bridge** — the reactor's
+      `BindProtocol` passes `nil` for `IProtocolHost`, so a cache protocol has
+      no host to park on; the HTTP reactor supplies its own host, the cache
+      worker does not yet. Until that exists `TCacheDisk` is called
+      synchronously (which is what the tests and `TSqliteJob`'s tests do).
+      **NOT DONE: hybrid mode** and wiring the disk mode into `CacheProtocol`.
 - [ ] **Hybrid mode** — RAM is a cache of SQLite rows; a SET writes SQLite and
       RAM; an LRU eviction drops it from RAM, not from the world.
 - [ ] **Not the cache: the queue** — `src/queue`, its own feature. See
