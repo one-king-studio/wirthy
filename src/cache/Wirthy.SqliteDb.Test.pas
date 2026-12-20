@@ -15,7 +15,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  {$ifdef unix}BaseUnix,{$endif} Wirthy.SqliteDb;
+  {$ifdef unix}BaseUnix,{$endif} Wirthy.SqliteDb, Wirthy.WorkPool, Wirthy.SqliteJob;
 
 type
   TWirthyDbTest = class(TTestCase)
@@ -34,6 +34,10 @@ type
     procedure AReaderSeesACommittedWrite;
     procedure ReadersArePooledAndReturned;
     procedure TheFileIsOwnerOnly;
+    { THE BRIDGE TO THE POOL: a TSqliteJob runs off the reactor on a pool
+      thread and reports a status and a body back as a TWorkOutcome. }
+    procedure AJobRunsOnThePoolAndReportsTheResult;
+    procedure ARaisingJobReports500WithTheMessage;
   end;
 
 implementation
@@ -210,6 +214,94 @@ begin
     AssertEquals('mode is 0600 (no group/other bits)', 0, St.st_mode and &077);
     {$endif}
   finally
+    Db.Free;
+  end;
+end;
+
+procedure TWirthyDbTest.AJobRunsOnThePoolAndReportsTheResult;
+var
+  Db: TWirthyDb;
+  Pool: TWorkPool;
+  Out_: TWorkOutcome;
+  Waited: Integer;
+  Ok: Boolean;
+begin
+  { The whole point: a sqlite call is submitted to the pool and its outcome
+    comes back to whoever is parked on it. Here we poll Take directly - the
+    reactor would be the one parked. }
+  Db := NewDb;
+  Pool := TWorkPool.Create(1);
+  try
+    AssertTrue('the write job was accepted',
+      Pool.SubmitJob(7, TSqliteJob.Create(Db, sjWrite,
+        'INSERT INTO kv (k, v) VALUES (''p'', ''pool'')')));
+    Ok := False;
+    for Waited := 1 to 2000 do
+    begin
+      if Pool.Take(Out_) then
+      begin
+        Ok := True;
+        Break;
+      end;
+      Sleep(1);
+    end;
+    AssertTrue('the write outcome arrived', Ok);
+    AssertEquals('for the slot it was submitted on', 7, Out_.Slot);
+    AssertEquals('with a 200 status', 200, Integer(Out_.Status));
+
+    { Now a read job: the value it read comes back in the body. }
+    AssertTrue('the read job was accepted',
+      Pool.SubmitJob(8, TSqliteJob.Create(Db, sjReadText,
+        'SELECT v FROM kv WHERE k = ''p''')));
+    Ok := False;
+    for Waited := 1 to 2000 do
+    begin
+      if Pool.Take(Out_) then
+      begin
+        Ok := True;
+        Break;
+      end;
+      Sleep(1);
+    end;
+    AssertTrue('the read outcome arrived', Ok);
+    AssertEquals('the read value is in the body', 'pool', Out_.Body);
+  finally
+    Pool.Free;
+    Db.Free;
+  end;
+end;
+
+procedure TWirthyDbTest.ARaisingJobReports500WithTheMessage;
+var
+  Db: TWirthyDb;
+  Pool: TWorkPool;
+  Out_: TWorkOutcome;
+  Waited: Integer;
+  Ok: Boolean;
+begin
+  { A failing statement is the job's 500 with the ENGINE's message - never a
+    generic one, and never an exception escaping the worker thread. }
+  Db := NewDb;
+  Pool := TWorkPool.Create(1);
+  try
+    AssertTrue('the bad job was accepted',
+      Pool.SubmitJob(1, TSqliteJob.Create(Db, sjWrite, 'INSERT INTO nope VALUES (1)')));
+    Ok := False;
+    for Waited := 1 to 2000 do
+    begin
+      if Pool.Take(Out_) then
+      begin
+        Ok := True;
+        Break;
+      end;
+      Sleep(1);
+    end;
+    AssertTrue('an outcome arrived', Ok);
+    AssertEquals('a 500 status', 500, Integer(Out_.Status));
+    AssertTrue('carrying the engine message: ' + Out_.Body,
+      Pos('nope', Out_.Body) > 0);
+  finally
+    Pool.Free;
     Db.Free;
   end;
 end;
