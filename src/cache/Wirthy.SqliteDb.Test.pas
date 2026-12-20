@@ -38,6 +38,11 @@ type
       thread and reports a status and a body back as a TWorkOutcome. }
     procedure AJobRunsOnThePoolAndReportsTheResult;
     procedure ARaisingJobReports500WithTheMessage;
+    { THE CACHE'S KEY OPERATIONS: bytes, parameterised, binary-safe. }
+    procedure BlobsRoundTripIncludingNulBytes;
+    procedure GetBlobOfAMissingKeyIsFalse;
+    procedure DeleteBlobReportsWhetherARowWent;
+    procedure SetBlobUpserts;
   end;
 
 implementation
@@ -302,6 +307,79 @@ begin
       Pos('nope', Out_.Body) > 0);
   finally
     Pool.Free;
+    Db.Free;
+  end;
+end;
+
+procedure TWirthyDbTest.BlobsRoundTripIncludingNulBytes;
+var
+  Db: TWirthyDb;
+  Key, Val, GotVal: AnsiString;
+  Exp, GotExp: Int64;
+begin
+  { Keys and values are BYTES (SPEC decision 2): an embedded NUL must survive,
+    which it does only because these bind with sqlite3_bind_blob + a length,
+    never as text. }
+  Db := NewDb;
+  try
+    Key := 'k' + #0 + 'y';
+    Val := 'a' + #0 + 'b';
+    Db.SetBlob(Key, Val, 12345);
+    AssertTrue('the blob is found', Db.GetBlob(Key, GotExp, GotVal));
+    AssertEquals('value with its NUL intact', Val, GotVal);
+    AssertEquals('expire_at round-trips', Int64(12345), GotExp);
+  finally
+    Db.Free;
+  end;
+end;
+
+procedure TWirthyDbTest.GetBlobOfAMissingKeyIsFalse;
+var
+  Db: TWirthyDb;
+  Exp: Int64;
+  Val: AnsiString;
+begin
+  Db := NewDb;
+  try
+    AssertFalse('no such key', Db.GetBlob('nope', Exp, Val));
+  finally
+    Db.Free;
+  end;
+end;
+
+procedure TWirthyDbTest.DeleteBlobReportsWhetherARowWent;
+var
+  Db: TWirthyDb;
+  Exp: Int64;
+  Val: AnsiString;
+begin
+  Db := NewDb;
+  try
+    Db.SetBlob('k', 'v', 0);
+    AssertTrue('the first delete removed a row', Db.DeleteBlob('k'));
+    AssertFalse('the second removed nothing', Db.DeleteBlob('k'));
+    AssertFalse('and the key is gone', Db.GetBlob('k', Exp, Val));
+  finally
+    Db.Free;
+  end;
+end;
+
+procedure TWirthyDbTest.SetBlobUpserts;
+var
+  Db: TWirthyDb;
+  Exp: Int64;
+  Val: AnsiString;
+begin
+  Db := NewDb;
+  try
+    Db.SetBlob('k', 'first', 0);
+    Db.SetBlob('k', 'second', 99);
+    AssertTrue('still one key', Db.GetBlob('k', Exp, Val));
+    AssertEquals('the value was replaced', 'second', Val);
+    AssertEquals('and the deadline replaced too', Int64(99), Exp);
+    AssertEquals('one row, not two', Int64(1),
+      Db.ReadInt64('SELECT count(*) FROM kv'));
+  finally
     Db.Free;
   end;
 end;

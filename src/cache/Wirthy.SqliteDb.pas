@@ -86,6 +86,17 @@ type
     function ReadText(const ASql: string; const ADefault: string = ''): string;
     procedure ExecRead(const ASql: string);
 
+    { ---- THE CACHE'S OWN KEY OPERATIONS, PARAMETERISED -------------------
+      Keys and values are BYTES (SPEC decision 2), so these bind with
+      sqlite3_bind_blob - never text, which would truncate at a NUL. The
+      parameters are bound, never interpolated: a key is client-supplied.
+      GetBlob is a read (pooled reader); SetBlob and DeleteBlob are writes
+      (serialized on the one writer). }
+    function GetBlob(const AKey: AnsiString; out AExpireAt: Int64;
+      out AValue: AnsiString): Boolean;
+    procedure SetBlob(const AKey, AValue: AnsiString; AExpireAt: Int64);
+    function DeleteBlob(const AKey: AnsiString): Boolean;
+
     { PRAGMA journal_mode - 'wal' when WAL really is on. Read back rather than
       assumed: SQLite can silently refuse (e.g. inside a transaction). }
     function JournalMode: string;
@@ -374,6 +385,104 @@ end;
 function TWirthyDb.SchemaVersion: Int64;
 begin
   Result := ReadInt64('PRAGMA user_version');
+end;
+
+function TWirthyDb.GetBlob(const AKey: AnsiString; out AExpireAt: Int64;
+  out AValue: AnsiString): Boolean;
+var
+  Db: Psqlite3;
+  St: Psqlite3_stmt;
+  Rc: cint;
+  P: Pointer;
+  N: Integer;
+begin
+  Result := False;
+  AExpireAt := 0;
+  AValue := '';
+  Db := CheckoutReader;
+  try
+    Rc := sqlite3_prepare_v2(Db,
+      'SELECT v, expire_at FROM kv WHERE k = ?', -1, @St, nil);
+    if Rc <> SQLITE_OK then
+      Fail(Db, 'prepare get');
+    try
+      { Length -1 with SQLITE_TRANSIENT: the binding copies the bytes, and the
+        explicit length is what makes an embedded NUL safe (text would stop). }
+      sqlite3_bind_blob(St, 1, @AKey[1], Length(AKey), SQLiteTransient);
+      if sqlite3_step(St) <> SQLITE_ROW then
+        Exit;
+      AExpireAt := sqlite3_column_int64(St, 1);
+      P := sqlite3_column_blob(St, 0);
+      N := sqlite3_column_bytes(St, 0);
+      if (P <> nil) and (N > 0) then
+      begin
+        SetLength(AValue, N);
+        Move(P^, AValue[1], N);
+      end;
+      Result := True;
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    ReturnReader(Db);
+  end;
+end;
+
+procedure TWirthyDb.SetBlob(const AKey, AValue: AnsiString;
+  AExpireAt: Int64);
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  { ONE WRITER, SERIALIZED: the write lock is what makes this atomic against
+    another writer. INSERT ... ON CONFLICT keeps it one statement. }
+  FWriteLock.Acquire;
+  try
+    Rc := sqlite3_prepare_v2(FWriteDb,
+      'INSERT INTO kv (k, v, expire_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(k) DO UPDATE SET v = excluded.v, expire_at = excluded.expire_at',
+      -1, @St, nil);
+    if Rc <> SQLITE_OK then
+      Fail(FWriteDb, 'prepare set');
+    try
+      sqlite3_bind_blob(St, 1, @AKey[1], Length(AKey), SQLiteTransient);
+      sqlite3_bind_blob(St, 2, @AValue[1], Length(AValue), SQLiteTransient);
+      sqlite3_bind_int64(St, 3, AExpireAt);
+      if sqlite3_step(St) <> SQLITE_DONE then
+        Fail(FWriteDb, 'step set');
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    FWriteLock.Release;
+  end;
+end;
+
+function TWirthyDb.DeleteBlob(const AKey: AnsiString): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  Result := False;
+  FWriteLock.Acquire;
+  try
+    Rc := sqlite3_prepare_v2(FWriteDb, 'DELETE FROM kv WHERE k = ?', -1,
+      @St, nil);
+    if Rc <> SQLITE_OK then
+      Fail(FWriteDb, 'prepare delete');
+    try
+      sqlite3_bind_blob(St, 1, @AKey[1], Length(AKey), SQLiteTransient);
+      if sqlite3_step(St) <> SQLITE_DONE then
+        Fail(FWriteDb, 'step delete');
+      { sqlite3_changes is the only way to know whether a row actually went;
+        without it a delete of a missing key would report success. }
+      Result := sqlite3_changes(FWriteDb) > 0;
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    FWriteLock.Release;
+  end;
 end;
 
 procedure TWirthyDb.Migrate;
