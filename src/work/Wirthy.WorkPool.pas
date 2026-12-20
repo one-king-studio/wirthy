@@ -58,6 +58,24 @@ type
 
   TWorkPool = class;
 
+  { A GENERIC unit of offloaded work: run this on a pool thread and report a
+    status and a body. This is the seam the cache's SQLite tier uses - a
+    SQLite call is synchronous wherever it runs, so it runs HERE and the
+    reactor parks on the outcome. The file-derivation job (TWorkItem) is the
+    original HTTP-shaped user of the same pool.
+
+    Owned by the pool once submitted: it is freed after Run. }
+  TWorkJob = class
+  private
+    FStatus: Word;
+    FBody: string;
+  public
+    { Runs on a pool thread where blocking is legal. }
+    procedure Run; virtual; abstract;
+    property Status: Word read FStatus write FStatus;
+    property Body: string read FBody write FBody;
+  end;
+
   { A unit of offloaded work. Owns its inputs and its result, so nothing it
     holds points into a connection buffer. }
   TWorkItem = class
@@ -66,10 +84,15 @@ type
     FSlot: Integer;
     FPath: string;
     FBusyMs: Integer;
+    { Non-nil for the generic path (SubmitJob); the file path is nil. }
+    FJob: TWorkJob;
   public
     constructor Create(AOwner: TWorkPool; ASlot: Integer;
       const APath: string; ABusyMs: Integer);
-    { Runs on a pool thread. Does the blocking read and the derivation. }
+    { The generic job constructor: FJob is run and freed by Run. }
+    constructor CreateJob(AOwner: TWorkPool; ASlot: Integer; AJob: TWorkJob);
+    { Runs on a pool thread. Does the blocking read and the derivation, or the
+      job it was given. }
     procedure Run;
   end;
 
@@ -103,6 +126,10 @@ type
       answer 503 instead of queueing without limit. }
     function Submit(ASlot: Integer; const APath: string;
       ABusyMs: Integer): Boolean;
+    { Hand off a GENERIC job (a SQLite call, anything synchronous that must not
+      run on the reactor thread). False when the queue is full. The pool owns
+      AJob and frees it after Run. }
+    function SubmitJob(ASlot: Integer; AJob: TWorkJob): Boolean;
     { Non-blocking: one finished outcome, or False when none are waiting. Call
       until it returns False. }
     function Take(out AOutcome: TWorkOutcome): Boolean;
@@ -284,6 +311,18 @@ begin
   { The COPY. The caller's slice dies with the connection buffer. }
   FPath := APath;
   FBusyMs := ABusyMs;
+  FJob := nil;
+end;
+
+constructor TWorkItem.CreateJob(AOwner: TWorkPool; ASlot: Integer;
+  AJob: TWorkJob);
+begin
+  inherited Create;
+  FOwner := AOwner;
+  FSlot := ASlot;
+  FPath := '';
+  FBusyMs := 0;
+  FJob := AJob;
 end;
 
 procedure TWorkItem.Run;
@@ -305,6 +344,31 @@ begin
   try
     if FOwner.Container <> nil then
       Sc := FOwner.Container.EnterScope;
+
+    { THE GENERIC PATH: a SQLite call, or anything synchronous that must not
+      run on the reactor thread. The job reports its own status and body. }
+    if FJob <> nil then
+    begin
+      try
+        FJob.Run;
+        Status := FJob.Status;
+        Body := FJob.Body;
+      except
+        on E: Exception do
+        begin
+          Status := 500;
+          Body := E.Message;
+        end;
+      end;
+      FJob.Free;
+      FJob := nil;
+      Outcome.Slot := FSlot;
+      Outcome.Status := Status;
+      Outcome.Body := Body;
+      FOwner.PushOutcome(Outcome);
+      Free;
+      Exit;
+    end;
 
     { The blocking part, running on a pool thread where blocking is legal. }
     if FBusyMs > 0 then
@@ -396,6 +460,27 @@ begin
 
   Item := TWorkItem.Create(Self, ASlot, APath, ABusyMs);
   { TNotify is `procedure of object`, so the item's Run is the work. }
+  FExecutor.Schedule(Item.Run, 0);
+  Result := True;
+end;
+
+function TWorkPool.SubmitJob(ASlot: Integer; AJob: TWorkJob): Boolean;
+var
+  Item: TWorkItem;
+begin
+  FLock.Acquire;
+  try
+    if FPending >= MaxPendingWork then
+    begin
+      Inc(FRefused);
+      Exit(False);
+    end;
+    Inc(FPending);
+  finally
+    FLock.Release;
+  end;
+
+  Item := TWorkItem.CreateJob(Self, ASlot, AJob);
   FExecutor.Schedule(Item.Run, 0);
   Result := True;
 end;
