@@ -210,6 +210,12 @@ type
     FOutboundCalls: array of IOutboundCall;
     FOutboundSlot: array of Integer;
     FProtocolFactory: TProtocolFactory;
+    { THE HOST HANDED TO THE FACTORY. Nil by default (the core owns no work
+      pool, no outbound table and no file machinery - see BeginProtocol's nil
+      host note). An app that owns those supplies its own IProtocolHost here,
+      and then a protocol that returns paPark has something to park ON and the
+      core can resume it. }
+    FProtocolHost: IProtocolHost;
     FRunning: Boolean;
     FOnAccept: TCoreListener;
     FOnClose: TCoreListener;
@@ -282,6 +288,16 @@ type
     property BoundPort: Integer read FBoundPort;
     property ProtocolFactory: TProtocolFactory
       read FProtocolFactory write FProtocolFactory;
+    { THE HOST the factory is given. Set before Run. Nil = the core's own
+      no-host state (a protocol that parks has nothing to wake it). }
+    property ProtocolHost: IProtocolHost
+      read FProtocolHost write FProtocolHost;
+    { RESUME A PARKED PROTOCOL: call its IResumableProtocol.OnResume and take
+      the output, queueing it as the ordinary path would. Called by the app
+      when whatever the protocol parked on completes (a work-pool outcome, an
+      outbound call). A protocol that does not implement the interface is a
+      no-op. }
+    procedure ResumeProtocol(ASlot: Integer);
     property OnAccept: TCoreListener read FOnAccept write FOnAccept;
     property OnClose: TCoreListener read FOnClose write FOnClose;
 
@@ -859,11 +875,56 @@ begin
     supplies its own IProtocolHost. A protocol created here that returns paPark
     has asked for something nobody can deliver - it will sit parked, which is
     the honest outcome for a factory the app wired without a host. }
-  Proto := FProtocolFactory(nil, ASlot);
+  Proto := FProtocolFactory(FProtocolHost, ASlot);
   if Proto = nil then
     Exit;
   FProtocols[ASlot] := Proto;
   Result := True;
+end;
+
+procedure TReactorCore.ResumeProtocol(ASlot: Integer);
+var
+  P: PCoreConnection;
+  R: IResumableProtocol;
+  Action: TProtocolAction;
+  OutSlice: TSlice;
+begin
+  if (ASlot < 0) or (ASlot >= CoreMaxConnections) then
+    Exit;
+  P := @FConns[ASlot];
+  if (P^.State = ccFree) or (FProtocols[ASlot] = nil) then
+    Exit;
+  { A protocol that never parks has nothing to say. }
+  if not Supports(FProtocols[ASlot], IResumableProtocol, R) then
+    Exit;
+  Action := R.OnResume;
+  OutSlice := FProtocols[ASlot].TakeOutput;
+  if OutSlice.Len > 0 then
+  begin
+    if not QueueOutput(ASlot, OutSlice) then
+    begin
+      CloseSlot(ASlot);
+      Exit;
+    end;
+    if Action = paClose then
+      P^.PendingClose := True;
+    P^.State := ccWriting;
+    FMultiplexer.Watch(P^.Fd, [BW_IOWrite], PtrUInt(ASlot + 1));
+    Exit;
+  end;
+  case Action of
+    paClose: CloseSlot(ASlot);
+    paPark:
+      begin
+        P^.State := ccWaiting;
+        FMultiplexer.Unwatch(P^.Fd);
+      end;
+    paUpgrade, paContinue, paRespond:
+      begin
+        P^.State := ccReading;
+        FMultiplexer.Watch(P^.Fd, [BW_IORead], PtrUInt(ASlot + 1));
+      end;
+  end;
 end;
 
 procedure TReactorCore.DriveProtocol(ASlot: Integer);
