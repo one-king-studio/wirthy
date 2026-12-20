@@ -17,7 +17,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
-  Wirthy.Slice, Wirthy.NetProtocol, Wirthy.NetReactorCore;
+  Wirthy.Slice, Wirthy.NetProtocol, Wirthy.NetOutbound, Wirthy.NetReactorCore;
 
 type
   { Echoes whatever arrives, prefixed so a test can tell the fixture answered. }
@@ -94,8 +94,24 @@ type
     function IsLongLived: Boolean;
   end;
 
+  { A trivial IProtocolHost: enough to prove the core hands its ProtocolHost to
+    the factory (the park methods are never called here). }
+  TStubHost = class(TInterfacedObject, IProtocolHost)
+  public
+    function ParkOnWork(ASlot: Integer; const APath: string;
+      ABusyMs: Integer): Boolean;
+    function ParkOnOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
+    function TakeParked(ASlot: Integer; out AStatus: Word;
+      out ABody: string): Boolean;
+    procedure CountRequest(ASlot: Integer; ARejected: Boolean);
+    procedure NoteHandlerFailure;
+  end;
+
   TCoreMaker = class
   public
+    LastHost: IProtocolHost;
+    function MakeHostRecorder(AHost: IProtocolHost;
+      ASlot: Integer): IConnectionProtocol;
     function MakeEcho(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
     function MakeClose(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
     function MakeReplyClose(AHost: IProtocolHost;
@@ -179,6 +195,10 @@ type
     { BindHost reaches the listener: '127.0.0.1' binds loopback only, not the
       wildcard. Capability P3 of the cache feature, proven at the core level. }
     procedure BindHostBindsThatAddressOnly;
+    { THE PARK SEAM: the host the core is given reaches the protocol factory,
+      and a nil host is the default (a protocol that parks has nothing to wake
+      it). }
+    procedure ProtocolHostReachesTheFactory;
   end;
 
 implementation
@@ -826,6 +846,68 @@ begin
     AssertTrue('the port reads back', Core.BoundPort > 0);
   finally
     Core.Free;
+  end;
+end;
+
+{ TStubHost }
+
+function TStubHost.ParkOnWork(ASlot: Integer; const APath: string;
+  ABusyMs: Integer): Boolean;
+begin
+  Result := False;
+end;
+
+function TStubHost.ParkOnOutbound(ASlot: Integer;
+  ACall: IOutboundCall): Boolean;
+begin
+  Result := False;
+end;
+
+function TStubHost.TakeParked(ASlot: Integer; out AStatus: Word;
+  out ABody: string): Boolean;
+begin
+  AStatus := 0;
+  ABody := '';
+  Result := False;
+end;
+
+procedure TStubHost.CountRequest(ASlot: Integer; ARejected: Boolean);
+begin
+end;
+
+procedure TStubHost.NoteHandlerFailure;
+begin
+end;
+
+function TCoreMaker.MakeHostRecorder(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
+begin
+  LastHost := AHost;
+  Result := TEchoProtocol.Create;
+end;
+
+procedure TNetReactorCoreTest.ProtocolHostReachesTheFactory;
+var
+  Core: TReactorCore;
+  Mk: TCoreMaker;
+  H: IProtocolHost;
+begin
+  { No socket: BeginProtocol on slot 0 is enough to see what the factory got. }
+  Mk := TCoreMaker.Create;
+  Core := TReactorCore.Create(0);
+  try
+    Core.ProtocolFactory := Mk.MakeHostRecorder;
+    Core.BeginProtocol(0);
+    AssertTrue('nil host by default', Mk.LastHost = nil);
+
+    H := TStubHost.Create;
+    Core.ProtocolHost := H;
+    Core.BeginProtocol(0);
+    AssertTrue('and the configured host reaches the factory',
+      Mk.LastHost = H);
+  finally
+    Core.Free;
+    Mk.Free;
   end;
 end;
 
