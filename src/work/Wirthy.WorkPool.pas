@@ -498,6 +498,15 @@ begin
     if FDoneCount > FHighWater then
       FHighWater := FDoneCount;
     Inc(FCompleted);
+    { RELEASE THE PENDING SLOT. Every job that was submitted arrives here
+      exactly once - TWorkItem.Run publishes its outcome on BOTH paths (the
+      generic job and the file derivation) and then frees itself. Without this
+      the counter only ever grew: after MaxPendingWork submissions the pool
+      refused EVERY job for the life of the process, for the queue, the cache's
+      disk mode and the HTTP offload path at once. The bound is about work
+      OUTSTANDING, not work done. }
+    if FPending > 0 then
+      Dec(FPending);
   finally
     FLock.Release;
   end;

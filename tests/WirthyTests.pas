@@ -32,6 +32,7 @@ uses
   Wirthy.LogCore.Test, Wirthy.LogFacade.Test, Wirthy.EventWire.Test, Wirthy.EventBus.Test, Wirthy.EventIpc.Test,
   Wirthy.ServerSettings.Test, Wirthy.ConfigStore.Test, Wirthy.NetProtocol.Test,
   Wirthy.NetReactorCore.Test, Wirthy.NetWebSocketFrame.Test, Wirthy.NetWebSocketMessage.Test,
+  Wirthy.WorkPool.Test,
   Wirthy.NetWebSocket.Test, Wirthy.HttpWebSocketUpgrade.Test, Wirthy.HttpUrl.Test,
   { INTEGRATION tests: they span libraries (a reactor plus a client, a fork, a
     cluster) or have no single source unit, so they stay in tests/. }
