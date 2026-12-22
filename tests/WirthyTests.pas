@@ -36,7 +36,7 @@ uses
   { INTEGRATION tests: they span libraries (a reactor plus a client, a fork, a
     cluster) or have no single source unit, so they stay in tests/. }
   TestHttpParserAdversarial, TestHttpReactor, TestHttpWebSocketReactor,
-  TestBusCluster, TestCacheServer, TestConformance, TestTlsReactor, TestMiddleware,
+  TestBusCluster, TestCacheServer, TestQueueServer, TestConformance, TestTlsReactor, TestMiddleware,
   TestNetWebSocketClient, TestNetWebSocketCompliance, TestHttpInterop,
   TestTcpConnect, TestHttpClient, TestHttpExchange, TestHttpClientTls,
   TestNetTlsCert,

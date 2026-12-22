@@ -167,6 +167,13 @@ function DefaultQueueStoreConfig: TQueueStoreConfig;
 
 implementation
 
+var
+  { A ONE-BYTE STANDING BUFFER so an EMPTY value can be bound as a zero-length
+    BLOB. sqlite3_bind_blob with a nil pointer binds SQL NULL instead, which a
+    NOT NULL column refuses - and the error text ("NOT NULL constraint failed")
+    tells a producer nothing about which argument was empty. }
+  GEmptyBlob: Byte = 0;
+
 const
   { The schema. One row per job; the partial index is what makes "the next
     ready job of this queue" a lookup rather than a scan. }
@@ -355,9 +362,15 @@ procedure TQueueStore.BindBytes(St: Psqlite3_stmt; AIndex: cint;
   const AData: AnsiString);
 begin
   { A BLOB with an EXPLICIT length, never text: a payload may contain a NUL
-    and a text binding would stop there. }
+    and a text binding would stop there.
+
+    AND NEVER `nil` FOR AN EMPTY VALUE: sqlite3_bind_blob with a NULL pointer
+    binds SQL NULL, not a zero-length blob - which a NOT NULL column refuses
+    with "NOT NULL constraint failed", reported to the producer as an
+    insert failure that says nothing about the real cause. A one-byte static
+    with length 0 is a zero-length BLOB. }
   if Length(AData) = 0 then
-    sqlite3_bind_blob(St, AIndex, nil, 0, SQLiteTransient)
+    sqlite3_bind_blob(St, AIndex, @GEmptyBlob, 0, SQLiteTransient)
   else
     sqlite3_bind_blob(St, AIndex, @AData[1], Length(AData), SQLiteTransient);
 end;

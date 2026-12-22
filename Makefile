@@ -128,7 +128,7 @@ else
 TESTARGS += --all
 endif
 
-.PHONY: all server test test-leak async-isolation cache-isolation check watch release clean help mem-probe buf-probe poc libsqlite
+.PHONY: all server test test-leak async-isolation cache-isolation queue-isolation check watch release clean help mem-probe buf-probe poc libsqlite
 
 all: server
 
@@ -275,6 +275,17 @@ cache-isolation: $(EXAMPLES)/cache_standalone.pas
 >     $(EXAMPLES)/cache_standalone.pas
 > $(DEBUG_BIN)/cache-standalone
 
+# THE ISOLATION GATE FOR THE QUEUE. The program uses ONLY the queue closure -
+# `$(call wirthy-fu,queue)` - with no http or server root on the search path.
+# If the queue ever reaches into src/http this stops compiling. That is the
+# SPEC's own test of the structure, made mechanical.
+queue-isolation: $(EXAMPLES)/queue_standalone.pas
+> @mkdir -p $(DEBUG_BIN) $(ISOLUNITS)
+> $(FPC) $(FPCARGS) $(DEBUG) $(SQLITE_LDFLAGS) $(call wirthy-fu,queue) -FU$(ISOLUNITS) \
+>     -FE$(DEBUG_BIN) -o$(DEBUG_BIN)/queue-standalone \
+>     $(EXAMPLES)/queue_standalone.pas
+> $(DEBUG_BIN)/queue-standalone
+
 # THE BOOT SMOKE GATE. Every other test builds its own container, reactor and
 # cluster, so it proves the UNITS work; nothing proved the APPLICATION is wired
 # up. Both wiring bugs of the logging and bus work lived there and passed a green
@@ -288,7 +299,7 @@ boot-smoke: $(RELEASE_BIN)/wirthy-server
 > @scripts/boot_smoke.sh 2
 
 # The gate. Nothing is done until this passes.
-check: test test-leak async-isolation cache-isolation boot-smoke
+check: test test-leak async-isolation cache-isolation queue-isolation boot-smoke
 > @echo "check: all gates passed"
 
 watch:
