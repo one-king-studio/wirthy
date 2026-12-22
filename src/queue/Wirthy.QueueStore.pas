@@ -1,0 +1,712 @@
+unit Wirthy.QueueStore;
+{ The queue's job log: a SQLite table, the delivery state machine, and nothing
+  else (docs/features/Queue/Queue_v1.SPEC.md).
+
+  WHY IT IS A SEPARATE LIBRARY FROM THE CACHE. A cache may evict a key at any
+  moment - that is its job. Losing a queued job is data loss, not a cache miss.
+  Same substrate (SQLite + WAL), opposite policy.
+
+  THE STATE MACHINE, which is the whole of v1:
+
+      Push  -> ready    (or delayed, when a due time is in the future)
+      Pop   -> leased   (attempts + 1, leased_until = now + visibility)
+      Ack   -> deleted
+      Nack  -> ready | delayed   (or dead at MaxAttempts)
+      Reap  -> an expired lease returns to ready - or goes dead at MaxAttempts
+               a delayed job whose due time has come becomes ready
+
+  DELIVERY IS AT-LEAST-ONCE: a job is leased, never handed out twice while the
+  lease is live, and an unacked job comes back. Exactly-once is out of scope;
+  handlers are idempotent.
+
+  ONE CONNECTION BEHIND ONE CRITICAL SECTION. Every operation here is a write
+  (Pop leases, Reap updates, Ack deletes), so there is one writer and the read
+  side is a count. WAL gives the engine's one-writer/many-readers shape; this
+  store does not add a reader pool of its own until the reads justify one -
+  ponytail: a reader pool is the upgrade path, and Count is the only read.
+
+  THREADING: the reactor thread must never call SQLite (the cache's decision 4
+  holds here too), so the driver parks a connection and runs these calls on a
+  work-pool thread. That is why the lock is here and why every public method
+  is safe to call from any thread.
+
+  THE CLOCK IS INJECTED, as it is in the cache store: a test advances it
+  instead of sleeping, and nothing here reads the wall clock directly.
+
+  Payload and Headers are owned BYTE STRINGS, not slices: a slice points into
+  a connection buffer that dies when the handler returns, and a job outlives
+  every connection. (The SPEC's sketch types Payload as TSlice; a returned
+  slice would dangle, so the store copies and hands back strings.) }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, SyncObjs, ctypes, Wirthy.Sqlite;
+
+const
+  QueueDefaultMaxPending = 100000;
+  QueueDefaultVisibilityMs = 30000;
+  QueueDefaultMaxAttempts = 3;
+  { The schema this unit brings a database to. The queue has its own file and
+    its own user_version - it is not a cache table and must not be mistaken for
+    one. }
+  QueueSchemaVersion = 1;
+
+type
+  { MONOTONIC MILLISECONDS, injectable. Not the wall clock: a lease must not be
+    affected by an NTP step, and a test must not sleep. }
+  TQueueClockMs = function: Int64 of object;
+
+  { A store with no bound is not a configuration, so a zero takes the default. }
+  TQueueStoreConfig = record
+    MaxPending: Integer;
+    VisibilityMs: Integer;
+    MaxAttempts: Integer;
+  end;
+
+  TQueueState = (qsReady, qsLeased, qsDelayed, qsAcked, qsDead);
+
+  { ONE JOB. Payload and Headers are the producer's bytes, copied in and copied
+    back out - a job outlives every connection. DueAtMs is an absolute
+    monotonic deadline (0 = now). Attempts is what the store has handed out:
+    Pop increments it. }
+  TQueueJob = record
+    Id: Int64;
+    Queue: string;
+    Payload: AnsiString;
+    Headers: AnsiString;
+    DueAtMs: Int64;
+    Attempts: Integer;
+  end;
+
+  { qrEmpty is "nothing to pop"; qrFull is the MaxPending refusal; qrTimeout is
+    the driver's (a blocking pop whose deadline passed); qrLeaseExpired and
+    qrDead are the two ways a job leaves the ready set. }
+  TQueueResult = (qrOk, qrEmpty, qrFull, qrTimeout, qrLeaseExpired, qrDead);
+
+  EQueueStore = class(Exception);
+
+  { ONE QUEUE, ONE STORE - and here "one queue" means one database file holding
+    every named queue, with `queue` a column. }
+  TQueueStore = class
+  private
+    FDb: Psqlite3;
+    FPath: string;
+    FClock: TQueueClockMs;
+    FLock: TCriticalSection;
+    FConfig: TQueueStoreConfig;
+    FClockInjected: Boolean;
+    function NowMs: Int64;
+    procedure DbFail(const AWhat: string);
+    function Prepare(const ASql: string): Psqlite3_stmt;
+    procedure ExecSql(const ASql: string);
+    procedure EnsureSchema;
+    function PendingCount: Integer;
+    procedure BindText(St: Psqlite3_stmt; AIndex: cint; const AText: string);
+    procedure BindBytes(St: Psqlite3_stmt; AIndex: cint; const AData: AnsiString);
+    function ColText(St: Psqlite3_stmt; AIndex: cint): string;
+    function ColBytes(St: Psqlite3_stmt; AIndex: cint): AnsiString;
+  public
+    { AClock nil means GetTickCount64. Opens (or creates) the file and applies
+      the schema - a database that cannot be opened is not something to limp
+      along with. }
+    constructor Create(const APath: string; const AConfig: TQueueStoreConfig;
+      AClock: TQueueClockMs = nil);
+    destructor Destroy; override;
+
+    { The SPEC's signature: the id is on AJob.Id after the call. }
+    function Push(const AJob: TQueueJob): TQueueResult; overload;
+    { And the one a caller that needs the id immediately uses. }
+    function Push(const AJob: TQueueJob; out AId: Int64): TQueueResult; overload;
+
+    { NON-BLOCKING POP: lease the next ready job of this queue, or qrEmpty.
+      AVisibilityMs <= 0 means the configured default. The lease is what makes
+      delivery at-least-once: an unacked job returns when it expires. }
+    function Pop(const AQueue: string; AVisibilityMs: Integer;
+      out AJob: TQueueJob): TQueueResult;
+
+    { DELETE the job - this is the ack. Not "mark it": acked work is gone, and
+      that is what makes a reopened store forget it. }
+    function Ack(AJobId: Int64): TQueueResult;
+
+    { Give the job back. ARetryAtMs is when it becomes ready again (0 = now).
+      At MaxAttempts it goes to the dead-letter state instead and answers
+      qrDead. }
+    function Nack(AJobId: Int64; ARetryAtMs: Int64): TQueueResult;
+
+    { THE REAPER: expired leases return to ready (or dead-letter at
+      MaxAttempts), delayed jobs whose due time has come become ready. Returns
+      how many rows it touched. The driver calls this once per turn - the same
+      contract the cache's Sweep has; a store nobody reaps keeps a dead
+      consumer's job leased forever. ANowMs = 0 uses the clock. }
+    function Reap(ANowMs: Int64 = 0): Integer;
+
+    { Jobs waiting for a consumer: ready + leased + delayed. The acked ones are
+      deleted; a dead letter is not "pending" - it will never be delivered. }
+    function Count: Integer;
+
+    { A single job's row, for a test and for an operator surface. False when
+      there is no such row. }
+    function StateOf(AJobId: Int64; out AState: TQueueState;
+      out AAttempts: Integer; out ADueAtMs: Int64): Boolean;
+
+    property Config: TQueueStoreConfig read FConfig;
+    property Path: string read FPath;
+  end;
+
+function DefaultQueueStoreConfig: TQueueStoreConfig;
+
+implementation
+
+const
+  { The schema. One row per job; the partial index is what makes "the next
+    ready job of this queue" a lookup rather than a scan. }
+  QueueSchemaSql: array[0..2] of string = (
+    'CREATE TABLE IF NOT EXISTS jobs (' +
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, ' +
+      'queue TEXT NOT NULL, ' +
+      'payload BLOB NOT NULL, ' +
+      'headers BLOB NOT NULL, ' +
+      'state TEXT NOT NULL, ' +
+      'due_at INTEGER NOT NULL DEFAULT 0, ' +
+      'leased_until INTEGER NOT NULL DEFAULT 0, ' +
+      'attempts INTEGER NOT NULL DEFAULT 0)',
+    'CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(queue, state, due_at)',
+    'PRAGMA user_version = 1'
+  );
+
+  SQliteOk = 0;
+  SqLiteRow = 100;
+  SqLiteDone = 101;
+
+function DefaultQueueStoreConfig: TQueueStoreConfig;
+begin
+  Result.MaxPending := QueueDefaultMaxPending;
+  Result.VisibilityMs := QueueDefaultVisibilityMs;
+  Result.MaxAttempts := QueueDefaultMaxAttempts;
+end;
+
+{ ---- text and bytes helpers ---------------------------------------------- }
+
+function StateName(AState: TQueueState): string;
+begin
+  case AState of
+    qsReady:   Result := 'ready';
+    qsLeased:  Result := 'leased';
+    qsDelayed: Result := 'delayed';
+    qsAcked:   Result := 'acked';
+    qsDead:    Result := 'dead';
+  end;
+end;
+
+function StateOfName(const AName: string): TQueueState;
+begin
+  if AName = 'ready' then Result := qsReady
+  else if AName = 'leased' then Result := qsLeased
+  else if AName = 'delayed' then Result := qsDelayed
+  else if AName = 'acked' then Result := qsAcked
+  else Result := qsDead;
+end;
+
+constructor TQueueStore.Create(const APath: string;
+  const AConfig: TQueueStoreConfig; AClock: TQueueClockMs);
+var
+  Rc: cint;
+  P: PAnsiChar;
+begin
+  inherited Create;
+  FPath := APath;
+  FConfig := AConfig;
+  if FConfig.MaxPending <= 0 then
+    FConfig.MaxPending := QueueDefaultMaxPending;
+  if FConfig.VisibilityMs <= 0 then
+    FConfig.VisibilityMs := QueueDefaultVisibilityMs;
+  if FConfig.MaxAttempts <= 0 then
+    FConfig.MaxAttempts := QueueDefaultMaxAttempts;
+  FClock := AClock;
+  FClockInjected := Assigned(AClock);
+  FLock := TCriticalSection.Create;
+
+  FDb := nil;
+  Rc := sqlite3_open(PAnsiChar(AnsiString(APath)), @FDb);
+  if Rc <> SQliteOk then
+  begin
+    if FDb <> nil then
+      sqlite3_close(FDb);
+    FreeAndNil(FLock);
+    raise EQueueStore.CreateFmt('TQueueStore: cannot open %s (rc %d)',
+      [APath, Rc]);
+  end;
+  { WAL is a database-level property and must be set outside a transaction, or
+    SQLite refuses it. On the ONE connection this store owns. }
+  Rc := sqlite3_exec(FDb,
+    'PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;', nil, nil, @P);
+  if Rc <> SQliteOk then
+    DbFail('PRAGMA');
+  EnsureSchema;
+end;
+
+destructor TQueueStore.Destroy;
+begin
+  if FDb <> nil then
+    sqlite3_close(FDb);
+  FreeAndNil(FLock);
+  inherited;
+end;
+
+function TQueueStore.NowMs: Int64;
+begin
+  if FClockInjected then
+    Result := FClock()
+  else
+    Result := Int64(GetTickCount64);
+end;
+
+procedure TQueueStore.DbFail(const AWhat: string);
+begin
+  raise EQueueStore.CreateFmt('TQueueStore: %s failed: %s', [AWhat,
+    string(sqlite3_errmsg(FDb))]);
+end;
+
+function TQueueStore.Prepare(const ASql: string): Psqlite3_stmt;
+var
+  Rc: cint;
+begin
+  Result := nil;
+  Rc := sqlite3_prepare_v2(FDb, PAnsiChar(AnsiString(ASql)), -1, @Result, nil);
+  if Rc <> SQliteOk then
+    DbFail('prepare: ' + ASql);
+end;
+
+procedure TQueueStore.ExecSql(const ASql: string);
+var
+  P: PAnsiChar;
+  Rc: cint;
+begin
+  Rc := sqlite3_exec(FDb, PAnsiChar(AnsiString(ASql)), nil, nil, @P);
+  if Rc <> SQliteOk then
+    DbFail('exec: ' + ASql);
+end;
+
+procedure TQueueStore.EnsureSchema;
+var
+  Ver: Int64;
+  I: Integer;
+  St: Psqlite3_stmt;
+begin
+  { user_version is the migration record, the same discipline the cache's
+    database uses. A version NEWER than this build is refused rather than
+    guessed about. }
+  St := Prepare('PRAGMA user_version');
+  try
+    Ver := 0;
+    if sqlite3_step(St) = SqLiteRow then
+      Ver := sqlite3_column_int64(St, 0);
+  finally
+    sqlite3_finalize(St);
+  end;
+  if Ver = QueueSchemaVersion then
+    Exit;
+  if Ver > QueueSchemaVersion then
+    raise EQueueStore.CreateFmt(
+      'TQueueStore: schema version %d is newer than this build (%d)',
+      [Ver, QueueSchemaVersion]);
+  if Ver = 0 then
+  begin
+    { ONE TRANSACTION: a half-applied schema is a database nobody can open
+      again. BEGIN IMMEDIATE takes the write lock at once. }
+    ExecSql('BEGIN IMMEDIATE');
+    try
+      for I := 0 to High(QueueSchemaSql) do
+        ExecSql(QueueSchemaSql[I]);
+      ExecSql('COMMIT');
+    except
+      ExecSql('ROLLBACK');
+      raise;
+    end;
+    Exit;
+  end;
+  raise EQueueStore.CreateFmt('TQueueStore: no migration from schema %d', [Ver]);
+end;
+
+procedure TQueueStore.BindText(St: Psqlite3_stmt; AIndex: cint;
+  const AText: string);
+var
+  B: AnsiString;
+begin
+  B := AnsiString(AText);
+  if Length(B) = 0 then
+    sqlite3_bind_text(St, AIndex, PAnsiChar(''), 0, SQLiteTransient)
+  else
+    sqlite3_bind_text(St, AIndex, PAnsiChar(@B[1]), Length(B),
+      SQLiteTransient);
+end;
+
+procedure TQueueStore.BindBytes(St: Psqlite3_stmt; AIndex: cint;
+  const AData: AnsiString);
+begin
+  { A BLOB with an EXPLICIT length, never text: a payload may contain a NUL
+    and a text binding would stop there. }
+  if Length(AData) = 0 then
+    sqlite3_bind_blob(St, AIndex, nil, 0, SQLiteTransient)
+  else
+    sqlite3_bind_blob(St, AIndex, @AData[1], Length(AData), SQLiteTransient);
+end;
+
+function TQueueStore.ColText(St: Psqlite3_stmt; AIndex: cint): string;
+var
+  P: Pointer;
+  N: Integer;
+  B: AnsiString;
+begin
+  P := sqlite3_column_blob(St, AIndex);
+  N := sqlite3_column_bytes(St, AIndex);
+  if (P = nil) or (N <= 0) then
+    Exit('');
+  SetLength(B, N);
+  Move(P^, B[1], N);
+  Result := string(B);
+end;
+
+function TQueueStore.ColBytes(St: Psqlite3_stmt; AIndex: cint): AnsiString;
+var
+  P: Pointer;
+  N: Integer;
+begin
+  Result := '';
+  P := sqlite3_column_blob(St, AIndex);
+  N := sqlite3_column_bytes(St, AIndex);
+  if (P = nil) or (N <= 0) then
+    Exit;
+  SetLength(Result, N);
+  Move(P^, Result[1], N);
+end;
+
+function TQueueStore.PendingCount: Integer;
+var
+  St: Psqlite3_stmt;
+begin
+  Result := 0;
+  St := Prepare('SELECT COUNT(*) FROM jobs WHERE state IN ' +
+    '(''ready'', ''leased'', ''delayed'')');
+  try
+    if sqlite3_step(St) = SqLiteRow then
+      Result := Integer(sqlite3_column_int64(St, 0));
+  finally
+    sqlite3_finalize(St);
+  end;
+end;
+
+function TQueueStore.Count: Integer;
+begin
+  FLock.Acquire;
+  try
+    Result := PendingCount;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TQueueStore.Push(const AJob: TQueueJob): TQueueResult;
+var
+  Id: Int64;
+begin
+  Result := Push(AJob, Id);
+end;
+
+function TQueueStore.Push(const AJob: TQueueJob; out AId: Int64): TQueueResult;
+var
+  St: Psqlite3_stmt;
+  Now, Due: Int64;
+  State: string;
+begin
+  AId := 0;
+  if AJob.Queue = '' then
+    raise EQueueStore.Create('TQueueStore: a job needs a queue name');
+  FLock.Acquire;
+  try
+    { THE BOUND REFUSES, it does not grow: an unbounded queue turns a slow
+      consumer into an OOM, the same rule the cache's offload pool follows. }
+    if PendingCount >= FConfig.MaxPending then
+      Exit(qrFull);
+    Now := NowMs;
+    Due := AJob.DueAtMs;
+    if (Due <> 0) and (Due > Now) then
+      State := StateName(qsDelayed)
+    else
+    begin
+      State := StateName(qsReady);
+      Due := 0;
+    end;
+    ExecSql('BEGIN IMMEDIATE');
+    try
+      St := Prepare('INSERT INTO jobs (queue, payload, headers, state, due_at, ' +
+        'leased_until, attempts) VALUES (?, ?, ?, ?, ?, 0, 0)');
+      try
+        BindText(St, 1, AJob.Queue);
+        BindBytes(St, 2, AJob.Payload);
+        BindBytes(St, 3, AJob.Headers);
+        BindText(St, 4, State);
+        sqlite3_bind_int64(St, 5, Due);
+        if sqlite3_step(St) <> SqLiteDone then
+          DbFail('insert job');
+      finally
+        sqlite3_finalize(St);
+      end;
+      AId := Int64(sqlite3_last_insert_rowid(FDb));
+      ExecSql('COMMIT');
+    except
+      ExecSql('ROLLBACK');
+      raise;
+    end;
+    Result := qrOk;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TQueueStore.Pop(const AQueue: string; AVisibilityMs: Integer;
+  out AJob: TQueueJob): TQueueResult;
+var
+  St: Psqlite3_stmt;
+  Upd: Psqlite3_stmt;
+  Now, Vis: Int64;
+  Id: Int64;
+  Found: Boolean;
+begin
+  AJob := Default(TQueueJob);
+  Vis := AVisibilityMs;
+  if Vis <= 0 then
+    Vis := FConfig.VisibilityMs;
+  FLock.Acquire;
+  try
+    Now := NowMs;
+    { SELECT AND LEASE UNDER ONE TRANSACTION: the writer lock already serializes
+      callers, and the transaction makes the pair atomic against a crash
+      between them. FIFO within a queue is the id order. }
+    ExecSql('BEGIN IMMEDIATE');
+    try
+      St := Prepare('SELECT id, payload, headers, due_at, attempts FROM jobs ' +
+        'WHERE queue = ? AND state = ''ready'' AND due_at <= ? ' +
+        'ORDER BY id LIMIT 1');
+      try
+        BindText(St, 1, AQueue);
+        sqlite3_bind_int64(St, 2, Now);
+        Found := sqlite3_step(St) = SqLiteRow;
+        if Found then
+        begin
+          Id := sqlite3_column_int64(St, 0);
+          AJob.Id := Id;
+          AJob.Queue := AQueue;
+          AJob.Payload := ColBytes(St, 1);
+          AJob.Headers := ColBytes(St, 2);
+          AJob.DueAtMs := 0;
+          AJob.Attempts := Integer(sqlite3_column_int64(St, 4)) + 1;
+        end;
+      finally
+        sqlite3_finalize(St);
+      end;
+      if not Found then
+      begin
+        ExecSql('ROLLBACK');
+        Exit(qrEmpty);
+      end;
+      Upd := Prepare('UPDATE jobs SET state = ''leased'', leased_until = ?, ' +
+        'attempts = ? WHERE id = ?');
+      try
+        sqlite3_bind_int64(Upd, 1, Now + Vis);
+        sqlite3_bind_int64(Upd, 2, AJob.Attempts);
+        sqlite3_bind_int64(Upd, 3, Id);
+        if sqlite3_step(Upd) <> SqLiteDone then
+          DbFail('lease job');
+      finally
+        sqlite3_finalize(Upd);
+      end;
+      ExecSql('COMMIT');
+    except
+      ExecSql('ROLLBACK');
+      raise;
+    end;
+    Result := qrOk;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TQueueStore.Ack(AJobId: Int64): TQueueResult;
+var
+  St: Psqlite3_stmt;
+begin
+  FLock.Acquire;
+  try
+    St := Prepare('DELETE FROM jobs WHERE id = ?');
+    try
+      sqlite3_bind_int64(St, 1, AJobId);
+      if sqlite3_step(St) <> SqLiteDone then
+        DbFail('ack job');
+    finally
+      sqlite3_finalize(St);
+    end;
+    if sqlite3_changes(FDb) > 0 then
+      Result := qrOk
+    else
+      Result := qrEmpty;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TQueueStore.Nack(AJobId: Int64; ARetryAtMs: Int64): TQueueResult;
+var
+  St: Psqlite3_stmt;
+  Upd: Psqlite3_stmt;
+  Attempts, Now: Int64;
+  Found: Boolean;
+  State: string;
+  Due: Int64;
+begin
+  FLock.Acquire;
+  try
+    Now := NowMs;
+    ExecSql('BEGIN IMMEDIATE');
+    try
+      St := Prepare('SELECT attempts FROM jobs WHERE id = ?');
+      try
+        sqlite3_bind_int64(St, 1, AJobId);
+        Found := sqlite3_step(St) = SqLiteRow;
+        Attempts := 0;
+        if Found then
+          Attempts := sqlite3_column_int64(St, 0);
+      finally
+        sqlite3_finalize(St);
+      end;
+      if not Found then
+      begin
+        ExecSql('ROLLBACK');
+        Exit(qrEmpty);
+      end;
+      if Attempts >= FConfig.MaxAttempts then
+      begin
+        { DEAD-LETTERED: never retried again. The row stays so an operator can
+          find what failed, and so Count does not include it. }
+        State := StateName(qsDead);
+        Due := 0;
+      end
+      else
+      begin
+        Due := ARetryAtMs;
+        if (Due = 0) or (Due <= Now) then
+        begin
+          State := StateName(qsReady);
+          Due := 0;
+        end
+        else
+          State := StateName(qsDelayed);
+      end;
+      Upd := Prepare('UPDATE jobs SET state = ?, due_at = ?, leased_until = 0 ' +
+        'WHERE id = ?');
+      try
+        BindText(Upd, 1, State);
+        sqlite3_bind_int64(Upd, 2, Due);
+        sqlite3_bind_int64(Upd, 3, AJobId);
+        if sqlite3_step(Upd) <> SqLiteDone then
+          DbFail('nack job');
+      finally
+        sqlite3_finalize(Upd);
+      end;
+      ExecSql('COMMIT');
+    except
+      ExecSql('ROLLBACK');
+      raise;
+    end;
+    if State = StateName(qsDead) then
+      Result := qrDead
+    else
+      Result := qrOk;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TQueueStore.Reap(ANowMs: Int64): Integer;
+var
+  Now: Int64;
+
+  function Run(const ASql: string): Integer;
+  var
+    Q: Psqlite3_stmt;
+  begin
+    Result := 0;
+    Q := Prepare(ASql);
+    try
+      sqlite3_bind_int64(Q, 1, Now);
+      if sqlite3_step(Q) <> SqLiteDone then
+        DbFail('reap');
+      Result := sqlite3_changes(FDb);
+    finally
+      sqlite3_finalize(Q);
+    end;
+  end;
+
+begin
+  Now := ANowMs;
+  if Now = 0 then
+    Now := NowMs;
+  FLock.Acquire;
+  try
+    Result := 0;
+    ExecSql('BEGIN IMMEDIATE');
+    try
+      { 1. AN EXPIRED LEASE AT MaxAttempts IS DEAD, not redelivered: a poison
+           job must not loop forever. }
+      Inc(Result, Run('UPDATE jobs SET state = ''dead'', leased_until = 0 ' +
+        'WHERE state = ''leased'' AND leased_until <= ? AND attempts >= ' +
+        IntToStr(FConfig.MaxAttempts)));
+      { 2. ANY OTHER EXPIRED LEASE RETURNS TO READY - the visibility timeout. }
+      Inc(Result, Run('UPDATE jobs SET state = ''ready'', leased_until = 0 ' +
+        'WHERE state = ''leased'' AND leased_until <= ?'));
+      { 3. A DELAYED JOB WHOSE DUE TIME HAS COME becomes ready. }
+      Inc(Result, Run('UPDATE jobs SET state = ''ready'', due_at = 0 ' +
+        'WHERE state = ''delayed'' AND due_at <= ?'));
+      ExecSql('COMMIT');
+    except
+      ExecSql('ROLLBACK');
+      raise;
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TQueueStore.StateOf(AJobId: Int64; out AState: TQueueState;
+  out AAttempts: Integer; out ADueAtMs: Int64): Boolean;
+var
+  St: Psqlite3_stmt;
+begin
+  Result := False;
+  AState := qsReady;
+  AAttempts := 0;
+  ADueAtMs := 0;
+  FLock.Acquire;
+  try
+    St := Prepare('SELECT state, attempts, due_at FROM jobs WHERE id = ?');
+    try
+      sqlite3_bind_int64(St, 1, AJobId);
+      if sqlite3_step(St) = SqLiteRow then
+      begin
+        AState := StateOfName(ColText(St, 0));
+        AAttempts := Integer(sqlite3_column_int64(St, 1));
+        ADueAtMs := sqlite3_column_int64(St, 2);
+        Result := True;
+      end;
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+end.

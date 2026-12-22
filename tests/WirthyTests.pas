@@ -23,6 +23,7 @@ uses
   Wirthy.CacheStore.Test, Wirthy.CacheProtocol.Test, Wirthy.CacheWorker.Test,
   Wirthy.SqliteDb.Test, Wirthy.CacheDisk.Test, Wirthy.CacheHost.Test,
   Wirthy.CacheDiskJob.Test,
+  Wirthy.QueueStore.Test,
   Wirthy.HttpTypes.Test, Wirthy.HttpParser.Test, Wirthy.HttpProtocol.Test,
   Wirthy.NetBufferPool.Test, Wirthy.NetAsyncBridge.Test, Wirthy.NetListen.Test,
   Wirthy.HttpResponse.Test, Wirthy.HttpRespond.Test,
