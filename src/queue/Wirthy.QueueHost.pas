@@ -124,6 +124,13 @@ type
     { The pop job a woken waiter is handed. }
     function BlockPopOp(const AQueue: string;
       AVisibilityMs: Integer): TQueueOp;
+    { RESUME ONLY A SLOT THAT IS STILL PARKED. A connection can close while its
+      operation is in flight, and the slot is then recycled: resuming it would
+      answer a connection that never asked. The core refuses a ccFree slot
+      itself, but the slot may already belong to a NEW connection by the time
+      the outcome is drained - so the state is checked here, before the resume,
+      and a slot that is not ccWaiting is dropped silently. }
+    procedure ResumeIfParked(ASlot: Integer);
   public
     { Attaches itself to ACore as its ProtocolHost. FStore is NOT owned: the
       worker creates it and closes it. }
@@ -511,7 +518,7 @@ begin
         begin
           { already expired: answer "nothing" instead of re-submitting. }
           AnswerWaiter(Waiter.Slot);
-          FCore.ResumeProtocol(Slot);
+          ResumeIfParked(Slot);
           Continue;
         end;
         FSlotDeadline[Waiter.Slot] := Waiter.DeadlineMs;
@@ -524,7 +531,7 @@ begin
       end;
     end;
 
-    FCore.ResumeProtocol(Slot);
+    ResumeIfParked(Slot);
   end;
 end;
 
@@ -557,6 +564,24 @@ begin
   end;
 end;
 
+procedure TQueueHost.ResumeIfParked(ASlot: Integer);
+var
+  P: PCoreConnection;
+begin
+  { A CONNECTION CAN CLOSE WHILE ITS OPERATION IS IN FLIGHT, and the slot is
+    then recycled. The core refuses a ccFree slot itself, but a slot that has
+    already been handed to a NEW connection is not free - so resuming it would
+    answer a connection that never asked. The state check is the only thing
+    that distinguishes the two. }
+  P := FCore.ConnectionAt(ASlot);
+  if P = nil then
+    Exit;
+  if P^.State <> ccWaiting then
+    { not parked by us any more: the outcome is dropped, not delivered. }
+    Exit;
+  FCore.ResumeProtocol(ASlot);
+end;
+
 procedure TQueueHost.AnswerWaiter(ASlot: Integer);
 begin
   { "Nothing arrived" - the driver renders QueueOpEmpty as a nil array. }
@@ -566,7 +591,7 @@ begin
   FParkedStatus[ASlot] := QueueOpEmpty;
   FParkedBody[ASlot] := '';
   FParkedReady[ASlot] := True;
-  FCore.ResumeProtocol(ASlot);
+  ResumeIfParked(ASlot);
 end;
 
 procedure TQueueHost.ForgetSlot(ASlot: Integer);

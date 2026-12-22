@@ -15,11 +15,25 @@ unit Wirthy.QueueHost.Test;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry,
-  Wirthy.NetProtocol, Wirthy.NetReactorCore, Wirthy.QueueSeam, Wirthy.QueueStore,
-  Wirthy.QueueHost;
+  Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
+  Wirthy.Slice, Wirthy.NetProtocol, Wirthy.NetReactorCore, Wirthy.QueueSeam,
+  Wirthy.QueueStore, Wirthy.QueueHost;
 
 type
+  { A PROTOCOL THAT ONLY COUNTS RESUMES. The recycled-slot guard is about a
+    resume that must NOT happen, so the assertion is a counter that stays zero. }
+  TCountResume = class(TInterfacedObject, IConnectionProtocol, IResumableProtocol)
+  public
+    Resumes: Integer;
+    constructor Create;
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function OnResume: TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+  end;
+
   TQueueHostTest = class(TTestCase)
   private
     FPath: string;
@@ -27,6 +41,7 @@ type
     FCore: TReactorCore;
     FStore: TQueueStore;
     FHost: TQueueHost;
+    FResumeCount: TCountResume;
     function Now: Int64;
     function Cfg: TQueueStoreConfig;
     function BlockPop(const AQueue: string; ATimeoutMs: Int64): TQueueOp;
@@ -35,6 +50,8 @@ type
       the one-shot pop runs on the pool and Drain turns its empty outcome into
       a waiter entry. }
     function ParkUntilWaiting(ASlot: Integer; ATimeoutMs: Int64): Boolean;
+    function MakeCountResume(AHost: IProtocolHost;
+      ASlot: Integer): IConnectionProtocol;
   protected
     procedure SetUp; override;
     procedure TearDown; override;
@@ -64,9 +81,60 @@ type
     { THE REAPER ACTUALLY REAPS: a lease that expired comes back because a
       submitted reap ran off-thread, not because the reactor did SQLite. }
     procedure ASubmittedReapReturnsAnExpiredLeaseToReady;
+    { THE RECYCLED-SLOT GUARD: a slot that is no longer ccWaiting is NOT
+      resumed - a connection closed while its work was in flight, and the slot
+      may now belong to somebody else. }
+    procedure AWaiterWhoseSlotIsNoLongerParkedIsNotResumed;
+    { AND THE CONTROL: when the slot IS still parked, the resume happens. }
+    procedure AWaiterWhoseSlotIsStillParkedIsResumed;
   end;
 
 implementation
+
+{ TCountResume }
+
+constructor TCountResume.Create;
+begin
+  inherited Create;
+  Resumes := 0;
+end;
+
+function TCountResume.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  Result := paContinue;
+end;
+
+function TCountResume.OnResume: TProtocolAction;
+begin
+  Inc(Resumes);
+  Result := paRespond;
+end;
+
+function TCountResume.TakeOutput: TSlice;
+begin
+  Result := SliceEmpty;
+end;
+
+procedure TCountResume.OnClosed;
+begin
+end;
+
+function TCountResume.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TCountResume.IsLongLived: Boolean;
+begin
+  Result := True;
+end;
+
+function TQueueHostTest.MakeCountResume(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
+begin
+  FResumeCount := TCountResume.Create;
+  Result := FResumeCount;
+end;
 
 function TQueueHostTest.Now: Int64;
 begin
@@ -134,8 +202,11 @@ end;
 procedure TQueueHostTest.TearDown;
 begin
   { The host first: the core holds a reference, and the pool's threads are
-    joined there. The STORE outlives the host - the host does not own it. }
+    joined there. The STORE outlives the host - the host does not own it.
+    FResumeCount is a RAW pointer: the core's FProtocols holds the reference,
+    so it is cleared before the core frees the object. }
   FHost := nil;
+  FResumeCount := nil;
   FreeAndNil(FCore);
   FreeAndNil(FStore);
   if FPath <> '' then
@@ -359,6 +430,58 @@ begin
   until Int64(GetTickCount64) >= Deadline;
   AssertEquals('the reaped job came back', Id, Got.Id);
   AssertEquals('with its payload', 'leased-then-abandoned', Got.Payload);
+end;
+
+procedure TQueueHostTest.AWaiterWhoseSlotIsNoLongerParkedIsNotResumed;
+var
+  Status: Word;
+  Body: string;
+begin
+  { A CONNECTION CAN CLOSE WHILE ITS OPERATION IS IN FLIGHT, and the slot is
+    then recycled. The core refuses a ccFree slot itself, but a slot already
+    handed to a NEW connection is not free - so resuming it would answer a
+    connection that never asked. The state check is the only thing that tells
+    the two apart. }
+  FCore.ProtocolFactory := MakeCountResume;
+  FCore.BeginProtocol(7);
+  AssertTrue('waiting', ParkUntilWaiting(7, 500));
+  AssertEquals('one waiter', 1, FHost.WaiterCount);
+
+  Inc(FNow, 500);
+  AssertEquals('the waiter expired', 1, FHost.ExpireWaiters);
+  { THE SLOT IS NOT ccWaiting (no connection bound it), so the resume is
+    SKIPPED - the counter stays at zero. }
+  AssertEquals('the protocol was NOT resumed', 0, FResumeCount.Resumes);
+  { THE OUTCOME IS STOWED ANYWAY, so nothing is lost if the slot turns out to
+    still be the right one when TakeParked is called. }
+  AssertTrue('the outcome is still stowed',
+    FHost.TakeParked(7, Status, Body));
+end;
+
+procedure TQueueHostTest.AWaiterWhoseSlotIsStillParkedIsResumed;
+var
+  Pair: array[0..1] of cint;
+begin
+  { THE CONTROL: when the slot really is parked, the resume DOES happen - so
+    the guard above is a guard and not a blanket refusal. A real descriptor is
+    needed: the core re-arms interest on it after the resume, and Watch on the
+    default -1 is a range error. }
+  AssertTrue('a socketpair', fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @Pair[0]) = 0);
+  try
+    FCore.ProtocolFactory := MakeCountResume;
+    FCore.BeginProtocol(7);
+    FCore.ConnectionAt(7)^.Fd := Pair[0];
+    FCore.ConnectionAt(7)^.State := ccWaiting;
+
+    AssertTrue('waiting', ParkUntilWaiting(7, 500));
+    Inc(FNow, 500);
+    AssertEquals('the waiter expired', 1, FHost.ExpireWaiters);
+    AssertEquals('the protocol WAS resumed', 1, FResumeCount.Resumes);
+  finally
+    FCore.ConnectionAt(7)^.Fd := -1;
+    fpClose(Pair[0]);
+    fpClose(Pair[1]);
+  end;
 end;
 
 initialization
