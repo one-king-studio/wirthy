@@ -593,11 +593,9 @@ amended in place rather than forked.
       copy would contradict) — a dropped entry costs a round trip, a stale one
       costs a wrong answer. FLUSHALL clears the whole tier. `TCacheDisk` gained
       `GetWithDeadline`. 8 tests. `make check` green at 1109.
-      **All three storage modes — memory, disk, hybrid — are now built.**
-- [ ] **Hybrid mode** — RAM is a cache of SQLite rows; a SET writes SQLite and
-      RAM; an LRU eviction drops it from RAM, not from the world.
-- [ ] **Not the cache: the queue** — `src/queue`, its own feature. See
-      `docs/features/Queue/`.
+      **All three storage modes — memory, disk, hybrid — are built.**
+- [x] **Not the cache: the queue** — `src/queue`, its own feature. **Built** —
+      see `docs/features/Queue/` and `Queue_v1.DONE.md`.
 
 ## Files to Create/Modify
 
