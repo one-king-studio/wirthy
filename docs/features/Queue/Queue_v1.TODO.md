@@ -3,7 +3,7 @@
 **Related Specification:** `Queue_v1.SPEC.md`
 **Related Feature:** [FEATURE.md](FEATURE.md)
 
-**Status:** Phases 0-2 BUILT (Wirthy.QueueStore, Wirthy.QueueDriver, Wirthy.QueueSeam, Wirthy.QueueHost). Phase 3 (the worker + the isolation gate) is next.
+**Status:** BUILT — phases 0-3 complete. `Wirthy.QueueStore`, `Wirthy.QueueSeam`, `Wirthy.QueueDriver`, `Wirthy.QueueHost`, `Wirthy.QueueWorker`, `TestQueueServer`, `examples/queue_standalone.pas` + the `queue-isolation` gate. 24 queue tests in the suite.
 
 ## Overview
 
@@ -49,8 +49,8 @@ cache, before this.
 
 ### Phase 3: The worker and the gate
 
-- [ ] **Test**: one socket-level test — enqueue from one client, pop from another
-- [ ] **Create** `examples/queue_standalone.pas` and an isolation gate
+- [x] **Test**: one socket-level test — enqueue from one client, pop from another (tests/TestQueueServer.pas: PUSH/POP over TCP, a blocking pop resumed by another client, and an unacked job redelivered after its lease expires)
+- [x] **Create** `examples/queue_standalone.pas` and an isolation gate (`queue-isolation` in `check:`, SQLITE_LDFLAGS needed since the queue links SQLite)
       (`$(call wirthy-fu,queue)` only — no http)
 
 ## Dependencies & Ordering
