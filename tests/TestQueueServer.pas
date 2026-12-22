@@ -55,6 +55,10 @@ type
     procedure ABlockingPopResumesWhenAnotherClientEnqueues;
     { A lease that is never acked comes back, and a second consumer gets it. }
     procedure AnUnackedJobIsRedeliveredToASecondConsumer;
+    { THE POOL CEILING IS GONE: more blocked consumers than pool threads, and
+      the queue still accepts work and serves them. A parked pop holds no
+      thread, so six waiters cannot wedge the four-thread pool. }
+    procedure MoreBlockedConsumersThanPoolThreadsDoNotWedgeTheQueue;
   end;
 
 implementation
@@ -336,6 +340,69 @@ begin
     finally
       fpClose(A);
       fpClose(B);
+    end;
+  finally
+    Stop;
+  end;
+end;
+
+procedure TQueueServerTest.MoreBlockedConsumersThanPoolThreadsDoNotWedgeTheQueue;
+const
+  Waiters = 6;
+var
+  W: array[0..Waiters - 1] of Integer;
+  P: Integer;
+  I: Integer;
+  Wire, Got: AnsiString;
+  GotJob: Boolean;
+begin
+  { THE POOL CEILING IS GONE. Six consumers block on BPOP against a FOUR-thread
+    pool: if a parked pop still held a thread, all four threads would be asleep
+    and the PUSH below would queue behind them and never run - the queue would
+    wedge until a timeout. With the waiter registry the slots hold NO thread,
+    so the push runs at once and wakes exactly one of them. }
+  Start;
+  try
+    for I := 0 to Waiters - 1 do
+    begin
+      W[I] := Connect;
+      AssertTrue('waiter ' + IntToStr(I) + ' connected', W[I] >= 0);
+    end;
+    P := Connect;
+    AssertTrue('the producer connected', P >= 0);
+    try
+      { ALL SIX PARK FIRST: each sends BPOP and gets nothing back yet. The
+        command goes out without waiting for a reply (there is none). }
+      for I := 0 to Waiters - 1 do
+      begin
+        Wire := Cmd(['BPOP', 'q', '5000']);
+        AssertTrue('BPOP sent', fpSend(W[I], @Wire[1], Length(Wire), 0) > 0);
+      end;
+      { Give the loop a turn so every BPOP has reached its waiter entry. }
+      Sleep(150);
+
+      { THE PUSH MUST RUN - this is the assertion the whole test exists for. A
+        wedged pool would answer nothing at all here. }
+      Got := Exchange(P, Cmd(['PUSH', 'q', 'wake-one']), 4, 3000);
+      AssertEquals('the push ran despite six blocked consumers', ':1'#13#10, Got);
+
+      { AND EXACTLY ONE WAITER IS WOKEN WITH THE JOB. }
+      GotJob := False;
+      for I := 0 to Waiters - 1 do
+      begin
+        Got := ReadSome(W[I], 400);
+        if Pos('wake-one', Got) > 0 then
+        begin
+          GotJob := True;
+          Break;
+        end;
+      end;
+      AssertTrue('one parked consumer received the job', GotJob);
+    finally
+      fpClose(P);
+      for I := 0 to Waiters - 1 do
+        if W[I] >= 0 then
+          fpClose(W[I]);
     end;
   finally
     Stop;

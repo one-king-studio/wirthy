@@ -8,18 +8,33 @@ unit Wirthy.QueueHost;
   asks the app for them through IProtocolHost - the same seam the HTTP reactor
   and the cache host implement.
 
-  THE BLOCKING POP IS A WAITING JOB. `BPOP` parks a connection and its job
-  POLLS the store until a ready job appears or the deadline passes, then
-  reports it. That is a pool thread spent per blocked consumer, which is a
-  REAL CEILING and is stated here rather than discovered later:
+  THE BLOCKING POP HOLDS NO THREAD. `BPOP` tries one ordinary pop on the pool;
+  if the queue is empty the connection is REGISTERED as a waiter and nothing is
+  submitted - the slot stays parked, the reactor leaves it alone, and no pool
+  thread is occupied at all. A PUSH that lands wakes the waiter (see below) and
+  a per-turn sweep answers `QueueOpEmpty` when its deadline passes.
 
-    ponytail: a parked pop holds one work-pool thread for the whole wait, so
-    the number of CONCURRENT blocked pops is the pool's thread count (4 by
-    default). The upgrade path is the one the SPEC sketches: a `ready` signal
-    (an eventfd the queue's own PUSH writes) that resumes parked connections on
-    the reactor thread, with a turn-based sweep for the timeouts - no thread
-    per waiter at all. The wait is `QueuePopPollMs` per check, so a job that
-    arrives is seen within that, and the ceiling is honest either way.
+  WHY THIS AND NOT A SLICE. A parked pop used to hold a pool thread for the
+  whole wait and poll the store once per millisecond. The pool is FIFO, so four
+  blocked consumers occupied ALL four threads: a PUSH queued behind them and
+  could not run, so the waiters could not see a job either - the queue wedged
+  for up to `timeout_ms`. Bounding the wait (a quantum) would have made it a
+  latency instead of a stall; the registry removes the thread, which removes
+  the contention entirely. With no thread and no poll, concurrent waiters are
+  limited only by the connection table, the wakeup is immediate rather than up
+  to a quantum, and the store's writer lock is free for producers.
+
+  WAKEUP IS ON THE REACTOR THREAD, WITH NO SIGNAL. A PUSH completes on a pool
+  thread, its outcome is drained on the reactor thread in `Drain`, and Drain
+  already knows the queue the push named - so it takes the first waiter for
+  that queue and submits a pop job for it, right there. Same thread, same
+  moment, no eventfd of our own and no cross-thread race.
+
+  EXPIRY IS A TURN SWEEP, like the cache's TTL sweep: `ExpireWaiters` runs once
+  per turn from the worker's OnTurn and answers `QueueOpEmpty` to any waiter
+  whose deadline has passed. A connection that CLOSES while waiting is cleaned
+  up from the core's OnClose - the slot may be recycled, and a waiter entry for
+  a recycled slot would resume a connection that never asked.
 
   OWNERSHIP: the core is a PLAIN field (the core holds a counted reference to
   this host; a counted back-reference would be a cycle that leaks both). The
@@ -39,11 +54,6 @@ uses
   SysUtils, Wirthy.NetProtocol, Wirthy.NetOutbound, Wirthy.NetReactorCore,
   Wirthy.WorkPool, Wirthy.QueueSeam, Wirthy.QueueStore;
 
-const
-  { How often a waiting pop checks the store. One millisecond: a job that
-    arrives is seen promptly, and the check is a single indexed SELECT. }
-  QueuePopPollMs = 1;
-
 type
   { A QUEUE OPERATION AS A WORK JOB. Runs on a pool thread and reports a status
     and a body back as a TWorkOutcome - the same shape the cache's disk job has,
@@ -53,7 +63,7 @@ type
     FStore: TQueueStore;
     FOp: TQueueOp;
     procedure RunPush;
-    procedure RunPop(AWait: Boolean);
+    procedure RunPop;
     procedure RunAck;
     procedure RunNack;
     procedure RunCount;
@@ -61,6 +71,16 @@ type
     constructor Create(AStore: TQueueStore; const AOp: TQueueOp);
     procedure Run; override;
     property Op: TQueueOp read FOp;
+  end;
+
+  { A SLOT WAITING FOR WORK: it holds no thread and does not poll. The queue
+    name is kept so a PUSH can find its first waiter; the deadline is absolute
+    on the store's clock, so the turn sweep can answer it. }
+  TQueueWaiter = record
+    Slot: Integer;
+    Queue: string;
+    DeadlineMs: Int64;
+    VisibilityMs: Integer;
   end;
 
   { THE QUEUE HOST: an IProtocolHost and an IQueueHost over one work pool. }
@@ -76,23 +96,61 @@ type
     FParkedReady: array of Boolean;
     FParkedStatus: array of Word;
     FParkedBody: array of string;
+    { WHAT EACH PARKED SLOT ASKED FOR. OnResume sees only a status and a body,
+      so the wake-up (which needs the queue a push named) and the expiry sweep
+      (which needs the deadline) read them from here. }
+    FSlotOpKind: array of TQueueOpKind;
+    FSlotQueue: array of string;
+    FSlotDeadline: array of Int64;
+    FSlotVisibility: array of Integer;
+    { THE WAITER REGISTRY: slots parked on an empty queue, in arrival order.
+      Nobody waits for a thread, so the list can be as long as the connection
+      table. FIFO: the first waiter for a queue is the one a push wakes. }
+    FWaiters: array of TQueueWaiter;
+    FWaiterCount: Integer;
     procedure EnsurePool;
     procedure EnsureTable;
+    procedure AddWaiter(const AWaiter: TQueueWaiter);
+    procedure RemoveWaiter(AIndex: Integer);
+    { The first waiter for AQueue, or -1. }
+    function FirstWaiterOf(const AQueue: string): Integer;
+    { Answer a waiting slot "nothing arrived" and resume it. }
+    procedure AnswerWaiter(ASlot: Integer);
+    { The pop job a woken waiter is handed. }
+    function BlockPopOp(const AQueue: string;
+      AVisibilityMs: Integer): TQueueOp;
   public
     { Attaches itself to ACore as its ProtocolHost. FStore is NOT owned: the
       worker creates it and closes it. }
     constructor Create(ACore: TReactorCore; AStore: TQueueStore);
     destructor Destroy; override;
 
-    { IQueueHost: submit the operation and remember the slot. False when the
-      slot is outside the table or the pool refused the job - the driver then
-      answers its own refusal rather than parking on nothing. }
+    { IQueueHost: run the operation on the pool and remember the slot. False
+      when the slot is outside the table or the pool refused the job - the
+      driver then answers its own refusal rather than parking on nothing.
+
+      A BLOCKING POP IS NOT SUBMITTED TO THE POOL. It is tried once (a BPOP
+      with a job already waiting must answer at once); if the queue is empty
+      the connection is registered in the waiter table instead, holding no
+      thread. That is what removes the pool ceiling. }
     function ParkOnQueueOp(ASlot: Integer; const AOp: TQueueOp): Boolean;
 
     { Pump the pool: stow each finished outcome by slot and resume the
       protocol. Called from the reactor's OnExternal when the wake fd fires,
-      and callable directly by a test. }
+      and callable directly by a test. A PUSH outcome also WAKES the first
+      waiter for its queue. }
     procedure Drain;
+
+    { THE TIMEOUT SWEEP: answer QueueOpEmpty to every waiter whose deadline has
+      passed. Called once per turn by the worker's OnTurn, like the cache's
+      TTL sweep. Returns how many it answered. }
+    function ExpireWaiters: Integer;
+
+    { A connection CLOSED while it was registered: drop its entry, or a waiter
+      for a recycled slot would resume a connection that never asked. }
+    procedure ForgetSlot(ASlot: Integer);
+
+    property WaiterCount: Integer read FWaiterCount;
 
     { IProtocolHost. ParkOnWork and ParkOnOutbound are the HTTP shapes: a queue
       derives no file and makes no outbound call. }
@@ -158,26 +216,18 @@ begin
   end;
 end;
 
-procedure TQueueWorkJob.RunPop(AWait: Boolean);
+procedure TQueueWorkJob.RunPop;
 var
   Job: TQueueJob;
   Res: TQueueResult;
-  Deadline: Int64;
   B: AnsiString;
 begin
-  Deadline := 0;
-  if AWait and (FOp.TimeoutMs > 0) then
-    Deadline := FStore.NowMsForHost + FOp.TimeoutMs;
-  repeat
-    Res := FStore.Pop(FOp.Queue, Integer(FOp.VisibilityMs), Job);
-    if Res = qrOk then
-      Break;
-    if (not AWait) or (FOp.TimeoutMs <= 0) then
-      Break;
-    if FStore.NowMsForHost >= Deadline then
-      Break;
-    Sleep(QueuePopPollMs);
-  until False;
+  { ONE POP, NO WAITING. A blocking pop is not a waiting job any more: the
+    host tries this once and, if the queue is empty, parks the connection in
+    its WAITER REGISTRY - which holds no thread and does not poll at all. A
+    job that polled here would hold a pool thread for the whole wait, and four
+    of those wedged the queue. }
+  Res := FStore.Pop(FOp.Queue, Integer(FOp.VisibilityMs), Job);
   if Res <> qrOk then
   begin
     Status := QueueOpEmpty;
@@ -236,8 +286,8 @@ begin
   try
     case FOp.Kind of
       qoPush:     RunPush;
-      qoPop:      RunPop(False);
-      qoBlockPop: RunPop(True);
+      qoPop:      RunPop;
+      qoBlockPop: RunPop;
       qoAck:      RunAck;
       qoNack:     RunNack;
       qoCount:    RunCount;
@@ -298,12 +348,20 @@ begin
   SetLength(FParkedReady, CoreMaxConnections);
   SetLength(FParkedStatus, CoreMaxConnections);
   SetLength(FParkedBody, CoreMaxConnections);
+  SetLength(FSlotOpKind, CoreMaxConnections);
+  SetLength(FSlotQueue, CoreMaxConnections);
+  SetLength(FSlotDeadline, CoreMaxConnections);
+  SetLength(FSlotVisibility, CoreMaxConnections);
   for I := 0 to CoreMaxConnections - 1 do
   begin
     FParked[I] := False;
     FParkedReady[I] := False;
     FParkedStatus[I] := 0;
     FParkedBody[I] := '';
+    FSlotOpKind[I] := qoPush;
+    FSlotQueue[I] := '';
+    FSlotDeadline[I] := 0;
+    FSlotVisibility[I] := 0;
   end;
 end;
 
@@ -329,12 +387,26 @@ begin
   FParkedReady[ASlot] := False;
   FParkedStatus[ASlot] := 0;
   FParkedBody[ASlot] := '';
+  { WHAT THIS SLOT ASKED FOR, remembered so Drain can tell a push that must
+    wake a waiter from any other outcome - OnResume only sees a status and a
+    body, and the wake-up needs the QUEUE name. }
+  FSlotOpKind[ASlot] := AOp.Kind;
+  FSlotQueue[ASlot] := AOp.Queue;
+  { A BLOCKING POP IS NOT A WAITING JOB: it tries once on the pool, and Drain
+    registers it as a WAITER if the queue was empty. So the pool never holds a
+    thread for a wait, and four blocked consumers cannot wedge the queue. }
+  FSlotVisibility[ASlot] := Integer(AOp.VisibilityMs);
+  FSlotDeadline[ASlot] := 0;
+  if (AOp.Kind = qoBlockPop) and (AOp.TimeoutMs > 0) then
+    FSlotDeadline[ASlot] := FStore.NowMsForHost + AOp.TimeoutMs;
   Result := True;
 end;
 
 procedure TQueueHost.Drain;
 var
   Outcome: TWorkOutcome;
+  Slot, W: Integer;
+  Waiter: TQueueWaiter;
 begin
   if FPool = nil then
     Exit;
@@ -344,16 +416,164 @@ begin
 
   while FPool.Take(Outcome) do
   begin
-    if (Outcome.Slot < 0) or (Outcome.Slot >= Length(FParkedReady)) then
+    Slot := Outcome.Slot;
+    if (Slot < 0) or (Slot >= Length(FParkedReady)) then
       Continue;
-    if not FParked[Outcome.Slot] then
+    if not FParked[Slot] then
       Continue;
-    FParked[Outcome.Slot] := False;
-    FParkedStatus[Outcome.Slot] := Outcome.Status;
-    FParkedBody[Outcome.Slot] := Outcome.Body;
-    FParkedReady[Outcome.Slot] := True;
-    FCore.ResumeProtocol(Outcome.Slot);
+
+    { A BLOCKING POP THAT FOUND NOTHING BECOMES A WAITER. The slot stays
+      parked and holds no thread: the driver is waiting for paPark to become a
+      reply, and nothing is submitted. A timeout answers it later (see
+      ExpireWaiters) and a push wakes it (below). }
+    if (FSlotOpKind[Slot] = qoBlockPop) and (Outcome.Status = QueueOpEmpty) then
+    begin
+      Waiter.Slot := Slot;
+      Waiter.Queue := FSlotQueue[Slot];
+      Waiter.DeadlineMs := FSlotDeadline[Slot];
+      Waiter.VisibilityMs := FSlotVisibility[Slot];
+      AddWaiter(Waiter);
+      Continue;
+    end;
+
+    FParked[Slot] := False;
+    FParkedStatus[Slot] := Outcome.Status;
+    FParkedBody[Slot] := Outcome.Body;
+    FParkedReady[Slot] := True;
+
+    { A PUSH THAT LANDED WAKES THE FIRST WAITER FOR ITS QUEUE. This runs on the
+      reactor thread, in the same drain as the push's own outcome, so there is
+      no signal to send and no race: the waiter is simply handed a pop job. }
+    if (FSlotOpKind[Slot] = qoPush) and (Outcome.Status = QueueOpOk)
+      and (Length(FSlotQueue[Slot]) > 0) then
+    begin
+      W := FirstWaiterOf(FSlotQueue[Slot]);
+      if W >= 0 then
+      begin
+        Waiter := FWaiters[W];
+        RemoveWaiter(W);
+        { THE WAITER'S DEADLINE IS NOT RESET. FSlotDeadline is what Drain reads
+          when the pop finds nothing again, so it is restored to the waiter's
+          own absolute deadline: a woken waiter that finds the job gone (another
+          consumer took it between the push and this pop) waits only for the
+          REMAINDER of its original timeout, never a fresh one. }
+        if (Waiter.DeadlineMs > 0)
+          and (FStore.NowMsForHost >= Waiter.DeadlineMs) then
+        begin
+          { already expired: answer "nothing" instead of re-submitting. }
+          AnswerWaiter(Waiter.Slot);
+          FCore.ResumeProtocol(Slot);
+          Continue;
+        end;
+        FSlotDeadline[Waiter.Slot] := Waiter.DeadlineMs;
+        if not FPool.SubmitJob(Waiter.Slot,
+          TQueueWorkJob.Create(FStore, BlockPopOp(Waiter.Queue,
+            Waiter.VisibilityMs))) then
+          { The pool refused: answer the waiter "nothing" rather than leave it
+            waiting for a timeout it may not reach. }
+          AnswerWaiter(Waiter.Slot);
+      end;
+    end;
+
+    FCore.ResumeProtocol(Slot);
   end;
+end;
+
+function TQueueHost.ExpireWaiters: Integer;
+var
+  I, Slot: Integer;
+  Now: Int64;
+begin
+  { THE TIMEOUT HALF, once per turn: the same contract as the cache's TTL
+    sweep. A waiter whose deadline has passed is answered "nothing" - it never
+    saw a thread and it never polled. }
+  Result := 0;
+  if FWaiterCount = 0 then
+    Exit;
+  Now := FStore.NowMsForHost;
+  I := 0;
+  while I < FWaiterCount do
+  begin
+    { A deadline of 0 means "no timeout given" (a BPOP with none set) and is
+      NOT expired: the caller asked to wait until a job comes. }
+    if (FWaiters[I].DeadlineMs > 0) and (Now >= FWaiters[I].DeadlineMs) then
+    begin
+      Slot := FWaiters[I].Slot;
+      RemoveWaiter(I);
+      AnswerWaiter(Slot);
+      Inc(Result);
+      Continue;
+    end;
+    Inc(I);
+  end;
+end;
+
+procedure TQueueHost.AnswerWaiter(ASlot: Integer);
+begin
+  { "Nothing arrived" - the driver renders QueueOpEmpty as a nil array. }
+  if (ASlot < 0) or (ASlot >= Length(FParkedReady)) then
+    Exit;
+  FParked[ASlot] := False;
+  FParkedStatus[ASlot] := QueueOpEmpty;
+  FParkedBody[ASlot] := '';
+  FParkedReady[ASlot] := True;
+  FCore.ResumeProtocol(ASlot);
+end;
+
+procedure TQueueHost.ForgetSlot(ASlot: Integer);
+var
+  I: Integer;
+begin
+  { A connection that CLOSED while it was a waiter: drop the entry. The slot
+    may be recycled, and a waiter for a recycled slot would resume a
+    connection that never asked. }
+  I := 0;
+  while I < FWaiterCount do
+    if FWaiters[I].Slot = ASlot then
+      RemoveWaiter(I)
+    else
+      Inc(I);
+end;
+
+procedure TQueueHost.AddWaiter(const AWaiter: TQueueWaiter);
+begin
+  if FWaiterCount >= Length(FWaiters) then
+    SetLength(FWaiters, FWaiterCount + 16);
+  FWaiters[FWaiterCount] := AWaiter;
+  Inc(FWaiterCount);
+end;
+
+procedure TQueueHost.RemoveWaiter(AIndex: Integer);
+var
+  I: Integer;
+begin
+  if (AIndex < 0) or (AIndex >= FWaiterCount) then
+    Exit;
+  for I := AIndex to FWaiterCount - 2 do
+    FWaiters[I] := FWaiters[I + 1];
+  Dec(FWaiterCount);
+  FWaiters[FWaiterCount] := Default(TQueueWaiter);
+end;
+
+function TQueueHost.FirstWaiterOf(const AQueue: string): Integer;
+var
+  I: Integer;
+begin
+  { FIFO: the first waiter for a queue is the one a push wakes, which is the
+    same "fair" answer a queue should give. }
+  for I := 0 to FWaiterCount - 1 do
+    if FWaiters[I].Queue = AQueue then
+      Exit(I);
+  Result := -1;
+end;
+
+function TQueueHost.BlockPopOp(const AQueue: string;
+  AVisibilityMs: Integer): TQueueOp;
+begin
+  Result := Default(TQueueOp);
+  Result.Kind := qoBlockPop;
+  Result.Queue := AQueue;
+  Result.VisibilityMs := AVisibilityMs;
 end;
 
 function TQueueHost.ParkOnWork(ASlot: Integer; const APath: string;

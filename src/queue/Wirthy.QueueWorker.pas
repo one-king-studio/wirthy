@@ -44,6 +44,9 @@ type
     FReapEveryTurn: Boolean;
     function OnTurn: Boolean;
     procedure OnExternal(AIndex: Integer);
+    { A connection CLOSED: drop its waiter entry. A waiter for a recycled slot
+      would resume a connection that never asked. }
+    procedure OnClose(const AConn: PCoreConnection);
   public
     { APath is the SQLite file. Two workers on ONE file is a real deployment
       (the engine serializes the writers); two workers on two files are two
@@ -96,6 +99,7 @@ begin
   FCore.Config.AcceptBacklog := 4096;
   FCore.ProtocolFactory := FMaker.MakeOne;
   FCore.OnTurn := OnTurn;
+  FCore.OnClose := OnClose;
   FBoundPort := APort;
   FDeadlineMs := 0;
   FStopping := False;
@@ -126,9 +130,22 @@ begin
     Without it a dead consumer's job stays leased forever. }
   if FReapEveryTurn and (FStore <> nil) then
     FStore.Reap(0);
+  { THE WAITER TIMEOUT SWEEP: a blocking pop whose deadline has passed is
+    answered "nothing". A waiter holds no thread and does not poll, so this is
+    the only thing that ends its wait. }
+  if FHost <> nil then
+    FHost.ExpireWaiters;
   if (FDeadlineMs > 0) and (Int64(GetTickCount64) >= FDeadlineMs) then
     Exit(False);
   Result := not FStopping;
+end;
+
+procedure TQueueWorker.OnClose(const AConn: PCoreConnection);
+begin
+  { A waiter whose connection closed must not survive: the slot may be
+    recycled, and resuming it would answer a connection that never asked. }
+  if (FHost <> nil) and (AConn <> nil) then
+    FHost.ForgetSlot(AConn^.Slot);
 end;
 
 procedure TQueueWorker.AttachWorkerBus(ABus: TWorkerBus);
