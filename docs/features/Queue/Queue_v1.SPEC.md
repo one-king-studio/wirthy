@@ -98,6 +98,33 @@ few more cache commands":
   `IResumableProtocol` — the queue's driver is, by nature, stateful between
   pop and ack.
 
+**BUILT (2026-12-22): the waiter registry — a parked pop holds NO thread.**
+The first implementation was a waiting job that polled the store once per
+millisecond, which spent one work-pool thread per blocked consumer. The pool is
+FIFO with four threads, so four blocked consumers occupied all of them: a
+`PUSH` queued behind them and could not run, so the waiters could not see a job
+either — the queue wedged for up to `timeout_ms`. The built mechanism:
+
+- `BPOP` is submitted as an ordinary **one-shot** pop. If it finds nothing,
+  `TQueueHost.Drain` puts the slot in a **waiter registry** (slot, queue,
+  absolute deadline, visibility) and submits nothing further. The slot stays
+  parked; no pool thread is held and nothing polls.
+- A `PUSH` that lands wakes the **first waiter for its queue** — in `Drain`, on
+  the reactor thread, where the push's own outcome is already in hand. No
+  separate wake fd and no cross-thread race. The woken waiter gets a fresh pop
+  job with its **original** deadline restored, so a job taken by another
+  consumer first means waiting for the remainder, not a fresh timeout.
+- `ExpireWaiters` runs once per turn (the worker's `OnTurn`) and answers
+  `QueueOpEmpty` to any waiter whose deadline has passed — the timeout half,
+  the same contract as the cache's TTL sweep.
+- `ForgetSlot` on the core's `OnClose`: a waiter whose connection closed is
+  dropped, or the slot is recycled and resumed for a connection that never
+  asked.
+
+Concurrency is limited only by the connection table, the wakeup is immediate
+rather than up to a quantum, and the store's writer lock is free for producers
+while consumers wait.
+
 ## Storage
 
 The same shape as the cache's disk mode (`Cache_v1.SPEC.md` § *Scaling and
