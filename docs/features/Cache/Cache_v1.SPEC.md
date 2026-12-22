@@ -666,6 +666,16 @@ page cache is usually warm) → promote. `SET`: write SQLite, put in RAM. When
 RAM fills, an LRU eviction **drops it from RAM, not from the world** — this is
 where the current "refuse, because evicted to where?" finally has an answer.
 
+**BUILT (2026-12-22): `csmHybrid`.** A GET checks RAM first and answers inline
+on a hit — no disk round trip. A miss parks a **promote-get** that returns the
+value and the key's **remaining** lifetime (8 bytes of Int64 remaining ms, then
+the value bytes), so the promoted entry keeps the exact TTL; the prefix never
+reaches the client. A SET writes through; a refused SET writes nothing.
+Everything else (DEL, EXISTS, TTL, EXPIRE, PERSIST, INCR) **invalidates** the
+key rather than trying to patch it — a dropped entry costs one round trip, a
+stale one costs a wrong answer. FLUSHALL clears the whole tier.
+`TCacheDisk.GetWithDeadline` is the primitive the promotion needs.
+
 **TTLs** are already absolute monotonic ms; the deadline is recorded in the
 durable record too. **fsync** policy is a setting (every write vs group commit);
 `write()` alone survives a process crash but not a power cut.

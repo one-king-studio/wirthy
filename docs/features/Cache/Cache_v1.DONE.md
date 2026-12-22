@@ -581,7 +581,19 @@ amended in place rather than forked.
       `DEL`/`EXISTS` (one park is one outcome), and any verb nobody routed
       (answered as `unknown command` — the backstop that keeps the nil memory
       store unreachable, protection for the next command added).
-      **NOT DONE: hybrid mode.**
+      **BUILT (2026-12-22): HYBRID MODE** — `csmHybrid`: SQLite is the source of
+      truth, `TCacheStore` the hot tier in front of it. A GET checks RAM first
+      and answers inline on a hit (no disk round trip); a miss parks a
+      `cdGetForPromote` that returns the value AND the key's remaining lifetime
+      (8 bytes of Int64 remaining ms, then the value — REMAINING, because the
+      RAM tier has its own clock; the prefix never reaches the client). A SET
+      writes through with the lifetime asked for, and a REFUSED SET writes
+      nothing. Everything else invalidates the key (DEL deleted it; EXISTS,
+      TTL, EXPIRE, PERSIST and INCR changed the disk's answer in ways a cached
+      copy would contradict) — a dropped entry costs a round trip, a stale one
+      costs a wrong answer. FLUSHALL clears the whole tier. `TCacheDisk` gained
+      `GetWithDeadline`. 8 tests. `make check` green at 1109.
+      **All three storage modes — memory, disk, hybrid — are now built.**
 - [ ] **Hybrid mode** — RAM is a cache of SQLite rows; a SET writes SQLite and
       RAM; an LRU eviction drops it from RAM, not from the world.
 - [ ] **Not the cache: the queue** — `src/queue`, its own feature. See
