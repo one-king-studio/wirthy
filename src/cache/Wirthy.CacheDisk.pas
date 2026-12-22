@@ -46,6 +46,11 @@ type
     { False when the key is missing OR its deadline has passed - the two are
       the same answer, exactly as in the memory store. }
     function Get(const AKey: TSlice; out AValue: AnsiString): Boolean;
+    { THE SAME GET, ALSO REPORTING THE DEADLINE. Hybrid mode needs it: a key
+      promoted into the RAM tier must carry its EXACT TTL, and a guessed one
+      would either make the key immortal or expire it early. }
+    function GetWithDeadline(const AKey: TSlice; out AValue: AnsiString;
+      out AExpireAtMs: Int64): Boolean;
     { AExpireAtMs is an ABSOLUTE monotonic deadline, 0 for none. }
     procedure SetValue(const AKey: TSlice; const AValue: AnsiString;
       AExpireAtMs: Int64);
@@ -136,16 +141,26 @@ end;
 function TCacheDisk.Get(const AKey: TSlice; out AValue: AnsiString): Boolean;
 var
   Exp: Int64;
+begin
+  Result := GetWithDeadline(AKey, AValue, Exp);
+end;
+
+function TCacheDisk.GetWithDeadline(const AKey: TSlice; out AValue: AnsiString;
+  out AExpireAtMs: Int64): Boolean;
+var
+  Exp: Int64;
   Raw: AnsiString;
 begin
   Result := False;
   AValue := '';
+  AExpireAtMs := 0;
   if not FDb.GetBlob(SliceBytes(AKey), Exp, Raw) then
     Exit;
   { Expired is MISSING, the same answer as absent - the memory store's rule. }
   if (Exp <> 0) and (NowMs() >= Exp) then
     Exit;
   AValue := Raw;
+  AExpireAtMs := Exp;
   Result := True;
 end;
 

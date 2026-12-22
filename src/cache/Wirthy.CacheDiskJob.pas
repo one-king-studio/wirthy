@@ -42,6 +42,13 @@ type
     FKey: AnsiString;
     FValue: AnsiString;
     FExpireAt: Int64;
+    { The deadline read back by cdGetForPromote, so the hybrid RAM tier can be
+      given the key's EXACT TTL rather than a guess. }
+    FPromoteExpireAt: Int64;
+    { How long the key has left, which is what the RAM tier needs: its clock is
+      its own, so an absolute tick from this store's clock would be a different
+      epoch. Zero means no TTL. }
+    FPromoteTtlMs: Int64;
     FMaxKeyBytes: PtrUInt;
     function KeySlice: TSlice;
   public
@@ -92,6 +99,7 @@ end;
 procedure TCacheDiskJob.Run;
 var
   Val: AnsiString;
+  Promoted: AnsiString;
   N: Int64;
 begin
   Status := CacheJobOk;
@@ -111,6 +119,32 @@ begin
         begin
           Status := CacheJobOk;
           Body := Val;
+        end
+        else
+          Status := CacheJobMiss;
+      cdGetForPromote:
+        { THE TTL REMAINING TRAVELS WITH THE VALUE so a promoted key keeps its
+          EXACT lifetime: 8 bytes of Int64 REMAINING ms (0 = no TTL), then the
+          value bytes. REMAINING, not an absolute deadline, because the RAM tier
+          has its own clock - an absolute tick from the disk store's clock would
+          be a different epoch in any test that injects one, and a guessed
+          lifetime would make a key immortal or expire it early. }
+        if FDisk.GetWithDeadline(KeySlice, Val, FPromoteExpireAt) then
+        begin
+          Status := CacheJobOk;
+          if FPromoteExpireAt > 0 then
+            FPromoteTtlMs := FPromoteExpireAt - FDisk.NowMsAbs()
+          else
+            FPromoteTtlMs := 0;
+          if FPromoteTtlMs < 0 then
+            FPromoteTtlMs := 0;
+          { A LOCAL, not Body[1]: Body is a PROPERTY, so indexing it has no
+            address and Move cannot take it. }
+          SetLength(Promoted, 8 + Length(Val));
+          Move(FPromoteTtlMs, Promoted[1], 8);
+          if Length(Val) > 0 then
+            Move(Val[1], Promoted[9], Length(Val));
+          Body := Promoted;
         end
         else
           Status := CacheJobMiss;

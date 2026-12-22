@@ -138,6 +138,17 @@ type
     { THE SAFETY GAP: verbs that still reach the memory store would fault on a
       disk-mode protocol's nil store. They are refused, not dereferenced. }
     procedure DiskModeRefusesTheVerbsItCannotServeYet;
+    { HYBRID: RAM as a hot tier over SQLite. A RAM hit costs no disk round
+      trip; a miss promotes from disk WITH the key's exact TTL; a write goes
+      through; and any other change invalidates the RAM entry. }
+    procedure AHybridGetHitIsAnsweredFromRamWithNoDiskRoundTrip;
+    procedure AHybridMissParksAPromoteGetAndFillsTheTier;
+    procedure AHybridPromoteCarriesTheKeysExactTtl;
+    procedure AHybridSetWritesThroughToTheTier;
+    procedure AHybridSetRefusalLeavesTheTierAlone;
+    procedure AHybridInvalidatesOnAnyOtherChange;
+    procedure AHybridFlushAllClearsTheTier;
+    procedure AHybridPromoteBodyRendersAsTheValueAlone;
   end;
 
 implementation
@@ -993,6 +1004,38 @@ begin
     Move(S.P^, Result[1], S.Len);
 end;
 
+{ A key slice from a plain string: `Sl('k')` is an illegal
+  qualifier (you cannot index a string literal), so the bytes come from a
+  local. }
+function Sl(const S: AnsiString): TSlice;
+begin
+  if Length(S) = 0 then
+    Result := SliceEmpty
+  else
+    Result := SliceOf(@S[1], PtrUInt(Length(S)));
+end;
+
+{ HYBRID: a RAM store AND the stub disk host. SQLite is the source of truth and
+  the store is the hot tier, so both must be given - that is the mode. }
+function MakeHybridProto(AStore: TCacheStore; AHost: IProtocolHost;
+  ASlot: Integer = 0): TCacheProtocol;
+var
+  Cfg: TCacheProtocolConfig;
+begin
+  Cfg := DefaultCacheProtocolConfig(AStore);
+  Cfg.Mode := csmHybrid;
+  Result := TCacheProtocol.Create(AStore, Cfg, AHost, ASlot);
+end;
+
+{ The promote body: 8 bytes of remaining TTL, then the value. }
+function PromoteBody(ATtlMs: Int64; const AValue: AnsiString): AnsiString;
+begin
+  SetLength(Result, 8 + Length(AValue));
+  Move(ATtlMs, Result[1], 8);
+  if Length(AValue) > 0 then
+    Move(AValue[1], Result[9], Length(AValue));
+end;
+
 procedure TCacheProtocolTest.ADiskGetParksAndTheResumeRendersTheValue;
 var
   Host: TStubDiskHost;
@@ -1309,6 +1352,268 @@ begin
       Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
   finally
     P.Free;
+  end;
+end;
+
+{ ---- hybrid mode ------------------------------------------------------- }
+
+procedure TCacheProtocolTest.AHybridGetHitIsAnsweredFromRamWithNoDiskRoundTrip;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  Host := TStubDiskHost.Create;
+  P := MakeHybridProto(Store, Host);
+  try
+    Store.SetValue(Sl('k'), Sl('hot'), 0, False, False);
+    Wire := Cmd(['GET', 'k']);
+    AssertEquals('a RAM hit is answered inline, not parked',
+      Ord(paRespond), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    AssertEquals('with the value', '$3'#13#10'hot'#13#10, TakeAll(P));
+    AssertEquals('and no disk round trip happened', 0, Host.ParkCount);
+  finally
+    P.Free;
+    { NO Host.Free: P owns the stub host through its interface field, so
+      freeing it here as well is a double free. }
+    Store.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.AHybridMissParksAPromoteGetAndFillsTheTier;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+  Got: TSlice;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  Host := TStubDiskHost.Create;
+  P := MakeHybridProto(Store, Host);
+  try
+    Wire := Cmd(['GET', 'k']);
+    AssertEquals('a RAM miss PARKS', Ord(paPark),
+      Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    AssertEquals('as a promote-get', Ord(cdGetForPromote), Ord(Host.LastOp));
+
+    Host.Status := CacheJobOk;
+    Host.Body := PromoteBody(0, 'fromdisk');
+    P.OnResume;
+    AssertEquals('the reply is the value alone', '$8'#13#10'fromdisk'#13#10,
+      TakeAll(P));
+    AssertTrue('and the key was PROMOTED into the tier',
+      Store.Get(Sl('k'), Got));
+  finally
+    P.Free;
+    { NO Host.Free: P owns the stub host through its interface field, so
+      freeing it here as well is a double free. }
+    Store.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.AHybridPromoteCarriesTheKeysExactTtl;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  Host := TStubDiskHost.Create;
+  P := MakeHybridProto(Store, Host);
+  try
+    Wire := Cmd(['GET', 'k']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Host.Status := CacheJobOk;
+    Host.Body := PromoteBody(500, 'v');
+    P.OnResume;
+    TakeAll(P);
+    { THE PROMOTED KEY KEEPS THE DISK'S REMAINING LIFETIME: a guessed one would
+      make it immortal or expire it early. }
+    AssertEquals('the tier holds the key with the disk''s TTL', Int64(500),
+      Store.TtlMs(Sl('k')));
+  finally
+    P.Free;
+    { NO Host.Free: P owns the stub host through its interface field, so
+      freeing it here as well is a double free. }
+    Store.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.AHybridSetWritesThroughToTheTier;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+  Got: TSlice;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  Host := TStubDiskHost.Create;
+  P := MakeHybridProto(Store, Host);
+  try
+    Wire := Cmd(['SET', 'k', 'v']);
+    AssertEquals('SET parks', Ord(paPark),
+      Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    Host.Status := CacheJobOk;
+    P.OnResume;
+    AssertEquals('+OK', '+OK'#13#10, TakeAll(P));
+    { WRITE THROUGH: the disk took it, so the tier takes it too. }
+    AssertTrue('the tier has the key', Store.Get(Sl('k'), Got));
+    AssertEquals('with the value', 'v', AnsiString(SliceText(Got)));
+  finally
+    P.Free;
+    { NO Host.Free: P owns the stub host through its interface field, so
+      freeing it here as well is a double free. }
+    Store.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.AHybridSetRefusalLeavesTheTierAlone;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+  Got: TSlice;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  Host := TStubDiskHost.Create;
+  P := MakeHybridProto(Store, Host);
+  try
+    Wire := Cmd(['SET', 'k', 'v']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    { THE DISK REFUSED IT (a key cap, a full queue): the tier must not hold a
+      value the source of truth does not. }
+    Host.Status := CacheJobKeyTooLarge;
+    P.OnResume;
+    TakeAll(P);
+    AssertFalse('the tier does not hold the refused key',
+      Store.Get(Sl('k'), Got));
+  finally
+    P.Free;
+    { NO Host.Free: P owns the stub host through its interface field, so
+      freeing it here as well is a double free. }
+    Store.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.AHybridInvalidatesOnAnyOtherChange;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+  Got: TSlice;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  Host := TStubDiskHost.Create;
+  P := MakeHybridProto(Store, Host);
+  try
+    Store.SetValue(Sl('k'), Sl('old'), 0, False, False);
+    { DEL changes the answer the tier would give, so the entry goes. }
+    Wire := Cmd(['DEL', 'k']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Host.Status := CacheJobOk;
+    Host.Body := '1';
+    P.OnResume;
+    TakeAll(P);
+    AssertFalse('the tier no longer holds it',
+      Store.Get(Sl('k'), Got));
+
+    { THE SAME FOR A COUNTER: INCR changed the value on disk, so a cached copy
+      would be stale - even though INCR's own answer is the new number. }
+    Store.SetValue(Sl('n'), Sl('1'), 0, False, False);
+    Wire := Cmd(['INCR', 'n']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Host.Status := CacheJobOk;
+    Host.Body := '2';
+    P.OnResume;
+    AssertEquals('INCR answers the new value', ':2'#13#10, TakeAll(P));
+    AssertFalse('and the tier entry is invalidated',
+      Store.Get(Sl('n'), Got));
+  finally
+    P.Free;
+    { NO Host.Free: P owns the stub host through its interface field, so
+      freeing it here as well is a double free. }
+    Store.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.AHybridFlushAllClearsTheTier;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+  Got: TSlice;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  Host := TStubDiskHost.Create;
+  P := MakeHybridProto(Store, Host);
+  try
+    Store.SetValue(Sl('k'), Sl('v'), 0, False, False);
+    Wire := Cmd(['FLUSHALL']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Host.Status := CacheJobOk;
+    Host.Body := '1';
+    P.OnResume;
+    TakeAll(P);
+    { FLUSHALL IS THE ONE THAT MUST CLEAR THE WHOLE TIER - it names no key. }
+    AssertFalse('the tier was cleared',
+      Store.Get(Sl('k'), Got));
+  finally
+    P.Free;
+    { NO Host.Free: P owns the stub host through its interface field, so
+      freeing it here as well is a double free. }
+    Store.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.AHybridPromoteBodyRendersAsTheValueAlone;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Store: TCacheStore;
+  Cfg: TCacheStoreConfig;
+begin
+  Cfg := DefaultCacheStoreConfig;
+  Store := TCacheStore.Create(Cfg, Now);
+  Host := TStubDiskHost.Create;
+  P := MakeHybridProto(Store, Host);
+  try
+    Wire := Cmd(['GET', 'k']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    { THE EIGHT BYTES OF TTL MUST NOT LEAK INTO THE REPLY: the client asked for
+      a value, and a promote is an implementation detail of the tier. }
+    Host.Status := CacheJobOk;
+    Host.Body := PromoteBody(1234, 'abc');
+    P.OnResume;
+    AssertEquals('the reply is the value, with no TTL prefix',
+      '$3'#13#10'abc'#13#10, TakeAll(P));
+  finally
+    P.Free;
+    { NO Host.Free: P owns the stub host through its interface field, so
+      freeing it here as well is a double free. }
+    Store.Free;
   end;
 end;
 

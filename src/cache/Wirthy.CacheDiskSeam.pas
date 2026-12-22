@@ -42,9 +42,10 @@ const
 type
   { WHICH TIER A PROTOCOL READS AND WRITES. Memory is the default. Disk parks
     every store operation on the work pool - the reactor never calls SQLite.
-    Hybrid is a separate step and is deliberately NOT a value here: a mode that
-    silently behaved like memory would be worse than an absent one. }
-  TCacheStorageMode = (csmMemory, csmDisk);
+    HYBRID IS RAM AS A HOT TIER OVER SQLITE: SQLite is the source of truth, a
+    GET checks RAM first and promotes a disk hit, a SET writes both, and an LRU
+    eviction drops a key from RAM without losing it - SPEC § Storage modes. }
+  TCacheStorageMode = (csmMemory, csmDisk, csmHybrid);
 
   TCacheDiskOp = (
     cdGet,             { -> CacheJobOk + value bytes, or CacheJobMiss }
@@ -58,8 +59,14 @@ type
                          the key deleted for a past deadline) (EXPIRE/PEXPIRE) }
     cdPersist,         { -> CacheJobOk, body '1' when a TTL was really cleared
                          (PERSIST) }
-    cdIncr);           { the delta is AValue as text; -> CacheJobOk + the new
+    cdIncr,            { the delta is AValue as text; -> CacheJobOk + the new
                          value, or CacheJobNotANumber / CacheJobOverflow }
+    cdGetForPromote);  { HYBRID ONLY: a GET that also reports the deadline, so
+                         the key can be promoted into the RAM tier with its
+                         EXACT TTL. The body is 8 bytes of Int64 deadline
+                         followed by the value bytes - see the job. A guessed
+                         deadline would either make a key immortal or expire
+                         it early, which is why this op exists at all. }
 
   { What a disk-mode protocol asks the loop for: run this operation off the
     reactor thread on the connection's behalf. False when it cannot take it

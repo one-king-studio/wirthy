@@ -110,12 +110,28 @@ type
     FParkedOp: TCacheDiskOp;
     FParked: Boolean;
     FParkedTtlSeconds: Boolean;
+    { HYBRID MODE IS A RAM HOT TIER OVER SQLITE: the disk is the source of
+      truth and FStore is the cache. On resume the tier has to be brought in
+      line with what the disk just did - a promoted GET goes IN with its TTL, a
+      SET writes through, and a counter or a TTL change INVALIDATES because the
+      RAM entry would otherwise answer with a value the disk no longer holds.
+      These two fields carry what the invalidation/promotion needs: the key, and
+      the relative lifetime the SET asked for. }
+    FParkedKey: AnsiString;
+    FParkedValue: AnsiString;
+    FParkedSetTtlMs: Int64;
+    { The lifetime a promoted key brings back from the disk (0 = none), carried
+      from the decoded promote body into MaintainRam. }
+    FPromoteTtlMs: Int64;
     { THE PEAK OUTPUT BUFFER SIZE ASKED FOR, for a test surface. Encode sets
       SetLength(FOut, FOutLen+Cap) then trims to the written length, so after a
       reply the capacity is unobservable - and the regression this exists to
       catch (allocate the WHOLE remaining cap per reply) is a capacity bug that
       no behavioural test would see. }
     FOutPeak: Integer;
+    { Bring the RAM tier in line with a completed disk operation. No-op in
+      memory and disk modes. }
+    procedure MaintainRam(AStatus: Word; const ABody: string);
     { RUN ONE DATA COMMAND AGAINST THE DISK TIER, or report that the verb is
       not a disk-routed one. True means the command was CONSUMED - the action
       is then paPark (waiting for the outcome), or paRespond when the protocol
@@ -237,6 +253,10 @@ begin
   FParked := False;
   FParkedOp := cdGet;
   FParkedTtlSeconds := False;
+  FParkedKey := '';
+  FParkedValue := '';
+  FParkedSetTtlMs := 0;
+  FPromoteTtlMs := 0;
   { THE ARENA STARTS AT A FLOOR, NOT AT THE COMMAND CAP. The cap is a 1 MiB
     value, and a per-connection arena of that size for every IDLE connection is
     the cost the SPEC's decision 18 warns about. It is grown by EnsureArenaFor
@@ -557,6 +577,15 @@ begin
   if not Supports(FHost, ICacheDiskHost, DiskHost) then
     Exit;
   Result := DiskHost.ParkOnDiskOp(FSlot, AOp, AKey, AValue, ATtlMs);
+  if Result then
+  begin
+    { WHAT THE RAM TIER WILL NEED WHEN THE OUTCOME COMES BACK. Recorded at park
+      time because OnResume has only the status and body - not the key the
+      command named, and not the lifetime the SET asked for. }
+    FParkedKey := AKey;
+    FParkedValue := AValue;
+    FParkedSetTtlMs := ATtlMs;
+  end;
 end;
 
 { ---- the disk-routed commands -------------------------------------------
@@ -577,6 +606,7 @@ var
   Total, I: Integer;
   N, TtlMs: Int64;
   HaveEx, HavePx, Syntax, NxXx: Boolean;
+  AOp: TCacheDiskOp;
 begin
   { NOT A DISK-REROUTED VERB: say so and let the caller use the normal path. }
   Result := False;
@@ -603,9 +633,24 @@ begin
       Exit;
     end;
     ArgSlice(AArgv, 1, Arg);
-    if ParkDisk(cdGet, SliceBytesOf(Arg), '', 0) then
+    { HYBRID: RAM FIRST. A hit is answered inline with no disk round trip at
+      all, which is the whole point of the hot tier. Only a miss parks. }
+    if (FConfig.Mode = csmHybrid) and (FStore <> nil) then
+      if FStore.Get(Arg, Val) then
+      begin
+        AReply := ValueBytesView(Val.P, Val.Len);
+        AAct := paRespond;
+        Exit;
+      end;
+    { HYBRID PARKS A PROMOTE-GET, which reports the deadline too so the tier can
+      be given the key's exact TTL; plain disk mode parks the ordinary GET. }
+    if FConfig.Mode = csmHybrid then
+      AOp := cdGetForPromote
+    else
+      AOp := cdGet;
+    if ParkDisk(AOp, SliceBytesOf(Arg), '', 0) then
     begin
-      FParkedOp := cdGet;
+      FParkedOp := AOp;
       FParkedTtlSeconds := False;
       FParked := True;
       AAct := paPark;
@@ -1005,6 +1050,13 @@ begin
         Result := ValueBytesView(nil, 0)
       else
         Result := ValueBytesView(PByte(@ABody[1]), PtrUInt(Length(ABody)));
+    cdGetForPromote:
+      { THE FIRST 8 BYTES ARE THE REMAINING LIFETIME, not part of the value:
+        the reply is the value alone, exactly as a GET must be. }
+      if Length(ABody) <= 8 then
+        Result := ValueBytesView(nil, 0)
+      else
+        Result := ValueBytesView(PByte(@ABody[9]), PtrUInt(Length(ABody) - 8));
     cdSet:
       Result := ReplySimple('OK');
     cdDel, cdExists, cdCount, cdExpire, cdPersist:
@@ -1057,9 +1109,85 @@ begin
     Exit(paRespond);
   end;
   Reply := RenderDiskOutcome(Status, Body);
+  { BRING THE RAM TIER IN LINE before the reply goes out, so a client that
+    reads back what it just wrote cannot see the stale tier. }
+  MaintainRam(Status, Body);
   if not Encode(Reply) then
     Exit(Fatal('ERR Protocol error: command too large', cfArenaExhausted));
   Result := paRespond;
+end;
+
+procedure TCacheProtocol.MaintainRam(AStatus: Word; const ABody: string);
+var
+  Key: TSlice;
+  Deadline: Int64;
+begin
+  { HYBRID ONLY. SQLite is the source of truth, FStore is the hot tier, and
+    every completed disk operation tells it what to do next:
+
+      GET hit   -> PROMOTE: put the key in RAM with the lifetime the disk
+                   reported, so the next read misses nowhere.
+      SET       -> WRITE THROUGH: the disk took it, so the tier takes it too.
+      DEL       -> DROP it.
+      FLUSHALL  -> drop everything.
+      everything else (EXISTS, TTL, EXPIRE, PERSIST, INCR, DBSIZE) ->
+                   INVALIDATE the key, because the RAM entry would otherwise
+                   answer with a value or a TTL the disk no longer holds.
+
+    INVALIDATE IS ALWAYS SAFE AND NEVER WRONG: a dropped RAM entry costs one
+    disk round trip on the next read, where a stale one costs a wrong answer. }
+  if FConfig.Mode <> csmHybrid then
+    Exit;
+  if FStore = nil then
+    Exit;
+  if Length(FParkedKey) = 0 then
+  begin
+    { FLUSHALL has no key - and it is the one that has to clear the whole
+      tier. DBSIZE carries no key either, and changes nothing. }
+    if (FParkedOp = cdFlush) and (AStatus = CacheJobOk) then
+      FStore.FlushAll;
+    Exit;
+  end;
+  Key := SliceOf(PAnsiChar(FParkedKey), PtrUInt(Length(FParkedKey)));
+  case FParkedOp of
+    cdGetForPromote:
+      if AStatus = CacheJobOk then
+      begin
+        { PROMOTE. The value and its lifetime both come back from the disk: 8
+          bytes of remaining ms, then the value bytes. The REMAINDER, not an
+          absolute tick - the RAM tier has its own clock, and an absolute
+          deadline from the disk store's would be a different epoch. }
+        if Length(ABody) >= 8 then
+        begin
+          Move(ABody[1], FPromoteTtlMs, 8);
+          FParkedValue := Copy(ABody, 9, Length(ABody));
+          if FPromoteTtlMs > 0 then
+            Deadline := FStore.NowMs() + FPromoteTtlMs
+          else
+            Deadline := 0;
+          FStore.SetValue(Key, SliceOf(PAnsiChar(FParkedValue),
+            PtrUInt(Length(FParkedValue))), Deadline, False, False);
+        end;
+      end;
+    cdSet:
+      { WRITE THROUGH. The disk took it, so the tier takes it too - with the
+        lifetime the command asked for. A refusal is no change on either side. }
+      if AStatus = CacheJobOk then
+      begin
+        if FParkedSetTtlMs > 0 then
+          Deadline := FStore.NowMs() + FParkedSetTtlMs
+        else
+          Deadline := 0;
+        FStore.SetValue(Key, SliceOf(PAnsiChar(FParkedValue),
+          PtrUInt(Length(FParkedValue))), Deadline, False, False);
+      end;
+  else
+    { INVALIDATE EVERYTHING ELSE. DEL really deleted it; EXISTS, TTL, EXPIRE,
+      PERSIST, INCR and any refusal changed the disk's answer in ways this tier
+      would otherwise contradict. A dropped entry costs one disk round trip on
+      the next read; a stale one costs a wrong answer. }
+    FStore.Del(Key);
+  end;
 end;
 
 function TCacheProtocol.HandleCommand(const AArgv: TSerializable): TSerializable;
@@ -1086,7 +1214,7 @@ begin
     it answers as one: the same 'unknown command' the memory path gives. That
     is also the backstop for the next command somebody adds and forgets to
     route. }
-  if FConfig.Mode = csmDisk then
+  if FConfig.Mode <> csmMemory then
   begin
     if not (SliceEqNoCase(Verb, 'PING') or SliceEqNoCase(Verb, 'ECHO') or
             SliceEqNoCase(Verb, 'QUIT') or SliceEqNoCase(Verb, 'HELLO') or
@@ -1516,7 +1644,7 @@ begin
         unwatches the socket until the outcome arrives and OnResume renders it.
         A command the disk tier does not route (PING, INFO, HELLO...) falls
         through to HandleCommand and answers inline as it always did. }
-      if FConfig.Mode = csmDisk then
+      if FConfig.Mode <> csmMemory then
       begin
         if DiskCommand(Value, DiskAct, Reply) then
         begin
