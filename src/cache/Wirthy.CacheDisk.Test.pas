@@ -33,6 +33,10 @@ type
     procedure TtlCountsDownWithTheClock;
     procedure DelRemovesAndReportsWhetherARowWent;
     procedure ExistsCountsLiveKeys;
+    { DBSIZE AND FLUSHALL ON THE DISK TIER, routed from the protocol. }
+    procedure CountIsOfLiveKeysOnly;
+    procedure FlushAllRemovesEveryRowAndReportsHowMany;
+    procedure FlushAllOfAnEmptyCacheReportsZero;
   end;
 
 implementation
@@ -138,6 +142,37 @@ begin
   Inc(FNow, 5);
   AssertFalse('expired is not live', FCache.Exists(Sl('k')));
   AssertFalse('and the value is gone too', FCache.Get(Sl('k'), V));
+end;
+
+procedure TCacheDiskTest.CountIsOfLiveKeysOnly;
+begin
+  { EXPIRED ROWS ARE NOT KEYS. The memory store counts live entries, so
+    counting rows would report a cache larger than it is - a divergence a
+    client would only discover by comparing DBSIZE with what it can read. }
+  AssertEquals('an empty cache', Int64(0), FCache.Count);
+  FCache.SetValue(Sl('a'), '1', 0);
+  FCache.SetValue(Sl('b'), '2', 0);
+  AssertEquals('two live keys', Int64(2), FCache.Count);
+  FCache.SetValue(Sl('c'), '3', FNow + 50);
+  AssertEquals('three', Int64(3), FCache.Count);
+  Inc(FNow, 50);
+  AssertEquals('the expired one is not counted', Int64(2), FCache.Count);
+end;
+
+procedure TCacheDiskTest.FlushAllRemovesEveryRowAndReportsHowMany;
+var
+  V: AnsiString;
+begin
+  FCache.SetValue(Sl('a'), '1', 0);
+  FCache.SetValue(Sl('b'), '2', 0);
+  AssertEquals('two rows went', Int64(2), FCache.FlushAll);
+  AssertEquals('and the cache is empty', Int64(0), FCache.Count);
+  AssertFalse('a key is really gone', FCache.Get(Sl('a'), V));
+end;
+
+procedure TCacheDiskTest.FlushAllOfAnEmptyCacheReportsZero;
+begin
+  AssertEquals('nothing to remove', Int64(0), FCache.FlushAll);
 end;
 
 initialization

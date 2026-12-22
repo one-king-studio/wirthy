@@ -1241,19 +1241,15 @@ begin
       protocol is created with a nil one. Before the guard, the first of them
       was an access violation that took the whole process down - not a reply
       the client could read. }
-    Wire := Cmd(['DBSIZE']);
-    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
-    Got := TakeAll(P);
-    AssertTrue('DBSIZE is refused: ' + Got, Pos('-ERR', Got) = 1);
-    AssertTrue('and says why', Pos('disk mode', Got) > 0);
-
-    Wire := Cmd(['FLUSHALL']);
-    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
-    AssertTrue('FLUSHALL is refused', Pos('-ERR', TakeAll(P)) = 1);
-
     Wire := Cmd(['INCR', 'k']);
     P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
-    AssertTrue('INCR is refused', Pos('-ERR', TakeAll(P)) = 1);
+    Got := TakeAll(P);
+    AssertTrue('INCR is refused: ' + Got, Pos('-ERR', Got) = 1);
+    AssertTrue('and says why', Pos('disk mode', Got) > 0);
+
+    Wire := Cmd(['DECRBY', 'k', '2']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertTrue('DECRBY is refused', Pos('-ERR', TakeAll(P)) = 1);
 
     Wire := Cmd(['EXPIRE', 'k', '10']);
     P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
@@ -1264,6 +1260,23 @@ begin
     AssertTrue('PERSIST is refused', Pos('-ERR', TakeAll(P)) = 1);
 
     AssertEquals('and none of them parked', 0, Host.ParkCount);
+
+    { DBSIZE AND FLUSHALL ARE NO LONGER REFUSED: they park on the disk tier now
+      (one aggregate query and one DELETE). }
+    Wire := Cmd(['DBSIZE']);
+    AssertEquals('DBSIZE parks',
+      Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    Host.Status := CacheJobOk;
+    Host.Body := '7';
+    P.OnResume;
+    AssertEquals('and answers the live key count', ':7'#13#10, TakeAll(P));
+
+    Wire := Cmd(['FLUSHALL']);
+    AssertEquals('FLUSHALL parks',
+      Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    Host.Body := '7';
+    P.OnResume;
+    AssertEquals('and answers +OK, not the count', '+OK'#13#10, TakeAll(P));
 
     { A VERB THE DISK TIER DOES SERVE STILL WORKS - the guard is a refusal list,
       not a blanket "disk mode is read-only". }

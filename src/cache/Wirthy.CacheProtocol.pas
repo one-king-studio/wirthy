@@ -788,6 +788,52 @@ begin
     AAct := paRespond;
     Exit;
   end;
+
+  { ---- DBSIZE / FLUSHALL -------------------------------------------------- }
+  if SliceEqNoCase(Verb, 'DBSIZE') then
+  begin
+    Result := True;
+    if Total <> 1 then
+    begin
+      AReply := CmdError('ERR wrong number of arguments for ''dbsize'' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    if ParkDisk(cdCount, '', '', 0) then
+    begin
+      FParkedOp := cdCount;
+      FParkedTtlSeconds := False;
+      FParked := True;
+      AAct := paPark;
+      Exit;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
+
+  if SliceEqNoCase(Verb, 'FLUSHALL') then
+  begin
+    Result := True;
+    if Total <> 1 then
+    begin
+      AReply := CmdError(
+        'ERR wrong number of arguments for ''flushall'' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    if ParkDisk(cdFlush, '', '', 0) then
+    begin
+      FParkedOp := cdFlush;
+      FParkedTtlSeconds := False;
+      FParked := True;
+      AAct := paPark;
+      Exit;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
 end;
 
 function TCacheProtocol.RenderDiskOutcome(AStatus: Word;
@@ -818,11 +864,17 @@ begin
         Result := ValueBytesView(PByte(@ABody[1]), PtrUInt(Length(ABody)));
     cdSet:
       Result := ReplySimple('OK');
-    cdDel, cdExists:
-      if ABody = '1' then
+    cdDel, cdExists, cdCount:
+      if FParkedOp = cdCount then
+        Result := ReplyInt(StrToInt64Def(ABody, 0))
+      else if ABody = '1' then
         Result := ReplyInt(1)
       else
         Result := ReplyInt(0);
+    cdFlush:
+      { FLUSHALL ANSWERS +OK, not a count: that is the wire contract, and the
+        count the disk store returns is kept for logging, not for the client. }
+      Result := ReplySimple('OK');
     cdTtl:
       begin
         Ttl := StrToInt64Def(ABody, -2);
@@ -878,14 +930,16 @@ begin
     store, which in disk mode is nil - dereferencing it would fault the
     connection and take the process with it. Refusing them with an error is the
     honest answer: the client learns the command is unavailable rather than
-    losing its socket to an access violation. Each one is a follow-up, not a
-    design gap: DBSIZE/FLUSHALL are one statement each on the disk tier,
-    EXPIRE/PERSIST are a TTL write, and INCR/DECR is a read-modify-write that
-    needs the writer's transaction. }
+    losing its socket to an access violation.
+
+    DBSIZE AND FLUSHALL ARE NOT HERE ANY MORE: they are routed to the disk tier
+    by DiskCommand, one statement each. What remains is the TTL write
+    (EXPIRE/PEXPIRE/PERSIST - a single UPDATE, the next to fall) and
+    INCR/DECR/INCRBY/DECRBY, which is a read-modify-write and needs the one
+    writer's transaction rather than a pair of statements. }
   if FConfig.Mode = csmDisk then
   begin
-    if SliceEqNoCase(Verb, 'DBSIZE') or SliceEqNoCase(Verb, 'FLUSHALL') or
-       SliceEqNoCase(Verb, 'INCR') or SliceEqNoCase(Verb, 'DECR') or
+    if SliceEqNoCase(Verb, 'INCR') or SliceEqNoCase(Verb, 'DECR') or
        SliceEqNoCase(Verb, 'INCRBY') or SliceEqNoCase(Verb, 'DECRBY') or
        SliceEqNoCase(Verb, 'EXPIRE') or SliceEqNoCase(Verb, 'PEXPIRE') or
        SliceEqNoCase(Verb, 'PERSIST') then

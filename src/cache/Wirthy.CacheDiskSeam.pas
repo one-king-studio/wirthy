@@ -46,7 +46,9 @@ type
     cdSet,             { -> CacheJobOk }
     cdDel,             { -> CacheJobOk, body '1' when a row went }
     cdExists,          { -> CacheJobOk, body '1' when the key is live }
-    cdTtl);            { -> CacheJobOk, body the TTL in ms (-2 / -1 as usual) }
+    cdTtl,             { -> CacheJobOk, body the TTL in ms (-2 / -1 as usual) }
+    cdCount,           { -> CacheJobOk, body the LIVE key count (DBSIZE) }
+    cdFlush);          { -> CacheJobOk, body '1' when anything went (FLUSHALL) }
 
   { What a disk-mode protocol asks the loop for: run this operation off the
     reactor thread on the connection's behalf. False when it cannot take it

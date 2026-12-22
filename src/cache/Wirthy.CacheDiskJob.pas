@@ -117,6 +117,8 @@ begin
       cdDel:    if FDisk.Del(KeySlice) then Body := '1' else Body := '0';
       cdExists: if FDisk.Exists(KeySlice) then Body := '1' else Body := '0';
       cdTtl:    Body := IntToStr(FDisk.TtlMs(KeySlice));
+      cdCount:  Body := IntToStr(FDisk.Count);
+      cdFlush:  Body := IntToStr(FDisk.FlushAll);
     end;
   except
     on E: Exception do

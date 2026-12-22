@@ -57,6 +57,17 @@ type
       for a live key). }
     function TtlMs(const AKey: TSlice): Int64;
 
+    { THE LIVE KEY COUNT (DBSIZE). Rows whose deadline has passed are NOT
+      counted: the memory store's Count is of live keys, and a client that sees
+      a count including expired rows would read a divergence that is not there.
+      ponytail: one aggregate query, O(rows) on the reader. A deployment with
+      millions of keys wants a counter maintained on write; the ceiling is
+      stated here and in the DONE. }
+    function Count: Int64;
+    { DROP EVERY KEY. Returns how many rows went, so a client can tell an
+      already-empty cache from one that was cleared. }
+    function FlushAll: Int64;
+
     function NowMsAbs: Int64;
     property Db: TWirthyDb read FDb;
   end;
@@ -160,6 +171,30 @@ begin
   Result := Exp - Now;
   if Result = 0 then
     Result := 1;   { never 0 for a live key }
+end;
+
+function TCacheDisk.Count: Int64;
+begin
+  { EXPIRED ROWS ARE NOT KEYS. The memory store's Count is of live entries, so
+    counting rows would report a cache that is larger than it is - and the
+    discrepancy would be invisible until a client compared DBSIZE with what it
+    could actually read. The deadline is the same monotonic ms as the store's,
+    which is why the clock is injected. }
+  Result := FDb.ReadInt64(
+    'SELECT COUNT(*) FROM kv WHERE expire_at = 0 OR expire_at > ' +
+    IntToStr(NowMs()));
+end;
+
+function TCacheDisk.FlushAll: Int64;
+begin
+  { COUNT THEN DELETE, not one statement: TWirthyDb.Exec reports nothing, and
+    the count is what tells a client this cleared a populated cache rather than
+    an empty one. Both run on the one serialized writer, so no other writer
+    interleaves between them; a reader may see the pre-delete count for an
+    instant, which is what FLUSHALL means anyway. }
+  Result := FDb.ReadInt64('SELECT COUNT(*) FROM kv');
+  if Result > 0 then
+    FDb.Exec('DELETE FROM kv');
 end;
 
 end.
