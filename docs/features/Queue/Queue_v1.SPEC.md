@@ -1,8 +1,7 @@
 # Component Specification: Queue v1
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
-**Status:** specced — no code yet. `src/queue` is an empty slot (index 10, above
-`cache`).
+**Status:** built — `Queue_v1.DONE.md`. `src/queue` (index 10, above `cache`).
 
 ## Purpose
 

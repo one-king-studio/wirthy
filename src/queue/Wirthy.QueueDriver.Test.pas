@@ -1,6 +1,6 @@
 unit Wirthy.QueueDriver.Test;
 { Tests for TQueueDriver - the queue's wire protocol
-  (docs/features/Queue/Queue_v1.TODO.md Phase 2).
+  (docs/features/Queue/Queue_v1.DONE.md Phase 2).
 
   NO SOCKET, NO SQLITE: a stub host answers the park synchronously, so what is
   asserted is the driver's own job - the command surface, the reply framing,

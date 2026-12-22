@@ -1,6 +1,6 @@
 unit Wirthy.QueueWorker;
 { The queue worker: one reactor, one store, one maker, one park host, one
-  listener (docs/features/Queue/Queue_v1.TODO.md Phase 3).
+  listener (docs/features/Queue/Queue_v1.DONE.md Phase 3).
 
   IT NEEDS NO HTTP TO EXIST. IClusterWorker is in src/cluster, BELOW queue - so
   a queue deployment clusters without depending on src/http. That is the whole

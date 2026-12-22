@@ -1,6 +1,6 @@
 unit Wirthy.QueueDriver;
 { The queue's wire protocol: RESP bytes in, RESP bytes out
-  (docs/features/Queue/Queue_v1.TODO.md Phase 2).
+  (docs/features/Queue/Queue_v1.DONE.md Phase 2).
 
   IT OWNS NO DATA. The store is shared by every connection on the thread and
   outlives every protocol instance; this unit owns only one connection's input

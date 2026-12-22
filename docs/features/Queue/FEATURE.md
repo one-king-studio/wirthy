@@ -1,7 +1,8 @@
 # Queue — a durable work queue on the reactor
 
-**Status:** specced (design agreed; see `Queue_v1.SPEC.md`). `src/queue` is an
-empty library slot (index 10, above `cache`) in `wirthy.mk`.
+**Status:** built (`Queue_v1.DONE.md`). `src/queue` (index 10, above `cache`):
+`Wirthy.QueueStore`, `Wirthy.QueueSeam`, `Wirthy.QueueDriver`, `Wirthy.QueueHost`,
+`Wirthy.QueueWorker`; `queue-isolation` gate in `make check`.
 
 ## Overview
 

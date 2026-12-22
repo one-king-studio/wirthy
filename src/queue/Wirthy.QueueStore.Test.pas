@@ -1,6 +1,6 @@
 unit Wirthy.QueueStore.Test;
 { Tests for TQueueStore - the queue's job log
-  (docs/features/Queue/Queue_v1.TODO.md Phase 1).
+  (docs/features/Queue/Queue_v1.DONE.md Phase 1).
 
   REAL SQLITE ON A TEMP FILE, an INJECTED clock: the lease, the visibility
   timeout and the retry due time are all about time, and a test that slept
