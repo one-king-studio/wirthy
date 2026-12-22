@@ -184,6 +184,26 @@ log-bench:
 # and an example rather than a test because a forked fpcunit test hangs the
 # runner. Needs the mbedTLS flags because it links the server (the reactor), not
 # just the bus.
+# WHAT THE QUEUE COSTS. Four numbers with their harness: the in-process store
+# (the durable enqueue's SQLite cost, no socket), PUSH unpipelined and x64
+# pipelined, POP+NACK (a job processed), and the BPOP wakeup - the waiter
+# registry's own latency. Needs the SQLite archive (the queue is a database),
+# which is why it carries SQLITE_LDFLAGS like the server does.
+$(RELEASE_BIN)/queue-bench: $(EXAMPLES)/queue_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) $(SQLITE_LDFLAGS) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/work -Fu$(SRC)/config \
+>     -Fu$(SRC)/log -Fu$(SRC)/events -Fu$(SRC)/cluster -Fu$(SRC)/cache \
+>     -Fu$(SRC)/queue -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/queue_bench.pas
+
+queue-bench: $(RELEASE_BIN)/queue-bench
+> @$(RELEASE_BIN)/queue-bench 3
+
+# TWO REAL PROCESSES EXCHANGING AN EVENT. The last unverified claim in Events,
+# and an example rather than a test because a forked fpcunit test hangs the
+# runner. Needs the mbedTLS flags because it links the server (the reactor), not
+# just the bus.
 bus-cluster: $(EXAMPLES)/bus_cluster.pas
 > @mkdir -p $(RELEASE_BIN) $(RELUNITS)
 > $(FPC) $(FPCARGS) $(RELEASE) $(TLS_LDFLAGS) $(SQLITE_LDFLAGS) $(FU) -FU$(RELUNITS) \

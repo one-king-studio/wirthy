@@ -204,6 +204,18 @@ fi
 phase "logging cost to the request path (logcost.sh)" \
   sh scripts/logcost.sh 18430 "$DUR"
 
+# --- 7. what the queue costs -------------------------------------------------
+# No server needed: queue-bench starts its own worker on an ephemeral port over
+# a temp SQLite file, and prints its own table (the in-process store floor, the
+# push/pop rates, and the BPOP wakeup). It is a binary rather than a script
+# because the numbers come from inside the process.
+QUEUEBENCH=$BIN/queue-bench
+if [ -x "$QUEUEBENCH" ]; then
+  phase "what the queue costs (queue-bench)" "$QUEUEBENCH" "$DUR" 127.0.0.1
+else
+  skip "what the queue costs" "$QUEUEBENCH is missing - run 'make queue-bench' first"
+fi
+
 # --- summary ----------------------------------------------------------------
 echo
 echo "=== summary"
