@@ -642,6 +642,25 @@ shape (one writer per database, readers don't block).
   is a parked write on the single writer. The in-memory mode is unchanged (it
   never touches SQLite).
 
+**BUILT (2026-12-22): disk mode is reachable from a client.** While the hybrid
+row above is still unbuilt, the **disk** row is live:
+
+- `TCacheStorageMode` (`csmMemory` default, `csmDisk`) on
+  `TCacheProtocolConfig`; a disk-mode protocol is created with a **nil
+  `Store`** and parks every data command through `ICacheDiskHost`
+  (`Wirthy.CacheDiskSeam`), so the reactor never calls SQLite.
+- Every data verb is routed: GET, SET, DEL, EXISTS, TTL/PTTL, DBSIZE,
+  FLUSHALL, EXPIRE/PEXPIRE, PERSIST, INCR/DECR/INCRBY/DECRBY. The reply is
+  rendered by `TCacheProtocol.OnResume` through the ONE serialiser.
+- A miss is the same nil bulk string the memory store answers, never an error.
+- `INCR` is atomic: its read-modify-write runs under ONE acquisition of the
+  writer lock, preserves the TTL, and refuses a non-integer or an overflow
+  without touching the row.
+- **Three deliberate refusals**, each a readable error rather than a racy or
+  wrong answer: SET's `NX`/`XX` (a read-then-write two pool threads could
+  interleave), a multi-key `DEL`/`EXISTS` (one park is one outcome), and any
+  verb nobody routed.
+
 **Hybrid** — RAM is a cache of SQLite rows. `GET`: RAM → miss → SQLite (its
 page cache is usually warm) → promote. `SET`: write SQLite, put in RAM. When
 RAM fills, an LRU eviction **drops it from RAM, not from the world** — this is

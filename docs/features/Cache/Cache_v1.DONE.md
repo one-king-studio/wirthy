@@ -556,9 +556,32 @@ amended in place rather than forked.
       `ResumeProtocol`. `TCacheWorker` creates the host before the factory and
       routes `OnExternal` to `Drain`. `ParkOnWork`/`ParkOnOutbound` are refused
       (a cache derives no file and makes no outbound call). 9 + 1 tests.
-      **NOT DONE: hybrid mode** and wiring the disk mode into `CacheProtocol` —
-      the 20 commands still talk only to the memory `TCacheStore`, so a client
-      cannot reach the disk tier yet.
+      **BUILT (2026-12-22): DISK MODE REACHES A CLIENT.** `TCacheStorageMode`
+      (`csmMemory` default, `csmDisk`) on `TCacheProtocolConfig`; a disk-mode
+      protocol is created with a **nil `Store`** (the data is in SQLite) and
+      parks EVERY data command through `ICacheDiskHost` — the reactor never
+      calls SQLite. New units: `Wirthy.CacheDiskSeam` (the status codes, the op
+      enum and the interface, kept separate so the PROTOCOL unit never imports
+      SQLite and the isolation gate stays linkable without the amalgamation),
+      `Wirthy.CacheDiskJob` (`TCacheDiskJob`, one cache op as a `TWorkJob`), and
+      `TCacheHost` implements the interface, created on first park with its wake
+      fd registered via `AddExternal`. The host owns the clock: the protocol
+      sends a RELATIVE lifetime and the host turns it into the absolute deadline.
+      Commands routed: GET, SET, DEL, EXISTS, TTL/PTTL, DBSIZE, FLUSHALL,
+      EXPIRE/PEXPIRE, PERSIST, INCR/DECR/INCRBY/DECRBY. A miss is a nil bulk
+      string (never an error); `INCR` runs its read-modify-write under ONE
+      acquisition of the writer lock (`TWirthyDb.IncrBlob`), preserves the TTL,
+      and refuses a non-integer or an overflow without touching the row.
+      `TCacheDisk` gained `Count` (live keys only), `FlushAll`, `SetDeadline`,
+      `Persist`, `IncrBy`; `TWirthyDb` gained `ExpireBlob`, `PersistBlob`,
+      `IncrBlob`.
+      **THREE DELIBERATE REFUSALS IN DISK MODE**, each an error the client can
+      read rather than a racy or wrong answer: SET's `NX`/`XX` (a
+      read-then-write two pool threads could interleave), a multi-key
+      `DEL`/`EXISTS` (one park is one outcome), and any verb nobody routed
+      (answered as `unknown command` — the backstop that keeps the nil memory
+      store unreachable, protection for the next command added).
+      **NOT DONE: hybrid mode.**
 - [ ] **Hybrid mode** — RAM is a cache of SQLite rows; a SET writes SQLite and
       RAM; an LRU eviction drops it from RAM, not from the world.
 - [ ] **Not the cache: the queue** — `src/queue`, its own feature. See
