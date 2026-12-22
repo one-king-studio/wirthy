@@ -135,6 +135,9 @@ type
     procedure DiskMultiKeyDelIsRefused;
     procedure ADiskCommandWithNoDiskHostIsAnError;
     procedure ANonDataCommandIsStillAnsweredInlineInDiskMode;
+    { THE SAFETY GAP: verbs that still reach the memory store would fault on a
+      disk-mode protocol's nil store. They are refused, not dereferenced. }
+    procedure DiskModeRefusesTheVerbsItCannotServeYet;
   end;
 
 implementation
@@ -1221,6 +1224,54 @@ begin
     { NO Host.Free: the host is a TInterfacedObject and P's interface field is
       the owner, so freeing P frees the host. A class-level Free on top of that
       is a double free - the AV that proved the point. }
+  end;
+end;
+
+procedure TCacheProtocolTest.DiskModeRefusesTheVerbsItCannotServeYet;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Got: AnsiString;
+begin
+  Host := TStubDiskHost.Create;
+  P := MakeDiskProto(Host);
+  try
+    { EACH OF THESE REACHES THE MEMORY STORE in HandleCommand, and a disk-mode
+      protocol is created with a nil one. Before the guard, the first of them
+      was an access violation that took the whole process down - not a reply
+      the client could read. }
+    Wire := Cmd(['DBSIZE']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Got := TakeAll(P);
+    AssertTrue('DBSIZE is refused: ' + Got, Pos('-ERR', Got) = 1);
+    AssertTrue('and says why', Pos('disk mode', Got) > 0);
+
+    Wire := Cmd(['FLUSHALL']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertTrue('FLUSHALL is refused', Pos('-ERR', TakeAll(P)) = 1);
+
+    Wire := Cmd(['INCR', 'k']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertTrue('INCR is refused', Pos('-ERR', TakeAll(P)) = 1);
+
+    Wire := Cmd(['EXPIRE', 'k', '10']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertTrue('EXPIRE is refused', Pos('-ERR', TakeAll(P)) = 1);
+
+    Wire := Cmd(['PERSIST', 'k']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertTrue('PERSIST is refused', Pos('-ERR', TakeAll(P)) = 1);
+
+    AssertEquals('and none of them parked', 0, Host.ParkCount);
+
+    { A VERB THE DISK TIER DOES SERVE STILL WORKS - the guard is a refusal list,
+      not a blanket "disk mode is read-only". }
+    Wire := Cmd(['GET', 'k']);
+    AssertEquals('GET still parks',
+      Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+  finally
+    P.Free;
   end;
 end;
 

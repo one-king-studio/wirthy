@@ -874,6 +874,25 @@ begin
     Exit(ReplyError('ERR Protocol error: empty command'));
   Total := AArgv.Total;
 
+  { WHAT DISK MODE DOES NOT SERVE YET. Every verb below reaches the MEMORY
+    store, which in disk mode is nil - dereferencing it would fault the
+    connection and take the process with it. Refusing them with an error is the
+    honest answer: the client learns the command is unavailable rather than
+    losing its socket to an access violation. Each one is a follow-up, not a
+    design gap: DBSIZE/FLUSHALL are one statement each on the disk tier,
+    EXPIRE/PERSIST are a TTL write, and INCR/DECR is a read-modify-write that
+    needs the writer's transaction. }
+  if FConfig.Mode = csmDisk then
+  begin
+    if SliceEqNoCase(Verb, 'DBSIZE') or SliceEqNoCase(Verb, 'FLUSHALL') or
+       SliceEqNoCase(Verb, 'INCR') or SliceEqNoCase(Verb, 'DECR') or
+       SliceEqNoCase(Verb, 'INCRBY') or SliceEqNoCase(Verb, 'DECRBY') or
+       SliceEqNoCase(Verb, 'EXPIRE') or SliceEqNoCase(Verb, 'PEXPIRE') or
+       SliceEqNoCase(Verb, 'PERSIST') then
+      Exit(CmdError('ERR ' + LowerCase(SliceText(Verb)) +
+        ' is not supported in disk mode'));
+  end;
+
   { ---- PING / ECHO / QUIT ------------------------------------------------ }
   if SliceEqNoCase(Verb, 'PING') then
   begin
