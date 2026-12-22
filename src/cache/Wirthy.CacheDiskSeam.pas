@@ -48,7 +48,11 @@ type
     cdExists,          { -> CacheJobOk, body '1' when the key is live }
     cdTtl,             { -> CacheJobOk, body the TTL in ms (-2 / -1 as usual) }
     cdCount,           { -> CacheJobOk, body the LIVE key count (DBSIZE) }
-    cdFlush);          { -> CacheJobOk, body '1' when anything went (FLUSHALL) }
+    cdFlush,           { -> CacheJobOk, body '1' when anything went (FLUSHALL) }
+    cdExpire,          { -> CacheJobOk, body '1' when the deadline was set (or
+                         the key deleted for a past deadline) (EXPIRE/PEXPIRE) }
+    cdPersist);        { -> CacheJobOk, body '1' when a TTL was really cleared
+                         (PERSIST) }
 
   { What a disk-mode protocol asks the loop for: run this operation off the
     reactor thread on the connection's behalf. False when it cannot take it

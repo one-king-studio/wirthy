@@ -57,6 +57,13 @@ type
       for a live key). }
     function TtlMs(const AKey: TSlice): Int64;
 
+    { Set or clear the deadline, with the memory store's semantics: a deadline
+      at or before now DELETES the key and reports True (Redis's `EXPIRE key 0`),
+      an expired or missing key is False, and Persist is True only when a TTL
+      was really cleared. }
+    function SetDeadline(const AKey: TSlice; ADeadlineMs: Int64): Boolean;
+    function Persist(const AKey: TSlice): Boolean;
+
     { THE LIVE KEY COUNT (DBSIZE). Rows whose deadline has passed are NOT
       counted: the memory store's Count is of live keys, and a client that sees
       a count including expired rows would read a divergence that is not there.
@@ -171,6 +178,23 @@ begin
   Result := Exp - Now;
   if Result = 0 then
     Result := 1;   { never 0 for a live key }
+end;
+
+function TCacheDisk.SetDeadline(const AKey: TSlice; ADeadlineMs: Int64): Boolean;
+begin
+  { THE DECISION IS THE DB'S, not this function's: ExpireBlob carries the two
+    cases (delete-when-past, update-when-future) in ONE serialized statement,
+    so nothing can interleave between reading the row and writing its deadline.
+    ADeadlineMs = 0 means "no deadline", which the memory store treats as a
+    clear rather than a delete - so it is Persist here. }
+  if ADeadlineMs = 0 then
+    Exit(Self.Persist(AKey));
+  Result := FDb.ExpireBlob(SliceBytes(AKey), ADeadlineMs, NowMs());
+end;
+
+function TCacheDisk.Persist(const AKey: TSlice): Boolean;
+begin
+  Result := FDb.PersistBlob(SliceBytes(AKey), NowMs());
 end;
 
 function TCacheDisk.Count: Int64;

@@ -1251,18 +1251,10 @@ begin
     P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
     AssertTrue('DECRBY is refused', Pos('-ERR', TakeAll(P)) = 1);
 
-    Wire := Cmd(['EXPIRE', 'k', '10']);
-    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
-    AssertTrue('EXPIRE is refused', Pos('-ERR', TakeAll(P)) = 1);
-
-    Wire := Cmd(['PERSIST', 'k']);
-    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
-    AssertTrue('PERSIST is refused', Pos('-ERR', TakeAll(P)) = 1);
-
     AssertEquals('and none of them parked', 0, Host.ParkCount);
 
-    { DBSIZE AND FLUSHALL ARE NO LONGER REFUSED: they park on the disk tier now
-      (one aggregate query and one DELETE). }
+    { DBSIZE, FLUSHALL AND THE TTL WRITE ARE NO LONGER REFUSED: they park on the
+      disk tier now - one aggregate query, one DELETE, one UPDATE or DELETE. }
     Wire := Cmd(['DBSIZE']);
     AssertEquals('DBSIZE parks',
       Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
@@ -1277,6 +1269,24 @@ begin
     Host.Body := '7';
     P.OnResume;
     AssertEquals('and answers +OK, not the count', '+OK'#13#10, TakeAll(P));
+
+    { EXPIRE SENDS A RELATIVE LIFETIME and PERSIST a bare key. }
+    Wire := Cmd(['EXPIRE', 'k', '10']);
+    AssertEquals('EXPIRE parks',
+      Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    AssertEquals('as an expire', Ord(cdExpire), Ord(Host.LastOp));
+    AssertEquals('with ten seconds in ms', 10000, Host.LastTtlMs);
+    Host.Body := '1';
+    P.OnResume;
+    AssertEquals('and answers 1', ':1'#13#10, TakeAll(P));
+
+    Wire := Cmd(['PERSIST', 'k']);
+    AssertEquals('PERSIST parks',
+      Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    AssertEquals('as a persist', Ord(cdPersist), Ord(Host.LastOp));
+    Host.Body := '0';
+    P.OnResume;
+    AssertEquals('and answers 0 when there was no TTL', ':0'#13#10, TakeAll(P));
 
     { A VERB THE DISK TIER DOES SERVE STILL WORKS - the guard is a refusal list,
       not a blanket "disk mode is read-only". }

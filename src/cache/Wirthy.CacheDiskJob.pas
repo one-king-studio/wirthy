@@ -119,6 +119,10 @@ begin
       cdTtl:    Body := IntToStr(FDisk.TtlMs(KeySlice));
       cdCount:  Body := IntToStr(FDisk.Count);
       cdFlush:  Body := IntToStr(FDisk.FlushAll);
+      cdExpire: if FDisk.SetDeadline(KeySlice, FExpireAt) then Body := '1'
+                else Body := '0';
+      cdPersist: if FDisk.Persist(KeySlice) then Body := '1'
+                 else Body := '0';
     end;
   except
     on E: Exception do

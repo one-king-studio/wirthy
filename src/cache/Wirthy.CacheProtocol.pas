@@ -834,6 +834,75 @@ begin
     AAct := paRespond;
     Exit;
   end;
+
+  { ---- EXPIRE / PEXPIRE / PERSIST ---------------------------------------- }
+  if SliceEqNoCase(Verb, 'EXPIRE') or SliceEqNoCase(Verb, 'PEXPIRE') then
+  begin
+    Result := True;
+    if Total <> 3 then
+    begin
+      AReply := CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    ArgSlice(AArgv, 1, Arg);
+    ArgSlice(AArgv, 2, Val);
+    if not ParseArgInt64(Val, N) then
+    begin
+      AReply := CmdError('ERR value is not an integer or out of range');
+      AAct := paRespond;
+      Exit;
+    end;
+    TtlMs := N;
+    if SliceEqNoCase(Verb, 'EXPIRE') then
+    begin
+      if N > High(Int64) div 1000 then
+        TtlMs := High(Int64)
+      else
+        TtlMs := N * 1000;
+    end;
+    { A LIFETIME OF ZERO OR LESS MEANS "DELETE NOW". The seam's TtlMs of 0 is
+      "no deadline", so the two must not be confused - the host turns a
+      negative lifetime into a deadline of 0 against the clock, which the disk
+      store's ExpireBlob deletes on. Passing 0 would have meant PERSIST. }
+    if TtlMs <= 0 then
+      TtlMs := -1;
+    if ParkDisk(cdExpire, SliceBytesOf(Arg), '', TtlMs) then
+    begin
+      FParkedOp := cdExpire;
+      FParkedTtlSeconds := False;
+      FParked := True;
+      AAct := paPark;
+      Exit;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
+
+  if SliceEqNoCase(Verb, 'PERSIST') then
+  begin
+    Result := True;
+    if Total <> 2 then
+    begin
+      AReply := CmdError('ERR wrong number of arguments for ''persist'' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    ArgSlice(AArgv, 1, Arg);
+    if ParkDisk(cdPersist, SliceBytesOf(Arg), '', 0) then
+    begin
+      FParkedOp := cdPersist;
+      FParkedTtlSeconds := False;
+      FParked := True;
+      AAct := paPark;
+      Exit;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
 end;
 
 function TCacheProtocol.RenderDiskOutcome(AStatus: Word;
@@ -864,7 +933,7 @@ begin
         Result := ValueBytesView(PByte(@ABody[1]), PtrUInt(Length(ABody)));
     cdSet:
       Result := ReplySimple('OK');
-    cdDel, cdExists, cdCount:
+    cdDel, cdExists, cdCount, cdExpire, cdPersist:
       if FParkedOp = cdCount then
         Result := ReplyInt(StrToInt64Def(ABody, 0))
       else if ABody = '1' then
@@ -932,17 +1001,14 @@ begin
     honest answer: the client learns the command is unavailable rather than
     losing its socket to an access violation.
 
-    DBSIZE AND FLUSHALL ARE NOT HERE ANY MORE: they are routed to the disk tier
-    by DiskCommand, one statement each. What remains is the TTL write
-    (EXPIRE/PEXPIRE/PERSIST - a single UPDATE, the next to fall) and
-    INCR/DECR/INCRBY/DECRBY, which is a read-modify-write and needs the one
-    writer's transaction rather than a pair of statements. }
+    DBSIZE, FLUSHALL AND THE TTL WRITE ARE NOT HERE ANY MORE: they are routed
+    to the disk tier by DiskCommand, each one statement on the writer. What
+    remains is INCR/DECR/INCRBY/DECRBY, which is a read-modify-write and needs
+    the one writer's transaction rather than a pair of statements. }
   if FConfig.Mode = csmDisk then
   begin
     if SliceEqNoCase(Verb, 'INCR') or SliceEqNoCase(Verb, 'DECR') or
-       SliceEqNoCase(Verb, 'INCRBY') or SliceEqNoCase(Verb, 'DECRBY') or
-       SliceEqNoCase(Verb, 'EXPIRE') or SliceEqNoCase(Verb, 'PEXPIRE') or
-       SliceEqNoCase(Verb, 'PERSIST') then
+       SliceEqNoCase(Verb, 'INCRBY') or SliceEqNoCase(Verb, 'DECRBY') then
       Exit(CmdError('ERR ' + LowerCase(SliceText(Verb)) +
         ' is not supported in disk mode'));
   end;

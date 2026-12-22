@@ -37,6 +37,12 @@ type
     procedure CountIsOfLiveKeysOnly;
     procedure FlushAllRemovesEveryRowAndReportsHowMany;
     procedure FlushAllOfAnEmptyCacheReportsZero;
+    { THE TTL WRITE, with the memory store's semantics. }
+    procedure SetDeadlineSetsATtlOnALiveKey;
+    procedure SetDeadlineInThePastDeletesAndReportsTrue;
+    procedure SetDeadlineOfAMissingKeyIsFalse;
+    procedure PersistClearsATtlAndReportsWhetherOneWasThere;
+    procedure PersistOfAMissingKeyIsFalse;
   end;
 
 implementation
@@ -173,6 +179,55 @@ end;
 procedure TCacheDiskTest.FlushAllOfAnEmptyCacheReportsZero;
 begin
   AssertEquals('nothing to remove', Int64(0), FCache.FlushAll);
+end;
+
+procedure TCacheDiskTest.SetDeadlineSetsATtlOnALiveKey;
+var
+  V: AnsiString;
+begin
+  FCache.SetValue(Sl('k'), 'v', 0);
+  AssertTrue('a deadline was set', FCache.SetDeadline(Sl('k'), FNow + 500));
+  AssertEquals('and the TTL reads it back', Int64(500), FCache.TtlMs(Sl('k')));
+  AssertTrue('the value is still there', FCache.Get(Sl('k'), V));
+end;
+
+procedure TCacheDiskTest.SetDeadlineInThePastDeletesAndReportsTrue;
+var
+  V: AnsiString;
+begin
+  { Redis's `EXPIRE key 0`: a deadline at or before now DELETES the key and
+    reports success. }
+  FCache.SetValue(Sl('k'), 'v', 0);
+  AssertTrue('it reports success', FCache.SetDeadline(Sl('k'), FNow));
+  AssertFalse('and the key is gone', FCache.Get(Sl('k'), V));
+  AssertEquals('so it is missing', Int64(-2), FCache.TtlMs(Sl('k')));
+end;
+
+procedure TCacheDiskTest.SetDeadlineOfAMissingKeyIsFalse;
+begin
+  AssertFalse('nothing to set a deadline on',
+    FCache.SetDeadline(Sl('nope'), FNow + 500));
+  { AN ALREADY-EXPIRED ROW IS MISSING TOO - not something to set a TTL on. }
+  FCache.SetValue(Sl('k'), 'v', FNow + 10);
+  Inc(FNow, 10);
+  AssertFalse('an expired key is missing', FCache.SetDeadline(Sl('k'), FNow + 500));
+end;
+
+procedure TCacheDiskTest.PersistClearsATtlAndReportsWhetherOneWasThere;
+begin
+  FCache.SetValue(Sl('k'), 'v', FNow + 500);
+  AssertTrue('a TTL was cleared', FCache.Persist(Sl('k')));
+  AssertEquals('and no TTL is left', Int64(-1), FCache.TtlMs(Sl('k')));
+  { A second PERSIST did nothing, and must not claim otherwise. }
+  AssertFalse('a second persist is False', FCache.Persist(Sl('k')));
+end;
+
+procedure TCacheDiskTest.PersistOfAMissingKeyIsFalse;
+begin
+  AssertFalse('nothing to clear', FCache.Persist(Sl('nope')));
+  FCache.SetValue(Sl('k'), 'v', FNow + 10);
+  Inc(FNow, 10);
+  AssertFalse('an expired row is missing', FCache.Persist(Sl('k')));
 end;
 
 initialization

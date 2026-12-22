@@ -97,6 +97,18 @@ type
     procedure SetBlob(const AKey, AValue: AnsiString; AExpireAt: Int64);
     function DeleteBlob(const AKey: AnsiString): Boolean;
 
+    { ---- THE DEADLINE, on the one writer --------------------------------
+      AExpireAt and ANowMs are on the CALLER's clock - the disk store injects
+      one, so the liveness decision here is the same one its reads make.
+      A deadline at or before ANowMs DELETES the key and reports success, which
+      is Redis's `EXPIRE key 0`. An already-expired row is MISSING: nothing to
+      set a deadline on. }
+    function ExpireBlob(const AKey: AnsiString; AExpireAt, ANowMs: Int64): Boolean;
+    { Clear the deadline. True ONLY when one was actually cleared - a key with
+      no TTL is False, or a client calling PERSIST in a loop would believe it
+      did something. An expired row is missing, so it is False too. }
+    function PersistBlob(const AKey: AnsiString; ANowMs: Int64): Boolean;
+
     { PRAGMA journal_mode - 'wal' when WAL really is on. Read back rather than
       assumed: SQLite can silently refuse (e.g. inside a transaction). }
     function JournalMode: string;
@@ -476,6 +488,89 @@ begin
         Fail(FWriteDb, 'step delete');
       { sqlite3_changes is the only way to know whether a row actually went;
         without it a delete of a missing key would report success. }
+      Result := sqlite3_changes(FWriteDb) > 0;
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    FWriteLock.Release;
+  end;
+end;
+
+function TWirthyDb.ExpireBlob(const AKey: AnsiString; AExpireAt,
+  ANowMs: Int64): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  { ONE WRITER, SERIALIZED. Two cases in one UPDATE's WHERE: a row that is
+    already expired is MISSING (nothing to set a deadline on), and a deadline
+    at or before now DELETES the key and reports success - Redis's
+    `EXPIRE key 0`. Doing the delete in the same statement is what keeps it
+    atomic against another writer. }
+  Result := False;
+  FWriteLock.Acquire;
+  try
+    if AExpireAt <= ANowMs then
+    begin
+      Rc := sqlite3_prepare_v2(FWriteDb,
+        'DELETE FROM kv WHERE k = ? AND (expire_at = 0 OR expire_at > ?)',
+        -1, @St, nil);
+      if Rc <> SQLITE_OK then
+        Fail(FWriteDb, 'prepare expire-delete');
+      try
+        sqlite3_bind_blob(St, 1, @AKey[1], Length(AKey), SQLiteTransient);
+        sqlite3_bind_int64(St, 2, ANowMs);
+        if sqlite3_step(St) <> SQLITE_DONE then
+          Fail(FWriteDb, 'step expire-delete');
+        { A LIVE KEY WAS DELETED: that is a success, and it is what
+          `EXPIRE key 0` means. A missing or already-expired key is False. }
+        Result := sqlite3_changes(FWriteDb) > 0;
+      finally
+        sqlite3_finalize(St);
+      end;
+      Exit;
+    end;
+    Rc := sqlite3_prepare_v2(FWriteDb,
+      'UPDATE kv SET expire_at = ? WHERE k = ? AND (expire_at = 0 OR expire_at > ?)',
+      -1, @St, nil);
+    if Rc <> SQLITE_OK then
+      Fail(FWriteDb, 'prepare expire');
+    try
+      sqlite3_bind_int64(St, 1, AExpireAt);
+      sqlite3_bind_blob(St, 2, @AKey[1], Length(AKey), SQLiteTransient);
+      sqlite3_bind_int64(St, 3, ANowMs);
+      if sqlite3_step(St) <> SQLITE_DONE then
+        Fail(FWriteDb, 'step expire');
+      Result := sqlite3_changes(FWriteDb) > 0;
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    FWriteLock.Release;
+  end;
+end;
+
+function TWirthyDb.PersistBlob(const AKey: AnsiString; ANowMs: Int64): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  { True ONLY when a deadline was actually cleared: the WHERE requires
+    expire_at <> 0, so a key with no TTL reports False rather than pretending. }
+  Result := False;
+  FWriteLock.Acquire;
+  try
+    Rc := sqlite3_prepare_v2(FWriteDb,
+      'UPDATE kv SET expire_at = 0 WHERE k = ? AND expire_at <> 0 ' +
+      'AND expire_at > ?', -1, @St, nil);
+    if Rc <> SQLITE_OK then
+      Fail(FWriteDb, 'prepare persist');
+    try
+      sqlite3_bind_blob(St, 1, @AKey[1], Length(AKey), SQLiteTransient);
+      sqlite3_bind_int64(St, 2, ANowMs);
+      if sqlite3_step(St) <> SQLITE_DONE then
+        Fail(FWriteDb, 'step persist');
       Result := sqlite3_changes(FWriteDb) > 0;
     finally
       sqlite3_finalize(St);
