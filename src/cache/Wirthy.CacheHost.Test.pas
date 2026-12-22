@@ -11,21 +11,38 @@ unit Wirthy.CacheHost.Test;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry,
-  Wirthy.NetProtocol, Wirthy.NetReactorCore, Wirthy.WorkPool, Wirthy.SqliteDb,
-  Wirthy.SqliteJob, Wirthy.CacheHost;
+  Classes, SysUtils, fpcunit, testregistry, BaseUnix, Sockets,
+  Wirthy.Slice, Wirthy.NetProtocol, Wirthy.NetReactorCore, Wirthy.WorkPool,
+  Wirthy.SqliteDb, Wirthy.SqliteJob, Wirthy.CacheHost;
 
 type
+  { A PROTOCOL THAT ONLY COUNTS RESUMES. The recycled-slot guard is about a
+    resume that must NOT happen, so the assertion is a counter that stays zero. }
+  TCountResume = class(TInterfacedObject, IConnectionProtocol, IResumableProtocol)
+  public
+    Resumes: Integer;
+    constructor Create;
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function OnResume: TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+  end;
+
   TCacheHostTest = class(TTestCase)
   private
     FPath: string;
     FDb: TWirthyDb;
     FCore: TReactorCore;
     FHost: TCacheHost;
+    FResumeCount: TCountResume;
     function NewDb: TWirthyDb;
     { Pump Drain until the slot's outcome is stowed, or the deadline passes. }
     function WaitTake(ASlot: Integer; ATimeoutMs: Integer;
       out AStatus: Word; out ABody: string): Boolean;
+    function MakeCountResume(AHost: IProtocolHost;
+      ASlot: Integer): IConnectionProtocol;
   protected
     procedure SetUp; override;
     procedure TearDown; override;
@@ -52,9 +69,60 @@ type
     procedure TheHostIsTheCoresProtocolHost;
     { A slot outside the table is refused, not stowed out of bounds. }
     procedure ParkOnASlotOutsideTheTableIsRefused;
+    { THE RECYCLED-SLOT GUARD: a slot that is no longer ccWaiting is NOT
+      resumed - the connection closed while its work was in flight and the slot
+      may now belong to somebody else. }
+    procedure AParkedJobOnASlotThatIsNoLongerParkedIsNotResumed;
+    { AND THE CONTROL: when the slot IS still parked, the resume happens. }
+    procedure AParkedJobOnASlotThatIsStillParkedIsResumed;
   end;
 
 implementation
+
+{ TCountResume }
+
+constructor TCountResume.Create;
+begin
+  inherited Create;
+  Resumes := 0;
+end;
+
+function TCountResume.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  Result := paContinue;
+end;
+
+function TCountResume.OnResume: TProtocolAction;
+begin
+  Inc(Resumes);
+  Result := paRespond;
+end;
+
+function TCountResume.TakeOutput: TSlice;
+begin
+  Result := SliceEmpty;
+end;
+
+procedure TCountResume.OnClosed;
+begin
+end;
+
+function TCountResume.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TCountResume.IsLongLived: Boolean;
+begin
+  Result := True;
+end;
+
+function TCacheHostTest.MakeCountResume(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
+begin
+  FResumeCount := TCountResume.Create;
+  Result := FResumeCount;
+end;
 
 procedure TCacheHostTest.SetUp;
 begin
@@ -67,8 +135,11 @@ end;
 procedure TCacheHostTest.TearDown;
 begin
   { The host first: the core holds an interface reference to it, and the pool's
-    threads are joined there. }
+    threads are joined there. FResumeCount is a RAW pointer: the core's
+    FProtocols holds the only reference, so it is cleared before the core
+    frees the object. }
   FHost := nil;
+  FResumeCount := nil;
   FreeAndNil(FCore);
   FreeAndNil(FDb);
   if FPath <> '' then
@@ -220,6 +291,55 @@ begin
   AssertFalse('a slot past the table is refused',
     FHost.ParkOnJob(CoreMaxConnections, Job));
   Job.Free;
+end;
+
+procedure TCacheHostTest.AParkedJobOnASlotThatIsNoLongerParkedIsNotResumed;
+var
+  Db: TWirthyDb;
+  Status: Word;
+  Body: string;
+begin
+  { A CONNECTION CAN CLOSE WHILE ITS OPERATION IS IN FLIGHT, and the slot is
+    then recycled. The core refuses a ccFree slot itself, but a slot already
+    handed to a NEW connection is not free - so resuming it would answer a
+    connection that never asked. }
+  Db := NewDb;
+  FCore.ProtocolFactory := MakeCountResume;
+  FCore.BeginProtocol(7);
+  AssertTrue('the job parked', FHost.ParkOnJob(7,
+    TSqliteJob.Create(Db, sjReadText, 'SELECT 1')));
+  { THE SLOT IS NOT ccWaiting (no connection bound it), so the resume is
+    SKIPPED - the counter stays at zero. }
+  AssertTrue('the outcome came back', WaitTake(7, 2000, Status, Body));
+  AssertEquals('the protocol was NOT resumed', 0, FResumeCount.Resumes);
+end;
+
+procedure TCacheHostTest.AParkedJobOnASlotThatIsStillParkedIsResumed;
+var
+  Db: TWirthyDb;
+  Status: Word;
+  Body: string;
+  Pair: array[0..1] of cint;
+begin
+  { THE CONTROL: when the slot really is parked, the resume DOES happen - so
+    the guard is a guard and not a blanket refusal. A real descriptor is needed:
+    the core re-arms interest on it after the resume. }
+  Db := NewDb;
+  AssertTrue('a socketpair', fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @Pair[0]) = 0);
+  try
+    FCore.ProtocolFactory := MakeCountResume;
+    FCore.BeginProtocol(7);
+    FCore.ConnectionAt(7)^.Fd := Pair[0];
+    FCore.ConnectionAt(7)^.State := ccWaiting;
+    AssertTrue('the job parked', FHost.ParkOnJob(7,
+      TSqliteJob.Create(Db, sjReadText, 'SELECT 1')));
+    AssertTrue('the outcome came back', WaitTake(7, 2000, Status, Body));
+    AssertEquals('the protocol WAS resumed', 1, FResumeCount.Resumes);
+  finally
+    FCore.ConnectionAt(7)^.Fd := -1;
+    fpClose(Pair[0]);
+    fpClose(Pair[1]);
+  end;
 end;
 
 initialization

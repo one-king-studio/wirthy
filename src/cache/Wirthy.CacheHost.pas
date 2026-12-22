@@ -60,6 +60,11 @@ type
     FParkedBody: array of string;
     procedure EnsurePool;
     procedure EnsureTable;
+    { RESUME ONLY A SLOT THAT IS STILL PARKED. A connection can close while its
+      operation is in flight, and the slot is then recycled: the core refuses a
+      ccFree slot itself, but a slot already handed to a NEW connection is not
+      free - so resuming it would answer a connection that never asked. }
+    procedure ResumeIfParked(ASlot: Integer);
   public
     { Attaches itself to ACore as its ProtocolHost. A host with no core has
       nothing to resume and nothing to register a wake fd with, so the core is
@@ -225,6 +230,24 @@ begin
   Result := True;
 end;
 
+procedure TCacheHost.ResumeIfParked(ASlot: Integer);
+var
+  P: PCoreConnection;
+begin
+  { A CONNECTION CAN CLOSE WHILE ITS OPERATION IS IN FLIGHT, and the slot is
+    then recycled. The core refuses a ccFree slot itself, but a slot already
+    handed to a NEW connection is not free - so resuming it would answer a
+    connection that never asked. The state check is the only thing that tells
+    the two apart, and it is the check the HTTP reactor's DrainWork has always
+    made (this is the note that used to sit here saying it was missing). }
+  P := FCore.ConnectionAt(ASlot);
+  if P = nil then
+    Exit;
+  if P^.State <> ccWaiting then
+    Exit;
+  FCore.ResumeProtocol(ASlot);
+end;
+
 procedure TCacheHost.Drain;
 var
   Outcome: TWorkOutcome;
@@ -241,14 +264,6 @@ begin
     if (Outcome.Slot < 0) or (Outcome.Slot >= Length(FParkedReady)) then
       Continue;
 
-    { ponytail: the guard is the PARK record, not the connection's state. The
-      HTTP reactor's DrainWork also checks the slot is still csWaiting, which
-      closes the race where a connection closes and the slot is re-parked while
-      work is in flight - and that check needs the connection table this host
-      deliberately does not own. ResumeProtocol still refuses a ccFree slot, so
-      the closed case is covered; the reused-slot case waits for the cache
-      protocol to park for real. Upgrade path: take the state check from the
-      core once CacheProtocol.ParkOnJob exists. }
     if not FParked[Outcome.Slot] then
       Continue;
 
@@ -257,8 +272,10 @@ begin
     FParkedBody[Outcome.Slot] := Outcome.Body;
     FParkedReady[Outcome.Slot] := True;
     { The protocol serialises the reply through its OWN encoder: TakeParked is
-      how it finds the result, and ResumeProtocol is what calls OnResume. }
-    FCore.ResumeProtocol(Outcome.Slot);
+      how it finds the result, and ResumeProtocol is what calls OnResume. The
+      resume is GUARDED: a slot that closed and was recycled must not be
+      answered for a connection that never asked. }
+    ResumeIfParked(Outcome.Slot);
   end;
 end;
 
