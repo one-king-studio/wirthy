@@ -1,0 +1,130 @@
+unit Wirthy.CacheDiskJob;
+{ A cache operation as a TWorkJob: the cache's half of the non-blocking disk
+  bridge (Cache_v1.SPEC § Storage modes: "GET in disk/hybrid mode is a parked
+  read, SET is a parked write on the single writer").
+
+  WHY NOT TSqliteJob. That job takes SQL TEXT and reports text; a cache command
+  is typed and its value is BYTES (a GET of a binary value through ReadText
+  would truncate at the first NUL and mangle the encoding). This job calls
+  TCacheDisk's own methods, so the cache's answer keeps the cache's meaning.
+
+  THE ANSWER CROSSES THE SEAM AS Status + Body, because that is all
+  IProtocolHost.TakeParked hands back. So Status carries the ANSWER, not just
+  success or failure:
+
+    CacheJobOk         the operation completed; Body is its result
+    CacheJobMiss       GET: the key is absent or expired (Body is '')
+    CacheJobKeyTooLarge  the key is over the cap; nothing was stored
+    CacheJobError      Body is the engine's own message
+
+  A miss is NOT an error and must not become a 500-shaped reply: the protocol
+  renders it as a nil bulk string, the same reply the memory store gives.
+
+  SYNCHRONOUS WHERE IT RUNS. Run is a blocking call like every TWorkJob - it
+  runs on a pool thread, and the reactor parks on the outcome. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, Wirthy.Slice, Wirthy.CacheDisk, Wirthy.CacheStore, Wirthy.WorkPool,
+  Wirthy.CacheDiskSeam;
+
+type
+  { ONE cache operation, runnable on a pool thread. Owns its inputs (they are
+    string copies), so nothing it holds points into a connection buffer that
+    dies when the handler returns. }
+  TCacheDiskJob = class(TWorkJob)
+  private
+    FDisk: TCacheDisk;
+    FOp: TCacheDiskOp;
+    FKey: AnsiString;
+    FValue: AnsiString;
+    FExpireAt: Int64;
+    FMaxKeyBytes: PtrUInt;
+    function KeySlice: TSlice;
+  public
+    { FDisk is NOT owned: the worker holds one and it outlives every job. }
+    constructor Create(ADisk: TCacheDisk; AOp: TCacheDiskOp;
+      const AKey: AnsiString; const AValue: AnsiString = '';
+      AExpireAt: Int64 = 0);
+    procedure Run; override;
+    { The key cap, from the same constant the memory store defaults to. Set
+      before submitting. There is no value cap here on purpose: in disk mode a
+      value lives in SQLite, not in RAM, so the 1 MiB in-memory cap (SPEC
+      decision 18) does not apply - the protocol's input cap is the bound. }
+    property MaxKeyBytes: PtrUInt read FMaxKeyBytes write FMaxKeyBytes;
+    property Op: TCacheDiskOp read FOp;
+  end;
+
+implementation
+
+function SliceOfBytes(const AData: AnsiString): TSlice;
+begin
+  if Length(AData) = 0 then
+    Result := SliceEmpty
+  else
+    Result := SliceOf(PAnsiChar(AData), PtrUInt(Length(AData)));
+end;
+
+constructor TCacheDiskJob.Create(ADisk: TCacheDisk; AOp: TCacheDiskOp;
+  const AKey: AnsiString; const AValue: AnsiString; AExpireAt: Int64);
+begin
+  inherited Create;
+  if ADisk = nil then
+    raise Exception.Create('TCacheDiskJob: a nil disk store');
+  FDisk := ADisk;
+  FOp := AOp;
+  FKey := AKey;
+  FValue := AValue;
+  FExpireAt := AExpireAt;
+  FMaxKeyBytes := CacheDefaultMaxKeyBytes;
+  Status := CacheJobOk;
+  Body := '';
+end;
+
+function TCacheDiskJob.KeySlice: TSlice;
+begin
+  Result := SliceOfBytes(FKey);
+end;
+
+procedure TCacheDiskJob.Run;
+var
+  Val: AnsiString;
+begin
+  Status := CacheJobOk;
+  Body := '';
+  { ON A POOL THREAD. Blocking here is the point; the exception boundary keeps
+    a failure a reported 500 with the engine's message rather than a dead
+    worker. }
+  try
+    if PtrUInt(Length(FKey)) > FMaxKeyBytes then
+    begin
+      Status := CacheJobKeyTooLarge;
+      Exit;
+    end;
+    case FOp of
+      cdGet:
+        if FDisk.Get(KeySlice, Val) then
+        begin
+          Status := CacheJobOk;
+          Body := Val;
+        end
+        else
+          Status := CacheJobMiss;
+      cdSet:    FDisk.SetValue(KeySlice, FValue, FExpireAt);
+      cdDel:    if FDisk.Del(KeySlice) then Body := '1' else Body := '0';
+      cdExists: if FDisk.Exists(KeySlice) then Body := '1' else Body := '0';
+      cdTtl:    Body := IntToStr(FDisk.TtlMs(KeySlice));
+    end;
+  except
+    on E: Exception do
+    begin
+      Status := CacheJobError;
+      Body := E.Message;
+    end;
+  end;
+end;
+
+end.

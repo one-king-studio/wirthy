@@ -1,0 +1,57 @@
+unit Wirthy.CacheDiskSeam;
+{ THE SEAM between a cache protocol and the disk tier.
+
+  WHY IT IS ITS OWN UNIT AND NOT PART OF THE PROTOCOL. A protocol parses and
+  serialises; it does not open databases. If the protocol's unit imported the
+  disk tier, every build of the protocol would link SQLite - including the
+  isolation gate (examples/cache_standalone.pas), which is compiled with the
+  cache closure and must stay linkable without the amalgamation. So the
+  protocol depends on THIS: an enum, a few status codes and one interface. The
+  host (Wirthy.CacheHost) owns the tier and does the work.
+
+  WHY THE HOST TAKES THE OPERANDS, NOT A JOB. The protocol has the decoded
+  argv (slices into its arena) and nothing else; building the offloadable job is
+  the host's business, because the job needs the database and the pool.
+
+  THE ANSWER CROSSES AS A STATUS CODE, because IProtocolHost.TakeParked hands
+  back a Word and a string and nothing else. So the codes carry the ANSWER, not
+  just success: see the CacheJob* constants. }
+
+{$mode delphi}{$H+}
+
+interface
+
+const
+  { The operation. One entry per command the disk tier can answer ATOMICALLY in
+    a single statement. }
+  { 200: the operation completed; the body is its result. }
+  CacheJobOk = 200;
+  { 404: GET of a key that is absent or expired. NOT an error - the reply is a
+    nil bulk string, exactly as the memory store answers a miss. }
+  CacheJobMiss = 404;
+  { 414: the key is over the cap. Nothing was stored. }
+  CacheJobKeyTooLarge = 414;
+  { 500: the engine raised; the body is the engine's own message. }
+  CacheJobError = 500;
+
+type
+  TCacheDiskOp = (
+    cdGet,             { -> CacheJobOk + value bytes, or CacheJobMiss }
+    cdSet,             { -> CacheJobOk }
+    cdDel,             { -> CacheJobOk, body '1' when a row went }
+    cdExists,          { -> CacheJobOk, body '1' when the key is live }
+    cdTtl);            { -> CacheJobOk, body the TTL in ms (-2 / -1 as usual) }
+
+  { What a disk-mode protocol asks the loop for: run this operation off the
+    reactor thread on the connection's behalf. False when it cannot take it
+    (no host, no pool, queue full) - the protocol then answers its own refusal
+    rather than parking on something nobody will resume. }
+  ICacheDiskHost = interface
+    ['{2E9A4C77-1B58-4F0D-9E6A-7C3D5B8A1F42}']
+    function ParkOnDiskOp(ASlot: Integer; AOp: TCacheDiskOp;
+      const AKey, AValue: AnsiString; AExpireAt: Int64): Boolean;
+  end;
+
+implementation
+
+end.
