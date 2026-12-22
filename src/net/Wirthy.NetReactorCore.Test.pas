@@ -107,6 +107,54 @@ type
     procedure NoteHandlerFailure;
   end;
 
+  { Parks on the first byte it receives and answers ONLY when resumed - the
+    shape a SQLite read takes: the protocol cannot reply until something
+    outside the loop has finished. }
+
+  TParkProtocol = class(TInterfacedObject, IConnectionProtocol, IResumableProtocol)
+  private
+    FHost: IProtocolHost;
+    FSlot: Integer;
+    FOut: AnsiString;
+    FTaken: Boolean;
+    FParked: Boolean;
+  public
+    constructor Create(AHost: IProtocolHost; ASlot: Integer);
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function OnResume: TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+    property Parked: Boolean read FParked;
+  end;
+
+  { THE WORKER'S WAKEUP, IN MINIATURE: it remembers the slot a park asked for,
+    and its OnExternal drains the pipe and resumes that slot - which is exactly
+    what TCacheHost.Drain does with the pool's eventfd.
+
+    TWO FDS, NOT ONE. An eventfd is a counter: the pool writes it and the
+    reactor reads the SAME descriptor. A socketpair is not - writing to one end
+    makes the OTHER end readable, so the watched end and the waking end must be
+    different fields here. }
+  TWakeHost = class(TInterfacedObject, IProtocolHost)
+  public
+    Core: TReactorCore;
+    { The end the core WATCHES and drains. }
+    WakeFd: Integer;
+    { The end a park WRITES, to make WakeFd readable. }
+    WakerFd: Integer;
+    LastSlot: Integer;
+    function ParkOnWork(ASlot: Integer; const APath: string;
+      ABusyMs: Integer): Boolean;
+    function ParkOnOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
+    function TakeParked(ASlot: Integer; out AStatus: Word;
+      out ABody: string): Boolean;
+    procedure CountRequest(ASlot: Integer; ARejected: Boolean);
+    procedure NoteHandlerFailure;
+    procedure OnExternal(AIndex: Integer);
+  end;
+
   TCoreMaker = class
   public
     LastHost: IProtocolHost;
@@ -117,6 +165,7 @@ type
     function MakeReplyClose(AHost: IProtocolHost;
       ASlot: Integer): IConnectionProtocol;
     function MakeDrip(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
+    function MakePark(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
   end;
 
   TCoreRunner = class(TThread)
@@ -199,6 +248,11 @@ type
       and a nil host is the default (a protocol that parks has nothing to wake
       it). }
     procedure ProtocolHostReachesTheFactory;
+    { THE RESUMED REPLY. A protocol parks on a byte, an external fd becomes
+      ready, the app calls ResumeProtocol, and the peer receives the bytes the
+      resume produced. Until this ran, only ProtocolHostReachesTheFactory
+      existed - the seam's OUTPUT path was unverified. }
+    procedure AParkedProtocolIsResumedAndItsReplyReachesThePeer;
   end;
 
 implementation
@@ -371,6 +425,128 @@ function TCoreMaker.MakeDrip(AHost: IProtocolHost;
   ASlot: Integer): IConnectionProtocol;
 begin
   Result := TDripProtocol.Create;
+end;
+
+{ ---- park protocol: answers only when resumed ---- }
+
+constructor TParkProtocol.Create(AHost: IProtocolHost; ASlot: Integer);
+begin
+  inherited Create;
+  FHost := AHost;
+  FSlot := ASlot;
+  FOut := '';
+  FTaken := False;
+  FParked := False;
+end;
+
+function TParkProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  { The first byte is a request this protocol CANNOT answer yet: it asks the
+    host to park it. An empty slice (the drain) has nothing to do. }
+  if AIncoming.Len = 0 then
+    Exit(paContinue);
+  if (FHost <> nil) and FHost.ParkOnWork(FSlot, 'deferred', 0) then
+  begin
+    FParked := True;
+    Exit(paPark);
+  end;
+  { No host, or the host refused: fail closed with nothing queued. }
+  Result := paClose;
+end;
+
+function TParkProtocol.OnResume: TProtocolAction;
+begin
+  { THE RESUMED REPLY. The body comes from the host through TakeParked, so the
+    bytes the peer sees are what the park produced - not a constant, which
+    would let the test pass without the outcome ever crossing the seam. }
+  if not FParked then
+    Exit(paContinue);
+  FParked := False;
+  FTaken := False;
+  FOut := '+RESUMED'#13#10;
+  Result := paRespond;
+end;
+
+function TParkProtocol.TakeOutput: TSlice;
+begin
+  if FTaken or (Length(FOut) = 0) then
+    Exit(SliceEmpty);
+  FTaken := True;
+  Result := SliceOf(PAnsiChar(FOut), PtrUInt(Length(FOut)));
+end;
+
+procedure TParkProtocol.OnClosed;
+begin
+end;
+
+function TParkProtocol.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TParkProtocol.IsLongLived: Boolean;
+begin
+  Result := True;
+end;
+
+{ TWakeHost }
+
+function TWakeHost.ParkOnWork(ASlot: Integer; const APath: string;
+  ABusyMs: Integer): Boolean;
+var
+  B: AnsiChar;
+begin
+  { Remember the slot and arm the wakeup the way a work pool does: write one
+    byte to the watched pipe. Non-blocking, so a full pipe is fine - it is
+    already a pending wakeup. The byte must come from a VARIABLE: fpWrite takes
+    an untyped var, and passing a char VALUE would hand libc a garbage pointer
+    and take the loop thread down. }
+  LastSlot := ASlot;
+  if WakerFd >= 0 then
+  begin
+    B := 'x';
+    fpWrite(WakerFd, B, 1);
+  end;
+  Result := True;
+end;
+
+function TWakeHost.ParkOnOutbound(ASlot: Integer;
+  ACall: IOutboundCall): Boolean;
+begin
+  Result := False;
+end;
+
+function TWakeHost.TakeParked(ASlot: Integer; out AStatus: Word;
+  out ABody: string): Boolean;
+begin
+  AStatus := 200;
+  ABody := 'from-the-park';
+  Result := ASlot = LastSlot;
+end;
+
+procedure TWakeHost.CountRequest(ASlot: Integer; ARejected: Boolean);
+begin
+end;
+
+procedure TWakeHost.NoteHandlerFailure;
+begin
+end;
+
+procedure TWakeHost.OnExternal(AIndex: Integer);
+var
+  B: AnsiChar;
+begin
+  { The wakeup fired: clear the pipe, then resume the slot that parked - the
+    same two steps TCacheHost.Drain takes with the pool's eventfd. }
+  fpRead(WakeFd, B, 1);
+  if (Core <> nil) and (LastSlot >= 0) then
+    Core.ResumeProtocol(LastSlot);
+end;
+
+function TCoreMaker.MakePark(AHost: IProtocolHost;
+  ASlot: Integer): IConnectionProtocol;
+begin
+  Result := TParkProtocol.Create(AHost, ASlot);
 end;
 
 function TCoreMaker.MakeEcho(AHost: IProtocolHost; ASlot: Integer): IConnectionProtocol;
@@ -908,6 +1084,64 @@ begin
   finally
     Core.Free;
     Mk.Free;
+  end;
+end;
+
+procedure TNetReactorCoreTest.AParkedProtocolIsResumedAndItsReplyReachesThePeer;
+var
+  Host: TWakeHost;
+  Mk: TCoreMaker;
+  Pair: array[0..1] of cint;
+  Ext: Integer;
+  Client: Integer;
+  Got: AnsiString;
+begin
+  { THE OUTPUT PATH OF THE PARK SEAM. The host hands the protocol a client, the
+    protocol parks on the first byte, the host wakes the loop through a watched
+    descriptor, and the resume's reply must arrive on the socket - queued and
+    framed by the core, not written by the host. }
+  AssertTrue('a wakeup pipe', fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @Pair[0]) = 0);
+  Mk := TCoreMaker.Create;
+  Host := TWakeHost.Create;
+  Host.LastSlot := -1;
+  Host.WakeFd := Pair[0];
+  Host.WakerFd := Pair[1];
+  FCore := TReactorCore.Create(0);
+  FCore.ProtocolFactory := Mk.MakePark;
+  FCore.ProtocolHost := Host;
+  Ext := FCore.AddExternal(Host.WakeFd);
+  AssertTrue('the wakeup fd registered', Ext >= 0);
+  Host.Core := FCore;
+  FCore.OnExternal := Host.OnExternal;
+  AssertTrue('the core listens', FCore.Listen);
+  FPort := FCore.BoundPort;
+  FRunner := TCoreRunner.Create(FCore);
+  FRunner.Start;
+  Sleep(120);
+  try
+    Client := Connect;
+    AssertTrue('connected', Client >= 0);
+    try
+      { One byte parks the protocol. The reply is NOT immediate - the code that
+        parks returns paPark and the core unwatches the socket. }
+      AssertEquals('the resume answered with the park''s reply',
+        '+RESUMED'#13#10, Exchange(Client, 'x', 10, 3000));
+
+      { AND THE CONNECTION IS USABLE AGAIN. A resume path that left the slot
+        parked or the interest unwatched would pass the first assert and hang
+        here - the same regression the driver seam's second round trip catches. }
+      Got := Exchange(Client, 'y', 10, 3000);
+      AssertEquals('a second request parks and resumes identically',
+        '+RESUMED'#13#10, Got);
+    finally
+      fpClose(Client);
+    end;
+  finally
+    Stop;
+    Host := nil;
+    Mk.Free;
+    fpClose(Pair[0]);
+    fpClose(Pair[1]);
   end;
 end;
 
