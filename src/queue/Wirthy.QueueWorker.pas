@@ -126,13 +126,16 @@ end;
 
 function TQueueWorker.OnTurn: Boolean;
 begin
-  { THE REAPER: an expired lease returns to ready, a due retry becomes ready.
-    Without it a dead consumer's job stays leased forever. }
-  if FReapEveryTurn and (FStore <> nil) then
-    FStore.Reap(0);
+  { THE REAPER, OFF THE REACTOR THREAD. It is a SQLite write, so it runs on the
+    pool like every other store call - the rule docs/research/blocking-io.md
+    states. SubmitReap refuses while one is already in flight, so a fast turn
+    cannot queue reaps without limit. }
+  if FReapEveryTurn and (FHost <> nil) then
+    FHost.SubmitReap;
   { THE WAITER TIMEOUT SWEEP: a blocking pop whose deadline has passed is
     answered "nothing". A waiter holds no thread and does not poll, so this is
-    the only thing that ends its wait. }
+    the only thing that ends its wait. This one IS the loop's own work - it
+    reads the registry and answers parked slots, touching no SQLite. }
   if FHost <> nil then
     FHost.ExpireWaiters;
   if (FDeadlineMs > 0) and (Int64(GetTickCount64) >= FDeadlineMs) then

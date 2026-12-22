@@ -108,6 +108,11 @@ type
       table. FIFO: the first waiter for a queue is the one a push wakes. }
     FWaiters: array of TQueueWaiter;
     FWaiterCount: Integer;
+    { ONE REAP IN FLIGHT AT A TIME. The reaper is a SQLite write, so it runs on
+      the pool like every other store call - and a turn that fires every
+      millisecond must not queue a reap behind every other job. Cleared when
+      the reap's outcome is drained. }
+    FReapInFlight: Boolean;
     procedure EnsurePool;
     procedure EnsureTable;
     procedure AddWaiter(const AWaiter: TQueueWaiter);
@@ -152,6 +157,14 @@ type
 
     property WaiterCount: Integer read FWaiterCount;
 
+    { SUBMIT A REAP ON THE POOL - the reaper is a SQLite write, so it must not
+      run on the reactor thread (docs/research/blocking-io.md, the same rule
+      every other store call obeys). Call it once per turn: it refuses while a
+      reap is already in flight, so a fast turn cannot queue reaps without
+      limit, and it answers how many rows it touched to nobody - only the side
+      effect matters. True when a reap was submitted. }
+    function SubmitReap: Boolean;
+
     { IProtocolHost. ParkOnWork and ParkOnOutbound are the HTTP shapes: a queue
       derives no file and makes no outbound call. }
     function ParkOnWork(ASlot: Integer; const APath: string;
@@ -172,6 +185,11 @@ implementation
 
 const
   QueueHostDefaultThreads = 4;
+  { THE REAP'S SLOT. The reaper is a pool job with no connection behind it, so
+    its outcome is tagged with a slot number that is NOT a valid connection -
+    -1 can never reach the park table's bounds check unguarded, and Drain
+    recognises it before it looks at the table at all. }
+  QueueReapSlot = -1;
   { The outcome body's prefix: id, then attempts - the driver's own
     QueueJobPrefixBytes, restated here because this unit does not import the
     driver (the driver is the connection's; this is the pool's). }
@@ -402,6 +420,29 @@ begin
   Result := True;
 end;
 
+function TQueueHost.SubmitReap: Boolean;
+var
+  Op: TQueueOp;
+begin
+  { THE REAPER, OFF THE REACTOR THREAD. It is a SQLite write - the same rule
+    every other store call obeys - and it used to run inline from the worker's
+    OnTurn, taking the store lock the pollers and producers were after. Now it
+    is a pool job like everything else.
+    ONE AT A TIME: a turn fires many times a second, so a reap is refused while
+    one is already in flight. The result is nobody's business - the reaped rows
+    are a side effect - so the outcome only clears the flag. }
+  Result := False;
+  if FReapInFlight then
+    Exit;
+  EnsurePool;
+  Op := Default(TQueueOp);
+  Op.Kind := qoReap;
+  if not FPool.SubmitJob(QueueReapSlot, TQueueWorkJob.Create(FStore, Op)) then
+    Exit;
+  FReapInFlight := True;
+  Result := True;
+end;
+
 procedure TQueueHost.Drain;
 var
   Outcome: TWorkOutcome;
@@ -416,6 +457,14 @@ begin
 
   while FPool.Take(Outcome) do
   begin
+    { A REAP'S OUTCOME: it belongs to no connection, so it only clears the
+      in-flight flag and is done. Checked BEFORE the slot bounds, because the
+      reap uses a sentinel slot that is not a connection at all. }
+    if Outcome.Slot = QueueReapSlot then
+    begin
+      FReapInFlight := False;
+      Continue;
+    end;
     Slot := Outcome.Slot;
     if (Slot < 0) or (Slot >= Length(FParkedReady)) then
       Continue;

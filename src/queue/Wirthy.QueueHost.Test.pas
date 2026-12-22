@@ -55,6 +55,15 @@ type
     { THE RECYCLED-SLOT GUARD: a connection that closed must leave the
       registry, or a later resume lands on a connection that never asked. }
     procedure ForgetSlotDropsAWaiter;
+    { THE REAPER, OFF THE REACTOR THREAD: SubmitReap hands the SQLite write to
+      the pool, refuses while one is already in flight, and its outcome -
+      tagged with a slot that is not a connection - does not disturb the park
+      table. }
+    procedure SubmitReapRunsOnThePoolAndClearsWhenDrained;
+    procedure SubmitReapRefusesWhileOneIsInFlight;
+    { THE REAPER ACTUALLY REAPS: a lease that expired comes back because a
+      submitted reap ran off-thread, not because the reactor did SQLite. }
+    procedure ASubmittedReapReturnsAnExpiredLeaseToReady;
   end;
 
 implementation
@@ -278,6 +287,78 @@ begin
   { A FORGET FOR A SLOT THAT IS NOT WAITING IS HARMLESS. }
   FHost.ForgetSlot(999);
   AssertEquals('still empty', 0, FHost.WaiterCount);
+end;
+
+procedure TQueueHostTest.SubmitReapRunsOnThePoolAndClearsWhenDrained;
+var
+  Deadline: Int64;
+  Resubmitted: Boolean;
+begin
+  { THE REAPER IS A POOL JOB. It used to be a SQLite write on the reactor
+    thread - the blocking-io rule broken at the one place the design rests on
+    it. Here it is submitted to the pool, and its outcome is recognised by a
+    sentinel slot rather than being treated as a connection. }
+  AssertTrue('the reap was submitted', FHost.SubmitReap);
+  AssertFalse('and NOT again while it is in flight', FHost.SubmitReap);
+
+  { ONCE THE OUTCOME IS DRAINED THE FLAG IS CLEARED, so a later turn submits
+    again - a reaper that never re-arms would stop reaping after one pass.
+    A successful SubmitReap here both observes and re-submits, which is why the
+    answer is captured rather than called a second time. }
+  Resubmitted := False;
+  Deadline := Int64(GetTickCount64) + 2000;
+  repeat
+    FHost.Drain;
+    Sleep(1);
+    if FHost.SubmitReap then
+    begin
+      Resubmitted := True;
+      Break;
+    end;
+  until Int64(GetTickCount64) >= Deadline;
+  AssertTrue('and it can be submitted again after its outcome drained',
+    Resubmitted);
+end;
+
+procedure TQueueHostTest.SubmitReapRefusesWhileOneIsInFlight;
+begin
+  { ONE AT A TIME. A turn fires many times a second, so the pool would be
+    flooded with reaps if every turn submitted one. }
+  AssertTrue('the first was submitted', FHost.SubmitReap);
+  AssertFalse('the second is refused while the first is in flight',
+    FHost.SubmitReap);
+end;
+
+procedure TQueueHostTest.ASubmittedReapReturnsAnExpiredLeaseToReady;
+var
+  Job: TQueueJob;
+  Id: Int64;
+  Got: TQueueJob;
+  Deadline: Int64;
+begin
+  { THE REAPER'S SIDE EFFECT, THROUGH THE OFFLOADED PATH: a lease that expired
+    comes back to ready because a submitted reap ran on the pool. }
+  Job := Default(TQueueJob);
+  Job.Queue := 'q';
+  Job.Payload := 'leased-then-abandoned';
+  AssertEquals('pushed', Ord(qrOk), Ord(FStore.Push(Job, Id)));
+  AssertEquals('leased', Ord(qrOk), Ord(FStore.Pop('q', 100, Got)));
+  { NOTHING TO POP WHILE THE LEASE IS LIVE. }
+  AssertEquals('nothing ready', Ord(qrEmpty), Ord(FStore.Pop('q', 100, Got)));
+
+  { THE LEASE EXPIRES on the injected clock. }
+  Inc(FNow, 100);
+  AssertTrue('a reap was submitted', FHost.SubmitReap);
+  Deadline := Int64(GetTickCount64) + 2000;
+  repeat
+    FHost.Drain;
+    { THE JOB IS READY AGAIN once the reap has run. }
+    if FStore.Pop('q', 100, Got) = qrOk then
+      Break;
+    Sleep(1);
+  until Int64(GetTickCount64) >= Deadline;
+  AssertEquals('the reaped job came back', Id, Got.Id);
+  AssertEquals('with its payload', 'leased-then-abandoned', Got.Payload);
 end;
 
 initialization
