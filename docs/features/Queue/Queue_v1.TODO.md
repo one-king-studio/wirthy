@@ -3,7 +3,7 @@
 **Related Specification:** `Queue_v1.SPEC.md`
 **Related Feature:** [FEATURE.md](FEATURE.md)
 
-**Status:** not started. Design agreed; no code yet.
+**Status:** Phases 0-2 BUILT (Wirthy.QueueStore, Wirthy.QueueDriver, Wirthy.QueueSeam, Wirthy.QueueHost). Phase 3 (the worker + the isolation gate) is next.
 
 ## Overview
 
@@ -20,32 +20,32 @@ cache, before this.
 
 ### Phase 0: Prerequisites
 
-- [ ] **Build the disk tier once** (cache's SQLite work): vendored
+- [x] **Build the disk tier once** (cache's SQLite work): vendored
       amalgamation + static archive + direct binding, `PRAGMA journal_mode=WAL`
-- [ ] **Confirm `paPark`/`IResumableProtocol`** is usable from a non-HTTP
+- [x] **Confirm `paPark`/`IResumableProtocol`** is usable from a non-HTTP
       protocol (the cache's worker already runs on the core; the queue's driver
       will be the first to park)
 
 ### Phase 1: The store — `Wirthy.QueueStore`, no socket
 
-- [ ] **Test**: `PushThenPopReturnsTheJob`
-- [ ] **Test**: `PopOnAnEmptyQueueIsEmpty`
-- [ ] **Test**: `FifoOrderWithinAQueue`
-- [ ] **Test**: `AnUnackedJobReturnsAfterItsLeaseExpires` — the visibility
+- [x] **Test**: `PushThenPopReturnsTheJob`
+- [x] **Test**: `PopOnAnEmptyQueueIsEmpty`
+- [x] **Test**: `FifoOrderWithinAQueue`
+- [x] **Test**: `AnUnackedJobReturnsAfterItsLeaseExpires` — the visibility
       timeout
-- [ ] **Test**: `AckRemovesTheJob`
-- [ ] **Test**: `NackWithADueTimeDelaysTheJob`
-- [ ] **Test**: `MaxAttemptsDeadLettersTheJob`
-- [ ] **Test**: `ReopenKeepsUnackedJobsAndForgetsAckedOnes` — durability
-- [ ] **Test**: `MaxPendingRefusesRatherThanGrowing`
-- [ ] **Implement**: the schema (`jobs` table + the ready index), the store
+- [x] **Test**: `AckRemovesTheJob`
+- [x] **Test**: `NackWithADueTimeDelaysTheJob`
+- [x] **Test**: `MaxAttemptsDeadLettersTheJob`
+- [x] **Test**: `ReopenKeepsUnackedJobsAndForgetsAckedOnes` — durability
+- [x] **Test**: `MaxPendingRefusesRatherThanGrowing`
+- [x] **Implement**: the schema (`jobs` table + the ready index), the store
 
 ### Phase 2: The driver — `Wirthy.QueueDriver`, bytes in and out
 
-- [ ] **Test**: `PushAndPopRoundTrip`
-- [ ] **Test**: `ABlockingPopParksAndResumesOnEnqueue` — the park seam
-- [ ] **Test**: `ABlockingPopTimesOut`
-- [ ] **Implement**: the command surface and the park/resume path
+- [x] **Test**: `PushAndPopRoundTrip`
+- [x] **Test**: `ABlockingPopParksAndResumesOnEnqueue` — the park seam
+- [x] **Test**: `ABlockingPopTimesOut`
+- [x] **Implement**: the command surface and the park/resume path
 
 ### Phase 3: The worker and the gate
 
