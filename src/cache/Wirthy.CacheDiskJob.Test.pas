@@ -42,6 +42,11 @@ type
     { THE POOL PATH: the job really runs on a pool thread and its status and
       body come back as a TWorkOutcome. }
     procedure TheJobRunsOnThePoolAndKeepsTheCacheMeaning;
+    { THE COUNTER: the delta crosses as text and the two refusals come back as
+      their own statuses, not as a 200 with a wrong body. }
+    procedure IncrReportsTheNewValue;
+    procedure IncrOfANonIntegerReportsNotANumber;
+    procedure IncrOverflowReportsOverflow;
     { A failing statement reports the engine's own message as an error status,
       not an exception escaping into the pool. }
     procedure AFailingJobReportsAnErrorWithTheMessage;
@@ -296,6 +301,61 @@ begin
     AssertEquals('with the value as its body', 'poolvalue', Out_.Body);
   finally
     Pool.Free;
+  end;
+end;
+
+procedure TCacheDiskJobTest.IncrReportsTheNewValue;
+var
+  Job: TCacheDiskJob;
+begin
+  Job := TCacheDiskJob.Create(FDisk, cdSet, 'n', '41');
+  Job.Run;
+  Job.Free;
+
+  Job := TCacheDiskJob.Create(FDisk, cdIncr, 'n', '1');
+  try
+    Job.Run;
+    AssertEquals('ok', CacheJobOk, Integer(Job.Status));
+    AssertEquals('the new value in the body', '42', Job.Body);
+  finally
+    Job.Free;
+  end;
+end;
+
+procedure TCacheDiskJobTest.IncrOfANonIntegerReportsNotANumber;
+var
+  Job: TCacheDiskJob;
+begin
+  Job := TCacheDiskJob.Create(FDisk, cdSet, 'n', 'hello');
+  Job.Run;
+  Job.Free;
+
+  Job := TCacheDiskJob.Create(FDisk, cdIncr, 'n', '1');
+  try
+    Job.Run;
+    { ITS OWN STATUS, not a 200 with a wrong body: the protocol turns this into
+      the command's exact error string. }
+    AssertEquals('not a number', CacheJobNotANumber, Integer(Job.Status));
+  finally
+    Job.Free;
+  end;
+end;
+
+procedure TCacheDiskJobTest.IncrOverflowReportsOverflow;
+var
+  Job: TCacheDiskJob;
+begin
+  Job := TCacheDiskJob.Create(FDisk, cdSet, 'n',
+    AnsiString(IntToStr(High(Int64))));
+  Job.Run;
+  Job.Free;
+
+  Job := TCacheDiskJob.Create(FDisk, cdIncr, 'n', '1');
+  try
+    Job.Run;
+    AssertEquals('overflow', CacheJobOverflow, Integer(Job.Status));
+  finally
+    Job.Free;
   end;
 end;
 

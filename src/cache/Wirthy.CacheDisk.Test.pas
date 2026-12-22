@@ -11,7 +11,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  Wirthy.Slice, Wirthy.SqliteDb, Wirthy.CacheDisk;
+  Wirthy.Slice, Wirthy.SqliteDb, Wirthy.CacheStore, Wirthy.CacheDisk;
 
 type
   TCacheDiskTest = class(TTestCase)
@@ -43,6 +43,12 @@ type
     procedure SetDeadlineOfAMissingKeyIsFalse;
     procedure PersistClearsATtlAndReportsWhetherOneWasThere;
     procedure PersistOfAMissingKeyIsFalse;
+    { THE ATOMIC COUNTER: INCR/DECR, with the memory store's rules. }
+    procedure IncrStartsFromZeroOnAMissingKey;
+    procedure IncrAddsToAnExistingValueAndPreservesTheTtl;
+    procedure IncrOfANonIntegerIsRefusedAndLeavesTheKey;
+    procedure IncrOverflowIsRefusedAndLeavesTheKey;
+    procedure IncrOnAnExpiredKeyStartsFromZero;
   end;
 
 implementation
@@ -228,6 +234,74 @@ begin
   FCache.SetValue(Sl('k'), 'v', FNow + 10);
   Inc(FNow, 10);
   AssertFalse('an expired row is missing', FCache.Persist(Sl('k')));
+end;
+
+procedure TCacheDiskTest.IncrStartsFromZeroOnAMissingKey;
+var
+  NewVal: Int64;
+  V: AnsiString;
+begin
+  { A missing key is 0, and the key appears holding the result. }
+  AssertEquals('ok', Ord(irOk), Ord(FCache.IncrBy(Sl('k'), 1, NewVal)));
+  AssertEquals('from zero', Int64(1), NewVal);
+  AssertTrue('and the key exists now', FCache.Get(Sl('k'), V));
+  AssertEquals('holding the value', '1', V);
+end;
+
+procedure TCacheDiskTest.IncrAddsToAnExistingValueAndPreservesTheTtl;
+var
+  NewVal: Int64;
+  V: AnsiString;
+begin
+  FCache.SetValue(Sl('k'), '41', FNow + 500);
+  AssertEquals('ok', Ord(irOk), Ord(FCache.IncrBy(Sl('k'), 1, NewVal)));
+  AssertEquals('41 + 1', Int64(42), NewVal);
+  AssertTrue('still there', FCache.Get(Sl('k'), V));
+  AssertEquals('holding 42', '42', V);
+  { THE TTL IS PRESERVED: "INCR preserves the TTL". }
+  AssertEquals('and the deadline is untouched', Int64(500),
+    FCache.TtlMs(Sl('k')));
+end;
+
+procedure TCacheDiskTest.IncrOfANonIntegerIsRefusedAndLeavesTheKey;
+var
+  NewVal: Int64;
+  V: AnsiString;
+begin
+  FCache.SetValue(Sl('k'), 'hello', 0);
+  AssertEquals('not a number', Ord(irNotANumber),
+    Ord(FCache.IncrBy(Sl('k'), 1, NewVal)));
+  AssertTrue('the key is still there', FCache.Get(Sl('k'), V));
+  AssertEquals('and unchanged', 'hello', V);
+end;
+
+procedure TCacheDiskTest.IncrOverflowIsRefusedAndLeavesTheKey;
+var
+  NewVal: Int64;
+  V: AnsiString;
+begin
+  FCache.SetValue(Sl('k'), AnsiString(IntToStr(High(Int64))), 0);
+  AssertEquals('overflow', Ord(irOverflow),
+    Ord(FCache.IncrBy(Sl('k'), 1, NewVal)));
+  AssertTrue('the key is still there', FCache.Get(Sl('k'), V));
+  AssertEquals('with the old value', AnsiString(IntToStr(High(Int64))), V);
+end;
+
+procedure TCacheDiskTest.IncrOnAnExpiredKeyStartsFromZero;
+var
+  NewVal: Int64;
+  V: AnsiString;
+begin
+  { AN EXPIRED ROW IS MISSING: the counter starts from zero, and the stale row
+    is replaced - the memory store's rule. A stale TTL must not survive either. }
+  FCache.SetValue(Sl('k'), '100', FNow + 10);
+  Inc(FNow, 10);
+  AssertEquals('ok', Ord(irOk), Ord(FCache.IncrBy(Sl('k'), 1, NewVal)));
+  AssertEquals('from zero, not from 100', Int64(1), NewVal);
+  AssertTrue('the key is there', FCache.Get(Sl('k'), V));
+  AssertEquals('holding 1', '1', V);
+  AssertEquals('and no stale deadline is left', Int64(-1),
+    FCache.TtlMs(Sl('k')));
 end;
 
 initialization

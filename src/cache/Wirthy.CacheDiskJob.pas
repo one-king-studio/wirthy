@@ -92,6 +92,7 @@ end;
 procedure TCacheDiskJob.Run;
 var
   Val: AnsiString;
+  N: Int64;
 begin
   Status := CacheJobOk;
   Body := '';
@@ -123,6 +124,19 @@ begin
                 else Body := '0';
       cdPersist: if FDisk.Persist(KeySlice) then Body := '1'
                  else Body := '0';
+      cdIncr:
+        begin
+          { THE DELTA CROSSES AS TEXT: one string body is what the seam
+            carries, and a base-10 Int64 round-trips through it exactly. }
+          N := StrToInt64Def(FValue, 0);
+          case FDisk.IncrBy(KeySlice, N, N) of
+            irOk:          Body := IntToStr(N);
+            irNotANumber:  Status := CacheJobNotANumber;
+            irOverflow:    Status := CacheJobOverflow;
+            irOutOfMemory: Status := CacheJobOverflow;
+            irKeyTooLarge: Status := CacheJobKeyTooLarge;
+          end;
+        end;
     end;
   except
     on E: Exception do

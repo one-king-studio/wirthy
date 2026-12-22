@@ -903,6 +903,76 @@ begin
     AAct := paRespond;
     Exit;
   end;
+
+  { ---- INCR / DECR / INCRBY / DECRBY -------------------------------------- }
+  if SliceEqNoCase(Verb, 'INCR') or SliceEqNoCase(Verb, 'DECR') then
+  begin
+    Result := True;
+    if Total <> 2 then
+    begin
+      AReply := CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    ArgSlice(AArgv, 1, Arg);
+    if SliceEqNoCase(Verb, 'INCR') then
+      N := 1
+    else
+      N := -1;
+    if ParkDisk(cdIncr, SliceBytesOf(Arg), AnsiString(IntToStr(N)), 0) then
+    begin
+      FParkedOp := cdIncr;
+      FParkedTtlSeconds := False;
+      FParked := True;
+      AAct := paPark;
+      Exit;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
+
+  if SliceEqNoCase(Verb, 'INCRBY') or SliceEqNoCase(Verb, 'DECRBY') then
+  begin
+    Result := True;
+    if Total <> 3 then
+    begin
+      AReply := CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    ArgSlice(AArgv, 1, Arg);
+    ArgSlice(AArgv, 2, Val);
+    if not ParseArgInt64(Val, N) then
+    begin
+      AReply := CmdError('ERR value is not an integer or out of range');
+      AAct := paRespond;
+      Exit;
+    end;
+    if SliceEqNoCase(Verb, 'DECRBY') then
+    begin
+      if N = Low(Int64) then
+      begin
+        AReply := CmdError('ERR increment or decrement would overflow');
+        AAct := paRespond;
+        Exit;
+      end;
+      N := -N;
+    end;
+    if ParkDisk(cdIncr, SliceBytesOf(Arg), AnsiString(IntToStr(N)), 0) then
+    begin
+      FParkedOp := cdIncr;
+      FParkedTtlSeconds := False;
+      FParked := True;
+      AAct := paPark;
+      Exit;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
 end;
 
 function TCacheProtocol.RenderDiskOutcome(AStatus: Word;
@@ -917,6 +987,10 @@ begin
       Exit(ReplyNull);
     CacheJobKeyTooLarge:
       Exit(CmdError('ERR key exceeds maximum allowed size'));
+    CacheJobNotANumber:
+      Exit(CmdError('ERR value is not an integer or out of range'));
+    CacheJobOverflow:
+      Exit(CmdError('ERR increment or decrement would overflow'));
     CacheJobError:
       Exit(CmdError('ERR ' + Sanitise(ABody)));
   end;
@@ -951,6 +1025,11 @@ begin
           Ttl := (Ttl + 999) div 1000;
         Result := ReplyInt(Ttl);
       end;
+    cdIncr:
+      { THE NEW VALUE, as an integer. The refused cases never reach here: they
+        came back as CacheJobNotANumber / CacheJobOverflow and the status case
+        above answered them. }
+      Result := ReplyInt(StrToInt64Def(ABody, 0));
   end;
 end;
 
@@ -995,22 +1074,25 @@ begin
     Exit(ReplyError('ERR Protocol error: empty command'));
   Total := AArgv.Total;
 
-  { WHAT DISK MODE DOES NOT SERVE YET. Every verb below reaches the MEMORY
-    store, which in disk mode is nil - dereferencing it would fault the
-    connection and take the process with it. Refusing them with an error is the
-    honest answer: the client learns the command is unavailable rather than
-    losing its socket to an access violation.
+  { THE DISK-MODE BACKSTOP. Everything below this point touches the MEMORY
+    store, which a disk-mode protocol is created with as NIL - dereferencing it
+    would fault the connection and take the process with it.
 
-    DBSIZE, FLUSHALL AND THE TTL WRITE ARE NOT HERE ANY MORE: they are routed
-    to the disk tier by DiskCommand, each one statement on the writer. What
-    remains is INCR/DECR/INCRBY/DECRBY, which is a read-modify-write and needs
-    the one writer's transaction rather than a pair of statements. }
+    Every data verb (GET, SET, DEL, EXISTS, TTL/PTTL, DBSIZE, FLUSHALL,
+    EXPIRE/PEXPIRE, PERSIST, INCR/DECR/INCRBY/DECRBY) is routed to the disk tier
+    by DiskCommand BEFORE this function is reached, so the only verbs that may
+    arrive here are the inline-safe ones - PING, ECHO, QUIT, HELLO, INFO - which
+    touch no store at all. Anything else is a verb this build does not know, so
+    it answers as one: the same 'unknown command' the memory path gives. That
+    is also the backstop for the next command somebody adds and forgets to
+    route. }
   if FConfig.Mode = csmDisk then
   begin
-    if SliceEqNoCase(Verb, 'INCR') or SliceEqNoCase(Verb, 'DECR') or
-       SliceEqNoCase(Verb, 'INCRBY') or SliceEqNoCase(Verb, 'DECRBY') then
-      Exit(CmdError('ERR ' + LowerCase(SliceText(Verb)) +
-        ' is not supported in disk mode'));
+    if not (SliceEqNoCase(Verb, 'PING') or SliceEqNoCase(Verb, 'ECHO') or
+            SliceEqNoCase(Verb, 'QUIT') or SliceEqNoCase(Verb, 'HELLO') or
+            SliceEqNoCase(Verb, 'INFO')) then
+      Exit(ReplyError('ERR unknown command ''' +
+        Sanitise(SliceText(Verb)) + ''''));
   end;
 
   { ---- PING / ECHO / QUIT ------------------------------------------------ }

@@ -64,6 +64,12 @@ type
     function SetDeadline(const AKey: TSlice; ADeadlineMs: Int64): Boolean;
     function Persist(const AKey: TSlice): Boolean;
 
+    { ATOMIC READ-MODIFY-WRITE of a base-10 Int64, preserving the TTL: the
+      memory store's IncrBy rule. ADelta is pre-signed (DECR is -1). A
+      non-integer or an overflow refuses without changing the key. }
+    function IncrBy(const AKey: TSlice; ADelta: Int64;
+      out ANewValue: Int64): TCacheIncrResult;
+
     { THE LIVE KEY COUNT (DBSIZE). Rows whose deadline has passed are NOT
       counted: the memory store's Count is of live keys, and a client that sees
       a count including expired rows would read a divergence that is not there.
@@ -195,6 +201,20 @@ end;
 function TCacheDisk.Persist(const AKey: TSlice): Boolean;
 begin
   Result := FDb.PersistBlob(SliceBytes(AKey), NowMs());
+end;
+
+function TCacheDisk.IncrBy(const AKey: TSlice; ADelta: Int64;
+  out ANewValue: Int64): TCacheIncrResult;
+var
+  Res: TSqliteIncrResult;
+begin
+  Result := irOk;
+  Res := FDb.IncrBlob(SliceBytes(AKey), ADelta, NowMs(), ANewValue);
+  case Res of
+    sirOk:          Result := irOk;
+    sirNotANumber:  Result := irNotANumber;
+    sirOverflow:    Result := irOverflow;
+  end;
 end;
 
 function TCacheDisk.Count: Int64;

@@ -1237,24 +1237,38 @@ begin
   Host := TStubDiskHost.Create;
   P := MakeDiskProto(Host);
   try
-    { EACH OF THESE REACHES THE MEMORY STORE in HandleCommand, and a disk-mode
-      protocol is created with a nil one. Before the guard, the first of them
-      was an access violation that took the whole process down - not a reply
-      the client could read. }
+    { EVERY DATA VERB PARKS NOW. There is nothing left to refuse: DBSIZE,
+      FLUSHALL, the TTL write and the counters all go through DiskCommand. }
     Wire := Cmd(['INCR', 'k']);
-    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
-    Got := TakeAll(P);
-    AssertTrue('INCR is refused: ' + Got, Pos('-ERR', Got) = 1);
-    AssertTrue('and says why', Pos('disk mode', Got) > 0);
+    AssertEquals('INCR parks',
+      Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    AssertEquals('as an incr', Ord(cdIncr), Ord(Host.LastOp));
+    AssertEquals('with a delta of 1', '1', Host.LastValue);
+    Host.Status := CacheJobOk;
+    Host.Body := '5';
+    P.OnResume;
+    AssertEquals('and answers the new value', ':5'#13#10, TakeAll(P));
 
     Wire := Cmd(['DECRBY', 'k', '2']);
+    AssertEquals('DECRBY parks',
+      Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    AssertEquals('with a NEGATIVE delta', '-2', Host.LastValue);
+    Host.Body := '3';
+    P.OnResume;
+    AssertEquals('and answers 3', ':3'#13#10, TakeAll(P));
+
+    { AN UNKNOWN VERB IS AN UNKNOWN COMMAND, as it is in memory mode: the
+      backstop in HandleCommand exists so a verb nobody routed can never reach
+      the nil memory store, and it answers as a verb this build does not know
+      rather than as a disk-mode refusal. }
+    Wire := Cmd(['ZZZ']);
     P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
-    AssertTrue('DECRBY is refused', Pos('-ERR', TakeAll(P)) = 1);
+    Got := TakeAll(P);
+    AssertTrue('an unknown verb is an error: ' + Got, Pos('-ERR', Got) = 1);
+    AssertTrue('and reads as an unknown command',
+      Pos('unknown command', Got) > 0);
 
-    AssertEquals('and none of them parked', 0, Host.ParkCount);
-
-    { DBSIZE, FLUSHALL AND THE TTL WRITE ARE NO LONGER REFUSED: they park on the
-      disk tier now - one aggregate query, one DELETE, one UPDATE or DELETE. }
+    { DBSIZE, FLUSHALL AND THE TTL WRITE still park. }
     Wire := Cmd(['DBSIZE']);
     AssertEquals('DBSIZE parks',
       Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));

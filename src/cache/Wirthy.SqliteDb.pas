@@ -49,6 +49,10 @@ type
     the diagnostic - never replace it with a generic one. }
   EWirthyDb = class(Exception);
 
+  { The three answers an atomic INCR/DECR can give: a value, or one of the two
+    refusals that must leave the row untouched. }
+  TSqliteIncrResult = (sirOk, sirNotANumber, sirOverflow);
+
   TWirthyDb = class
   private
     FPath: string;
@@ -108,6 +112,17 @@ type
       no TTL is False, or a client calling PERSIST in a loop would believe it
       did something. An expired row is missing, so it is False too. }
     function PersistBlob(const AKey: AnsiString; ANowMs: Int64): Boolean;
+
+    { ---- THE ATOMIC COUNTER (INCR/DECR) ---------------------------------
+      A READ-MODIFY-WRITE INSIDE THE WRITER'S CRITICAL SECTION, which is the
+      only way it is atomic: two pool threads calling this cannot interleave
+      between reading the old value and writing the new one, because both are
+      one acquisition of the same lock. A row that has expired is MISSING, so
+      the counter starts from zero and the stale row is replaced - the memory
+      store's rule. ADelta is pre-signed (DECR is -1). The deadline is
+      PRESERVED - "INCR preserves the TTL". }
+    function IncrBlob(const AKey: AnsiString; ADelta, ANowMs: Int64;
+      out ANewValue: Int64): TSqliteIncrResult;
 
     { PRAGMA journal_mode - 'wal' when WAL really is on. Read back rather than
       assumed: SQLite can silently refuse (e.g. inside a transaction). }
@@ -572,6 +587,160 @@ begin
       if sqlite3_step(St) <> SQLITE_DONE then
         Fail(FWriteDb, 'step persist');
       Result := sqlite3_changes(FWriteDb) > 0;
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    FWriteLock.Release;
+  end;
+end;
+
+function TWirthyDb.IncrBlob(const AKey: AnsiString; ADelta, ANowMs: Int64;
+  out ANewValue: Int64): TSqliteIncrResult;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+  Cur, Exp: Int64;
+  Buf: AnsiString;
+  P: PAnsiChar;
+  N, I: Integer;
+  Neg, Ok: Boolean;
+  Acc, Limit: QWord;
+  Digit: Integer;
+begin
+  { THE WHOLE READ-MODIFY-WRITE UNDER ONE ACQUISITION OF THE WRITER LOCK. That
+    is what makes it atomic: two pool threads cannot interleave between reading
+    the old value and writing the new one - they cannot both be inside here.
+
+    Every refusal returns BEFORE the row is touched, so a non-integer or an
+    overflow leaves the key exactly as it was - the memory store's rule. }
+  ANewValue := 0;
+  Result := sirOk;
+  FWriteLock.Acquire;
+  try
+    Rc := sqlite3_prepare_v2(FWriteDb,
+      'SELECT v, expire_at FROM kv WHERE k = ?', -1, @St, nil);
+    if Rc <> SQLITE_OK then
+      Fail(FWriteDb, 'prepare incr-read');
+    Cur := 0;
+    Exp := 0;
+    try
+      sqlite3_bind_blob(St, 1, @AKey[1], Length(AKey), SQLiteTransient);
+      if sqlite3_step(St) = SQLITE_ROW then
+      begin
+        Exp := sqlite3_column_int64(St, 1);
+        { A BLOB, not text: the column holds bytes (SPEC decision 2), and the
+          binding declares no sqlite3_column_text - reading blob bytes is both
+          what the column is and what survives an embedded NUL. }
+        P := sqlite3_column_blob(St, 0);
+        N := sqlite3_column_bytes(St, 0);
+        if (P <> nil) and (N > 0) then
+        begin
+          SetLength(Buf, N);
+          Move(P^, Buf[1], N);
+        end
+        else
+          Buf := '';
+        { AN EXPIRED ROW IS MISSING: the counter starts from zero and the stale
+          row is replaced, exactly as the memory store's IncrBy does. }
+        if (Exp <> 0) and (ANowMs >= Exp) then
+        begin
+          Exp := 0;
+          Buf := '';
+        end;
+      end;
+    finally
+      sqlite3_finalize(St);
+    end;
+
+    { STRICT BASE-10, NO SPACES AND NO LEADING '+': the cache's own integer rule
+      (ParseInt64Slice), so INCR on " 12" is refused here as it is in memory. }
+    if Length(Buf) > 0 then
+    begin
+      Ok := False;
+      I := 1;
+      Neg := False;
+      if Buf[1] = '-' then
+      begin
+        Neg := True;
+        I := 2;
+      end
+      else if Buf[1] = '+' then
+        I := 2;
+      if I <= Length(Buf) then
+      begin
+        if Neg then
+          Limit := QWord(High(Int64)) + 1
+        else
+          Limit := QWord(High(Int64));
+        Acc := 0;
+        Ok := True;
+        while I <= Length(Buf) do
+        begin
+          if (Buf[I] < '0') or (Buf[I] > '9') then
+          begin
+            Ok := False;
+            Break;
+          end;
+          Digit := Ord(Buf[I]) - Ord('0');
+          if Acc > (Limit - QWord(Digit)) div 10 then
+          begin
+            Ok := False;
+            Break;
+          end;
+          Acc := Acc * 10 + QWord(Digit);
+          Inc(I);
+        end;
+        if Ok then
+        begin
+          if Neg then
+          begin
+            if Acc = QWord(High(Int64)) + 1 then
+              Cur := Low(Int64)
+            else
+              Cur := -Int64(Acc);
+          end
+          else
+            Cur := Int64(Acc);
+        end;
+      end;
+      if not Ok then
+      begin
+        Result := sirNotANumber;
+        Exit;
+      end;
+    end;
+
+    { OVERFLOW CHECKED BEFORE THE ADDITION: overflow checks are on in this
+      build, so Cur + ADelta would RAISE rather than wrap - and the refusal
+      must leave the row untouched. }
+    if (ADelta > 0) and (Cur > High(Int64) - ADelta) then
+    begin
+      Result := sirOverflow;
+      Exit;
+    end;
+    if (ADelta < 0) and (Cur < Low(Int64) - ADelta) then
+    begin
+      Result := sirOverflow;
+      Exit;
+    end;
+    ANewValue := Cur + ADelta;
+
+    Buf := AnsiString(IntToStr(ANewValue));
+    Rc := sqlite3_prepare_v2(FWriteDb,
+      'INSERT INTO kv (k, v, expire_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(k) DO UPDATE SET v = excluded.v, expire_at = excluded.expire_at',
+      -1, @St, nil);
+    if Rc <> SQLITE_OK then
+      Fail(FWriteDb, 'prepare incr-write');
+    try
+      { THE DEADLINE IS PRESERVED: "INCR preserves the TTL", so the row keeps
+        whatever Exp came back as (0 for a fresh or expired key). }
+      sqlite3_bind_blob(St, 1, @AKey[1], Length(AKey), SQLiteTransient);
+      sqlite3_bind_blob(St, 2, @Buf[1], Length(Buf), SQLiteTransient);
+      sqlite3_bind_int64(St, 3, Exp);
+      if sqlite3_step(St) <> SQLITE_DONE then
+        Fail(FWriteDb, 'step incr-write');
     finally
       sqlite3_finalize(St);
     end;

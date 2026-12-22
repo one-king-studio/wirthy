@@ -31,6 +31,11 @@ const
   CacheJobMiss = 404;
   { 414: the key is over the cap. Nothing was stored. }
   CacheJobKeyTooLarge = 414;
+  { 409: INCR/DECR on a value that is not a base-10 Int64. The row is untouched;
+    the protocol answers the command's own error, not a generic one. }
+  CacheJobNotANumber = 409;
+  { 422: the increment would overflow. Again, the row is untouched. }
+  CacheJobOverflow = 422;
   { 500: the engine raised; the body is the engine's own message. }
   CacheJobError = 500;
 
@@ -51,8 +56,10 @@ type
     cdFlush,           { -> CacheJobOk, body '1' when anything went (FLUSHALL) }
     cdExpire,          { -> CacheJobOk, body '1' when the deadline was set (or
                          the key deleted for a past deadline) (EXPIRE/PEXPIRE) }
-    cdPersist);        { -> CacheJobOk, body '1' when a TTL was really cleared
+    cdPersist,         { -> CacheJobOk, body '1' when a TTL was really cleared
                          (PERSIST) }
+    cdIncr);           { the delta is AValue as text; -> CacheJobOk + the new
+                         value, or CacheJobNotANumber / CacheJobOverflow }
 
   { What a disk-mode protocol asks the loop for: run this operation off the
     reactor thread on the connection's behalf. False when it cannot take it
