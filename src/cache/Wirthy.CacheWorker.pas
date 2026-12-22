@@ -17,7 +17,8 @@ interface
 
 uses
   SysUtils, Wirthy.ClusterSupervisor, Wirthy.EventBus, Wirthy.EventIpc,
-  Wirthy.NetReactorCore, Wirthy.CacheStore, Wirthy.CacheProtocol;
+  Wirthy.NetReactorCore, Wirthy.CacheStore, Wirthy.CacheProtocol,
+  Wirthy.CacheHost;
 
 type
   { A cache worker. }
@@ -28,6 +29,10 @@ type
     FCore: TReactorCore;
     FPort: Integer;
     FStoreConfig: TCacheStoreConfig;
+    { THE PARK SEAM. The worker's IProtocolHost - a work pool plus the slot
+      table an outcome is stowed in. It attaches itself to FCore in its
+      constructor, so every protocol the core creates is handed it. }
+    FHost: TCacheHost;
     { The bus, and NOTHING TO DO WITH IT: a cache worker publishes no events in
       v1. Stored because the supervisor's contract says a worker that holds a
       bus fd nobody reads will silently drop every event for it - a later
@@ -38,6 +43,10 @@ type
     FDeadlineMs: Int64;
     FStopping: Boolean;
     function OnTurn: Boolean;
+    { A registered external fd became ready. There is one: the work pool's
+      wake fd, which the core dispatches by index so a job's completion
+      arrives as ordinary readiness on the reactor thread. }
+    procedure OnExternal(AIndex: Integer);
   public
     constructor Create(APort: Integer; const AStoreConfig: TCacheStoreConfig);
     destructor Destroy; override;
@@ -48,6 +57,9 @@ type
     procedure Run;
     procedure Stop;
     property BoundPort: Integer read FBoundPort;
+    { The park seam the worker supplies to every protocol it creates. Exposed so
+      a test can assert the wiring without a socket. }
+    property ParkHost: TCacheHost read FHost;
     { An absolute GetTickCount64 deadline, the same knob TClusterSupervisor has
       and for the same reason: an unbounded run hangs the gate. }
     property DeadlineMs: Int64 read FDeadlineMs write FDeadlineMs;
@@ -106,6 +118,12 @@ begin
   PCfg := DefaultCacheProtocolConfig(FStore);
   FMaker := TCacheMaker.Create(FStore, PCfg);
   FCore := TReactorCore.Create(APort);
+  { THE PARK SEAM, BEFORE the factory: the host attaches itself to FCore in its
+    constructor, so every TCacheProtocol the core creates is handed it - and a
+    protocol that parks on a SQLite job has something to park ON. The work pool
+    inside it is created on first park, so a memory-mode worker pays nothing. }
+  FHost := TCacheHost.Create(FCore);
+  FCore.OnExternal := OnExternal;
   { LOOPBACK BY DEFAULT. v1 has no authentication, so the bind address is the
     control: a cache that came up on every interface by default would be
     exposed to the network from the moment it started. Exposing it takes an
@@ -129,12 +147,23 @@ end;
 destructor TCacheWorker.Destroy;
 begin
   { The reactor owns the protocols; the worker owns the reactor and the store,
-    and the store outlives every protocol - so the order is reactor, maker,
-    store. }
+    and the store outlives every protocol - so the order is reactor, host,
+    maker, store. The host goes AFTER the reactor: the core still holds a
+    counted reference to it, and the host's pool is joined there. }
   FreeAndNil(FCore);
+  FHost := nil;
   FreeAndNil(FMaker);
   FreeAndNil(FStore);
   inherited;
+end;
+
+procedure TCacheWorker.OnExternal(AIndex: Integer);
+begin
+  { THE POOL'S WAKE FD. The host created the pool lazily, so its index is -1
+    until the first park - and an index the host never registered is not one
+    we should drain for. }
+  if (FHost <> nil) and (AIndex = FHost.WakeIndex) then
+    FHost.Drain;
 end;
 
 function TCacheWorker.OnTurn: Boolean;

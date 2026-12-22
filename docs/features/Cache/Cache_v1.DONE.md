@@ -545,12 +545,20 @@ amended in place rather than forked.
       (`TCacheDisk`: the disk-mode store, TTL semantics matching the memory
       store, injected clock). 15 + 8 + 2 tests. `TWorkJob`/`SubmitJob` added to
       `src/work` as the generic offload seam.
-      **NOT DONE: the reactor park half of the bridge** — the reactor's
-      `BindProtocol` passes `nil` for `IProtocolHost`, so a cache protocol has
-      no host to park on; the HTTP reactor supplies its own host, the cache
-      worker does not yet. Until that exists `TCacheDisk` is called
-      synchronously (which is what the tests and `TSqliteJob`'s tests do).
-      **NOT DONE: hybrid mode** and wiring the disk mode into `CacheProtocol`.
+      **BUILT (2026-12-22): the park half of the bridge.** `TReactorCore`
+      gained `ProtocolHost` + `ResumeProtocol` (the core hands its host to the
+      factory and resumes a parked protocol, with the output path pinned by
+      `AParkedProtocolIsResumedAndItsReplyReachesThePeer`), and
+      `Wirthy.CacheHost` supplies that host for a cache worker: a `TWorkPool`
+      created on FIRST PARK (a memory-mode worker pays nothing), its wake fd
+      registered through `Core.AddExternal`, `ParkOnJob` submitting a
+      `TSqliteJob`, `Drain` stowing outcomes by slot and calling
+      `ResumeProtocol`. `TCacheWorker` creates the host before the factory and
+      routes `OnExternal` to `Drain`. `ParkOnWork`/`ParkOnOutbound` are refused
+      (a cache derives no file and makes no outbound call). 9 + 1 tests.
+      **NOT DONE: hybrid mode** and wiring the disk mode into `CacheProtocol` —
+      the 20 commands still talk only to the memory `TCacheStore`, so a client
+      cannot reach the disk tier yet.
 - [ ] **Hybrid mode** — RAM is a cache of SQLite rows; a SET writes SQLite and
       RAM; an LRU eviction drops it from RAM, not from the world.
 - [ ] **Not the cache: the queue** — `src/queue`, its own feature. See

@@ -12,7 +12,8 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry,
   Wirthy.Slice, Wirthy.NetListen, Wirthy.EventBus, Wirthy.CacheStore,
-  Wirthy.ClusterSupervisor, Wirthy.CacheProtocol, Wirthy.CacheWorker;
+  Wirthy.ClusterSupervisor, Wirthy.CacheProtocol, Wirthy.CacheWorker,
+  Wirthy.CacheHost, Wirthy.SqliteDb, Wirthy.SqliteJob;
 
 type
   TCacheWorkerTest = class(TTestCase)
@@ -36,6 +37,9 @@ type
       distinct ports. No fork (a forked fpcunit test hangs the runner): build
       both through BuildWorkerAt and bind them for real. }
     procedure TwoWorkersListenOnDistinctPorts;
+    { THE PARK BRIDGE'S WORKER HALF: a worker owns an IProtocolHost and its work
+      pool, so a protocol it creates has something to park a SQLite job on. }
+    procedure TheWorkerHasAParkHostThatRunsAJob;
   end;
 
 implementation
@@ -265,6 +269,54 @@ begin
     end;
   finally
     Sup.Free;
+  end;
+end;
+
+procedure TCacheWorkerTest.TheWorkerHasAParkHostThatRunsAJob;
+var
+  Cfg: TCacheStoreConfig;
+  W: TCacheWorker;
+  Db: TWirthyDb;
+  Path: string;
+  Status: Word;
+  Body: string;
+  Deadline: Int64;
+begin
+  { THE PARK BRIDGE'S WORKER HALF. A worker that parks nothing must not have
+    created a pool (TWorkPool.Create starts its threads eagerly), and a worker
+    that has one must really run a job through it - the job is the unit a cache
+    protocol hands the host, so this is the whole path below the protocol. }
+  Path := IncludeTrailingPathDelimiter(GetTempDir(False)) +
+    'wirthy-cacheworker-' + IntToStr(GetProcessID) + '-' +
+    IntToStr(Random(1000000)) + '.db';
+  Db := TWirthyDb.Create(Path, 2);
+  try
+    Cfg := DefaultCacheStoreConfig;
+    W := TCacheWorker.Create(0, Cfg);
+    try
+      AssertTrue('there is a park host', W.ParkHost <> nil);
+      AssertEquals('and no pool before anything parks', -1, W.ParkHost.WakeIndex);
+      AssertTrue('a job parks', W.ParkHost.ParkOnJob(4,
+        TSqliteJob.Create(Db, sjReadText, 'SELECT 1')));
+      AssertTrue('and its pool was created and registered with the core',
+        W.ParkHost.WakeIndex >= 0);
+      Deadline := Int64(GetTickCount64) + 2000;
+      Body := '';
+      repeat
+        W.ParkHost.Drain;
+        if W.ParkHost.TakeParked(4, Status, Body) then
+          Break;
+        Sleep(1);
+      until Int64(GetTickCount64) >= Deadline;
+      AssertEquals('the job completed', 200, Integer(Status));
+      AssertEquals('a SELECT 1 read the value', '1', Body);
+    finally
+      W.Stop;
+      W.Free;
+    end;
+  finally
+    Db.Free;
+    DeleteFile(Path);
   end;
 end;
 
