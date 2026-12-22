@@ -35,6 +35,12 @@ const
   CacheJobError = 500;
 
 type
+  { WHICH TIER A PROTOCOL READS AND WRITES. Memory is the default. Disk parks
+    every store operation on the work pool - the reactor never calls SQLite.
+    Hybrid is a separate step and is deliberately NOT a value here: a mode that
+    silently behaved like memory would be worse than an absent one. }
+  TCacheStorageMode = (csmMemory, csmDisk);
+
   TCacheDiskOp = (
     cdGet,             { -> CacheJobOk + value bytes, or CacheJobMiss }
     cdSet,             { -> CacheJobOk }
@@ -44,12 +50,19 @@ type
 
   { What a disk-mode protocol asks the loop for: run this operation off the
     reactor thread on the connection's behalf. False when it cannot take it
-    (no host, no pool, queue full) - the protocol then answers its own refusal
-    rather than parking on something nobody will resume. }
+    (no host, no disk, no pool, queue full) - the protocol then answers its own
+    refusal rather than parking on something nobody will resume.
+
+    ATtlMs is a RELATIVE lifetime in milliseconds (0 = no expiry), not an
+    absolute deadline. The host owns the disk store and therefore its clock, so
+    the host turns it into the absolute deadline the record needs. Passing an
+    absolute deadline from here would assume the protocol's clock and the
+    disk's are the same - true in production and false in every test that
+    injects one. }
   ICacheDiskHost = interface
     ['{2E9A4C77-1B58-4F0D-9E6A-7C3D5B8A1F42}']
     function ParkOnDiskOp(ASlot: Integer; AOp: TCacheDiskOp;
-      const AKey, AValue: AnsiString; AExpireAt: Int64): Boolean;
+      const AKey, AValue: AnsiString; ATtlMs: Int64): Boolean;
   end;
 
 implementation

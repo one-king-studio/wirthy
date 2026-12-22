@@ -37,13 +37,18 @@ interface
 
 uses
   SysUtils, Wirthy.NetProtocol, Wirthy.NetOutbound, Wirthy.NetReactorCore,
-  Wirthy.WorkPool;
+  Wirthy.WorkPool, Wirthy.CacheDisk, Wirthy.CacheDiskJob, Wirthy.CacheDiskSeam;
 
 type
-  TCacheHost = class(TInterfacedObject, IProtocolHost)
+  TCacheHost = class(TInterfacedObject, IProtocolHost, ICacheDiskHost)
   private
     FCore: TReactorCore;
     FPool: TWorkPool;
+    { THE DISK TIER, when a deployment attached one. NOT owned here: a worker
+      creates it (it outlives every connection) and closes it. Nil means "no
+      disk tier", and a disk-mode park then refuses rather than parking on
+      nothing. }
+    FDisk: TCacheDisk;
     { The core's index for the pool's wake fd. -1 until the pool exists. }
     FWakeIndex: Integer;
     FPoolThreads: Integer;
@@ -68,6 +73,13 @@ type
       stall). }
     function ParkOnJob(ASlot: Integer; AJob: TWorkJob): Boolean;
 
+    { ICacheDiskHost: run one cache operation against the disk tier off the
+      reactor thread. False when there is no disk tier attached, the slot is
+      outside the table, or the queue is full - the protocol then answers its
+      own refusal (an error), never a stall. }
+    function ParkOnDiskOp(ASlot: Integer; AOp: TCacheDiskOp;
+      const AKey, AValue: AnsiString; ATtlMs: Int64): Boolean;
+
     { Pump the pool: take every finished outcome, stow it by slot and resume
       the protocol. Called from the reactor's OnExternal when the wake fd
       fires, and callable directly by a test. }
@@ -86,6 +98,10 @@ type
     { The core's index for the wake fd, or -1 while no pool exists. }
     property WakeIndex: Integer read FWakeIndex;
     property Pool: TWorkPool read FPool;
+    { The disk tier this host parks operations on. NOT owned: the worker (or
+      the deployment) creates it and closes it. Nil means a disk-mode park
+      refuses. }
+    property Disk: TCacheDisk read FDisk write FDisk;
     { Pool threads, read when the pool is first created. Set before the first
       park; ignored afterwards. }
     property PoolThreads: Integer read FPoolThreads write FPoolThreads;
@@ -170,6 +186,42 @@ begin
   FParkedReady[ASlot] := False;
   FParkedStatus[ASlot] := 0;
   FParkedBody[ASlot] := '';
+  Result := True;
+end;
+
+function TCacheHost.ParkOnDiskOp(ASlot: Integer; AOp: TCacheDiskOp;
+  const AKey, AValue: AnsiString; ATtlMs: Int64): Boolean;
+var
+  Job: TCacheDiskJob;
+  Deadline: Int64;
+begin
+  Result := False;
+  if FDisk = nil then
+    { No disk tier attached: the protocol answers its own error rather than
+      parking on something nobody can run. }
+    Exit;
+  if (ASlot < 0) or (ASlot >= CoreMaxConnections) then
+    Exit;
+  { THE HOST OWNS THE CLOCK. The protocol asked for a RELATIVE lifetime; the
+    record stores an ABSOLUTE deadline against the disk store's own clock -
+    the same clock its TTL reads use, so a test's injected clock and the
+    sweep cannot disagree. }
+  Deadline := 0;
+  if ATtlMs <> 0 then
+  begin
+    if ATtlMs > High(Int64) - FDisk.NowMsAbs then
+      Deadline := High(Int64)
+    else
+      Deadline := FDisk.NowMsAbs + ATtlMs;
+  end;
+  Job := TCacheDiskJob.Create(FDisk, AOp, AKey, AValue, Deadline);
+  if not ParkOnJob(ASlot, Job) then
+  begin
+    { ParkOnJob declined (queue full): the job is OURS to free - the pool only
+      takes ownership on True. }
+    Job.Free;
+    Exit;
+  end;
   Result := True;
 end;
 

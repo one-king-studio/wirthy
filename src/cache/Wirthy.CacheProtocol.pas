@@ -20,7 +20,7 @@ interface
 
 uses
   SysUtils, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.Resp,
-  Wirthy.NetProtocol, Wirthy.CacheStore, Wirthy.Version;
+  Wirthy.NetProtocol, Wirthy.CacheStore, Wirthy.CacheDiskSeam, Wirthy.Version;
 
 const
   { THE OUTPUT CAP IS NOT A CONSTANT ANY MORE: it is DERIVED from the store's
@@ -49,13 +49,20 @@ const
 type
   TCacheProtocolConfig = record
     { SHARED, not owned. Every connection on the thread points at the same
-      store, and the store outlives every protocol. }
+      store, and the store outlives every protocol. NIL IN DISK MODE: the data
+      is in SQLite, so there is no memory store to point at - and INFO must
+      therefore not dereference it (see InfoSection). }
     Store: TCacheStore;
     { DERIVED from the store's MaxValueBytes by DefaultCacheProtocolConfig, so
       it cannot be configured too small. A field only so a test can shrink it. }
     MaxBufferedCommandBytes: PtrUInt;
     MaxOutputBytes: PtrUInt;
     RetainBytes: PtrUInt;
+    { WHICH TIER THE DATA COMMANDS GO TO. Memory is the default. In disk mode
+      each data command PARKS on the work pool through ICacheDiskHost - the
+      reactor never calls SQLite. A disk-mode protocol with no disk host (or a
+      nil Store) answers its own error rather than parking on nothing. }
+    Mode: TCacheStorageMode;
   end;
 
 function DefaultCacheProtocolConfig(AStore: TCacheStore): TCacheProtocolConfig;
@@ -80,7 +87,8 @@ type
     PER-CONNECTION STATE IS THREE THINGS: the bytes not yet consumed, the reply
     bytes not yet taken, and the negotiated reply version. Nothing else lives
     here - the data belongs to the store. }
-  TCacheProtocol = class(TInterfacedObject, IConnectionProtocol)
+  TCacheProtocol = class(TInterfacedObject, IConnectionProtocol,
+    IResumableProtocol)
   private
     FStore: TCacheStore;
     FConfig: TCacheProtocolConfig;
@@ -94,12 +102,34 @@ type
     FClosed: Boolean;
     FLastFatal: TCacheFatalKind;
     FInputPeak: Integer;
+    { THE PARKED DISK COMMAND. FParked is True between returning paPark and
+      OnResume rendering the outcome; FParkedOp is what the protocol must turn
+      the outcome INTO and FParkedTtlOp is whether the operator asked for TTL
+      (seconds) rather than PTTL (ms) - the one rendering difference between
+      two verbs that park the same operation. }
+    FParkedOp: TCacheDiskOp;
+    FParked: Boolean;
+    FParkedTtlSeconds: Boolean;
     { THE PEAK OUTPUT BUFFER SIZE ASKED FOR, for a test surface. Encode sets
       SetLength(FOut, FOutLen+Cap) then trims to the written length, so after a
       reply the capacity is unobservable - and the regression this exists to
       catch (allocate the WHOLE remaining cap per reply) is a capacity bug that
       no behavioural test would see. }
     FOutPeak: Integer;
+    { RUN ONE DATA COMMAND AGAINST THE DISK TIER, or report that the verb is
+      not a disk-routed one. True means the command was CONSUMED - the action
+      is then paPark (waiting for the outcome), or paRespond when the protocol
+      answered for itself (a refusal it can decide without the database, or a
+      syntax error). }
+    function DiskCommand(const AArgv: TSerializable; out AAct: TProtocolAction;
+      out AReply: TSerializable): Boolean;
+    { Park one operation. False when there is no disk host to park on - the
+      caller then answers its own error rather than a stall. }
+    function ParkDisk(AOp: TCacheDiskOp; const AKey, AValue: AnsiString;
+      ATtlMs: Int64): Boolean;
+    { Render the stowed outcome as the reply this op owes, through the ONE
+      serialiser. }
+    function RenderDiskOutcome(AStatus: Word; const ABody: string): TSerializable;
     function DecodeLimits: TDecodeLimits;
     procedure AppendBytes(const AData: Pointer; ALen: PtrUInt);
     { Make the arena big enough for the command that is about to be decoded.
@@ -130,6 +160,10 @@ type
     procedure OnClosed;
     function TakeUpgrade: IConnectionProtocol;
     function IsLongLived: Boolean;
+
+    { IResumableProtocol: a parked disk command's outcome is rendered here, so
+      the reply is framed by the ONE serialiser and by nothing else. }
+    function OnResume: TProtocolAction;
 
     { Test surface: reachable with no socket and no reactor. }
     property ReplyVersion: TRespVersion read FVersion;
@@ -182,6 +216,10 @@ begin
   Result.MaxBufferedCommandBytes := MaxValue + CacheCommandOverhead;
   Result.MaxOutputBytes := MaxValue + CacheCommandOverhead;
   Result.RetainBytes := CacheRetainBytes;
+  { MEMORY IS THE DEFAULT. A disk deployment sets it explicitly: a mode that
+    defaulted to disk would put every existing test and the isolation gate on a
+    database they never asked for. }
+  Result.Mode := csmMemory;
 end;
 
 constructor TCacheProtocol.Create(AStore: TCacheStore;
@@ -196,6 +234,9 @@ begin
   FOut := '';
   FOutLen := 0;
   FOutPeak := 0;
+  FParked := False;
+  FParkedOp := cdGet;
+  FParkedTtlSeconds := False;
   { THE ARENA STARTS AT A FLOOR, NOT AT THE COMMAND CAP. The cap is a 1 MiB
     value, and a per-connection arena of that size for every IDLE connection is
     the cost the SPEC's decision 18 warns about. It is grown by EnsureArenaFor
@@ -467,25 +508,358 @@ begin
     else
       Add('proto', '2');
   end;
-  if Want('memory') then
+  { NIL IN DISK MODE: there is no memory store, so the memory and stats sections
+    have nothing to report. Reporting zeros would be a lie an operator reads as
+    "an empty but working cache"; the honest answer is the sections that exist. }
+  if FStore <> nil then
   begin
-    Add('used_memory_bytes', AnsiString(IntToStr(FStore.BytesUsed)));
-    Add('maxmemory_bytes', AnsiString(IntToStr(FStore.MaxBytes)));
+    if Want('memory') then
+    begin
+      Add('used_memory_bytes', AnsiString(IntToStr(FStore.BytesUsed)));
+      Add('maxmemory_bytes', AnsiString(IntToStr(FStore.MaxBytes)));
+    end;
+    if Want('stats') then
+    begin
+      Add('total_commands_processed',
+        AnsiString(IntToStr(FStore.Stats.CommandsProcessed)));
+      Add('keyspace_hits', AnsiString(IntToStr(FStore.Stats.KeyspaceHits)));
+      Add('keyspace_misses', AnsiString(IntToStr(FStore.Stats.KeyspaceMisses)));
+      Add('expired_keys', AnsiString(IntToStr(FStore.Stats.ExpiredKeys)));
+      Add('evicted_keys', AnsiString(IntToStr(FStore.Stats.EvictedKeys)));
+      Add('rejected_writes', AnsiString(IntToStr(FStore.Stats.RejectedWrites)));
+    end;
+    if Want('keyspace') then
+      Add('keys', AnsiString(IntToStr(FStore.Count)));
   end;
-  if Want('stats') then
-  begin
-    Add('total_commands_processed',
-      AnsiString(IntToStr(FStore.Stats.CommandsProcessed)));
-    Add('keyspace_hits', AnsiString(IntToStr(FStore.Stats.KeyspaceHits)));
-    Add('keyspace_misses', AnsiString(IntToStr(FStore.Stats.KeyspaceMisses)));
-    Add('expired_keys', AnsiString(IntToStr(FStore.Stats.ExpiredKeys)));
-    Add('evicted_keys', AnsiString(IntToStr(FStore.Stats.EvictedKeys)));
-    Add('rejected_writes', AnsiString(IntToStr(FStore.Stats.RejectedWrites)));
-  end;
-  if Want('keyspace') then
-    Add('keys', AnsiString(IntToStr(FStore.Count)));
   { An unknown section yields an EMPTY string, not an error. }
   Result := S;
+end;
+
+{ A BYTE COPY of a slice, for crossing into a work job: the job must not hold a
+  pointer into this connection's arena, which dies at the next command. }
+function SliceBytesOf(const S: TSlice): AnsiString;
+begin
+  SetLength(Result, S.Len);
+  if S.Len > 0 then
+    Move(S.P^, Result[1], S.Len);
+end;
+
+function TCacheProtocol.ParkDisk(AOp: TCacheDiskOp; const AKey, AValue: AnsiString;
+  ATtlMs: Int64): Boolean;
+var
+  DiskHost: ICacheDiskHost;
+begin
+  { THE HOST IS ASKED FOR THE DISK INTERFACE, not assumed to have it: a
+    memory-only host (a test stub, the HTTP reactor) does not. }
+  Result := False;
+  if FHost = nil then
+    Exit;
+  if not Supports(FHost, ICacheDiskHost, DiskHost) then
+    Exit;
+  Result := DiskHost.ParkOnDiskOp(FSlot, AOp, AKey, AValue, ATtlMs);
+end;
+
+{ ---- the disk-routed commands -------------------------------------------
+
+  The disk tier answers FIVE verbs today: GET, SET, DEL, EXISTS, TTL/PTTL.
+  Everything else either does not touch data (PING, ECHO, QUIT, HELLO, INFO) or
+  is not implemented for the disk yet (HandleCommand refuses it in disk mode).
+
+  EVERY DISK-REROUTED COMMAND PARKS THE CONNECTION. That is the shape the SPEC
+  fixes: a sqlite call is synchronous wherever it runs, so it must run on a
+  pool thread and the connection must wait for the outcome - the reactor never
+  calls SQLite. The action is paPark, and OnResume renders the reply. }
+
+function TCacheProtocol.DiskCommand(const AArgv: TSerializable;
+  out AAct: TProtocolAction; out AReply: TSerializable): Boolean;
+var
+  Verb, Arg, Val, Opt: TSlice;
+  Total, I: Integer;
+  N, TtlMs: Int64;
+  HaveEx, HavePx, Syntax, NxXx: Boolean;
+begin
+  { NOT A DISK-REROUTED VERB: say so and let the caller use the normal path. }
+  Result := False;
+  AAct := paContinue;
+  AReply := ValueNull;
+
+  if not ArgSlice(AArgv, 0, Verb) then
+  begin
+    AReply := ReplyError('ERR Protocol error: empty command');
+    AAct := paRespond;
+    Result := True;
+    Exit;
+  end;
+  Total := AArgv.Total;
+
+  { ---- GET ---------------------------------------------------------------- }
+  if SliceEqNoCase(Verb, 'GET') then
+  begin
+    Result := True;
+    if Total <> 2 then
+    begin
+      AReply := CmdError('ERR wrong number of arguments for ''get'' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    ArgSlice(AArgv, 1, Arg);
+    if ParkDisk(cdGet, SliceBytesOf(Arg), '', 0) then
+    begin
+      FParkedOp := cdGet;
+      FParkedTtlSeconds := False;
+      FParked := True;
+      AAct := paPark;
+      Exit;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
+
+  { ---- SET ---------------------------------------------------------------- }
+  if SliceEqNoCase(Verb, 'SET') then
+  begin
+    Result := True;
+    if (Total < 3) or (Total > 7) then
+    begin
+      AReply := CmdError('ERR wrong number of arguments for ''set'' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    ArgSlice(AArgv, 1, Arg);
+    ArgSlice(AArgv, 2, Val);
+    TtlMs := 0;
+    HaveEx := False;
+    HavePx := False;
+    Syntax := False;
+    NxXx := False;
+    I := 3;
+    while (I < Total) and (not Syntax) do
+    begin
+      ArgSlice(AArgv, I, Opt);
+      if SliceEqNoCase(Opt, 'NX') or SliceEqNoCase(Opt, 'XX') then
+      begin
+        { REFUSED, NOT IGNORED. NX/XX is a read-then-write, and two pool
+          threads could interleave between the two - the memory store is
+          single-threaded and gets it for free, the disk tier does not. An
+          honest error beats a racy version of the same command. }
+        NxXx := True;
+        Inc(I);
+      end
+      else if SliceEqNoCase(Opt, 'EX') or SliceEqNoCase(Opt, 'PX') then
+      begin
+        if (HaveEx or HavePx) or (I + 1 >= Total) then
+          Syntax := True
+        else
+        begin
+          Inc(I);
+          ArgSlice(AArgv, I, Val);
+          if not ParseArgInt64(Val, N) then
+          begin
+            AReply := CmdError('ERR value is not an integer or out of range');
+            AAct := paRespond;
+            Exit;
+          end;
+          if N <= 0 then
+          begin
+            AReply := CmdError('ERR invalid expire time in ''set'' command');
+            AAct := paRespond;
+            Exit;
+          end;
+          if SliceEqNoCase(Opt, 'EX') then
+          begin
+            if N > High(Int64) div 1000 then
+            begin
+              AReply := CmdError('ERR invalid expire time in ''set'' command');
+              AAct := paRespond;
+              Exit;
+            end;
+            TtlMs := N * 1000;
+            HaveEx := True;
+          end
+          else
+          begin
+            TtlMs := N;
+            HavePx := True;
+          end;
+          Inc(I);
+        end;
+      end
+      else
+        Syntax := True;
+    end;
+    if NxXx then
+    begin
+      AReply := CmdError(
+        'ERR NX and XX are not supported in disk mode');
+      AAct := paRespond;
+      Exit;
+    end;
+    if Syntax then
+    begin
+      AReply := CmdError('ERR syntax error');
+      AAct := paRespond;
+      Exit;
+    end;
+    ArgSlice(AArgv, 1, Arg);
+    ArgSlice(AArgv, 2, Val);
+    if ParkDisk(cdSet, SliceBytesOf(Arg), SliceBytesOf(Val), TtlMs) then
+    begin
+      FParkedOp := cdSet;
+      FParkedTtlSeconds := False;
+      FParked := True;
+      AAct := paPark;
+      Exit;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
+
+  { ---- DEL / EXISTS ------------------------------------------------------- }
+  if SliceEqNoCase(Verb, 'DEL') or SliceEqNoCase(Verb, 'EXISTS') then
+  begin
+    Result := True;
+    if Total < 2 then
+    begin
+      AReply := CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    if Total > 2 then
+    begin
+      { ponytail: ONE KEY PER PARK. A multi-key DEL would need several
+        operations on one connection, and a park is one outcome. Upgrade path:
+        a job that takes an array of keys and returns a count. }
+      AReply := CmdError('ERR multiple keys are not supported in disk mode');
+      AAct := paRespond;
+      Exit;
+    end;
+    ArgSlice(AArgv, 1, Arg);
+    if SliceEqNoCase(Verb, 'DEL') then
+    begin
+      if ParkDisk(cdDel, SliceBytesOf(Arg), '', 0) then
+      begin
+        FParkedOp := cdDel;
+        FParkedTtlSeconds := False;
+        FParked := True;
+        AAct := paPark;
+        Exit;
+      end;
+    end
+    else
+    begin
+      if ParkDisk(cdExists, SliceBytesOf(Arg), '', 0) then
+      begin
+        FParkedOp := cdExists;
+        FParkedTtlSeconds := False;
+        FParked := True;
+        AAct := paPark;
+        Exit;
+      end;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
+
+  { ---- TTL / PTTL --------------------------------------------------------- }
+  if SliceEqNoCase(Verb, 'TTL') or SliceEqNoCase(Verb, 'PTTL') then
+  begin
+    Result := True;
+    if Total <> 2 then
+    begin
+      AReply := CmdError('ERR wrong number of arguments for ''' +
+        LowerCase(SliceText(Verb)) + ''' command');
+      AAct := paRespond;
+      Exit;
+    end;
+    ArgSlice(AArgv, 1, Arg);
+    if ParkDisk(cdTtl, SliceBytesOf(Arg), '', 0) then
+    begin
+      FParkedOp := cdTtl;
+      FParkedTtlSeconds := SliceEqNoCase(Verb, 'TTL');
+      FParked := True;
+      AAct := paPark;
+      Exit;
+    end;
+    AReply := CmdError('ERR disk tier unavailable');
+    AAct := paRespond;
+    Exit;
+  end;
+end;
+
+function TCacheProtocol.RenderDiskOutcome(AStatus: Word;
+  const ABody: string): TSerializable;
+var
+  Ttl: Int64;
+begin
+  { THE STATUS CARRIES THE ANSWER (see the CacheJob* codes): a miss is not an
+    error, and must render as the same nil bulk string the memory store gives. }
+  case AStatus of
+    CacheJobMiss:
+      Exit(ReplyNull);
+    CacheJobKeyTooLarge:
+      Exit(CmdError('ERR key exceeds maximum allowed size'));
+    CacheJobError:
+      Exit(CmdError('ERR ' + Sanitise(ABody)));
+  end;
+  { CacheJobOk and anything else: the operation completed. }
+  case FParkedOp of
+    cdGet:
+      { A VIEW, NOT A COPY: the body is this call's own string, and the caller
+        encodes it inside the same OnResume - the same lifetime rule the memory
+        store's GET relies on, and the reason a 1 MiB value does not grow the
+        arena. }
+      if Length(ABody) = 0 then
+        Result := ValueBytesView(nil, 0)
+      else
+        Result := ValueBytesView(PByte(@ABody[1]), PtrUInt(Length(ABody)));
+    cdSet:
+      Result := ReplySimple('OK');
+    cdDel, cdExists:
+      if ABody = '1' then
+        Result := ReplyInt(1)
+      else
+        Result := ReplyInt(0);
+    cdTtl:
+      begin
+        Ttl := StrToInt64Def(ABody, -2);
+        if FParkedTtlSeconds and (Ttl >= 0) then
+          Ttl := (Ttl + 999) div 1000;
+        Result := ReplyInt(Ttl);
+      end;
+  end;
+end;
+
+function TCacheProtocol.OnResume: TProtocolAction;
+var
+  Status: Word;
+  Body: string;
+  Reply: TSerializable;
+begin
+  { THE PARKED DISK COMMAND HAS AN OUTCOME. Render it through the ONE
+    serialiser, so a resumed reply is framed exactly as an inline one would
+    have been - the reactor never builds a reply itself. }
+  Result := paContinue;
+  if not FParked then
+    Exit(paContinue);
+  FParked := False;
+  Status := 0;
+  Body := '';
+  if (FHost = nil) or (not FHost.TakeParked(FSlot, Status, Body)) then
+  begin
+    { Nothing to take: an outcome that was lost, or a stub host. Answer an
+      error rather than a silent stall. }
+    if not Encode(CmdError('ERR disk operation lost')) then
+      Exit(Fatal('ERR internal error', cfInternal));
+    Exit(paRespond);
+  end;
+  Reply := RenderDiskOutcome(Status, Body);
+  if not Encode(Reply) then
+    Exit(Fatal('ERR Protocol error: command too large', cfArenaExhausted));
+  Result := paRespond;
 end;
 
 function TCacheProtocol.HandleCommand(const AArgv: TSerializable): TSerializable;
@@ -860,6 +1234,7 @@ var
   Reply: TSerializable;
   Served: Integer;
   Act: TProtocolAction;
+  DiskAct: TProtocolAction;
 begin
   if FClosed then
     Exit(paClose);
@@ -914,6 +1289,40 @@ begin
         Exit(Fatal('ERR Protocol error: ' + Sanitise(Err.Detail), cfBadFrame));
       if (Value.Kind <> vkArray) or (Value.Total = 0) then
         Exit(Fatal('ERR Protocol error: empty command', cfEmptyCommand));
+
+      { IN DISK MODE THE DATA COMMANDS PARK. The protocol asks the disk host to
+        run the operation on a pool thread and returns paPark - the reactor
+        unwatches the socket until the outcome arrives and OnResume renders it.
+        A command the disk tier does not route (PING, INFO, HELLO...) falls
+        through to HandleCommand and answers inline as it always did. }
+      if FConfig.Mode = csmDisk then
+      begin
+        if DiskCommand(Value, DiskAct, Reply) then
+        begin
+          if Consumed > 0 then
+            Delete(FInput, 1, Consumed);
+          if DiskAct = paPark then
+          begin
+            { THE COMMAND IS CONSUMED AND THE CONNECTION PARKS. Any bytes still
+              buffered in FInput stay there: the core unwatches the socket
+              until the outcome arrives, and after the resumed reply flushes
+              the drain loop calls OnData(SliceEmpty), which re-enters here and
+              serves the rest - in order, with no re-dispatch of this one. }
+            Result := paPark;
+            Exit;
+          end;
+          if not Encode(Reply) then
+            Exit(Fatal('ERR Protocol error: command too large', cfArenaExhausted));
+          Inc(Served);
+          if FClosed then
+          begin
+            Act := paClose;
+            Break;
+          end;
+          Act := paRespond;
+          Continue;
+        end;
+      end;
 
       Reply := HandleCommand(Value);
       if not Encode(Reply) then

@@ -11,8 +11,38 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  Wirthy.Slice, Wirthy.CacheStore, Wirthy.NetProtocol, Wirthy.Resp,
-  Wirthy.CacheProtocol;
+  Wirthy.Slice, Wirthy.CacheStore, Wirthy.NetProtocol, Wirthy.NetOutbound,
+  Wirthy.Resp, Wirthy.CacheDiskSeam, Wirthy.CacheProtocol;
+
+type
+  { A STUB DISK HOST: it answers the park synchronously, which is what makes a
+    disk-mode command testable with no pool, no database and no socket. It
+    records what it was asked for, so the operand the protocol sent - and the
+    fact it parked at all - can be asserted. }
+  TStubDiskHost = class(TInterfacedObject, IProtocolHost, ICacheDiskHost)
+  public
+    { What the last park asked for. }
+    LastOp: TCacheDiskOp;
+    LastKey: AnsiString;
+    LastValue: AnsiString;
+    LastTtlMs: Int64;
+    ParkCount: Integer;
+    { What the park will report back on the next resume. }
+    Status: Word;
+    Body: string;
+    { False makes the park decline, as a full queue or a nil disk tier would. }
+    Accept: Boolean;
+    constructor Create;
+    function ParkOnWork(ASlot: Integer; const APath: string;
+      ABusyMs: Integer): Boolean;
+    function ParkOnOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
+    function TakeParked(ASlot: Integer; out AStatus: Word;
+      out ABody: string): Boolean;
+    procedure CountRequest(ASlot: Integer; ARejected: Boolean);
+    procedure NoteHandlerFailure;
+    function ParkOnDiskOp(ASlot: Integer; AOp: TCacheDiskOp;
+      const AKey, AValue: AnsiString; ATtlMs: Int64): Boolean;
+  end;
 
 type
   { A store whose Get raises, so the driver's exception boundary can be
@@ -94,10 +124,73 @@ type
       (the reply is correct either way), so the peak allocation is observable
       through OutputPeakBytes. }
     procedure ASmallReplyDoesNotAllocateTheWholeOutputCap;
+    { DISK MODE: the data commands park on the work pool and the outcome is
+      rendered on resume, through the one serialiser. A stub disk host answers
+      synchronously here, so the unit suite stays socket-free and SQLite-free. }
+    procedure ADiskGetParksAndTheResumeRendersTheValue;
+    procedure ADiskMissRendersTheSameNilAsTheMemoryStore;
+    procedure ADiskSetParksAndTheResumeAnswersOk;
+    procedure ADiskTtlRendersSecondsAndPttlRendersMilliseconds;
+    procedure DiskSetNxIsRefusedRatherThanRacy;
+    procedure DiskMultiKeyDelIsRefused;
+    procedure ADiskCommandWithNoDiskHostIsAnError;
+    procedure ANonDataCommandIsStillAnsweredInlineInDiskMode;
   end;
 
 implementation
 
+{ TStubDiskHost }
+
+constructor TStubDiskHost.Create;
+begin
+  inherited Create;
+  ParkCount := 0;
+  Status := CacheJobOk;
+  Body := '';
+  Accept := True;
+  LastTtlMs := 0;
+end;
+
+function TStubDiskHost.ParkOnWork(ASlot: Integer; const APath: string;
+  ABusyMs: Integer): Boolean;
+begin
+  Result := False;
+end;
+
+function TStubDiskHost.ParkOnOutbound(ASlot: Integer;
+  ACall: IOutboundCall): Boolean;
+begin
+  Result := False;
+end;
+
+function TStubDiskHost.TakeParked(ASlot: Integer; out AStatus: Word;
+  out ABody: string): Boolean;
+begin
+  AStatus := Status;
+  ABody := Body;
+  Result := True;
+end;
+
+procedure TStubDiskHost.CountRequest(ASlot: Integer; ARejected: Boolean);
+begin
+end;
+
+procedure TStubDiskHost.NoteHandlerFailure;
+begin
+end;
+
+function TStubDiskHost.ParkOnDiskOp(ASlot: Integer; AOp: TCacheDiskOp;
+  const AKey, AValue: AnsiString; ATtlMs: Int64): Boolean;
+begin
+  Result := Accept;
+  if not Accept then
+    Exit;
+  Inc(ParkCount);
+  LastOp := AOp;
+  LastKey := AKey;
+  LastValue := AValue;
+  LastTtlMs := ATtlMs;
+end;
 function TRaisingStore.Get(const AKey: TSlice; out AValue: TSlice): Boolean;
 begin
   { The result is set first: -Sew treats an unset one as an error, and this
@@ -869,6 +962,265 @@ begin
       ' cap', P.OutputPeakBytes < Integer(Cfg.MaxOutputBytes) div 8);
   finally
     P.Free;
+  end;
+end;
+
+{ ---- disk mode ---------------------------------------------------------- }
+
+{ A disk-mode protocol over the stub host. The store is NIL on purpose: in disk
+  mode the data is in SQLite, so everything the protocol needs must come from
+  the host. A nil store that gets dereferenced would be a fault, which is what
+  makes these tests prove the protocol truly does not touch it. }
+function MakeDiskProto(AHost: IProtocolHost; ASlot: Integer = 0): TCacheProtocol;
+var
+  Cfg: TCacheProtocolConfig;
+begin
+  Cfg := DefaultCacheProtocolConfig(nil);
+  Cfg.Mode := csmDisk;
+  Result := TCacheProtocol.Create(nil, Cfg, AHost, ASlot);
+end;
+
+function TakeAll(AP: TCacheProtocol): AnsiString;
+var
+  S: TSlice;
+begin
+  S := AP.TakeOutput;
+  SetLength(Result, S.Len);
+  if S.Len > 0 then
+    Move(S.P^, Result[1], S.Len);
+end;
+
+procedure TCacheProtocolTest.ADiskGetParksAndTheResumeRendersTheValue;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Act: TProtocolAction;
+begin
+  Host := TStubDiskHost.Create;
+  P := MakeDiskProto(Host);
+  try
+    Wire := Cmd(['GET', 'k']);
+    Act := P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertEquals('a data command PARKS in disk mode', Ord(paPark), Ord(Act));
+    AssertEquals('asking the host for a GET', Ord(cdGet), Ord(Host.LastOp));
+    AssertEquals('on the key', 'k', Host.LastKey);
+    AssertEquals('with nothing queued yet', '', TakeAll(P));
+
+    Host.Status := CacheJobOk;
+    Host.Body := 'hello';
+    Act := P.OnResume;
+    AssertEquals('the resume answers', Ord(paRespond), Ord(Act));
+    AssertEquals('with the value as a bulk string', '$5'#13#10'hello'#13#10,
+      TakeAll(P));
+  finally
+    P.Free;
+    { NO Host.Free: the host is a TInterfacedObject and P's interface field is
+      the owner, so freeing P frees the host. A class-level Free on top of that
+      is a double free - the AV that proved the point. }
+  end;
+end;
+
+procedure TCacheProtocolTest.ADiskMissRendersTheSameNilAsTheMemoryStore;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+begin
+  Host := TStubDiskHost.Create;
+  P := MakeDiskProto(Host);
+  try
+    Wire := Cmd(['GET', 'nope']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    { THE MISS IS NOT AN ERROR: the host reports CacheJobMiss and the reply is
+      the nil bulk string, exactly what the memory store's miss produces. }
+    Host.Status := CacheJobMiss;
+    Host.Body := '';
+    P.OnResume;
+    AssertEquals('RESP2 null, not an error', '$-1'#13#10, TakeAll(P));
+  finally
+    P.Free;
+    { NO Host.Free: the host is a TInterfacedObject and P's interface field is
+      the owner, so freeing P frees the host. A class-level Free on top of that
+      is a double free - the AV that proved the point. }
+  end;
+end;
+
+procedure TCacheProtocolTest.ADiskSetParksAndTheResumeAnswersOk;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Act: TProtocolAction;
+begin
+  Host := TStubDiskHost.Create;
+  P := MakeDiskProto(Host);
+  try
+    Wire := Cmd(['SET', 'k', 'v', 'PX', '250']);
+    Act := P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertEquals('SET parks too', Ord(paPark), Ord(Act));
+    AssertEquals('as a set', Ord(cdSet), Ord(Host.LastOp));
+    AssertEquals('with the key', 'k', Host.LastKey);
+    AssertEquals('the value', 'v', Host.LastValue);
+    { THE TTL CROSSES AS A RELATIVE LIFETIME: the host owns the disk clock, so
+      the protocol must not turn it into an absolute deadline itself. }
+    AssertEquals('and a relative 250 ms lifetime', 250, Host.LastTtlMs);
+
+    Host.Status := CacheJobOk;
+    P.OnResume;
+    AssertEquals('and the resume answers +OK', '+OK'#13#10, TakeAll(P));
+  finally
+    P.Free;
+    { NO Host.Free: the host is a TInterfacedObject and P's interface field is
+      the owner, so freeing P frees the host. A class-level Free on top of that
+      is a double free - the AV that proved the point. }
+  end;
+end;
+
+procedure TCacheProtocolTest.ADiskTtlRendersSecondsAndPttlRendersMilliseconds;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+begin
+  Host := TStubDiskHost.Create;
+  P := MakeDiskProto(Host);
+  try
+    Wire := Cmd(['TTL', 'k']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertEquals('a TTL park', Ord(cdTtl), Ord(Host.LastOp));
+    Host.Status := CacheJobOk;
+    Host.Body := '2500';
+    P.OnResume;
+    { TTL answers SECONDS, rounded up: 2500 ms is 3 seconds. }
+    AssertEquals(':3'#13#10, TakeAll(P));
+
+    Wire := Cmd(['PTTL', 'k']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Host.Status := CacheJobOk;
+    Host.Body := '2500';
+    P.OnResume;
+    AssertEquals('PTTL answers milliseconds', ':2500'#13#10, TakeAll(P));
+
+    { A key with no TTL is -1, and a missing one -2: neither is divided. }
+    Wire := Cmd(['TTL', 'k']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Host.Body := '-1';
+    P.OnResume;
+    AssertEquals('no TTL is -1', ':-1'#13#10, TakeAll(P));
+  finally
+    P.Free;
+    { NO Host.Free: the host is a TInterfacedObject and P's interface field is
+      the owner, so freeing P frees the host. A class-level Free on top of that
+      is a double free - the AV that proved the point. }
+  end;
+end;
+
+procedure TCacheProtocolTest.DiskSetNxIsRefusedRatherThanRacy;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Got: AnsiString;
+begin
+  Host := TStubDiskHost.Create;
+  P := MakeDiskProto(Host);
+  try
+    { NX is a read-then-write and two pool threads could interleave between the
+      two, so disk mode refuses it rather than shipping a racy version. }
+    Wire := Cmd(['SET', 'k', 'v', 'NX']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Got := TakeAll(P);
+    AssertTrue('an error, not a parked command: ' + Got, Pos('-ERR', Got) = 1);
+    AssertEquals('and the host was never asked', 0, Host.ParkCount);
+  finally
+    P.Free;
+    { NO Host.Free: the host is a TInterfacedObject and P's interface field is
+      the owner, so freeing P frees the host. A class-level Free on top of that
+      is a double free - the AV that proved the point. }
+  end;
+end;
+
+procedure TCacheProtocolTest.DiskMultiKeyDelIsRefused;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Got: AnsiString;
+begin
+  Host := TStubDiskHost.Create;
+  P := MakeDiskProto(Host);
+  try
+    { One park is one outcome, so a multi-key command has nothing to park on. }
+    Wire := Cmd(['DEL', 'a', 'b']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Got := TakeAll(P);
+    AssertTrue('an error: ' + Got, Pos('-ERR', Got) = 1);
+    AssertEquals('and it did not park', 0, Host.ParkCount);
+
+    { A single-key DEL still parks and answers the count. }
+    Wire := Cmd(['DEL', 'a']);
+    AssertEquals('a single-key DEL parks',
+      Ord(paPark), Ord(P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))))));
+    Host.Status := CacheJobOk;
+    Host.Body := '1';
+    P.OnResume;
+    AssertEquals('and answers 1', ':1'#13#10, TakeAll(P));
+  finally
+    P.Free;
+    { NO Host.Free: the host is a TInterfacedObject and P's interface field is
+      the owner, so freeing P frees the host. A class-level Free on top of that
+      is a double free - the AV that proved the point. }
+  end;
+end;
+
+procedure TCacheProtocolTest.ADiskCommandWithNoDiskHostIsAnError;
+var
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Got: AnsiString;
+begin
+  { A NIL HOST IS LEGAL (every unit test). A disk command that cannot park must
+    answer an error, not stall - the same fail-closed rule the HTTP 503
+    follows. }
+  P := MakeDiskProto(nil);
+  try
+    Wire := Cmd(['GET', 'k']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    Got := TakeAll(P);
+    AssertTrue('an error, not silence: ' + Got, Pos('-ERR', Got) = 1);
+  finally
+    P.Free;
+  end;
+end;
+
+procedure TCacheProtocolTest.ANonDataCommandIsStillAnsweredInlineInDiskMode;
+var
+  Host: TStubDiskHost;
+  P: TCacheProtocol;
+  Wire: AnsiString;
+  Act: TProtocolAction;
+begin
+  Host := TStubDiskHost.Create;
+  P := MakeDiskProto(Host);
+  try
+    { PING does not touch data, so it never parks - and INFO must survive a nil
+      store, which is the state a disk-mode protocol is created in. }
+    Wire := Cmd(['PING']);
+    Act := P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertEquals('PING answers inline', Ord(paRespond), Ord(Act));
+    AssertEquals('+PONG', '+PONG'#13#10, TakeAll(P));
+    AssertEquals('and never parked', 0, Host.ParkCount);
+
+    Wire := Cmd(['INFO']);
+    P.OnData(SliceOf(@Wire[1], PtrUInt(Length(Wire))));
+    AssertTrue('INFO answered without a memory store',
+      Pos('wirthy_version', TakeAll(P)) > 0);
+  finally
+    P.Free;
+    { NO Host.Free: the host is a TInterfacedObject and P's interface field is
+      the owner, so freeing P frees the host. A class-level Free on top of that
+      is a double free - the AV that proved the point. }
   end;
 end;
 
