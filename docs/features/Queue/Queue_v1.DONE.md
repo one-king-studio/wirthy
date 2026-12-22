@@ -28,8 +28,11 @@ Written, not claimed: see *The index row* below.
 | `Wirthy.QueueHost` | the park half: a `TWorkPool`, a **waiter registry** (a parked pop holds no thread), the reaper offloaded, the recycled-slot guard |
 | `Wirthy.QueueWorker` | the deployment: reactor + store + host + listener; the reaper and the waiter sweep are `OnTurn` hooks |
 
-24 tests in the suite: 12 store, 9 driver, 4 socket-level (`tests/TestQueueServer.pas`),
-3 host — plus the waiter-registry and guard tests that landed after. `make check`
+37 tests in the suite: **12 store** (`Wirthy.QueueStore.Test`), **9 driver**
+(`Wirthy.QueueDriver.Test`, over a stub host), **4 socket-level**
+(`tests/TestQueueServer.pas` — including the six-waiters-on-a-four-thread-pool
+test) and **12 host** (`Wirthy.QueueHost.Test` — the waiter registry's expiry,
+wake, FIFO and forget, `SubmitReap`, and the recycled-slot guard). `make check`
 green, including the `queue-isolation` gate (`examples/queue_standalone.pas`
 compiled with `$(call wirthy-fu,queue)` only — no http, no server).
 
