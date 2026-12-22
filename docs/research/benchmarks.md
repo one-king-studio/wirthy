@@ -385,6 +385,49 @@ in-process store while Go/Node hit a separate Redis (the deployment difference
 being priced); Go used all 12 cores unless `GOMAXPROCS=1` is noted; RSS sampled
 every 50 ms (no kernel HWM column collected).
 
+## The queue (`make queue-bench`, 2026-12-22)
+
+`examples/queue_bench.pas` — loopback, ONE worker, one blocking socket client,
+a TEMP SQLite file (`-O2`, `make queue-bench`, 3 s per measurement, one run):
+
+| Measurement | Value |
+| --- | --- |
+| store `Push` **in-process** (no socket, no reactor) | **3.1k jobs/s** — **322 µs each** |
+| `PUSH` unpipelined over a socket | 1.3–1.6k jobs/s |
+| `PUSH` pipelined, 64 per batch | **565–745 jobs/s** — *slower* than unpipelined |
+| `POP`+`NACK` unpipelined (a job processed) | 320–440 jobs/s |
+| `BPOP` wakeup (push → parked consumer answered) | **p50 3.4 ms, p99 4.2 ms** |
+
+**The number that explains the rest is the first one: 322 µs per durable
+`Push`.** A queue job is written before the producer is acked (SPEC decision 4),
+so each `Push` is one `BEGIN IMMEDIATE … COMMIT` on the single writer
+connection. A `POP` leases the row with the same transaction, and a `NACK`
+writes it back — which is why a processed job costs roughly two of them.
+**This is SQLite on a filesystem with the default `synchronous=FULL`, not the
+reactor and not the dispatch path** — the in-process figure has neither.
+
+**Pipelining does not help a queue, and here it hurts.** Every store operation
+parks the connection, so a 64-command batch cannot be in flight at once: the
+driver consumes one command, returns `paPark`, and the rest of the batch sits
+in the input buffer until that outcome is drained and resumed. The cost is one
+park round trip per command either way — and the batch adds buffering and a
+per-turn loop on top, which is the 2.5× difference. *The pipelining a cache gets
+for free is not available to a queue*, because a queue's every command is a
+wait. (A deeper batch would amortise the park only if the driver could park N
+commands at once, which it cannot: one park is one outcome.)
+
+**The `BPOP` wakeup is the waiter registry's own cost** — p50 3.4 ms from a
+`PUSH` landing to a parked consumer being answered. It is a chain of four
+offloaded operations (the push's transaction, its drain, the woken pop's
+transaction, its drain), each on the pool, so the millisecond figure is the
+serialization of the two SQLite transactions plus two pool wakeups. A parked
+pop holds **no** thread, so this is the whole price of the blocking pop — and
+it is the number to compare against a polling design, not against a futex.
+
+**What this is not:** a Redis Streams comparison. No comparable suite was run,
+so no relative claim is made. The `make bench` phases (HTTP) do not cover the
+queue — this target is separate, like `bus-bench` and `log-bench`.
+
 ## Binary size
 
 Release, `-O2 -CX -XX -Xs`: baseline 129 KB, + mbedTLS 299 KB, minimal reactor
