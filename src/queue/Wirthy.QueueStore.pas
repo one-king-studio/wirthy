@@ -146,6 +146,13 @@ type
     { Jobs waiting for a consumer: ready + leased + delayed. The acked ones are
       deleted; a dead letter is not "pending" - it will never be delivered. }
     function Count: Integer;
+    { The same count for ONE queue (QLEN). }
+    function CountOfQueue(const AQueue: string): Integer;
+
+    { THE STORE'S CLOCK, public so a host that turns a relative time into an
+      absolute deadline uses the SAME one the leases do - a test's injected
+      clock and the store's must not be two clocks. }
+    function NowMsForHost: Int64;
 
     { A single job's row, for a test and for an operator surface. False when
       there is no such row. }
@@ -407,6 +414,35 @@ begin
   finally
     FLock.Release;
   end;
+end;
+
+function TQueueStore.CountOfQueue(const AQueue: string): Integer;
+var
+  St: Psqlite3_stmt;
+begin
+  Result := 0;
+  FLock.Acquire;
+  try
+    St := Prepare('SELECT COUNT(*) FROM jobs WHERE queue = ? AND state IN ' +
+      '(''ready'', ''leased'', ''delayed'')');
+    try
+      BindText(St, 1, AQueue);
+      if sqlite3_step(St) = SqLiteRow then
+        Result := Integer(sqlite3_column_int64(St, 0));
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TQueueStore.NowMsForHost: Int64;
+begin
+  { PUBLIC, and the same clock the leases use: a host that turned a relative
+    time into a deadline against a different clock would be off by whatever
+    epoch the difference is - which in a test is the whole point. }
+  Result := NowMs;
 end;
 
 function TQueueStore.Push(const AJob: TQueueJob): TQueueResult;
