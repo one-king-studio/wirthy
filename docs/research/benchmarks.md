@@ -463,13 +463,46 @@ band**, and our `PUSH` at 1.7–2.0k is inside it. Streaming brokers (Kafka
 magnitude away and are not our class: they pay nothing per message for an
 fsync.
 
-**What this is not:** a Redis Streams comparison. No comparable suite was run,
-so no relative claim is made. Redis 8.12.2 *is* installed on this machine, so
-`redis-benchmark` for `LPUSH`/`BRPOP` and a Streams `XADD`/`XACK` arm are the
-obvious next comparables — with the caveat stated that a Redis list is not
-durable before ack and therefore prices a looser guarantee. The `make bench`
-phases (HTTP) do not cover the queue — this target is separate, like
-`bus-bench` and `log-bench`.
+### The Redis comparable (2026-12-23, same machine)
+
+Redis 8.12.2, same box, same `/tmp` (tmpfs), one client, a **7-byte payload**
+(matched to the queue bench's `'payload'`), `redis-benchmark -n 20000 -c 1 -d 7`:
+
+| | Redis 8.12.2 | ours |
+| --- | ---: | ---: |
+| enqueue, durable | **LPUSH 20,060/s** | **PUSH 1.8k/s** over a socket |
+| the same, in-process (no socket) | — | **Push 53k/s** |
+| dequeue / a job processed | RPOP **20,986/s** | POP+NACK 334–495/s |
+| Streams | XADD **20,000/s** | — (no streams surface) |
+| p50 per command | 0.047 ms | — |
+
+**Durability was matched, and it makes no difference at this size.** Redis ran
+with `--appendonly yes --appendfsync always` — durable before ack, the same
+guarantee ours gives. At the default payload it measured **25,773 LPUSH /
+26,596 RPOP**; the same server with persistence off measured **25,813 / 24,987**.
+Identical within noise: on tmpfs neither is paying a real fsync. (Not
+investigated further: whether Redis batches `appendfsync always` with more
+clients than one. One client is the matched arm either way.)
+
+**The finding is the middle row.** Our in-process `Push` (53k/s) is *faster*
+than Redis's own LPUSH (20k/s) — SQLite is not the problem. The 30× between
+53k and 1.8k is the **park seam**: every store operation is a pool job plus a
+drain plus a resume, so a command costs two thread hand-offs before the reply
+is serialised. Redis answers LPUSH on the connection that sent it.
+
+That is the cost of the design decision taken for the cache's disk mode
+(`docs/research/blocking-io.md`): **the reactor never blocks on SQLite.** It is
+a deliberate trade — a blocking queue would answer at ~53k/s and hold the loop
+for the duration of every statement. The cost is now quantified rather than
+assumed, which is the point of measuring it.
+
+**What this is not:** a broker comparison. Redis Streams with consumer groups
+(ack, pending-entry lists, `XREADGROUP BLOCK`) is the wider like-for-like we do
+not have — our `XADD` row is the enqueue alone, not a consumer group. Kafka,
+Pulsar and RabbitMQ are three orders of magnitude away and are not our class.
+
+The `make bench` phases (HTTP) do not cover the queue — this target is
+separate, like `bus-bench` and `log-bench`.
 
 ## Binary size
 
