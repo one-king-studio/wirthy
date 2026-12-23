@@ -255,6 +255,10 @@ type
       reactor thread at the start of each loop turn. Exposed to handlers via
       AsyncScheduler so futures can resolve onto the loop. }
     FBridge: TAsyncBridge;
+    { The core-assigned index for the bridge's wake fd. -1 when unused. A Post
+      from a worker writes to it, which breaks the multiplexer's wait instead of
+      waiting out its 100 ms timeout. }
+    FBridgeExtIndex: Integer;
     { THE APPLICATION'S PER-TURN HOOK. Called once per turn from CoreOnTurn,
       after the reactor's own work: an app sweep (the cache's fill gate expires
       its overdue fills here). Nil costs one Assigned test per turn. }
@@ -671,6 +675,7 @@ begin
     external index 0 if anything ever registered one, and dispatch the wrong
     event. Cheap to be explicit. }
   FWorkExtIndex := -1;
+  FBridgeExtIndex := -1;
   FConnCount := 0;
   FHighWater := 0;
   FTotalRequests := 0;
@@ -2064,6 +2069,14 @@ procedure TReactor.CoreOnExternal(AIndex: Integer);
 begin
   if AIndex = FWorkExtIndex then
     DrainWork
+  else if AIndex = FBridgeExtIndex then
+  begin
+    { A CONTINUATION WAS POSTED FROM OUTSIDE THE LOOP (TReactor.Post). The
+      bridge's eventfd broke the multiplexer's wait so this turn runs now
+      instead of up to 100 ms later; clear the counter and let CoreOnTurn's
+      DrainOnce do the work. }
+    FBridge.DrainWake;
+  end
   else if (AIndex = FBusExtIndex) and (FBusWorker <> nil) then
   begin
     { Events arrived from the supervisor. Read them into the bus's deferred
@@ -2431,6 +2444,12 @@ begin
     FWorkPool.Direct := FOffloadDirect;
     FWorkExtIndex := FCore.AddExternal(FWorkPool.WakeFd);
   end;
+
+  { THE BRIDGE'S WAKE FD, registered the same way. A continuation posted from a
+    worker breaks the multiplexer's wait instead of waiting out its 100 ms
+    timeout - measured as a 100.49 ms response on a ~1 ms producer before this. }
+  if FBridgeExtIndex < 0 then
+    FBridgeExtIndex := FCore.AddExternal(FBridge.WakeFd);
 
   FRunning := True;
   { THE LOOP IS THE CORE'S. It owns the listener, the table, the event array and

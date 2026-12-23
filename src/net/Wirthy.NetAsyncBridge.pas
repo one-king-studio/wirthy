@@ -26,6 +26,13 @@ unit Wirthy.NetAsyncBridge;
        continuation has it run in the SAME drain (the asap head-index rule), so a
        chain resolves to quiescence in one turn rather than one turn per step.
 
+  POST WAKES THE LOOP. Queueing alone is not enough: the reactor blocks in the
+  multiplexer for up to 100 ms when nothing is ready, so a continuation posted
+  from a worker would be seen only on the NEXT turn - measured as a 100.49 ms
+  response on a route whose producer takes ~1 ms. So Post also writes to an
+  eventfd the reactor watches (WakeFd), which makes the wait return at once.
+  The same mechanism TWorkPool uses for its completions.
+
   This is deliberately NOT a thread pool. Work that must BLOCK belongs to
   WorkPool; this is for work that must land back on the loop. }
 
@@ -34,7 +41,7 @@ unit Wirthy.NetAsyncBridge;
 interface
 
 uses
-  SysUtils, Classes, SyncObjs,
+  {$ifdef unix}BaseUnix,{$endif} SysUtils, Classes, SyncObjs,
   Wirthy.AsyncBase, Wirthy.AsyncScheduler;
 
 type
@@ -44,6 +51,11 @@ type
     FPostLock: TCriticalSection;
     { Work handed in by OTHER threads. Only DrainOnce drains it, on the reactor. }
     FIncoming: TList;
+    { THE WAKEUP: an eventfd the reactor registers as an external, so a Post
+      from a worker breaks the multiplexer's wait instead of waiting out its
+      100 ms timeout. -1 when the platform refused one (Post still works, one
+      turn slower). }
+    FWakeFd: Integer;
     FDrains: Int64;
     FPosted: Int64;
   public
@@ -55,11 +67,24 @@ type
     procedure Post(const AWork: TNotify);
     { Run every pending continuation. Call ONCE per reactor loop turn. }
     procedure DrainOnce;
+    { The descriptor the reactor watches. -1 when there is none. }
+    function WakeFd: Integer;
+    { Clear the wakeup after the loop has seen it. }
+    procedure DrainWake;
     property Posted: Int64 read FPosted;
     property Drains: Int64 read FDrains;
   end;
 
 implementation
+
+const
+  { eventfd flags, as the work pool uses them. }
+  EFD_NONBLOCK = $800;
+  EFD_CLOEXEC = $80000;
+
+{$ifdef unix}
+function eventfd(initval: cuint; flags: cint): cint; cdecl; external 'c' name 'eventfd';
+{$endif}
 
 { A posted closure, boxed so it can outlive the posting call. TNotify is a
   method reference; its `Self` data is a thread's stack frame when the caller
@@ -114,6 +139,10 @@ begin
   FScheduler := TAsapScheduler.Create;
   FPostLock := TCriticalSection.Create;
   FIncoming := TList.Create;
+  FWakeFd := -1;
+  {$ifdef unix}
+  FWakeFd := eventfd(0, EFD_NONBLOCK or EFD_CLOEXEC);
+  {$endif}
   FDrains := 0;
   FPosted := 0;
 end;
@@ -123,6 +152,8 @@ begin
   FIncoming.Free;
   FScheduler.Free;
   FPostLock.Free;
+  if FWakeFd >= 0 then
+    fpClose(FWakeFd);
   inherited;
 end;
 
@@ -131,7 +162,24 @@ begin
   Result := FScheduler;
 end;
 
+function TAsyncBridge.WakeFd: Integer;
+begin
+  Result := FWakeFd;
+end;
+
+procedure TAsyncBridge.DrainWake;
+var
+  V: Int64;
+begin
+  if FWakeFd < 0 then
+    Exit;
+  { Read the counter out, non-blocking. A spurious wake is a no-op. }
+  fpRead(FWakeFd, V, SizeOf(V));
+end;
+
 procedure TAsyncBridge.Post(const AWork: TNotify);
+var
+  V: Int64;
 begin
   FPostLock.Acquire;
   try
@@ -141,6 +189,13 @@ begin
   finally
     FPostLock.Release;
   end;
+  { WAKE THE LOOP. Without this the reactor is still blocked in the multiplexer
+    for up to 100 ms with nothing to do, and a continuation posted from a worker
+    is seen only on the NEXT turn - measured as a 100.49 ms response on a route
+    whose producer takes ~1 ms. eventfd needs exactly 8 bytes. }
+  V := 1;
+  if FWakeFd >= 0 then
+    fpWrite(FWakeFd, V, SizeOf(V));
 end;
 
 procedure TAsyncBridge.DrainOnce;
