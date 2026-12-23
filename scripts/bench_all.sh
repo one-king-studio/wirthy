@@ -216,6 +216,57 @@ else
   skip "what the queue costs" "$QUEUEBENCH is missing - run 'make queue-bench' first"
 fi
 
+# --- 8. what the cache-fill gate buys ----------------------------------------
+# No socket, no reactor, no HTTP: the gate, the store and a REAL producer priced
+# in-process. THE HEADLINE IS A COUNT - producer runs per burst, 1.00 with the
+# gate and N without - because a stampede gate does not make the producer
+# faster, it makes it run FEWER TIMES. The producer is DeriveFromFile (a file
+# read plus a byte scan), not a Sleep.
+#
+# TWO ARMS, because they price different work: a page-cached 1 MiB file is ~1 ms
+# of CPU scan, and 64 MiB with O_DIRECT is a real disk read (~52 ms a run, where
+# the ungated burst is 3.3 SECONDS). The files are created here so a fresh
+# checkout runs either way - build/ is gitignored.
+#
+# THIS PHASE CAN FAIL, and on the claim rather than on the exit code: the gate
+# arm must read 1.00 producer runs per burst and the ungated arm must read one
+# per caller. A defect that made the gate stop coalescing would show as a
+# number, not as a crash.
+FILLBENCH=$BIN/cache-fill-bench
+if [ -x "$FILLBENCH" ]; then
+  cache_fill_phase() {
+    mkdir -p build/bench
+    [ -f build/bench/static-1048576.bin ] || \
+      dd if=/dev/zero of=build/bench/static-1048576.bin bs=1024 count=1024 2>/dev/null
+    [ -f build/bench/fill-64mb.bin ] || \
+      dd if=/dev/zero of=build/bench/fill-64mb.bin bs=1M count=64 2>/dev/null
+    ITERS=$(scaled 20)
+    ITERS64=$(scaled 10)
+    OUT=$(mktemp)
+    echo '--- page-cached 1 MiB (CPU scan) ---'
+    "$FILLBENCH" build/bench/static-1048576.bin 64 "$ITERS" >"$OUT" 2>&1 || {
+      cat "$OUT"; rm -f "$OUT"; return 1; }
+    cat "$OUT"
+    ON=$(awk '/producer runs \/ burst/{print $5}' "$OUT")
+    OFF=$(awk '/producer runs \/ burst/{print $6}' "$OUT")
+    rm -f "$OUT"
+    awk -v on="${ON:-0}" -v off="${OFF:-0}" \
+      'BEGIN { exit !(on + 0 == 1 && off + 0 == 64) }' || {
+      echo "cache-fill-bench: expected 1 producer run per burst with the gate and"
+      echo "  64 without; got ${ON:-?} and ${OFF:-?}" >&2
+      return 1
+    }
+    echo
+    echo '--- 64 MiB with O_DIRECT (real disk) ---'
+    "$FILLBENCH" build/bench/fill-64mb.bin 64 "$ITERS64" direct || return 1
+    return 0
+  }
+  phase "what the cache-fill gate buys (cache-fill-bench)" cache_fill_phase
+else
+  skip "what the cache-fill gate buys" \
+    "$FILLBENCH is missing - run 'make cache-fill-bench' first"
+fi
+
 # --- summary ----------------------------------------------------------------
 echo
 echo "=== summary"
