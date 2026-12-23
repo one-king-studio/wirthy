@@ -28,9 +28,13 @@ been read as a build order and it is not one:
   the one-way rule at step two. The **build order is the core-libraries-first
   split** in `docs/design/batteries-and-drivers.md`: the core framework libraries
   (cache, queue, cluster, validation) plug into the reactor and ship with us;
-  everything else is a driver. **`log` and `events` are done**, so the live order
-  is now `cache → queue → cluster → validation → storage → database → session →
-  auth`.
+  everything else is a driver. **`log` and `events` are done** and `cache` and
+  `queue` are done, so the live order is `cache → queue → cluster →
+  database wire protocols (Postgres, then MySQL) → validation → storage →
+  session → auth`. **Validation is deferred** (decided 2026-12-23): the wire
+  protocols demonstrate the reactor's outbound capability — a thing packaged
+  client libraries cannot show — and they are the driver `src/database` has been
+  waiting for.
 - **The battery list is not a wish to be Laravel.** It exists because Wirthy
   ships no package manager, so the framework must supply what npm would.
 
@@ -99,10 +103,10 @@ core first: the framework *is* those libraries running in our reactor.
 
 | Feature | State | Notes |
 | --- | --- | --- |
-| `Caching` | planned | **the first one** — the RESP server on `TReactorCore`; it is the battery the runtime is shaped by |
-| `Queues` | planned | reactor-pluggable: jobs, workers, retries, delayed dispatch |
-| `Cluster` | planned | multiple deployments; **blocked on lifting the supervisor out of `src/server`** (it is HTTP-bound today) |
-| `Validation` | planned | pure, over `TSerializable`; `support` is its only dependency |
+| `Caching` | **done** | the RESP server on `TReactorCore` — `src/cache`, plus the **cache fill gate** (`TCacheFill`, stampede coalescing) |
+| `Queues` | **done** | `src/queue` — durable, leased, retrying, dead-lettering, a blocking pop that parks the connection |
+| `Cluster` | **done** | `src/cluster` — the supervisor lifted out of `src/server`; protocol-agnostic |
+| `Validation` | planned | pure, over `TSerializable`; `support` is its only dependency. **Deferred (2026-12-23)** — the database wire protocols are taken first |
 | `Events` | **done** | the event bus, `src/events` — supervisor-routed, drop-and-count |
 | `Logging` | **done** | `src/log` — structured, fire-and-forget, drained per reactor turn |
 
@@ -110,16 +114,18 @@ core first: the framework *is* those libraries running in our reactor.
 
 | Feature | State | Notes |
 | --- | --- | --- |
-| `Database` | planned | connection, migrations, **raw SQL** — no ORM, no query builder |
+| `Database` | **building** | **the Postgres wire protocol, then MySQL** — speak the protocol directly on the reactor instead of binding a packaged client. Connection, migrations, **raw SQL** — no ORM, no query builder. See `docs/features/Database_Wire_Protocols/` |
 | `Storage` | planned | local filesystem service |
 | `Sessions` | planned | cookie + store; needs http and storage |
 | `Auth` | planned | guards, providers, password hashing |
 | `Views` | planned | template rendering, layouts, escaping |
 
-**Everything above is `planned` except `Events` and `Logging`, which are done
-and gated.** The first item in the live order is the **cache** — a RESP server on
-`TReactorCore` — because it is the battery the runtime itself is shaped by. If the
-cache needs anything from `http` to run, the structure is wrong.
+**Everything above is done and gated except `Validation` (deferred) and the
+`Database` wire protocols (building).** The wire protocols are the live item: the
+reactor already drives outbound sockets (`IOutboundCall`), so speaking Postgres
+and MySQL directly is what demonstrates it — and it is the driver `src/database`
+has been waiting for. A packaged client would hide exactly the capability the
+runtime is for.
 
 **No ORM, and no query builder.** An ORM existed to save a human from typing SQL;
 that trade does not survive an agent writing the code, and a hand-written query is
@@ -207,7 +213,8 @@ when a decision is actually made.
   `ResetResponseState` have no callers, `FStreamModes`/`FStreamProducers` are
   write-only, and `TryOutbound` is the only reason the reactor still `uses
   Wirthy.HttpParser` — four small deletions, tracked separately.
-  **The next live item is `Validation`**, the last empty core framework library.
+  **The next live item is the `Database` wire protocols** — Postgres first, then
+  MySQL — with `Validation` deferred behind them.
 
 ## Conventions for this document
 
