@@ -397,16 +397,43 @@ a TEMP SQLite file (`-O2`, `make queue-bench`, 3 s per measurement). **The
 in-process arm runs until the `MaxPending` bound (100,000) and stops**, so it
 prices 100,000 real `Push`es, not refusals.
 
-**Re-measured after `24aa108`** (the reaper index fix; see *What the reaper was
-doing* below). Three runs, 3 s each:
+**Re-measured after `60ef75f`** (the synchronous path + `synchronous=NORMAL` +
+the statement cache; see *Synchronous ops* below). Four columns:
 
-| Measurement | first run | after the two O(n) fixes | **after the reaper indexes** |
-| --- | ---: | ---: | ---: |
-| store `Push` **in-process** (no socket, no reactor) | 3.1k jobs/s · 322 µs | 53k jobs/s · 19 µs | **42–53k jobs/s · 19–24 µs** |
-| `PUSH` unpipelined over a socket | 1.3–1.6k/s | 1.7–2.0k/s | **8.6–9.3k/s** |
-| `PUSH` pipelined, 64 per batch | 565–745/s | 919–1,064/s | **9.2–11.0k/s** |
-| `POP`+`NACK` unpipelined (a job processed) | 320–440/s | 343–495/s | **3.5–4.0k/s** |
-| `BPOP` wakeup (push → parked consumer) | p50 3.4 ms | p50 1.4–2.3 ms | **p50 237–321 µs, p99 344–503 µs** |
+| Measurement | first run | after the two O(n) fixes | after the reaper indexes | **synchronous ops** |
+| --- | ---: | ---: | ---: | ---: |
+| store `Push` **in-process** (no socket, no reactor) | 3.1k/s · 322 µs | 53k/s · 19 µs | 42–53k/s · 19–24 µs | **49k/s · 20 µs** |
+| `PUSH` unpipelined over a socket | 1.3–1.6k/s | 1.7–2.0k/s | 8.6–9.3k/s | **15.1k/s** |
+| `PUSH` pipelined, 64 per batch | 565–745/s | 919–1,064/s | 9.2–11.0k/s | **40.8k/s** |
+| `POP`+`NACK` unpipelined (a job processed) | 320–440/s | 343–495/s | 3.5–4.0k/s | **6.9k/s** |
+| `BPOP` wakeup (push → parked consumer) | p50 3.4 ms | p50 1.4–2.3 ms | p50 237–321 µs | **p50 134 µs, p99 318 µs** |
+
+### Synchronous ops — and why the bench had to change
+
+Every store operation ran on the work pool and parked the connection; that was
+the ~5× between in-process and socket. Removing it needed one measurement
+first: at `synchronous=FULL` a **commit** measured **2,446 µs** on this
+btrfs+LUKS disk against **141 µs** at `NORMAL` (on tmpfs both are ~9–30 µs —
+which is why no earlier number ever showed it). `synchronous=NORMAL` is now the
+queue's setting: with WAL it is safe from corruption and survives a process
+crash, but a **power loss can roll back the most recent commits**. That is the
+trade the synchronous path makes, and it is stated in `Wirthy.QueueStore`.
+
+With that, `PUSH`/`POP`/`ACK`/`NACK`/`QLEN` run inline on the reactor thread,
+`BPOP` **short-circuits** (one inline pop, park only when empty), and a
+synchronous push wakes a waiter from `WakeWaiterFor`. Also added: a
+**prepared-statement cache** (`prepare+finalize` measured 1.55 µs each, ~3 µs
+of a 16 µs `Pop`).
+
+**A bench bug, not a queue bug, the re-measure caught:** the pipelined arm
+pushed past the **global** `MaxPending` (100,000), so the BPOP arm's push was
+refused `qrFull` and the parked consumer waited out its timeout — the bench
+hung. The bench now raises `MaxPending`. The BPOP path was verified correct
+with a two-connection probe (park → push `:2` → woken with the job).
+
+**The floors, stated:** in-process `Push` 20 µs against raw SQLite's 11 µs; the
+socket arms are all on **tmpfs**, so a real disk with `synchronous=NORMAL` will
+read lower — the real-disk measurement is still to do.
 
 **The floor is the in-process figure, 19–24 µs — and raw SQLite on this machine
 inserts at 11 µs.** So the store is within ~2× of the engine and the rest is
@@ -415,13 +442,14 @@ was paid, so on a disk with `synchronous=FULL` every one of these numbers is
 lower — the shape of the table is what is comparable, not the absolute rate.
 The 100,000-job in-process arm took ~2 s for 100,000 durable inserts.
 
-**Pipelining still does not help much, and the earlier "it hurts" reading was
-the reaper.** With the scans gone, 64-in-flight reads about the same as one at
-a time (9.2–11.0k vs 8.6–9.3k) rather than 2× slower. Every store operation
-still parks the connection, so a batch cannot be in flight at once: the driver
-consumes one command, returns `paPark`, and the rest waits in the input buffer.
-The batch adds buffering and a per-turn loop and buys back almost nothing —
-unlike a cache, where pipelining is free.
+**Pipelining now helps — 2.7× — and it did not before, for a reason that is
+worth keeping.** With the park on every op, a batch could not be in flight at
+once: the driver consumed one command, returned `paPark`, and the rest waited
+in the input buffer, so 64-in-flight read 9.2–11.0k against 8.6–9.3k for one
+at a time — almost nothing. Now that an op is answered inline, the drain loop
+serves a whole batch per turn: **40.8k/s pipelined against 15.1k/s unpipelined.**
+The earlier reading — "pipelining hurts a queue" — was the reaper's full
+scans, and then the park; neither is true any more.
 
 ### What the reaper was doing
 
