@@ -643,12 +643,52 @@ negative number, because a single 0.97 ms sample is not the mean of a 0.86 ms
 burst. A derived number that can be negative is not a measurement; measure the
 thing directly.
 
-**What this is not.** It is not an HTTP measurement — there is no route, no
-park seam and no `wrk` row (that is `Cache_Fill`'s separately tracked consumer).
-It is not a database either: a warm SQLite point query on this box measured
-**0.007 ms** (and a 2000-row aggregate 0.139 ms), which is too cheap to show a
-stampede — a database producer would need a deliberately heavy query, and then
-the framing would be about the query, not the cache.
+**What this is not.** It is not a database: a warm SQLite point query on this
+box measured **0.007 ms** (and a 2000-row aggregate 0.139 ms), which is too
+cheap to show a stampede — a database producer would need a deliberately heavy
+query, and then the framing would be about the query, not the cache.
+
+## The cache-fill gate over HTTP (`/cached-slow`, 2026-12-23)
+
+The same claim, through a real socket — the consumer half. `scripts/bench.sh`
+rows `"/cached-slow GATE ON"` / `"/cached-slow GATE OFF"`, 8 MiB file, TTL
+**50 ms**, `wrk -t2 -c50 -d5s`, one worker. The two arms are the same route and
+the same producer, one flag apart (`--no-fill-gate`).
+
+**WHY A TTL.** With no deadline the first request fills the key and every later
+one is an ordinary hit — a `wrk` run would price the hit path and call it a
+miss. The short TTL makes the key **re-expire under load**, which is the
+realistic stampede (a hot key aging out) and the only way an HTTP row can
+measure the gate at all.
+
+| 5 s, c=50, TTL 50 ms | REQ/s | p50 | p99 | **producer_runs** |
+| --- | ---: | ---: | ---: | ---: |
+| **GATE ON** | 76,964 | 505 µs | 13.8 ms | **84** |
+| **GATE OFF** (`--no-fill-gate`) | 75,422 | 540 µs | 111.3 ms | **1,375** |
+
+**The gate ran the producer ~16× fewer times for the same throughput** — and the
+tail tells the same story: p99 **13.8 ms vs 111.3 ms**, because the gate arm
+parks its callers on ONE producer while the ungated arm serves each with its
+own 8 MiB read.
+
+**Read the req/s together, not alone.** The two arms are nearly equal here
+because the machine is not saturated by either; the difference the gate makes is
+in WORK DONE (16×) and in tail latency (8×), not in throughput. A gate is not a
+speedup — it removes duplicate work.
+
+**A BUG THIS ROW FOUND, which no test did.** A cold request measured
+**0.100491 s** while the producer takes ~1 ms, and a second cold key measured
+the same — the number was suspicious because it is EXACTLY the multiplexer's
+100 ms wait timeout. `TAsyncBridge.Post` queued work and never woke the loop,
+so every posted answer was seen only on the next turn (fixed in `7e72cac` by an
+eventfd, the mechanism `TWorkPool` already used). After the fix: **cold 10.25
+ms, hit 0.14 ms**. The in-process probe could not have found this — it has no
+reactor to wake.
+
+**What is still not measured:** a *cold* disk producer (this file is
+page-cached; `--direct` exists but the bench rows do not pass it), and any
+worker count above one — the gate is per process, so `--workers 4` can fill one
+key up to four times while `/stats` reports one worker's counters.
 
 ## Binary size
 

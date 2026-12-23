@@ -118,19 +118,41 @@ included. The RESP surface is unchanged — no new command.
 - [x] **Run**: `make test-leak`
 - [x] **Run**: `make check` — **1175 tests, all gates green**
 
-### Phase 6: The consumer (separate deliverable, NOT done)
+### Phase 6: The consumer — BUILT
 
-Tracked as its own task. Needs the park-awaiting seam first:
+The park-awaiting seam and the route are both in; the measurement is
+`docs/research/benchmarks.md` § *The cache-fill gate over HTTP*.
 
-- [ ] `IProtocolHost.ParkAwaiting` (or an equivalent) — park a slot with nothing
-      submitted, and a way for the app to resolve it
-- [ ] an offload outcome the app can see, so a leader can store the body into
-      `FCache` and `Complete` the fill
-- [ ] `ActCachedSlow` in `apps/server/WirthyServer.lpr`, registered
-      `FRouter.Get('/cached-slow', …)`, and the two `scripts/bench.sh` rows
-- [ ] The doc says: the "database" is a Sleep across three queries (it prices
-      the cache's contribution, not a query's variance), and that
-      **N concurrent misses pay the producer once** — the gate, priced
+- [x] **The seam** — `ParkAwait_v1.SPEC.md`: `TResponse.Await`,
+      `TRequestContext.Slot`, `TReactor.ResolveParked` / `Post` / `OnTurn`
+      (`ce98f6a`, 21 protocol + 2 reactor tests)
+- [x] **A close that names its slot** — `TConnSlotEvent` +
+      `TReactor.OnConnClosed`, so the gate's `Abandon(slot)` can drop a waiter
+      when its connection goes away
+- [x] **`ActCachedSlow`** in `apps/server/WirthyServer.lpr`, registered
+      `FRouter.Get('/cached-slow', …)` (`3adccde`)
+- [x] **The producer is real work** — `DeriveFromFile` (a file read plus a byte
+      scan), NOT a Sleep, on a pool thread; its `Report` half runs on the
+      reactor and is where the store is written and the fill completed
+- [x] **The two `scripts/bench.sh` rows** — TTL-driven (a 50 ms TTL so the key
+      re-expires UNDER LOAD), gate ON vs gate OFF, reporting `producer_runs`
+      (`74f952c`)
+- [x] **A defect the row found**: `TAsyncBridge.Post` never woke the loop, so a
+      posted answer was up to 100 ms late — measured as 0.100491 s on a ~1 ms
+      producer. Fixed in `7e72cac` with an eventfd; cold request 100.49 → 10.25 ms
+
+**Measured over HTTP** (8 MiB file, TTL 50 ms, `wrk -t2 -c50 -d5s`):
+
+| | REQ/s | p50 | p99 | producer_runs |
+| --- | ---: | ---: | ---: | ---: |
+| GATE ON | 76,964 | 505 µs | 13.8 ms | **84** |
+| GATE OFF | 75,422 | 540 µs | 111.3 ms | **1,375** |
+
+~16× fewer producer runs and 8× better p99 for the same throughput.
+
+**Not measured yet:** a cold-disk producer (the file is page-cached; `--direct`
+exists but the rows do not pass it) and `--workers N` (the gate is per process,
+and `/stats` is one worker's counters).
 
 ## Deviations from the spec
 
