@@ -22,7 +22,7 @@ uses
   Wirthy.NetWebSocket, Wirthy.NetWebSocketFrame,
   Wirthy.HttpWebSocketUpgrade, Wirthy.ServerSettings, Wirthy.ConfigStore, Wirthy.LogCore, Wirthy.LogFacade,
   Wirthy.Serializable, Wirthy.Json, Wirthy.Toml, Wirthy.Arena,
-  Wirthy.CacheStore;
+  Wirthy.CacheStore, Wirthy.CacheFill, Wirthy.AsyncBase, Wirthy.AsyncConcurrency;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -66,6 +66,27 @@ type
   TProbeService = class(TService)
   end;
 
+  TDemoApp = class;
+
+  { ONE FILL PRODUCER: the real work a cache miss has to do, run on a POOL
+    THREAD and reported back on the reactor thread.
+
+    Two methods because there are two threads. Produce touches no shared state
+    at all - it reads the file and builds a string - so it is safe on a worker.
+    Report runs on the reactor (through TReactor.Post) and is where the STORE
+    is written and the fill is completed: the cache is reactor-thread-only, so
+    a worker must never touch it. }
+  TCachedSlowJob = class
+  public
+    App: TDemoApp;
+    Key: string;
+    LeaderSlot: Integer;
+    Body: string;
+    Status: Word;
+    procedure Produce;
+    procedure Report;
+  end;
+
   TDemoApp = class
     Requests: Int64;
     { The file the /file route reads. }
@@ -98,6 +119,28 @@ type
       therefore just a map lookup on the reactor, and this field is where it
       lives. }
     FCache: TCacheStore;
+    { THE FILL GATE: one caller produces a missing value, the rest wait for it.
+      Reactor-thread only, like the store - the gate holds keys and slots and
+      never values. Built always; a route that does not use it pays nothing. }
+    FFill: TCacheFill;
+    { THE PRODUCER'S THREAD POOL. A cache fill's producer is real work (a file
+      read, a query), so it must not run on the reactor. This is the executor
+      the pool threads come from; a finished producer posts its answer back with
+      TReactor.Post. Nil until --cached-slow is used. }
+    FProducer: TExecutorScheduler;
+    { THE REACTOR, so a route can answer a parked slot (ResolveParked) and post
+      a producer's result back (Post). Set at boot by AttachReactor. }
+    FReactor: TReactor;
+    { How long the /cached-slow producer takes: real work, not a sleep - a file
+      read plus a byte scan through DeriveFromFile. 0 means the configured file
+      is not used and the producer is a fixed-size scan. }
+    CachedSlowMs: Integer;
+    { HOW MANY TIMES THE PRODUCER ACTUALLY RAN - the headline number. A stampede
+      gate does not make the producer faster; it makes it run fewer times, so
+      this is an integer with no noise in it and /stats reports it. }
+    ProducerRuns: Int64;
+    FillHits: Int64;
+    FillMisses: Int64;
     { Observability counters, driven by the lifecycle stream rather than by
       hand-placed calls in each handler. }
     StageCounts: array[TRequestStage] of Int64;
@@ -154,6 +197,29 @@ type
       the rows differ only in where the bytes come from. }
     function ActCache(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { /cached-slow?k=KEY: the cache-aside route. A hit is answered from FCache;
+      a miss goes through the FILL GATE - one caller becomes the leader and
+      produces the value off-thread, every caller that arrives meanwhile PARKS
+      and is answered when the leader is done. That is the stampede, coalesced. }
+    function ActCachedSlow(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { THE GATE'S WAKE: the leader's fill has landed, or expired. A waiter's
+      parked slot is resumed here and answers from the store like any reader. }
+    procedure OnFillWake(ASlot: Integer; AOutcome: TCacheFillOutcome;
+      const AKey: TSlice);
+    { THE PER-TURN SWEEP: expire overdue fills. Called from the reactor's OnTurn,
+      the same contract as the cache's TTL sweep. }
+    procedure OnFillTurn;
+    { THE CLOSE HOOK: a connection went away, so its waiter is dropped. }
+    procedure OnConnClosed(ASlot: Integer);
+    { TAKE THE REACTOR and wire the gate to it. Called at boot on each worker. }
+    procedure AttachReactor(AReactor: TReactor);
+    { THE CLUSTER'S HOOK FORM: TReactorConfigure is `of object`, so this is what
+      each worker uses to hand its own reactor to the app after the fork. }
+    procedure AttachWorkerReactor(AReactor: TReactor);
+    { Run one producer OFF the reactor thread and report the result back through
+      Post, which is the only cross-thread hand-off that may touch the loop. }
+    procedure RunProducer(const AKey: string; ASlot: Integer);
     function ActStream(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
     function ActStreamFile(const ARequest: TRequest;
@@ -288,11 +354,20 @@ end;
 constructor TDemoApp.Create(AConfig: TConfigStore);
 var
   LogCfg: TLogConfig;
+  FFillCfg: TCacheFillConfig;
 begin
   inherited Create;
   FConfig := AConfig;
   FStreamLeft := 0;
   FCache := TCacheStore.Create(DefaultCacheStoreConfig);
+  { THE FILL GATE, wired to this app's wake and its deadline budget. The wake is
+    nil-safe: the gate is pure bookkeeping without one, which is how the unit
+    tests drive it and how a deployment that polls would use it. }
+  FFillCfg := Default(TCacheFillConfig);
+  FFillCfg.DeadlineMs := 5000;
+  FFillCfg.Wake := OnFillWake;
+  FFill := TCacheFill.Create(FFillCfg);
+  FProducer := nil;
   SFiles := TStringList.Create;
   FRouter := TRouter.Create;
   BuildRoutes;
@@ -342,6 +417,10 @@ begin
     FreeAndNil(SFiles);
   end;
   FreeAndNil(FCache);
+  { The gate before the store it holds keys for, and the pool after that: a
+    worker still inside a producer must not outlive the app it reports to. }
+  FreeAndNil(FFill);
+  FreeAndNil(FProducer);
   FreeAndNil(FContainer);
   FreeAndNil(FRouter);
   inherited;
@@ -362,6 +441,11 @@ begin
   FRouter.Get('/file', ActFile);
   FRouter.Get('/big', ActBig);
   FRouter.Get('/cache', ActCache);
+  { THE CACHE-ASIDE ROUTE: a hit from FCache, a miss coalesced through the fill
+    gate so N concurrent misses pay the producer ONCE. Compare the two rows:
+    with the gate on, the producer runs once per expiry however many callers
+    arrive; with it off, every caller runs its own. }
+  FRouter.Get('/cached-slow', ActCachedSlow);
   FRouter.Get('/stream', ActStream);
   FRouter.Get('/streamfile', ActStreamFile);
   { A ROUTED, context-aware action. This is what the TRouteAction widening
@@ -419,7 +503,17 @@ begin
     ' handling=' + IntToStr(StageCounts[rsHandling]) +
     ' responded=' + IntToStr(StageCounts[rsResponded]) +
     ' followup=' + IntToStr(StageCounts[rsFollowup]) +
-    ' completed=' + IntToStr(StageCounts[rsCompleted]) + #10);
+    ' completed=' + IntToStr(StageCounts[rsCompleted]) + #10 +
+    { THE FILL GATE'S NUMBERS. producer_runs is the headline: with the gate the
+      producer runs ONCE per expiry however many callers arrive; without it,
+      once per caller. So this is the count that prices the gate. }
+    'producer_runs=' + IntToStr(ProducerRuns) +
+    ' fill_hits=' + IntToStr(FillHits) +
+    ' fill_misses=' + IntToStr(FillMisses) +
+    ' fills_started=' + IntToStr(FFill.Stats.FillsStarted) +
+    ' waiters_joined=' + IntToStr(FFill.Stats.WaitersJoined) +
+    ' waiters_answered=' + IntToStr(FFill.Stats.WaitersAnswered) +
+    ' fill_refusals=' + IntToStr(FFill.Stats.Refusals) + #10);
   Result := True;
 end;
 
@@ -548,6 +642,190 @@ begin
     asynchronous serialise, would break it - the rule is on SetBodyView. }
   AResponse.SetBodyView(V.P, V.Len);
   Result := True;
+end;
+
+{ --- THE CACHE-ASIDE ROUTE: the fill gate, end to end -------------------- }
+
+function Sl(const S: AnsiString): TSlice;
+begin
+  { A key as a slice. The store and the gate copy what they keep, so a local
+    string is safe here - the slices never outlive this expression. }
+  if Length(S) = 0 then
+    Result := SliceEmpty
+  else
+    Result := SliceOf(@S[1], PtrUInt(Length(S)));
+end;
+
+{ THE WORKER HALF OF A FILL: real work, on a pool thread. It touches NO shared
+  state - it reads the file and builds a string - because the cache and the
+  gate are reactor-thread-only and a worker must not go near them. }
+procedure TCachedSlowJob.Produce;
+var
+  Note: string;
+begin
+  Status := 200;
+  Body := DeriveFromFile(App.FilePath, App.DirectRead, Status, Note);
+  Body := Body + Note;
+  { BACK TO THE REACTOR THREAD, through the only hand-off that may touch the
+    loop. Report is the half that writes the cache and answers the callers. }
+  App.FReactor.Post(Report);
+end;
+
+{ THE REACTOR HALF OF A FILL: store it, wake the waiters, answer the leader. }
+procedure TCachedSlowJob.Report;
+begin
+  if Status = 200 then
+  begin
+    Inc(App.ProducerRuns);
+    App.FCache.SetValue(Sl(Key), Sl(Body), 0, False, False);
+    { WAKE EVERY WAITER: each resumed handler reads the value from the store. }
+    App.FFill.Complete(Sl(Key));
+    { AND THE LEADER, which is not in the waiter list - Complete answers only
+      waiters. Its own request is the one that started the fill. }
+    App.FReactor.ResolveParked(LeaderSlot, 200, Body);
+  end
+  else
+  begin
+    { A FAILED PRODUCER IS NOT CACHED (SPEC decision 9): fail the fill so the
+      next caller retries, and tell the callers the true status. }
+    App.FFill.Fail(Sl(Key));
+    App.FReactor.ResolveParked(LeaderSlot, Status, Body);
+  end;
+  Free;
+end;
+
+procedure TDemoApp.OnFillWake(ASlot: Integer; AOutcome: TCacheFillOutcome;
+  const AKey: TSlice);
+var
+  V: TSlice;
+  Ok: Boolean;
+begin
+  { A WAITER'S FILL RESOLVED. The value is in the store, so the resumed handler
+    reads it like any other reader - the gate never carries a value. }
+  Ok := False;
+  if AOutcome = foFilled then
+    Ok := FCache.Get(AKey, V);
+  if Ok then
+    FReactor.ResolveParked(ASlot, 200, SliceText(V))
+  else if AOutcome = foExpired then
+    FReactor.ResolveParked(ASlot, 504, 'fill timed out'#10)
+  else
+    FReactor.ResolveParked(ASlot, 500, 'fill failed'#10);
+end;
+
+procedure TDemoApp.OnFillTurn;
+begin
+  { THE PER-TURN SWEEP, the cache's TTL-sweep contract: a fill whose leader
+    died must not hold its waiters for ever. }
+  FFill.Expire;
+end;
+
+procedure TDemoApp.OnConnClosed(ASlot: Integer);
+begin
+  { A CONNECTION WENT AWAY: drop its waiter, or a recycled slot would be
+    answered for a connection that never asked. }
+  FFill.Abandon(ASlot);
+end;
+
+procedure TDemoApp.AttachReactor(AReactor: TReactor);
+begin
+  FReactor := AReactor;
+  { THE GATE'S TWO HOUSEKEEPING HOOKS: the turn sweep and the close. }
+  AReactor.OnTurn := OnFillTurn;
+  AReactor.OnConnClosed := OnConnClosed;
+  { THE PRODUCER'S POOL, created on the worker that will use it. }
+  if FProducer = nil then
+    FProducer := TExecutorScheduler.Create(4);
+end;
+
+procedure TDemoApp.AttachWorkerReactor(AReactor: TReactor);
+begin
+  { The cluster hook is `of object`, so every worker hands its own reactor here
+    and gets its own gate wiring. Nothing is shared across the fork. }
+  AttachReactor(AReactor);
+end;
+
+procedure TDemoApp.RunProducer(const AKey: string; ASlot: Integer);
+var
+  Job: TCachedSlowJob;
+begin
+  Job := TCachedSlowJob.Create;
+  Job.App := Self;
+  Job.Key := AKey;
+  Job.LeaderSlot := ASlot;
+  Job.Status := 200;
+  Job.Body := '';
+  { OFF THE REACTOR. The job reports back through Post; it frees itself there. }
+  FProducer.Schedule(Job.Produce, 0);
+end;
+
+function TDemoApp.ActCachedSlow(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+var
+  Query, Key: string;
+  P: Integer;
+  K, V: TSlice;
+  Role: TCacheFillRole;
+begin
+  { ?k=KEY names the cached fragment; a bare request uses one key so a bench
+    can hit the same one. }
+  Key := 'page';
+  Query := SliceText(ARequest.QueryString);
+  if Query <> '' then
+  begin
+    P := Pos('k=', Query);
+    if P > 0 then
+      Key := Copy(Query, P + 2, Length(Query));
+  end;
+  K := Sl(Key);
+
+  { A HIT IS ANSWERED HERE, and the gate is not consulted: the hit path costs
+    what it always cost. }
+  if FCache.Get(K, V) then
+  begin
+    Inc(FillHits);
+    AResponse.Status := 200;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    AResponse.SetBodyView(V.P, V.Len);
+    Exit(True);
+  end;
+
+  if (FReactor = nil) or (FProducer = nil) then
+  begin
+    { No reactor or no pool: answer plainly rather than park on nothing. }
+    AResponse.Status := 503;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    AResponse.SetBodyText('cached-slow needs a reactor and a producer pool'#10);
+    Exit(True);
+  end;
+
+  { A MISS: ASK THE GATE WHO PRODUCES. }
+  Inc(FillMisses);
+  Role := FFill.BeginFill(K, ACtx.Slot, 0);
+  case Role of
+    cfLeader:
+      begin
+        { ONE PRODUCER, off-thread. This request parks and is answered when it
+          lands - the leader is not a waiter, so Complete will not wake it. }
+        RunProducer(Key, ACtx.Slot);
+        AResponse.Await := True;
+        Result := True;
+      end;
+    cfWaiter:
+      begin
+        { SOMEONE IS ALREADY PRODUCING IT: park. OnFillWake answers it. }
+        AResponse.Await := True;
+        Result := True;
+      end;
+    cfRefused:
+      begin
+        { THE GATE IS FULL: refuse rather than add another producer. }
+        AResponse.Status := 503;
+        AResponse.SetHeader('Content-Type', 'text/plain');
+        AResponse.SetBodyText('fill gate is full'#10);
+        Result := True;
+      end;
+  end;
 end;
 
 function TDemoApp.ActStream(const ARequest: TRequest;
@@ -1665,6 +1943,10 @@ begin
         is paid a single time. }
       Settings.EnsureCertificate;
       Cluster.Settings := Settings;
+      { THE APP'S REACTOR HOOK. Applied to every worker's reactor after the
+        settings record, so each worker keeps its own reactor and its own fill
+        gate - the gate is per process (Cache_v1.SPEC decision 7). }
+      Cluster.Configure := App.AttachWorkerReactor;
       try
         WriteLn('wirthy-server ', WirthyVersion, ' listening on port ', Port);
         WriteLn('  ', ResolveWorkerCount(Workers), ' worker processes, 1 thread each');
@@ -1691,6 +1973,8 @@ begin
     { The SAME record the cluster hands its workers, applied by the same
       procedure. There is no second copy of the wiring to drift. }
     Settings.ApplyTo(Reactor);
+    { THE APP HOLDS ITS REACTOR: the cache-aside route parks and resolves on it. }
+    App.AttachReactor(Reactor);
     try
       if not Reactor.Listen then
       begin

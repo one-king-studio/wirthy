@@ -262,6 +262,9 @@ type
     FOffloadThreads: Integer;
     FOffloadDirect: Boolean;
     FOnConn: TConnEvent;
+    { One connection CLOSED, naming its slot: what an app's per-slot state (the
+      cache fill gate's waiter registry) needs so it can drop the waiter. }
+    FOnConnClosed: TConnSlotEvent;
     FTotalRequests: Int64;
     FRejected: Int64;
     { Requests whose handler raised. A non-zero count here means an app bug - or
@@ -503,6 +506,12 @@ type
     property BufferBytes: Int64 read GetBufferBytes;
     property BufferBlocks: Integer read GetBufferBlocks;
     property OnConn: TConnEvent read FOnConn write FOnConn;
+    { ONE CONNECTION CLOSED, WITH ITS SLOT. Same moment as OnConn(False), but it
+      names the slot - which an app tracking per-slot state (the cache fill
+      gate's waiter registry) needs in order to drop the right waiter. Nil costs
+      one Assigned test per close. }
+    property OnConnClosed: TConnSlotEvent read FOnConnClosed
+      write FOnConnClosed;
     { ONCE PER TURN, after the reactor's own work. For an application sweep -
       the cache's fill gate expires its overdue fills here. Nil costs one
       Assigned test per turn. }
@@ -1949,6 +1958,11 @@ begin
   Dec(FConnCount);
   if Assigned(FOnConn) then
     FOnConn(False);
+  { THE SLOT IS STILL VALID HERE - the core frees and recycles it AFTER this
+    returns - so a per-slot registry can drop its waiter for the connection that
+    just went away. Fired after OnConn so the existing hook's ordering holds. }
+  if Assigned(FOnConnClosed) then
+    FOnConnClosed(Slot);
 end;
 
 procedure TReactor.CoreOnReadable(AConn: PCoreConnection);

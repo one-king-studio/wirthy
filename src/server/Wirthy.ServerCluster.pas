@@ -28,8 +28,13 @@ uses
 
 type
   { Called on a worker's reactor after the built-in propagation and before Run,
-    so an app can apply settings the cluster does not model. }
-  TReactorConfigure = procedure(AReactor: TReactor);
+    so an app can apply settings the cluster does not model.
+
+    OF OBJECT, so an application can hand over one of its own methods - which is
+    what it needs in order to KEEP the reactor (the cache-aside route calls
+    ResolveParked on it). A plain procedure type could only carry a unit-level
+    function, so an app object could not capture itself. }
+  TReactorConfigure = procedure(AReactor: TReactor) of object;
 
   { ONE HTTP WORKER, as the supervisor sees it. It owns the reactor; freeing the
     interface frees the reactor, which is what releases the bus it was handed. }

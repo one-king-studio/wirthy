@@ -117,6 +117,14 @@ type
   { A connection opened or closed. }
   TConnEvent = procedure(AOpen: Boolean) of object;
 
+  { ONE connection closed, naming ITS SLOT.
+
+    TConnEvent cannot do this job: it carries only "open or closed", and an app
+    that tracks per-slot state - the cache fill gate's waiter registry, which
+    must drop a closed connection's waiter or resume a recycled slot - needs to
+    know WHICH slot went away. Additive: nil costs one Assigned test per close. }
+  TConnSlotEvent = procedure(ASlot: Integer) of object;
+
 
 { An RAII guard that disposes a scope when it leaves scope.
 
