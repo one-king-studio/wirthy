@@ -203,6 +203,31 @@ type
     property StopAfterTurns: Integer read FStopAfterTurns write FStopAfterTurns;
   end;
 
+  { AN OUTBOUND CALL WITH NO DESCRIPTOR YET: reports -1 for its first ASocketLess
+    steps, then 0 steps to osDone. The shape a call that resolves a name or
+    waits for a pool connection has, and the case IOutboundCall documents:
+
+      "-1 IS LEGAL AND MEANINGFUL ... The reactor treats -1 as 'poll me again
+       next turn' ... Called by the reactor once per readiness event, and once
+      per loop turn when Socket is -1."
+
+    THERE WAS NO SUCH SWEEP. DriveOutbound is reached only from fd readiness, so
+    a -1 call was stepped ONCE (by SubmitOutbound) and then never again: it hung
+    rather than spun. This stub is what makes that assertable. }
+  TStubOutbound = class(TInterfacedObject, IOutboundCall)
+  public
+    Steps: Integer;
+    SocketLessSteps: Integer;
+    Done: Boolean;
+    Closed: Boolean;
+    function Socket: Integer;
+    function NeedsWrite: Boolean;
+    function Step: TOutboundState;
+    function TakeResult(out AStatus: Word; out ABody: string): Boolean;
+    function Error: string;
+    procedure Close;
+  end;
+
   TNetReactorCoreTest = class(TTestCase)
   private
     FCore: TReactorCore;
@@ -253,9 +278,60 @@ type
       resume produced. Until this ran, only ProtocolHostReachesTheFactory
       existed - the seam's OUTPUT path was unverified. }
     procedure AParkedProtocolIsResumedAndItsReplyReachesThePeer;
+    { AN OUTBOUND CALL WITH NO DESCRIPTOR YET. IOutboundCall documents -1 as
+      legal and says the reactor "treats -1 as poll me again next turn" and is
+      "called once per loop turn when Socket is -1". There was no such sweep:
+      DriveOutbound is reached only from fd readiness, so a -1 call was stepped
+      ONCE by SubmitOutbound and then never again - it HUNG, it did not spin. }
+    procedure ASocketLessOutboundCallIsSteppedUntilItHasASocket;
   end;
 
 implementation
+
+{ ---- the outbound stub ---- }
+
+function TStubOutbound.Socket: Integer;
+begin
+  { NOT YET: no descriptor to offer. The documented legal answer. }
+  if Steps <= SocketLessSteps then
+    Result := -1
+  else
+    Result := 0;
+end;
+
+function TStubOutbound.NeedsWrite: Boolean;
+begin
+  Result := True;
+end;
+
+function TStubOutbound.Step: TOutboundState;
+begin
+  Inc(Steps);
+  if Steps > SocketLessSteps then
+  begin
+    Done := True;
+    Result := osDone;
+  end
+  else
+    Result := osPending;
+end;
+
+function TStubOutbound.TakeResult(out AStatus: Word; out ABody: string): Boolean;
+begin
+  AStatus := 200;
+  ABody := 'outbound-ok';
+  Result := Done;
+end;
+
+function TStubOutbound.Error: string;
+begin
+  Result := '';
+end;
+
+procedure TStubOutbound.Close;
+begin
+  Closed := True;
+end;
 
 { ---- echo protocol ---- }
 
@@ -1142,6 +1218,92 @@ begin
     Mk.Free;
     fpClose(Pair[0]);
     fpClose(Pair[1]);
+  end;
+end;
+
+procedure TNetReactorCoreTest.ASocketLessOutboundCallIsSteppedUntilItHasASocket;
+var
+  Call: TStubOutbound;
+  { A HOLDING REFERENCE. The core drops its own reference the moment the call
+    finishes (FOutboundCalls[I] := nil), which FREES the object - so reading
+    Call.Steps after that is a read of freed memory. The leak gate found this as
+    garbage numbers rather than a crash. }
+  Held: IOutboundCall;
+  Client: Integer;
+  DoneSeen: Boolean;
+  Got: AnsiString;
+  Attempt: Integer;
+begin
+  { IOutboundCall DOCUMENTS -1 AS LEGAL: "a call that has not finished
+    connecting has no descriptor of its own ... The reactor treats -1 as 'poll
+    me again next turn' ... Called by the reactor once per readiness event, and
+    once per loop turn when Socket is -1."
+
+    THERE WAS NO PER-TURN SWEEP. DriveOutbound is reached only from fd
+    readiness, so a -1 call was stepped ONCE by SubmitOutbound and then never
+    again - it HUNG rather than spun. This fixture reports -1 for three steps,
+    so a sweep has to run four times before the call can finish. }
+  Call := TStubOutbound.Create;
+  Call.Steps := 0;
+  Call.SocketLessSteps := 3;
+  Call.Done := False;
+  Call.Closed := False;
+  { Hold it: the core drops its own reference when the call finishes. }
+  Held := Call;
+
+  FCore := TReactorCore.Create(0);
+  try
+    AssertTrue('the core listens', FCore.Listen);
+    FPort := FCore.BoundPort;
+
+    { A CONNECTION IS NEEDED: an outbound call parks a SLOT, and a slot only
+      exists once something is accepted. }
+    Client := Connect;
+    AssertTrue('connected', Client >= 0);
+    try
+      { The app submits the call from its own accept path. Here the test drives
+        it directly after the accept has happened - wait for the slot. }
+      Sleep(120);
+      AssertTrue('the call was accepted',
+        FCore.SubmitOutbound(0, Call));
+
+      { RUN THE LOOP. A sweep turns the -1 into progress once per turn, so the
+        call must reach osDone within a few turns. Without the sweep it is
+        stepped once and stays pending for ever. }
+      FRunner := TCoreRunner.Create(FCore);
+      FRunner.Start;
+      try
+        DoneSeen := False;
+        Got := '';
+        { Bounded wait: a passing test returns as soon as the call is done. }
+        for Attempt := 1 to 100 do
+        begin
+          if Call.Done then
+          begin
+            DoneSeen := True;
+            Break;
+          end;
+          Sleep(10);
+        end;
+        { "Done" is our stub's flag; what matters is that the LOOP got there. }
+        AssertTrue('the socket-less call was stepped to completion (steps=' +
+          IntToStr(Call.Steps) + ')', DoneSeen);
+        AssertTrue('and it took more than the one submit step (steps=' +
+          IntToStr(Call.Steps) + ')', Call.Steps > 1);
+      finally
+        FCore.Stop;
+        if FRunner <> nil then
+        begin
+          FRunner.WaitFor;
+          FRunner.Free;
+          FRunner := nil;
+        end;
+      end;
+    finally
+      fpClose(Client);
+    end;
+  finally
+    FreeAndNil(FCore);
   end;
 end;
 

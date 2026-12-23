@@ -252,6 +252,12 @@ type
     procedure DriveProtocolWritable(ASlot: Integer);
     procedure SwapProtocol(ASlot: Integer; const AOldOutput: TSlice);
     procedure DriveOutbound(AIndex: Integer);
+    { STEP EVERY OUTBOUND CALL THAT HAS NO DESCRIPTOR YET, once per loop turn.
+      IOutboundCall documents -1 as legal ("the reactor treats -1 as 'poll me
+      again next turn'") and there was NO such sweep: DriveOutbound is reached
+      only from fd readiness, so a -1 call was stepped once by SubmitOutbound
+      and then never again. It hung rather than spun. }
+    procedure StepSocketLessOutbounds;
     function FreeOutboundSlot: Integer;
     function QueueOutput(ASlot: Integer; const AData: TSlice): Boolean;
     procedure RaiseAccept;
@@ -1207,6 +1213,31 @@ begin
   Result := -1;
 end;
 
+procedure TReactorCore.StepSocketLessOutbounds;
+var
+  I: Integer;
+  Call: IOutboundCall;
+begin
+  { ONCE PER LOOP TURN, the calls that have NO descriptor to watch. A readiness
+    event can never arrive for one - there is nothing registered - so without
+    this sweep it is stepped once by SubmitOutbound and then left pending for
+    ever. IOutboundCall documents exactly this contract ("treated as poll me
+    again next turn") and the sweep was missing, which made -1 a hang rather
+    than the spin the comment warns about.
+
+    A CALL WITH A DESCRIPTOR IS SKIPPED: its own readiness drives it, and
+    stepping it here as well would double-step it on a busy turn. }
+  for I := 0 to CoreMaxOutbound - 1 do
+  begin
+    Call := FOutboundCalls[I];
+    if Call = nil then
+      Continue;
+    if Call.Socket >= 0 then
+      Continue;
+    DriveOutbound(I);
+  end;
+end;
+
 procedure TReactorCore.DriveOutbound(AIndex: Integer);
 var
   Call: IOutboundCall;
@@ -1380,6 +1411,12 @@ begin
     if Assigned(FOnTurn) then
       if not FOnTurn() then
         Break;
+
+    { THEN THE OUTBOUND CALLS THAT HAVE NO DESCRIPTOR TO WATCH. They can never
+      get a readiness event, so without this they are stepped once at submit and
+      then hang. Before the wait, so a call that finishes here does not sit out
+      one more 100 ms timeout. }
+    StepSocketLessOutbounds;
 
     N := FMultiplexer.Wait(@FEvents[0], Length(FEvents), 100);
 
