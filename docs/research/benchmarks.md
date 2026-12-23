@@ -91,7 +91,7 @@ make bench              # everything, ~3 minutes
 make bench SCALE=0.2   # quick pass: 1 s per measurement
 ```
 
-`scripts/bench_all.sh` runs six phases in a fixed order and prints a summary of
+`scripts/bench_all.sh` runs seven phases in a fixed order and prints a summary of
 PASS / SKIP-with-reason per phase. **A skipped phase must not read as a passed
 one**, so a missing tool is named rather than silently omitted.
 
@@ -104,11 +104,12 @@ one**, so a missing tool is named rather than silently omitted.
 | 4 | `tlsload.py` | TLS at 10,000 connections |
 | 5 | `scale_workers.sh` | does throughput scale with worker processes |
 | 6 | `logcost.sh` | what a per-request log line costs the request path |
+| 7 | `queue-bench` | what the queue costs (its own worker, a temp SQLite file) |
 
 Individual pieces also run standalone: `make bench` (whole set), `make poc`,
-`make bus-bench`, `make log-bench`, `make buspath-bench`, or the scripts directly.
-`BENCH_TLS=1` runs the endpoint table over https; `BENCH_WORKERS=N` runs it on a
-cluster; `BENCH_BIN` overrides the binary.
+`make queue-bench`, `make bus-bench`, `make log-bench`, `make buspath-bench`, or
+the scripts directly. `BENCH_TLS=1` runs the endpoint table over https;
+`BENCH_WORKERS=N` runs it on a cluster; `BENCH_BIN` overrides the binary.
 
 ## The headline claims
 
@@ -125,6 +126,9 @@ cluster; `BENCH_BIN` overrides the binary.
 | A per-request log line | **−16.7% to −23.5%** of throughput | `logcost.sh` |
 | Supervisor bus read ceiling | **1.4–1.7M events/s, 574 ns/event** | `make bus-bench` |
 | Bus, full path | **165,563 events/s, ~6,040 ns round trip** | `make buspath-bench` |
+| Queue `Push`, in-process (durable) | **53k jobs/s, 19 µs each** | `make queue-bench` |
+| Queue `POP`+`NACK`, over a socket | **343–495 jobs/s** | `make queue-bench` |
+| Queue `BPOP` wakeup, push → parked consumer | **p50 1.4–2.3 ms** | `make queue-bench` |
 | Binary size, release | **1.62 MB** (demo app) | `docs/research/binary-size.md` |
 
 ## The endpoint table (1 worker, `SCALE=0.2` pass)
@@ -388,45 +392,84 @@ every 50 ms (no kernel HWM column collected).
 ## The queue (`make queue-bench`, 2026-12-22)
 
 `examples/queue_bench.pas` — loopback, ONE worker, one blocking socket client,
-a TEMP SQLite file (`-O2`, `make queue-bench`, 3 s per measurement, one run):
+a TEMP SQLite file (`-O2`, `make queue-bench`, 3 s per measurement). **The
+in-process arm runs until the `MaxPending` bound (100,000) and stops**, so it
+prices 100,000 real `Push`es, not refusals.
 
-| Measurement | Value |
-| --- | --- |
-| store `Push` **in-process** (no socket, no reactor) | **3.1k jobs/s** — **322 µs each** |
-| `PUSH` unpipelined over a socket | 1.3–1.6k jobs/s |
-| `PUSH` pipelined, 64 per batch | **565–745 jobs/s** — *slower* than unpipelined |
-| `POP`+`NACK` unpipelined (a job processed) | 320–440 jobs/s |
-| `BPOP` wakeup (push → parked consumer answered) | **p50 3.4 ms, p99 4.2 ms** |
+**Re-measured after `7f10379`** (the two O(n) fixes; see *What the first run
+actually measured* below). Three runs, 3 s each:
 
-**The number that explains the rest is the first one: 322 µs per durable
-`Push`.** A queue job is written before the producer is acked (SPEC decision 4),
-so each `Push` is one `BEGIN IMMEDIATE … COMMIT` on the single writer
-connection. A `POP` leases the row with the same transaction, and a `NACK`
-writes it back — which is why a processed job costs roughly two of them.
-**This is SQLite on a filesystem with the default `synchronous=FULL`, not the
-reactor and not the dispatch path** — the in-process figure has neither.
+| Measurement | before | after |
+| --- | ---: | ---: |
+| store `Push` **in-process** (no socket, no reactor) | 3.1k jobs/s · 322 µs | **53k jobs/s · 19 µs** |
+| `PUSH` unpipelined over a socket | 1.3–1.6k jobs/s | 1.7–2.0k jobs/s |
+| `PUSH` pipelined, 64 per batch | 565–745 jobs/s | 919–1,064 jobs/s |
+| `POP`+`NACK` unpipelined (a job processed) | 320–440 jobs/s | 343–495 jobs/s |
+| `BPOP` wakeup (push → parked consumer) | p50 3.4 ms | **p50 1.4–2.3 ms, p99 3.3–4.7 ms** |
+
+**The floor is the in-process figure, 19 µs — and raw SQLite on this machine
+inserts at 11 µs.** So the store is within ~2× of the engine and the rest is
+the reactor, the park seam and the socket. `/tmp` is **tmpfs**: no real fsync
+was paid, so on a disk with `synchronous=FULL` every one of these numbers is
+lower — the shape of the table is what is comparable, not the absolute rate.
+The 100,000-job in-process arm took 1.9 s for 100,000 durable inserts.
+
+### What the first run actually measured — two bugs in our own code
+
+The first table said 322 µs per `Push` and attributed it to "SQLite on a disk
+with `synchronous=FULL`". **That was wrong**, and finding out why is the most
+useful thing this benchmark did:
+
+1. **`Push` counted its own backlog before every insert.** `SELECT COUNT(*) …
+   WHERE state IN (…)` cannot seek the `(queue, state, due_at)` index (no
+   `queue` prefix), so it walked the whole index — **3 µs at 0 rows, 592 µs at
+   10,000**. The queue got slower the fuller it got, which is backwards. The
+   bound is policy, so the count is now a field maintained by every transition.
+2. **`Pop` sorted every ready job.** `due_at <= ?` is a **range** predicate, so
+   the index was not ordered by `id` and SQLite built a temp b-tree for
+   `ORDER BY id LIMIT 1` — **7,142 µs at 100,000 ready jobs**. The filter was
+   redundant (a *ready* job always has `due_at = 0`), and a v2 index on
+   `(queue, state, id)` makes it a seek: **5 µs**.
+
+Neither was visible to the test suite (both preserve behaviour); the benchmark
+is what exposed them. The explicit `BEGIN IMMEDIATE … COMMIT` in `Push` was
+**not** the cost and is gone anyway — a lone statement is atomic (13 µs vs
+11 µs measured).
 
 **Pipelining does not help a queue, and here it hurts.** Every store operation
 parks the connection, so a 64-command batch cannot be in flight at once: the
 driver consumes one command, returns `paPark`, and the rest of the batch sits
 in the input buffer until that outcome is drained and resumed. The cost is one
 park round trip per command either way — and the batch adds buffering and a
-per-turn loop on top, which is the 2.5× difference. *The pipelining a cache gets
+per-turn loop on top, which is the ~2× difference. *The pipelining a cache gets
 for free is not available to a queue*, because a queue's every command is a
 wait. (A deeper batch would amortise the park only if the driver could park N
 commands at once, which it cannot: one park is one outcome.)
 
-**The `BPOP` wakeup is the waiter registry's own cost** — p50 3.4 ms from a
+**The `BPOP` wakeup is the waiter registry's own cost** — p50 1.4–2.3 ms from a
 `PUSH` landing to a parked consumer being answered. It is a chain of four
-offloaded operations (the push's transaction, its drain, the woken pop's
-transaction, its drain), each on the pool, so the millisecond figure is the
-serialization of the two SQLite transactions plus two pool wakeups. A parked
-pop holds **no** thread, so this is the whole price of the blocking pop — and
-it is the number to compare against a polling design, not against a futex.
+offloaded operations (the push's write, its drain, the woken pop's lease, its
+drain), each on the pool, so the millisecond figure is the serialization of
+two SQLite operations plus two pool wakeups. A parked pop holds **no** thread,
+so this is the whole price of the blocking pop — and it is the number to
+compare against a polling design, not against a futex.
+
+**Where this sits in the published ranges** (order-of-magnitude guides only):
+SQLite-backed embedded queues are reported at **~1,000–8,500 jobs/s** for mixed
+produce/consume and **~1,100–14,700** for a drain. Our 343–495 jobs/s
+(pop+nack, which is two SQLite writes) sits **at the low end of the mixed
+band**, and our `PUSH` at 1.7–2.0k is inside it. Streaming brokers (Kafka
+~1.2M msg/s, Redis Streams ~650k, RabbitMQ ~450k) are three orders of
+magnitude away and are not our class: they pay nothing per message for an
+fsync.
 
 **What this is not:** a Redis Streams comparison. No comparable suite was run,
-so no relative claim is made. The `make bench` phases (HTTP) do not cover the
-queue — this target is separate, like `bus-bench` and `log-bench`.
+so no relative claim is made. Redis 8.12.2 *is* installed on this machine, so
+`redis-benchmark` for `LPUSH`/`BRPOP` and a Streams `XADD`/`XACK` arm are the
+obvious next comparables — with the caveat stated that a Redis list is not
+durable before ack and therefore prices a looser guarantee. The `make bench`
+phases (HTTP) do not cover the queue — this target is separate, like
+`bus-bench` and `log-bench`.
 
 ## Binary size
 
@@ -459,6 +502,16 @@ server 1.04 MB, `wirthy-server` demo **1.62 MB**, debug 6.8 MB. See
   healthy server. Use curl or wrk.
 - **A TLS handshake burst is bounded by signing CPU** (~310/s per thread for
   RSA-2048), not by connection capacity. Ramp the clients.
+- **The queue's numbers were measured on tmpfs** (`/tmp`), so no real fsync was
+  paid — a disk with `synchronous=FULL` makes every queue figure lower. The
+  in-process `Push` is the only one that has no socket and no reactor in it;
+  read the socket rows against it, not against SQLite's raw 11 µs.
+- **The queue's in-process arm stops at `MaxPending` (100,000)**, because past
+  the bound `Push` answers `qrFull` at once — a loop that kept calling priced
+  the refusal at 1.9M jobs/s once.
+- **The queue has no comparable** (Redis, Kafka, RabbitMQ) measured here.
+  `redis-benchmark` is installed and is the obvious next arm; do not read the
+  embedded-queue range as a comparison to a broker that does not fsync.
 
 ## Superseded documents
 
