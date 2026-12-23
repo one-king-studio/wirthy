@@ -212,7 +212,7 @@ var
   C, C2: TPeer;
   Seconds, Arg, I: Integer;
   Refused: Integer;
-  BindHost, QPath, Wire, Got: string;
+  BindHost, QPath, Wire, Got, DirArg: string;
   Kind: Char;
   T0, T1: Int64;
   Deadline: Int64;
@@ -251,7 +251,14 @@ begin
   BindHost := ParamStr(2);
   if BindHost = '' then
     BindHost := '127.0.0.1';
-  QPath := IncludeTrailingPathDelimiter(GetTempDir(False)) +
+  { THE DATABASE DIRECTORY IS ARGUMENT 3. Default GetTempDir - which on this
+    box is /tmp, tmpfs, so no fsync is ever paid and the numbers are the page
+    cache's. Pass a disk path (e.g. build/) to price the real thing: 139 us a
+    Push there against 20 us on tmpfs. }
+  DirArg := ParamStr(3);
+  if DirArg = '' then
+    DirArg := GetTempDir(False);
+  QPath := IncludeTrailingPathDelimiter(DirArg) +
     'wirthy-queue-bench-' + IntToStr(GetProcessID) + '.db';
   DeleteFile(QPath);
   DeleteFile(QPath + '-wal');
