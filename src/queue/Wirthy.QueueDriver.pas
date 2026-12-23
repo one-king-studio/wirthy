@@ -103,6 +103,11 @@ type
       out ASlice: TSlice): Boolean;
     function Fatal(const AMessage: string; AKind: TQueueFatalKind): TProtocolAction;
     function Park(const AOp: TQueueOp): Boolean;
+    { THE SYNCHRONOUS PATH - every op except a waiting BPOP. }
+    function TryNow(const AOp: TQueueOp; out AReply: TSerializable): Boolean;
+    { BPOP's short-circuit: a plain pop inline; AEmpty says to park. }
+    function TryNowPop(const AOp: TQueueOp; out AReply: TSerializable;
+      out AEmpty: Boolean): Boolean;
     { Dispatch one decoded command. Returns the action and, when it did not
       park, the reply to encode. }
     function HandleCommand(const AArgv: TSerializable;
@@ -408,6 +413,68 @@ begin
   Result := QHost.ParkOnQueueOp(FSlot, AOp);
 end;
 
+function TQueueDriver.TryNow(const AOp: TQueueOp;
+  out AReply: TSerializable): Boolean;
+var
+  QHost: IQueueHost;
+  Status: Word;
+  Body: string;
+begin
+  { THE SYNCHRONOUS PATH. Every op except a WAITING BPOP runs here, on the
+    reactor thread, and answers inline - no pool job, no drain, no resume.
+    With synchronous=NORMAL a store operation is ~30 us on a real disk, and
+    the two thread hand-offs a park cost were the whole gap between 53k/s
+    in-process and 8.6k/s over a socket.
+
+    A HOST THAT CANNOT RUN SYNCHRONOUSLY (a stub, a worker with no store) is
+    not an error: the caller then parks, which is what it did before this path
+    existed. TryNow only reports "answered inline". }
+  Result := False;
+  if FHost = nil then
+    Exit;
+  if not Supports(FHost, IQueueHost, QHost) then
+    Exit;
+  if not QHost.RunQueueOpNow(AOp, Status, Body) then
+    Exit;
+  { RenderOutcome reads FOp, so it is set before the render - the same field
+    the parked path would have set. }
+  FOp := AOp.Kind;
+  AReply := RenderOutcome(Status, Body);
+  Result := True;
+end;
+
+function TQueueDriver.TryNowPop(const AOp: TQueueOp; out AReply: TSerializable;
+  out AEmpty: Boolean): Boolean;
+var
+  QHost: IQueueHost;
+  Status: Word;
+  Body: string;
+begin
+  { THE BPOP SHORT-CIRCUIT: try a PLAIN pop inline, and only park when there
+    is really nothing to take. A job already waiting is answered here with no
+    waiter registered and no pool thread involved.
+
+    AEmpty means "the queue is empty, go and park"; True with AEmpty False
+    means answered inline; False means the host cannot run synchronously, so
+    the caller parks as the fallback. }
+  Result := False;
+  AEmpty := False;
+  if FHost = nil then
+    Exit;
+  if not Supports(FHost, IQueueHost, QHost) then
+    Exit;
+  if not QHost.RunQueueOpNow(AOp, Status, Body) then
+    Exit;
+  if Status = QueueOpEmpty then
+  begin
+    AEmpty := True;
+    Exit(True);
+  end;
+  FOp := AOp.Kind;
+  AReply := RenderOutcome(Status, Body);
+  Result := True;
+end;
+
 function TQueueDriver.Fatal(const AMessage: string;
   AKind: TQueueFatalKind): TProtocolAction;
 begin
@@ -425,6 +492,7 @@ var
   Total: Integer;
   Op: TQueueOp;
   N: Int64;
+  Empty: Boolean;
 begin
   { A CONSUMED COMMAND: True means the caller must not encode AReply when the
     action is paPark. }
@@ -476,9 +544,12 @@ begin
         driver must not compute the deadline itself. }
       Op.DueAtMs := N;
     end;
+    if TryNow(Op, AReply) then
+      Exit;
+    { NO SYNCHRONOUS PATH (a host with no store): park, as before. }
     if Park(Op) then
     begin
-      FOp := qoPush;
+      FOp := Op.Kind;
       FParked := True;
       AAct := paPark;
       Exit;
@@ -506,9 +577,12 @@ begin
         Exit(CmdError('ERR invalid visibility', AReply));
       Op.VisibilityMs := N;
     end;
+    if TryNow(Op, AReply) then
+      Exit;
+    { NO SYNCHRONOUS PATH (a host with no store): park, as before. }
     if Park(Op) then
     begin
-      FOp := qoPop;
+      FOp := Op.Kind;
       FParked := True;
       AAct := paPark;
       Exit;
@@ -536,8 +610,12 @@ begin
         Exit(CmdError('ERR invalid timeout', AReply));
       Op.TimeoutMs := N;
     end;
-    { THE BLOCKING POP: the HOST holds this connection until a job is ready or
-      the timeout passes. The reactor parks the socket for the whole wait. }
+    { THE SHORT-CIRCUIT: try a plain pop inline first. A job already waiting is
+      answered HERE - no waiter registered, no pool thread, no park. Only when
+      the queue really is empty does this park for the wait; a host that cannot
+      run synchronously falls through to the park as well. }
+    if TryNowPop(Op, AReply, Empty) and (not Empty) then
+      Exit;
     if Park(Op) then
     begin
       FOp := qoBlockPop;
@@ -561,9 +639,12 @@ begin
     Op := Default(TQueueOp);
     Op.Kind := qoAck;
     Op.Id := N;
+    if TryNow(Op, AReply) then
+      Exit;
+    { NO SYNCHRONOUS PATH (a host with no store): park, as before. }
     if Park(Op) then
     begin
-      FOp := qoAck;
+      FOp := Op.Kind;
       FParked := True;
       AAct := paPark;
       Exit;
@@ -593,9 +674,12 @@ begin
         Exit(CmdError('ERR invalid retry time', AReply));
       Op.RetryAtMs := N;
     end;
+    if TryNow(Op, AReply) then
+      Exit;
+    { NO SYNCHRONOUS PATH (a host with no store): park, as before. }
     if Park(Op) then
     begin
-      FOp := qoNack;
+      FOp := Op.Kind;
       FParked := True;
       AAct := paPark;
       Exit;
@@ -614,9 +698,12 @@ begin
     Op.Kind := qoCount;
     ArgSlice(AArgv, 1, Arg);
     Op.Queue := string(SliceBytesOf(Arg));
+    if TryNow(Op, AReply) then
+      Exit;
+    { NO SYNCHRONOUS PATH (a host with no store): park, as before. }
     if Park(Op) then
     begin
-      FOp := qoCount;
+      FOp := Op.Kind;
       FParked := True;
       AAct := paPark;
       Exit;

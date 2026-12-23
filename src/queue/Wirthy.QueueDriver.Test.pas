@@ -24,6 +24,11 @@ type
   public
     LastOp: TQueueOp;
     ParkCount: Integer;
+    { HOW MANY OPS THE STUB RAN SYNCHRONOUSLY. Zero by default: CanRunNow is
+      False until a test sets it, so the park path is what every existing test
+      still exercises. }
+    NowCount: Integer;
+    CanRunNow: Boolean;
     Status: Word;
     Body: string;
     Accept: Boolean;
@@ -36,6 +41,8 @@ type
     procedure CountRequest(ASlot: Integer; ARejected: Boolean);
     procedure NoteHandlerFailure;
     function ParkOnQueueOp(ASlot: Integer; const AOp: TQueueOp): Boolean;
+    function RunQueueOpNow(const AOp: TQueueOp; out AStatus: Word;
+      out ABody: string): Boolean;
   end;
 
   TQueueDriverTest = class(TTestCase)
@@ -69,6 +76,8 @@ constructor TStubQueueHost.Create;
 begin
   inherited Create;
   ParkCount := 0;
+  NowCount := 0;
+  CanRunNow := False;
   Status := QueueOpOk;
   Body := '';
   Accept := True;
@@ -110,6 +119,25 @@ begin
     Exit;
   Inc(ParkCount);
   LastOp := AOp;
+end;
+
+function TStubQueueHost.RunQueueOpNow(const AOp: TQueueOp; out AStatus: Word;
+  out ABody: string): Boolean;
+begin
+  { THE SYNCHRONOUS PATH IN THE STUB. False says "this host cannot run it" -
+    a stub with no store reports that, and the driver then refuses. CanRunNow
+    is False by default so every EXISTING test still takes the park path; a
+    test that wants the synchronous one sets it. }
+  Result := False;
+  AStatus := 0;
+  ABody := '';
+  if not CanRunNow then
+    Exit;
+  Inc(NowCount);
+  LastOp := AOp;
+  AStatus := Status;
+  ABody := Body;
+  Result := True;
 end;
 
 function Cmd(const AParts: array of AnsiString): AnsiString;

@@ -73,6 +73,17 @@ type
   IQueueHost = interface
     ['{7B1F4D90-2C6A-4E13-9A58-3D0C6E9B2F71}']
     function ParkOnQueueOp(ASlot: Integer; const AOp: TQueueOp): Boolean;
+    { RUN THIS OPERATION NOW, on the caller's thread, and report its outcome.
+      Every op except BPOP is synchronous: with synchronous=NORMAL a store
+      operation is ~30 us on a real disk, cheap enough for the reactor thread,
+      and it removes the two thread hand-offs a park costs (measured: PUSH
+      8.6k/s parked versus ~53k/s in-process). False means the host cannot run
+      it (no store) - the caller then refuses as before.
+
+      BPOP does NOT use this for the wait: the driver tries a plain POP inline
+      and only parks when it finds nothing. }
+    function RunQueueOpNow(const AOp: TQueueOp; out AStatus: Word;
+      out ABody: string): Boolean;
   end;
 
 implementation
