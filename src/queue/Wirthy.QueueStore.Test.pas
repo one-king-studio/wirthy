@@ -51,6 +51,10 @@ type
       the queue did not: a queue that silently fell back to journal_mode=delete
       would pass every other test here. }
     procedure TheDatabaseIsInWalMode;
+    { THE SCHEMA IS PINNED: at the version this build expects, with the indexes
+      the hot statements need. A migration that silently did not run is a
+      failure here rather than a slow queue in production. }
+    procedure TheSchemaIsAtTheExpectedVersion;
     { THE PENDING COUNTER IS O(1) AND ACCURATE: it is maintained by every
       transition rather than counted, so its transitions are asserted - push,
       ack, dead-letter, reap, and a reopen that seeds it from the table. }
@@ -377,6 +381,17 @@ begin
     lock and cannot be set inside a transaction - so "we asked for WAL" is not
     the same as WAL, which is why the cache's database reads it back too. }
   AssertEquals('the journal mode is wal', 'wal', LowerCase(FStore.JournalMode));
+end;
+
+procedure TQueueStoreTest.TheSchemaIsAtTheExpectedVersion;
+begin
+  { THE SCHEMA IS PINNED, so a migration that silently did not run is a
+    failure here rather than a slow queue in production. v3 is the reaper
+    indexes - without them the per-turn Reap full-scans the table three times
+    while holding the writer lock (measured: PUSH 1.8k -> 11.1k with them). }
+  AssertEquals('at the version this build expects', Int64(QueueSchemaVersion),
+    FStore.SchemaVersion);
+  AssertEquals('which is 3', Int64(3), FStore.SchemaVersion);
 end;
 
 procedure TQueueStoreTest.ThePendingCountFollowsEveryTransition;

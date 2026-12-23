@@ -173,6 +173,11 @@ type
       the same accessor and a test that asserts it; the queue had neither. }
     function JournalMode: string;
 
+    { PRAGMA user_version, read back. Pins the schema this build expects - a
+      migration that silently did not run, or a database from a newer build,
+      is a unit test failure rather than a surprise in production. }
+    function SchemaVersion: Int64;
+
     property Config: TQueueStoreConfig read FConfig;
     property Path: string read FPath;
   end;
@@ -542,6 +547,26 @@ begin
     try
       if sqlite3_step(St) = SqLiteRow then
         Result := ColText(St, 0);
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TQueueStore.SchemaVersion: Int64;
+var
+  St: Psqlite3_stmt;
+begin
+  { READ BACK, never assumed - the same discipline as JournalMode. }
+  Result := 0;
+  FLock.Acquire;
+  try
+    St := Prepare('PRAGMA user_version');
+    try
+      if sqlite3_step(St) = SqLiteRow then
+        Result := sqlite3_column_int64(St, 0);
     finally
       sqlite3_finalize(St);
     end;
