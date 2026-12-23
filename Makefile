@@ -200,6 +200,34 @@ $(RELEASE_BIN)/queue-bench: $(EXAMPLES)/queue_bench.pas $(LIB_SRCS)
 queue-bench: $(RELEASE_BIN)/queue-bench
 > @$(RELEASE_BIN)/queue-bench 3
 
+# WHAT THE CACHE-FILL GATE BUYS, priced in-process: no socket, no reactor, no
+# HTTP. The headline is a COUNT - producer runs: 1 with the gate, N without -
+# because a stampede gate does not make the producer faster, it makes it run
+# fewer times. The producer is DeriveFromFile (a real disk read with O_DIRECT
+# plus a byte scan), NOT a Sleep, so the cost is real work.
+#
+# Two runs, because they price two different things: the page-cached file is
+# ~1 ms of CPU scan (still enough to show the count), and the 64 MiB O_DIRECT
+# file is a real disk read (~52 ms) where the stampede is 3.3 SECONDS of work.
+# The file is built once here; it is gitignored (build/).
+$(RELEASE_BIN)/cache-fill-bench: $(EXAMPLES)/cache_fill_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/work -Fu$(SRC)/config \
+>     -Fu$(SRC)/log -Fu$(SRC)/events -Fu$(SRC)/cluster -Fu$(SRC)/cache \
+>     -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/cache_fill_bench.pas
+
+cache-fill-bench: $(RELEASE_BIN)/cache-fill-bench
+> @mkdir -p build/bench
+> @[ -f build/bench/fill-64mb.bin ] || dd if=/dev/zero of=build/bench/fill-64mb.bin bs=1M count=64 2>/dev/null
+> @[ -f build/bench/static-1048576.bin ] || dd if=/dev/zero of=build/bench/static-1048576.bin bs=1024 count=1024 2>/dev/null
+> @echo '--- page-cached 1 MiB (CPU scan, ~1 ms a run) ---'
+> @$(RELEASE_BIN)/cache-fill-bench build/bench/static-1048576.bin 64 20
+> @echo
+> @echo '--- 64 MiB with O_DIRECT (real disk, ~52 ms a run) ---'
+> @$(RELEASE_BIN)/cache-fill-bench build/bench/fill-64mb.bin 64 10 direct
+
 # TWO REAL PROCESSES EXCHANGING AN EVENT. The last unverified claim in Events,
 # and an example rather than a test because a forked fpcunit test hangs the
 # runner. Needs the mbedTLS flags because it links the server (the reactor), not

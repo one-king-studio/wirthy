@@ -601,6 +601,55 @@ Pulsar and RabbitMQ are three orders of magnitude away and are not our class.
 The `make bench` phases (HTTP) do not cover the queue — this target is
 separate, like `bus-bench` and `log-bench`.
 
+## The cache-fill gate (`make cache-fill-bench`, 2026-12-23)
+
+`examples/cache_fill_bench.pas` — **in-process: no socket, no reactor, no HTTP.**
+The floor the gate is measured against, like the queue's in-process store arm.
+N callers miss one key at once; the gate makes one of them the leader and the
+other N-1 waiters.
+
+**The headline is a COUNT, not a ratio.** A stampede gate does not make the
+producer faster — it makes it run **fewer times**. `producer runs / burst` is
+1.00 with the gate and 64.00 without, and that integer has no noise in it.
+
+**The producer is `DeriveFromFile`, not a Sleep**: open the file, read it in
+256 KiB chunks, scan every byte counting lines and printable characters. Real
+I/O (with `O_DIRECT` defeating the page cache, and a `direct_io=yes` note that
+makes a silent cache hit impossible) and real CPU. It is the same function the
+`/file` route offloads, so a number here is comparable with `blocking-io.md`.
+
+64 callers, 20 bursts (page-cached) / 10 bursts (O_DIRECT):
+
+| | gate ON | gate OFF |
+| --- | ---: | ---: |
+| **producer runs / burst** | **1.00** | **64.00** |
+| 1 MiB, page-cached (~1.3 ms a run) — p50 burst | **1.46 ms** | 52.08 ms |
+| 64 MiB, `O_DIRECT` (~52 ms a run) — p50 burst | **52.14 ms** | 3,335 ms |
+| 64 MiB, `O_DIRECT` — mean burst | **52.39 ms** | 3,333 ms |
+| waiter wakes per burst | 63 | 0 (no gate) |
+
+The 64 MiB row is the stampede stated plainly: **64 callers × one real 52 ms
+disk read = 3.3 seconds of work, and the gate serves all of them in 52 ms.**
+That is 64× less work and ~63.6× less wall time — the ratio is bounded by the
+count, which is the point.
+
+**The gate's own cost, measured directly** (a third arm: N `BeginFill`s and one
+`Complete` on a gate whose wake does nothing): **0.28–0.29 µs per waiter**. So
+a burst of 64 costs the producer once (52.1 ms) **+ 0.02 ms of gate**.
+
+That arm exists because the first attempt tried to *derive* the overhead by
+subtracting one producer sample from a burst mean — and got **−1.80 µs**, a
+negative number, because a single 0.97 ms sample is not the mean of a 0.86 ms
+burst. A derived number that can be negative is not a measurement; measure the
+thing directly.
+
+**What this is not.** It is not an HTTP measurement — there is no route, no
+park seam and no `wrk` row (that is `Cache_Fill`'s separately tracked consumer).
+It is not a database either: a warm SQLite point query on this box measured
+**0.007 ms** (and a 2000-row aggregate 0.139 ms), which is too cheap to show a
+stampede — a database producer would need a deliberately heavy query, and then
+the framing would be about the query, not the cache.
+
 ## Binary size
 
 Release, `-O2 -CX -XX -Xs`: baseline 129 KB, + mbedTLS 299 KB, minimal reactor
