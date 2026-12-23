@@ -211,6 +211,7 @@ var
   Th: TWorkerThread;
   C, C2: TPeer;
   Seconds, Arg, I: Integer;
+  Refused: Integer;
   BindHost, QPath, Wire, Got: string;
   Kind: Char;
   T0, T1: Int64;
@@ -259,18 +260,29 @@ begin
     Job := Default(TQueueJob);
     Job.Queue := 'bench';
     Job.Payload := 'payload';
+    Refused := 0;
     T0 := NowNs;
     Cmds := 0;
     Deadline := GetTickCount64 + Seconds * 1000;
     while Int64(GetTickCount64) < Deadline do
     begin
-      Store.Push(Job, Id);
+      { STOP AT THE BOUND. MaxPending refuses after 100,000 jobs, and a loop
+        that kept calling would price the REFUSAL (qrFull at once) rather than
+        a Push - which read 1.9M jobs/s for a store that inserts at ~90k. }
+      if Store.Push(Job, Id) <> qrOk then
+      begin
+        Inc(Refused);
+        Break;
+      end;
       Inc(Cmds);
     end;
     Elapsed := (NowNs - T0) / 1e9;
     WriteLn(Format('store PUSH in-proc:  %.0f jobs/s  (%d in %.2fs, ' +
       '%.0f us each)', [Cmds / Elapsed, Cmds, Elapsed,
       Elapsed * 1e6 / Cmds]));
+    if Refused > 0 then
+      WriteLn(Format('  (stopped at MaxPending=%d after %.2fs - the bound ' +
+        'refused, so no further push is priced)', [SCfg.MaxPending, Elapsed]));
   finally
     Store.Free;
   end;
@@ -346,24 +358,25 @@ begin
 
   { ---- 4. BPOP wakeup: a parked consumer answered by a PUSH -------------- }
   { A SECOND connection parks on BPOP; this one pushes; the time from the push
-    to the parked consumer's reply is the waiter registry's latency. }
+    to the parked consumer's reply is the waiter registry's latency.
+
+    A SEPARATE QUEUE NAME, so it starts EMPTY. Draining the backlog was the
+    first version and it hung: a POP LEASES its job for VisibilityMs (30 s by
+    default), so a drain slower than that lease reaps its own jobs and
+    re-delivers them - a loop that never terminates, and it grew with the
+    backlog the faster push became. An empty queue needs no drain at all. }
   C2 := ConnectTo(W.BoundPort);
-  { Drain the backlog first so the parked pop is on an EMPTY queue. A POP
-    answers `*3` (a job) or `$-1` (nothing ready) - the MARKER tells them
-    apart, because both return an empty body string. }
-  repeat
-    PeerSend(C, Cmd(['POP', 'bench']));
-    Got := PeerReply(C, Kind);
-  until Kind = '$';   { the nil bulk: the queue is empty }
 
   SampleCount := 200;
   SetLength(Samples, SampleCount);
   for Arg := 0 to SampleCount - 1 do
   begin
-    PeerSend(C2, Cmd(['BPOP', 'bench', '5000']));
+    { THE WAKE QUEUE IS EMPTY, so the BPOP parks immediately and the only
+      thing measured is the push -> parked-consumer round trip. }
+    PeerSend(C2, Cmd(['BPOP', 'wake', '5000']));
     Sleep(2);
     T0 := NowNs;
-    PeerSend(C, Cmd(['PUSH', 'bench', 'wake']));
+    PeerSend(C, Cmd(['PUSH', 'wake', 'w']));
     PeerReply(C, Kind);
     PeerReply(C2, Kind);
     Samples[Arg] := NowNs - T0;

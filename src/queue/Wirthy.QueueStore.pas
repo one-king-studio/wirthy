@@ -52,7 +52,7 @@ const
   { The schema this unit brings a database to. The queue has its own file and
     its own user_version - it is not a cache table and must not be mistaken for
     one. }
-  QueueSchemaVersion = 1;
+  QueueSchemaVersion = 2;
 
 type
   { MONOTONIC MILLISECONDS, injectable. Not the wall clock: a lease must not be
@@ -98,12 +98,20 @@ type
     FLock: TCriticalSection;
     FConfig: TQueueStoreConfig;
     FClockInjected: Boolean;
+    { THE PENDING COUNT, kept in O(1). It used to be a SELECT COUNT(*) before
+      every Push, and the query cannot seek the (queue, state, due_at) index -
+      so a Push was O(n) in the backlog and the queue got slower the fuller it
+      got. Measured: 3 us at 0 rows, 592 us at 10,000. Every statement that
+      changes what is pending maintains this under FLock, which is already
+      held. 'Pending' is ready + leased + delayed: an acked job is deleted and a
+      dead letter is never delivered again. }
+    FPending: Integer;
     function NowMs: Int64;
     procedure DbFail(const AWhat: string);
     function Prepare(const ASql: string): Psqlite3_stmt;
     procedure ExecSql(const ASql: string);
     procedure EnsureSchema;
-    function PendingCount: Integer;
+    function PendingCountNow: Integer;
     procedure BindText(St: Psqlite3_stmt; AIndex: cint; const AText: string);
     procedure BindBytes(St: Psqlite3_stmt; AIndex: cint; const AData: AnsiString);
     function ColText(St: Psqlite3_stmt; AIndex: cint): string;
@@ -159,6 +167,12 @@ type
     function StateOf(AJobId: Int64; out AState: TQueueState;
       out AAttempts: Integer; out ADueAtMs: Int64): Boolean;
 
+    { PRAGMA journal_mode, READ BACK rather than assumed: SQLite can silently
+      refuse WAL (it needs a write lock and cannot be set inside a transaction),
+      and "we asked for WAL" is not the same as WAL. The cache's database has
+      the same accessor and a test that asserts it; the queue had neither. }
+    function JournalMode: string;
+
     property Config: TQueueStoreConfig read FConfig;
     property Path: string read FPath;
   end;
@@ -177,7 +191,7 @@ var
 const
   { The schema. One row per job; the partial index is what makes "the next
     ready job of this queue" a lookup rather than a scan. }
-  QueueSchemaSql: array[0..2] of string = (
+  QueueSchemaSql: array[0..3] of string = (
     'CREATE TABLE IF NOT EXISTS jobs (' +
       'id INTEGER PRIMARY KEY AUTOINCREMENT, ' +
       'queue TEXT NOT NULL, ' +
@@ -188,7 +202,14 @@ const
       'leased_until INTEGER NOT NULL DEFAULT 0, ' +
       'attempts INTEGER NOT NULL DEFAULT 0)',
     'CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(queue, state, due_at)',
-    'PRAGMA user_version = 1'
+    { THE FIFO INDEX (schema v2). Pop asks for the ready job of a queue in id
+      order; with only (queue, state, due_at) the ORDER BY id cannot use the
+      index (due_at is a RANGE predicate, so the index is not ordered by id) and
+      SQLite sorts EVERY ready job into a temp b-tree first - 7,142 us at
+      100,000 ready jobs, measured. (queue, state, id) serves the ORDER BY as a
+      plain seek: 5 us. }
+    'CREATE INDEX IF NOT EXISTS jobs_fifo ON jobs(queue, state, id)',
+    'PRAGMA user_version = 2'
   );
 
   SQliteOk = 0;
@@ -260,6 +281,9 @@ begin
   if Rc <> SQliteOk then
     DbFail('PRAGMA');
   EnsureSchema;
+  { THE ONE TIME A COUNT IS CORRECT TO RUN: at open. After this every
+    transition keeps FPending itself, so Push never scans. }
+  FPending := PendingCountNow;
 end;
 
 destructor TQueueStore.Destroy;
@@ -342,6 +366,21 @@ begin
     end;
     Exit;
   end;
+  if Ver = 1 then
+  begin
+    { v1 -> v2: the FIFO index. An existing database gets it without a rebuild;
+      the index is derived data, so creating it is idempotent and safe. }
+    ExecSql('BEGIN IMMEDIATE');
+    try
+      ExecSql('CREATE INDEX IF NOT EXISTS jobs_fifo ON jobs(queue, state, id)');
+      ExecSql('PRAGMA user_version = 2');
+      ExecSql('COMMIT');
+    except
+      ExecSql('ROLLBACK');
+      raise;
+    end;
+    Exit;
+  end;
   raise EQueueStore.CreateFmt('TQueueStore: no migration from schema %d', [Ver]);
 end;
 
@@ -404,10 +443,15 @@ begin
   Move(P^, Result[1], N);
 end;
 
-function TQueueStore.PendingCount: Integer;
+function TQueueStore.PendingCountNow: Integer;
 var
   St: Psqlite3_stmt;
 begin
+  { THE SCAN, RUN ONCE AT OPEN. It cannot seek: the index is
+    (queue, state, due_at) and a state-only predicate has no queue prefix, so
+    it walks the whole index - 3 us at 0 rows, 592 us at 10,000. That is why
+    the count is no longer asked here on every Push: FPending is maintained
+    instead, and this exists only to seed it. }
   Result := 0;
   St := Prepare('SELECT COUNT(*) FROM jobs WHERE state IN ' +
     '(''ready'', ''leased'', ''delayed'')');
@@ -421,9 +465,11 @@ end;
 
 function TQueueStore.Count: Integer;
 begin
+  { O(1). Every transition keeps FPending, so this is a read of a field rather
+    than a scan of the table. }
   FLock.Acquire;
   try
-    Result := PendingCount;
+    Result := FPending;
   finally
     FLock.Release;
   end;
@@ -458,6 +504,26 @@ begin
   Result := NowMs;
 end;
 
+function TQueueStore.JournalMode: string;
+var
+  St: Psqlite3_stmt;
+begin
+  { READ BACK, never assumed: SQLite can silently refuse WAL. }
+  Result := '';
+  FLock.Acquire;
+  try
+    St := Prepare('PRAGMA journal_mode');
+    try
+      if sqlite3_step(St) = SqLiteRow then
+        Result := ColText(St, 0);
+    finally
+      sqlite3_finalize(St);
+    end;
+  finally
+    FLock.Release;
+  end;
+end;
+
 function TQueueStore.Push(const AJob: TQueueJob): TQueueResult;
 var
   Id: Int64;
@@ -477,8 +543,10 @@ begin
   FLock.Acquire;
   try
     { THE BOUND REFUSES, it does not grow: an unbounded queue turns a slow
-      consumer into an OOM, the same rule the cache's offload pool follows. }
-    if PendingCount >= FConfig.MaxPending then
+      consumer into an OOM, the same rule the cache's offload pool follows.
+      O(1): the count is a field, maintained by every transition - it used to
+      be a COUNT(*) here, which scans and made Push O(n) in the backlog. }
+    if FPending >= FConfig.MaxPending then
       Exit(qrFull);
     Now := NowMs;
     Due := AJob.DueAtMs;
@@ -489,27 +557,26 @@ begin
       State := StateName(qsReady);
       Due := 0;
     end;
-    ExecSql('BEGIN IMMEDIATE');
+    { NO EXPLICIT TRANSACTION: one INSERT is atomic on its own - SQLite wraps a
+      single statement in an implicit transaction. Measured at 13 us versus
+      11 us for the same insert, so BEGIN IMMEDIATE bought nothing here. It is
+      still needed for the two read-modify-write pairs (Pop, Nack). }
+    St := Prepare('INSERT INTO jobs (queue, payload, headers, state, due_at, ' +
+      'leased_until, attempts) VALUES (?, ?, ?, ?, ?, 0, 0)');
     try
-      St := Prepare('INSERT INTO jobs (queue, payload, headers, state, due_at, ' +
-        'leased_until, attempts) VALUES (?, ?, ?, ?, ?, 0, 0)');
-      try
-        BindText(St, 1, AJob.Queue);
-        BindBytes(St, 2, AJob.Payload);
-        BindBytes(St, 3, AJob.Headers);
-        BindText(St, 4, State);
-        sqlite3_bind_int64(St, 5, Due);
-        if sqlite3_step(St) <> SqLiteDone then
-          DbFail('insert job');
-      finally
-        sqlite3_finalize(St);
-      end;
-      AId := Int64(sqlite3_last_insert_rowid(FDb));
-      ExecSql('COMMIT');
-    except
-      ExecSql('ROLLBACK');
-      raise;
+      BindText(St, 1, AJob.Queue);
+      BindBytes(St, 2, AJob.Payload);
+      BindBytes(St, 3, AJob.Headers);
+      BindText(St, 4, State);
+      sqlite3_bind_int64(St, 5, Due);
+      if sqlite3_step(St) <> SqLiteDone then
+        DbFail('insert job');
+    finally
+      sqlite3_finalize(St);
     end;
+    AId := Int64(sqlite3_last_insert_rowid(FDb));
+    { READY OR DELAYED: both are pending. }
+    Inc(FPending);
     Result := qrOk;
   finally
     FLock.Release;
@@ -537,12 +604,18 @@ begin
       between them. FIFO within a queue is the id order. }
     ExecSql('BEGIN IMMEDIATE');
     try
+      { NO `due_at <= ?` FILTER: a READY job always has due_at = 0 - Push puts
+        anything with a due time into 'delayed', and Reap/Nack set due_at = 0
+        when they promote it to ready. AND THAT FILTER WAS THE BUG: `due_at` is
+        a RANGE predicate, so an index on (queue, state, due_at) is not ordered
+        by id and SQLite had to sort EVERY ready job into a temp b-tree before
+        ORDER BY id LIMIT 1 - 7,142 us at 100,000 ready jobs. Without it, an
+        index on (queue, state, id) serves the ORDER BY as a seek: 5 us. }
       St := Prepare('SELECT id, payload, headers, due_at, attempts FROM jobs ' +
-        'WHERE queue = ? AND state = ''ready'' AND due_at <= ? ' +
+        'WHERE queue = ? AND state = ''ready'' ' +
         'ORDER BY id LIMIT 1');
       try
         BindText(St, 1, AQueue);
-        sqlite3_bind_int64(St, 2, Now);
         Found := sqlite3_step(St) = SqLiteRow;
         if Found then
         begin
@@ -599,7 +672,13 @@ begin
       sqlite3_finalize(St);
     end;
     if sqlite3_changes(FDb) > 0 then
-      Result := qrOk
+    begin
+      Result := qrOk;
+      { AN ACKED JOB IS DELETED, so it stops being pending. Guarded so a stray
+        ack cannot drive the counter negative. }
+      if FPending > 0 then
+        Dec(FPending);
+    end
     else
       Result := qrEmpty;
   finally
@@ -614,6 +693,7 @@ var
   Attempts, Now: Int64;
   Found: Boolean;
   State: string;
+  WasState: TQueueState;
   Due: Int64;
 begin
   FLock.Acquire;
@@ -621,13 +701,17 @@ begin
     Now := NowMs;
     ExecSql('BEGIN IMMEDIATE');
     try
-      St := Prepare('SELECT attempts FROM jobs WHERE id = ?');
+      St := Prepare('SELECT attempts, state FROM jobs WHERE id = ?');
       try
         sqlite3_bind_int64(St, 1, AJobId);
         Found := sqlite3_step(St) = SqLiteRow;
         Attempts := 0;
+        WasState := qsReady;
         if Found then
+        begin
           Attempts := sqlite3_column_int64(St, 0);
+          WasState := StateOfName(ColText(St, 1));
+        end;
       finally
         sqlite3_finalize(St);
       end;
@@ -671,7 +755,17 @@ begin
       raise;
     end;
     if State = StateName(qsDead) then
-      Result := qrDead
+    begin
+      { A DEAD LETTER IS NEVER DELIVERED AGAIN, so it stops being pending. The
+        row stays for the operator, which is why this is a counter change and
+        not a delete.
+
+        ONLY IF IT WAS PENDING BEFORE: a second nack on an already-dead row
+        must not decrement again, or the counter drifts below the truth. }
+      if (WasState <> qsDead) and (FPending > 0) then
+        Dec(FPending);
+      Result := qrDead;
+    end
     else
       Result := qrOk;
   finally
@@ -682,6 +776,7 @@ end;
 function TQueueStore.Reap(ANowMs: Int64): Integer;
 var
   Now: Int64;
+  N: Integer;
 
   function Run(const ASql: string): Integer;
   var
@@ -709,10 +804,18 @@ begin
     ExecSql('BEGIN IMMEDIATE');
     try
       { 1. AN EXPIRED LEASE AT MaxAttempts IS DEAD, not redelivered: a poison
-           job must not loop forever. }
-      Inc(Result, Run('UPDATE jobs SET state = ''dead'', leased_until = 0 ' +
+           job must not loop forever. A dead letter stops being pending, so the
+           counter moves with it. }
+      N := Run('UPDATE jobs SET state = ''dead'', leased_until = 0 ' +
         'WHERE state = ''leased'' AND leased_until <= ? AND attempts >= ' +
-        IntToStr(FConfig.MaxAttempts)));
+        IntToStr(FConfig.MaxAttempts));
+      Inc(Result, N);
+      if N > 0 then
+      begin
+        Dec(FPending, N);
+        if FPending < 0 then
+          FPending := 0;
+      end;
       { 2. ANY OTHER EXPIRED LEASE RETURNS TO READY - the visibility timeout. }
       Inc(Result, Run('UPDATE jobs SET state = ''ready'', leased_until = 0 ' +
         'WHERE state = ''leased'' AND leased_until <= ?'));

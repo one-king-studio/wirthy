@@ -47,6 +47,15 @@ type
     procedure QueuesAreIndependent;
     { A job pushed with a future due time is not poppable until it is due. }
     procedure AJobWithAFutureDueTimeIsNotPoppableUntilThen;
+    { WAL IS READ BACK, NEVER ASSUMED. The cache's database has this test and
+      the queue did not: a queue that silently fell back to journal_mode=delete
+      would pass every other test here. }
+    procedure TheDatabaseIsInWalMode;
+    { THE PENDING COUNTER IS O(1) AND ACCURATE: it is maintained by every
+      transition rather than counted, so its transitions are asserted - push,
+      ack, dead-letter, reap, and a reopen that seeds it from the table. }
+    procedure ThePendingCountFollowsEveryTransition;
+    procedure AReopenedStoreSeedsItsPendingCountFromTheTable;
   end;
 
 implementation
@@ -360,6 +369,85 @@ begin
   AssertEquals('and now it pops', Ord(qrOk),
     Ord(FStore.Pop('default', 0, Got)));
   AssertEquals('with its payload', 'later', Got.Payload);
+end;
+
+procedure TQueueStoreTest.TheDatabaseIsInWalMode;
+begin
+  { READ BACK, never assumed. SQLite can silently refuse WAL - it needs a write
+    lock and cannot be set inside a transaction - so "we asked for WAL" is not
+    the same as WAL, which is why the cache's database reads it back too. }
+  AssertEquals('the journal mode is wal', 'wal', LowerCase(FStore.JournalMode));
+end;
+
+procedure TQueueStoreTest.ThePendingCountFollowsEveryTransition;
+var
+  Id: Int64;
+  Got: TQueueJob;
+  Arg: Integer;
+begin
+  { THE PENDING COUNT IS A FIELD NOW: every transition maintains it. A missed
+    one drifts silently - Count would be wrong and MaxPending would refuse at
+    the wrong moment - so each transition is asserted. }
+  AssertEquals('an empty queue', 0, FStore.Count);
+
+  FStore.Push(Job('a'), Id);
+  AssertEquals('a push is pending', 1, FStore.Count);
+  FStore.Push(Job('b'), Id);
+  AssertEquals('two', 2, FStore.Count);
+
+  { A LEASE IS STILL PENDING: the job is out with a consumer, not finished. }
+  AssertEquals('leased', Ord(qrOk), Ord(FStore.Pop('default', 0, Got)));
+  AssertEquals('a leased job is still pending', 2, FStore.Count);
+
+  { AN ACK IS NOT: the row is deleted. }
+  AssertEquals('acked', Ord(qrOk), Ord(FStore.Ack(Got.Id)));
+  AssertEquals('an acked job is no longer pending', 1, FStore.Count);
+
+  { A NACK THAT DEAD-LETTERS IS NOT EITHER - the row stays, but it will never
+    be delivered again. ATTEMPTS MOVE ON POP, NOT ON NACK, so each delivery is
+    a pop followed by a nack; the third nack is the one that reaches
+    MaxAttempts (3). }
+  Id := 0;
+  for Arg := 1 to 3 do
+  begin
+    AssertEquals('delivered', Ord(qrOk), Ord(FStore.Pop('default', 0, Got)));
+    if Arg < 3 then
+      AssertEquals('nacked, still retryable', Ord(qrOk),
+        Ord(FStore.Nack(Got.Id, 0)))
+    else
+      AssertEquals('the third nack dead-letters it', Ord(qrDead),
+        Ord(FStore.Nack(Got.Id, 0)));
+  end;
+  AssertEquals('a dead letter is not pending', 0, FStore.Count);
+
+  { AND A SECOND NACK ON AN ALREADY-DEAD ROW MUST NOT DRIFT THE COUNTER: it
+    was not pending before, so it is not decremented again. }
+  AssertEquals('stays dead', Ord(qrDead), Ord(FStore.Nack(Got.Id, 0)));
+  AssertEquals('and the counter did not drift', 0, FStore.Count);
+end;
+
+procedure TQueueStoreTest.AReopenedStoreSeedsItsPendingCountFromTheTable;
+var
+  Id: Int64;
+  Got: TQueueJob;
+begin
+  { THE ONE TIME A COUNT IS RUN: at open, to seed the field. A reopened store
+    must agree with what is in the table - pending rows, not acked ones. }
+  FStore.Push(Job('keep'), Id);
+  FStore.Push(Job('ack'), Id);
+  FStore.Pop('default', 0, Got);
+  FStore.Ack(Got.Id);
+  AssertEquals('one pending before the close', 1, FStore.Count);
+
+  Reopen;
+
+  AssertEquals('and one pending after the reopen', 1, FStore.Count);
+  { THE COUNTER STILL MOVES AFTER A REOPEN: the seeding is not the end of it. }
+  FStore.Push(Job('another'), Id);
+  AssertEquals('a push after the reopen', 2, FStore.Count);
+  FStore.Pop('default', 0, Got);
+  FStore.Ack(Got.Id);
+  AssertEquals('and an ack after it', 1, FStore.Count);
 end;
 
 initialization
