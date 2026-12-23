@@ -2,14 +2,44 @@
 
 **An AI-native runtime and framework for Free Pascal.**
 
-One binary. No package manager, no installer, no runtime dependency. A non-blocking
-reactor that holds 10,000 concurrent connections on a single thread, clusters
-across processes natively, and ships with a harness that lets your AI live inside
-your application instead of observing it from the outside.
+**One binary. No package manager, no installer, no runtime dependency.** A
+non-blocking reactor that holds **10,000 concurrent connections on a single
+thread** — and on the same loop, in the same process, a **RESP cache server**, a
+**durable queue**, a **cross-process event bus** and a **logger**. HTTP is one
+tenant of the reactor, not its landlord.
 
-A framework for **any non-blocking Pascal application** — a web server, a cache,
-a database, an event bus. Anything that speaks a protocol gets the same runtime
-underneath, and batteries to match.
+A **1.66 MB** binary, with no external service to install.
+
+```sh
+make release
+./build/release/bin/wirthy-server --port 8080
+```
+
+---
+
+## What it does, measured
+
+Every figure below is reproducible from the record in
+[`docs/research/benchmarks.md`](docs/research/benchmarks.md) — all by a
+`make bench` phase except the one marked †.
+
+| | |
+| --- | ---: |
+| **10,000 connections, one thread** | **0 failures**, 31.8 MB (~3.2 KB/conn) |
+| Requests/sec, constant route, 1 worker | **82,761** |
+| Requests/sec, 2 / 4 workers | **160,534** / **196,027** |
+| Requests/sec, **6 workers** (peak) | **335,466** |
+| **TLS** at 10,000 connections, one thread | **0 failures**, 279.6 MB |
+| TLS cost per request | **−25%** |
+| **Cache** — RESP, 20 commands, RESP2/RESP3 | **78,541** req/s on `/cache` 1 KiB |
+| **Cache at 8 workers**, pipelined SET † | **2.04 M** cmd/s |
+| **Queue** — durable, SQLite/WAL | **48.2k** push/s in-process |
+| Queue `BPOP` wakeup, push → parked consumer | **p50 164 µs** |
+| **Cache-fill gate** — stampede coalescing | **1 producer run** instead of **64** |
+| Release binary | **1.66 MB** |
+
+† from the Redis / Go / Node comparison, which is a separate measurement rather
+than a `make bench` phase. The queue and cache-fill rows are phases 7 and 8.
 
 ---
 
@@ -33,26 +63,37 @@ Three consequences:
 - **Infrastructure is the feature.** Clustering is not a process manager bolted
   on: the supervisor is itself a reactor. One thread does 10,000 connections, so
   scaling is adding processes.
-- **A runtime you can drive while it runs.** A harness that hooks the runtime's
-  seams and takes commands from outside, so an AI can live inside a live process.
+- **Batteries you do not have to buy.** No Redis, no broker, no sidecar: cache,
+  queue, events and logging are libraries in the same binary.
 
 ---
 
-## The numbers
+## One binary, the whole stack
 
-**From the HTTP web-server example.**
+Most systems stitch infrastructure together from outside: a Redis for the cache,
+a broker for the queue, a Postgres for the data. That is a lot of moving parts —
+and most applications need none of it.
 
-| | |
-| --- | ---: |
-| 10,000 connections, **one thread** | 0 failures, 27.9 MB (~2.8 KB/conn) |
-| Requests/sec, constant route | ~101,000 (`/health`, release build) |
-| Requests/sec, 6 workers | ~328,000 |
-| TLS at 10,000 connections | 0 failures, ~44.8 KB/conn, one thread |
-| Zero-copy 1 MiB file | 5.43 GB/s, flat 5.5 MB RSS |
-| Release binary | ~1.6 MB (demo app) |
+| Library | What it is |
+| --- | --- |
+| `src/cache` | **A RESP server on the reactor.** 20 commands, RESP2/RESP3, TTLs on an injected clock, a hard byte bound enforced by refusal, a sampled-LRU eviction waterfall, and a disk/hybrid tier on vendored SQLite (WAL). `redis-cli` talks to it. **Zero `http` dependency** — a compile gate proves it. |
+| `src/cache` fill gate | **Stampede protection, as a library primitive.** On a miss, one caller produces the value and every concurrent caller parks and is answered from the same fill — **1 producer run where a naive route makes 64**. |
+| `src/queue` | **A durable work queue** on the same reactor: at-least-once delivery, visibility leases, delayed retry, dead-letter, and a **blocking pop that parks the connection** (no thread, no poll). |
+| `src/events` | **A cross-process event bus** — one socketpair per worker, routed by a supervisor that is itself a reactor. At-most-once, drop-and-count. |
+| `src/log` | **Fire-and-forget logging** — a bounded queue drained once per reactor turn, so no sink ever runs on the loop's stack. |
+| `src/cluster` | **Fork, shared listener (`SO_REUSEPORT`), worker supervision and restart** — protocol-agnostic, so a cache or a queue clusters without HTTP. |
+| `src/net` + `src/http` | The reactor core and HTTP: parser, router (**104 ns/match, flat to 10k routes**), middleware, lifecycle, WebSocket, TLS as a protocol decorator. |
 
-Every figure has a `make bench` phase that reproduces it — see
-[`docs/research/benchmarks.md`](docs/research/benchmarks.md).
+The same loop that serves HTTP carries the cache, the queue and the bus. Own all
+of it, and the pieces stop being services and become **libraries in the same
+binary**.
+
+The end state is a **single deployable**: the server, the cache, the queue, the
+bus, the logger — and, on the same vendored SQLite, the data. That covers **80%+
+of the applications that exist** with no external service to install.
+
+This is the Cloudflare move — dogfood your own platform — applied to a single
+binary.
 
 ---
 
@@ -61,49 +102,35 @@ Every figure has a `make bench` phase that reproduces it — see
 | | |
 | --- | --- |
 | **Reactor core** — accept, slots, epoll/poll, protocol seam | ✔ |
-| **HTTP** — parser, router (104 ns/match, flat to 10k routes), middleware, lifecycle | ✔ |
-| **TLS** — mbedTLS, wrapped around the protocol as a decorator; every body goes through a bounded buffer, so nothing bypasses encryption | ✔ |
-| **WebSocket** — RFC 6455, Autobahn-clean | ✔ |
-| **Clustering** — `SO_REUSEPORT`, supervisor-as-reactor, worker restarts | ✔ |
-| **Serialization** — `TValue` with RESP3 and JSON codecs | ✔ |
-| **Event bus** — cross-process, supervisor-routed, at-most-once | ✔ |
+| **HTTP** — parser, router, middleware, lifecycle, streaming | ✔ |
+| **TLS** — mbedTLS, a decorator around the protocol; every body goes through a bounded buffer | ✔ |
+| **WebSocket** — RFC 6455 framing, reassembly, UTF-8 validation, 17 compliance tests | ✔ |
+| **Clustering** — `SO_REUSEPORT`, supervisor-as-reactor, worker restarts, a SIGCHLD self-pipe | ✔ |
+| **Serialization** — `TSerializable` with RESP3, JSON and TOML codecs | ✔ |
+| **Cache** — the RESP server, memory + SQLite disk tier, eviction waterfall, sharding | ✔ |
+| **Cache fill gate** — stampede coalescing (1 producer run vs 64) | ✔ |
+| **Queue** — durable, leased, retrying, dead-lettering, blocking pop | ✔ |
+| **Event bus** — cross-process, supervisor-routed | ✔ |
 | **Logging** — fire-and-forget, bounded queue, per-turn drain | ✔ |
-| **DI container / config** — scopes, boot-time resolution | ✔ |
-| **Database, auth, cache, queue, sessions, storage, views, validation** | next |
+| **DI container / config / routing** — scopes, boot-time resolution | ✔ |
+| **Validation, storage, database, session, auth, views** | next — see [`ROADMAP.md`](ROADMAP.md) |
 | **The harness** | next — see below |
+
+**1,193 tests**, plus a leak gate, three isolation gates (the async core, the
+cache and the queue each compile with only their own dependencies) and a boot
+smoke that starts the real binary — all under one command: `make check`.
 
 ---
 
 ## The road to parity
 
-- **Already ahead:** the concurrency model and clustering. Neither Laravel nor a
-  thread-per-request server gives you 10,000 connections on one thread.
-- **Parity planned:** database access, auth, cache, queues, sessions, storage,
-  views, validation. See [`ROADMAP.md`](ROADMAP.md).
+- **Already ahead:** the concurrency model, clustering, and the battery set.
+  Neither Laravel nor a thread-per-request server gives you 10,000 connections
+  on one thread — or a RESP cache, a queue and a bus in the same binary.
+- **Parity planned:** database access, auth, sessions, storage, views,
+  validation. See [`ROADMAP.md`](ROADMAP.md).
 - **Ahead on a new layer:** the harness. Nothing comparable exists in either
   ecosystem.
-
----
-
-## One binary, the whole stack
-
-Most systems stitch infrastructure together from outside: a Redis for the cache, a
-broker for the queue, a Postgres for the data. That is a lot of moving parts — and
-most applications need none of it.
-
-The same loop that serves HTTP can carry a RESP cache, an event bus and a queue.
-The supervisor already is a reactor; the log drain already runs on the loop. Own
-all of it, and the pieces stop being services and become **libraries in the same
-binary**.
-
-The end state is a **single deployable**: the server, the cache, the queue, the
-bus, the logger — and, once SQLite is embedded, the database. That covers **80%+
-of the applications that exist** with no external service to install.
-
-This is the Cloudflare move — dogfood your own platform — applied to a single
-binary.
-
-*SQLite is not vendored yet.*
 
 ---
 
@@ -129,8 +156,8 @@ and years ahead on it.
 make release
 ./build/release/bin/wirthy-server --port 8080
 
-make bench    # the complete benchmark set
-make check    # tests, leak gate, isolation gate, boot smoke
+make bench    # the complete benchmark set — ten phases
+make check    # tests, leak gate, isolation gates, boot smoke
 ```
 
 A route is one line:
@@ -147,9 +174,9 @@ begin
 end;
 ```
 
-Streamed bodies, static files served through a bounded buffer (no `sendfile`)
-and an offload hook for work that must not block the loop are in
-[`docs/features/`](docs/features/).
+Streamed bodies, static files served through a bounded buffer, an offload hook
+for work that must not block the loop, and **a handler that answers LATER** — the
+seam the cache-aside route uses — are in [`docs/features/`](docs/features/).
 
 ---
 
@@ -157,10 +184,10 @@ and an offload hook for work that must not block the loop are in
 
 > A library may use the libraries **above it** in a list, and nothing below it.
 
-Seventeen libraries, one direction, enforced by a test that parses every `uses`
-clause. The payoff: `src/http` lifts out with no server, `src/events` runs with no
-HTTP, and the async core is compiled alone to prove it depends on nothing
-of ours.
+**Nineteen libraries, one direction**, enforced by a test that parses every
+`uses` clause. The payoff: `src/http` lifts out with no server, `src/events` runs
+with no HTTP, `src/cache` compiles with no HTTP in its closure, and the async core
+is compiled alone to prove it depends on nothing of ours.
 
 ---
 
@@ -225,9 +252,9 @@ Software* reads like a manifesto for this project:
 > **Power through simplicity, simplicity through generality.**
 
 That is the standard this project is held to, and it is measurable here: a
-~1.6 MB binary serving 10,000 connections on a thread, a dependency order enforced
-by a test rather than a convention, no ORM and no scaffolding — abstractions that
-save typing rather than remove a limitation.
+**1.66 MB** binary serving **10,000 connections on a thread**, a dependency order
+enforced by a test rather than a convention, no ORM and no scaffolding —
+abstractions that save typing rather than remove a limitation.
 
 The same essay noted the industry prefers "20% design, 80% debugging" because it
 ships sooner. This project is spec-first for that reason: nothing is built until
@@ -239,10 +266,11 @@ its `FEATURE.md` exists, and nothing is done until the gate passes.
 
 **MIT** — see [`LICENSE`](LICENSE). Use it, change it, ship it; keep the notice.
 
-One dependency is not ours: **mbedTLS 3.6.7** (TLS), which is fetched into
-`deps/` rather than committed, and is dual-licensed **Apache-2.0 OR
-GPL-2.0-or-later** — choose either. Everything else in `src/` is this project's
-own code, including the Async Core (see below).
+Two dependencies are not ours, both fetched into `deps/` rather than committed:
+**mbedTLS 3.6.7** (TLS, dual-licensed Apache-2.0 OR GPL-2.0-or-later — choose
+either) and **SQLite** (the public domain amalgamation, for the cache's disk tier
+and the queue). Everything else in `src/` is this project's own code, including
+the Async Core (see below).
 
 The Async Core (`src/async/`) was designed after GocciaScript's async machinery
 (MIT) but is a re-implementation against the FPC RTL, not a derivative work —
