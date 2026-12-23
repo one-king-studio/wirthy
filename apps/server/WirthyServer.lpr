@@ -135,6 +135,16 @@ type
       read plus a byte scan through DeriveFromFile. 0 means the configured file
       is not used and the producer is a fixed-size scan. }
     CachedSlowMs: Integer;
+    { THE STORED VALUE'S TTL, in ms. 0 means no deadline - which is what a
+      one-shot benchmark can never price: the FIRST request fills the key and
+      every later one is a hit. A short TTL makes the key RE-EXPIRE UNDER LOAD,
+      which is the realistic stampede (a hot key aging out) and the only way an
+      HTTP row can measure the gate at all. }
+    CachedSlowTtlMs: Int64;
+    { THE CONTRAST ARM: with the gate OFF every caller that misses runs its own
+      producer, which is the stampede. Same route, same producer, one flag -
+      that is what makes the two rows comparable. }
+    FillGateOff: Boolean;
     { HOW MANY TIMES THE PRODUCER ACTUALLY RAN - the headline number. A stampede
       gate does not make the producer faster; it makes it run fewer times, so
       this is an integer with no noise in it and /stats reports it. }
@@ -677,7 +687,12 @@ begin
   if Status = 200 then
   begin
     Inc(App.ProducerRuns);
-    App.FCache.SetValue(Sl(Key), Sl(Body), 0, False, False);
+    { THE TTL, in absolute monotonic ms as the store wants. 0 means never - the
+      rest of the suite's routes do not expire, and a benchmark sets a short one
+      so the key re-expires UNDER LOAD (the realistic stampede, and the only way
+      an HTTP row can price the gate at all). }
+    App.FCache.SetValue(Sl(Key), Sl(Body), App.FCache.ExpireAtMs(
+      App.CachedSlowTtlMs), False, False);
     { WAKE EVERY WAITER: each resumed handler reads the value from the store. }
     App.FFill.Complete(Sl(Key));
     { AND THE LEADER, which is not in the waiter list - Complete answers only
@@ -801,6 +816,15 @@ begin
 
   { A MISS: ASK THE GATE WHO PRODUCES. }
   Inc(FillMisses);
+  if FillGateOff then
+  begin
+    { THE CONTRAST ARM: no gate, so EVERY caller that misses runs its own
+      producer - the stampede, measured with the same route and the same work.
+      Nothing coalesces; each request parks on its own outcome. }
+    RunProducer(Key, ACtx.Slot);
+    AResponse.Await := True;
+    Exit(True);
+  end;
   Role := FFill.BeginFill(K, ACtx.Slot, 0);
   case Role of
     cfLeader:
@@ -1563,6 +1587,10 @@ var
   OffloadMode: Boolean;
   OffloadThreads: Integer;
   DirectMode: Boolean;
+  { /cached-slow's benchmark knobs: the stored value's TTL, and the contrast arm
+    that turns the fill gate off. }
+  CachedTtlMs: Int64;
+  FillGateOff: Boolean;
   { Measurement flags. The 2x2 that settles whether routing or the lifecycle
     observer costs throughput: they were changed together in one commit and then
     blamed on each other. }
@@ -1605,6 +1633,8 @@ begin
   OffloadMode := False;
   OffloadThreads := 4;
   DirectMode := False;
+  CachedTtlMs := 0;
+  FillGateOff := False;
 
   {$ifdef unix}
   { A write to a closed peer raises SIGPIPE, whose DEFAULT ACTION TERMINATES THE
@@ -1752,6 +1782,21 @@ begin
         measured against. }
       OffloadMode := True;
     end
+    else if (Arg = '--cached-ttl') and (I < ParamCount) then
+    begin
+      { THE TTL THE /cached-slow VALUE EXPIRES AFTER, in ms. It exists for the
+        BENCHMARK: with no deadline the first request fills the key and every
+        later one is a hit, so an HTTP row cannot price the gate at all. A short
+        TTL re-expires the key UNDER LOAD, which is the realistic stampede. }
+      Inc(I);
+      CachedTtlMs := StrToInt64Def(ParamStr(I), 0);
+    end
+    else if Arg = '--no-fill-gate' then
+    begin
+      { THE CONTRAST ARM: every caller that misses runs its own producer. Same
+        route, same work, one flag - so the two rows are comparable. }
+      FillGateOff := True;
+    end
     else if (Arg = '--proxy') and (I < ParamCount) then
     begin
       Inc(I);
@@ -1898,6 +1943,8 @@ begin
   App.SlowMs := SlowMs;
   App.OffloadEnabled := OffloadMode;
   App.DirectRead := DirectMode;
+  App.CachedSlowTtlMs := CachedTtlMs;
+  App.FillGateOff := FillGateOff;
   App.WsEnabled := WsMode;
   App.ProxyTo := ProxyTo;
   try

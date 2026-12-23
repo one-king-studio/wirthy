@@ -320,6 +320,79 @@ for SZ in $SIZES; do
   run_one "/cache ${SZ}B (hit)" "$SCHEME://127.0.0.1:$PORT/cache?n=$SZ" 50
 done
 
+# --- 2c. THE CACHE-ASIDE ROUTE, AND WHAT THE FILL GATE DOES ----------------
+# /cached-slow?k=KEY is a HIT from TCacheStore, and a MISS goes through
+# TCacheFill: one caller becomes the leader and produces the value off-thread
+# (a real file read plus a byte scan - DeriveFromFile, NOT a Sleep), and every
+# caller that arrives meanwhile PARKS and is answered when the leader is done.
+#
+# WHY A TTL, AND WHY THIS ROW CANNOT BE ONE-SHOT. With no deadline the FIRST
+# request fills the key and every later one is an ordinary hit - a wrk run
+# would price the hit path and call it a miss. So the stored value is given a
+# SHORT TTL and the key re-expires UNDER LOAD, which is the realistic stampede
+# (a hot key aging out) and the only way an HTTP row can measure the gate.
+#
+# THE CONTRAST IS TWO SERVER RUNS, SAME ROUTE, SAME PRODUCER, ONE FLAG:
+#   gate ON   --cached-ttl ...            one producer per expiry
+#   gate OFF  --cached-ttl ... --no-fill-gate   every caller runs its own
+# and the NUMBER THAT MATTERS is `producer_runs` from /stats - an integer, not
+# a ratio from a noise floor. (The in-process probe prices the same claim with
+# no socket at all: `make cache-fill-bench`.)
+FILL_BYTES=${BENCH_FILL_BYTES:-8388608}
+FILL_TTL=${BENCH_FILL_TTL_MS:-50}
+FILL_FILE="build/bench/fill-${FILL_BYTES}.bin"
+if [ ! -f "$FILL_FILE" ] || [ "$(wc -c < "$FILL_FILE")" != "$FILL_BYTES" ]; then
+  dd if=/dev/zero of="$FILL_FILE" bs=1024 count=$((FILL_BYTES / 1024)) 2>/dev/null
+fi
+
+# Read one counter out of /stats. Absent means 0 - and the caller prints the
+# raw value, so a missing route reads as "route not wired" rather than as zero.
+stat_of() {
+  curl $CURLFLAGS -m 5 "$SCHEME://127.0.0.1:$PORT/stats" 2>/dev/null \
+    | tr ' ' '\n' | awk -F= -v k="$1" '$1==k {print $2; exit}' || true
+}
+
+# Start a server for the fill rows: same binary, the producer's file, the TTL,
+# and (optionally) the gate turned OFF for the contrast arm.
+start_fill_server() {
+  for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done
+  sleep 0.5
+  setsid nohup "$SERVER" --port "$PORT" --file "$FILL_FILE" \
+    --cached-ttl "$FILL_TTL" $1 $TLSFLAG $WORKERSFLAG \
+    >/tmp/wirthy-bench.log 2>&1 </dev/null &
+  SPID=$(server_root_pid)
+  [ -n "$SPID" ] || { echo "fill server restart failed" >&2; return 1; }
+  READY=0
+  for _ in $(seq 1 60); do
+    if curl $CURLFLAGS -m 1 -o /dev/null "$SCHEME://127.0.0.1:$PORT/health" 2>/dev/null; then
+      READY=1
+      break
+    fi
+    sleep 0.1
+  done
+  [ "$READY" = 1 ] || return 1
+  return 0
+}
+
+run_fill_arm() {
+  LABEL=$1
+  EXTRA=$2
+  if ! start_fill_server "$EXTRA"; then
+    echo "$LABEL: server never became ready" >&2
+    return
+  fi
+  BEFORE=$(stat_of producer_runs)
+  BEFORE=${BEFORE:-0}
+  run_one "$LABEL" "$SCHEME://127.0.0.1:$PORT/cached-slow?k=bench" 50
+  AFTER=$(stat_of producer_runs)
+  AFTER=${AFTER:-0}
+  echo "    -> $LABEL: producer_runs $BEFORE -> $AFTER  (one producer per expiry \
+with the gate on; one per CALLER with it off)"
+}
+
+run_fill_arm "/cached-slow GATE ON" ""
+run_fill_arm "/cached-slow GATE OFF" "--no-fill-gate"
+
 # One server, one configured file: restart per size so --file matches.
 for SZ in $SIZES; do
   for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done
