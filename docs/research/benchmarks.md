@@ -431,9 +431,14 @@ refused `qrFull` and the parked consumer waited out its timeout — the bench
 hung. The bench now raises `MaxPending`. The BPOP path was verified correct
 with a two-connection probe (park → push `:2` → woken with the job).
 
-**The floors, stated:** in-process `Push` 20 µs against raw SQLite's 11 µs; the
-socket arms are all on **tmpfs**, so a real disk with `synchronous=NORMAL` will
-read lower — the real-disk measurement is still to do.
+**The floors, stated — and the real disk measured at last.** In-process `Push`
+20 µs against raw SQLite's 11 µs. Every socket arm above is on **tmpfs**; the
+same store on the real disk (**btrfs + LUKS**, `synchronous=NORMAL`) measures
+**Push 139 µs, Pop 120 µs** against **20 µs / 21 µs** on tmpfs — about **6–7×
+slower**, and that is the number an operator on a disk should expect. A
+synchronous op is ~120–140 µs there, which is still affordable on the reactor
+thread (a blocking call would be 2,446 µs at `FULL`), so the synchronous path
+holds on a real disk — it just runs at ~7k ops/s rather than ~50k.
 
 **The floor is the in-process figure, 19–24 µs — and raw SQLite on this machine
 inserts at 11 µs.** So the store is within ~2× of the engine and the rest is
