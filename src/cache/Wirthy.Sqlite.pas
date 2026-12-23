@@ -66,6 +66,10 @@ function sqlite3_prepare_v2(db: Psqlite3; sql: PAnsiChar; nByte: cint;
 function sqlite3_finalize(stmt: Psqlite3_stmt): cint; cdecl; external 'sqlite3';
 function sqlite3_step(stmt: Psqlite3_stmt): cint; cdecl; external 'sqlite3';
 function sqlite3_reset(stmt: Psqlite3_stmt): cint; cdecl; external 'sqlite3';
+{ Reset every binding to NULL. A reused statement keeps its old bindings
+  otherwise, so a cache MUST clear them between uses. }
+function sqlite3_clear_bindings(stmt: Psqlite3_stmt): cint;
+  cdecl; external 'sqlite3';
 function sqlite3_bind_text(stmt: Psqlite3_stmt; idx: cint; value: PAnsiChar;
   n: cint; destructor_: Pointer): cint; cdecl; external 'sqlite3';
 function sqlite3_bind_blob(stmt: Psqlite3_stmt; idx: cint; value: Pointer;

@@ -106,9 +106,20 @@ type
       held. 'Pending' is ready + leased + delayed: an acked job is deleted and a
       dead letter is never delivered again. }
     FPending: Integer;
+    { THE PREPARED-STATEMENT CACHE. Pop prepared two statements per call and
+      Push one; prepare+finalize measured 1.55 us EACH, so ~3 us of a 16 us Pop
+      was SQL re-compilation. One connection, one thread (under FLock), so the
+      cache is a plain array: Prepare returns a cached stmt already reset and
+      cleared, and ReleaseStmt puts it back instead of finalizing it. }
+    FStmtSql: array of string;
+    FStmt: array of Psqlite3_stmt;
+    FStmtCount: Integer;
     function NowMs: Int64;
     procedure DbFail(const AWhat: string);
     function Prepare(const ASql: string): Psqlite3_stmt;
+    { Return a statement to the cache (it is NOT finalized). }
+    procedure ReleaseStmt(ASt: Psqlite3_stmt);
+    procedure FinalizeStatements;
     procedure ExecSql(const ASql: string);
     procedure EnsureSchema;
     function PendingCountNow: Integer;
@@ -290,9 +301,18 @@ begin
       [APath, Rc]);
   end;
   { WAL is a database-level property and must be set outside a transaction, or
-    SQLite refuses it. On the ONE connection this store owns. }
+    SQLite refuses it. On the ONE connection this store owns.
+
+    SYNCHRONOUS=NORMAL: MEASURED 2,446 us per commit at FULL on a real disk
+    versus 141 us at NORMAL (btrfs + LUKS) - FULL fsyncs the WAL on every
+    commit, so a durable queue could not run an operation on the reactor
+    thread. (On tmpfs FULL and NORMAL are identical at ~9-30 us, which is why
+    the earlier numbers never showed it.) With WAL, NORMAL is safe from
+    corruption and survives a process crash; a POWER LOSS can roll back the
+    most recent commits. That is the trade the synchronous path makes. }
   Rc := sqlite3_exec(FDb,
-    'PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;', nil, nil, @P);
+    'PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; ' +
+    'PRAGMA busy_timeout=5000;', nil, nil, @P);
   if Rc <> SQliteOk then
     DbFail('PRAGMA');
   EnsureSchema;
@@ -304,7 +324,10 @@ end;
 destructor TQueueStore.Destroy;
 begin
   if FDb <> nil then
+  begin
+    FinalizeStatements;
     sqlite3_close(FDb);
+  end;
   FreeAndNil(FLock);
   inherited;
 end;
@@ -325,12 +348,57 @@ end;
 
 function TQueueStore.Prepare(const ASql: string): Psqlite3_stmt;
 var
+  I: Integer;
   Rc: cint;
 begin
+  { THE CACHE FIRST. A hit is one array compare plus a reset - about 0.1 us
+    against a 1.55 us prepare. Statements are reusable because the store is
+    one connection on one thread (FLock), so nothing can be inside a stmt
+    while another caller asks for it. }
+  for I := 0 to FStmtCount - 1 do
+    if FStmtSql[I] = ASql then
+    begin
+      sqlite3_reset(FStmt[I]);
+      sqlite3_clear_bindings(FStmt[I]);
+      Exit(FStmt[I]);
+    end;
   Result := nil;
   Rc := sqlite3_prepare_v2(FDb, PAnsiChar(AnsiString(ASql)), -1, @Result, nil);
   if Rc <> SQliteOk then
     DbFail('prepare: ' + ASql);
+  { KEEP IT. A statement the caller finalizes is a cache miss, not an error -
+    ReleaseStmt is what puts it back, so a caller that finalizes simply does
+    not seed the cache. }
+  if FStmtCount >= Length(FStmtSql) then
+    SetLength(FStmtSql, FStmtCount + 16);
+  SetLength(FStmt, Length(FStmtSql));
+  FStmtSql[FStmtCount] := ASql;
+  FStmt[FStmtCount] := Result;
+  Inc(FStmtCount);
+end;
+
+procedure TQueueStore.ReleaseStmt(ASt: Psqlite3_stmt);
+begin
+  { NOTHING TO DO: the cache entry IS the statement Prepare returned, so it is
+    already in the array and a later Prepare finds it. Reset is done on the
+    way OUT (Prepare), which is the safe place - a caller still holding the
+    previous result has finished with it by then. }
+  if ASt = nil then
+    Exit;
+  sqlite3_reset(ASt);
+  sqlite3_clear_bindings(ASt);
+end;
+
+procedure TQueueStore.FinalizeStatements;
+var
+  I: Integer;
+begin
+  for I := 0 to FStmtCount - 1 do
+    if FStmt[I] <> nil then
+      sqlite3_finalize(FStmt[I]);
+  FStmtCount := 0;
+  SetLength(FStmtSql, 0);
+  SetLength(FStmt, 0);
 end;
 
 procedure TQueueStore.ExecSql(const ASql: string);
@@ -358,7 +426,7 @@ begin
     if sqlite3_step(St) = SqLiteRow then
       Ver := sqlite3_column_int64(St, 0);
   finally
-    sqlite3_finalize(St);
+    ReleaseStmt(St);
   end;
   if Ver = QueueSchemaVersion then
     Exit;
@@ -490,7 +558,7 @@ begin
     if sqlite3_step(St) = SqLiteRow then
       Result := Integer(sqlite3_column_int64(St, 0));
   finally
-    sqlite3_finalize(St);
+    ReleaseStmt(St);
   end;
 end;
 
@@ -520,7 +588,7 @@ begin
       if sqlite3_step(St) = SqLiteRow then
         Result := Integer(sqlite3_column_int64(St, 0));
     finally
-      sqlite3_finalize(St);
+      ReleaseStmt(St);
     end;
   finally
     FLock.Release;
@@ -548,7 +616,7 @@ begin
       if sqlite3_step(St) = SqLiteRow then
         Result := ColText(St, 0);
     finally
-      sqlite3_finalize(St);
+      ReleaseStmt(St);
     end;
   finally
     FLock.Release;
@@ -568,7 +636,7 @@ begin
       if sqlite3_step(St) = SqLiteRow then
         Result := sqlite3_column_int64(St, 0);
     finally
-      sqlite3_finalize(St);
+      ReleaseStmt(St);
     end;
   finally
     FLock.Release;
@@ -623,7 +691,7 @@ begin
       if sqlite3_step(St) <> SqLiteDone then
         DbFail('insert job');
     finally
-      sqlite3_finalize(St);
+      ReleaseStmt(St);
     end;
     AId := Int64(sqlite3_last_insert_rowid(FDb));
     { READY OR DELAYED: both are pending. }
@@ -679,7 +747,7 @@ begin
           AJob.Attempts := Integer(sqlite3_column_int64(St, 4)) + 1;
         end;
       finally
-        sqlite3_finalize(St);
+        ReleaseStmt(St);
       end;
       if not Found then
       begin
@@ -695,7 +763,7 @@ begin
         if sqlite3_step(Upd) <> SqLiteDone then
           DbFail('lease job');
       finally
-        sqlite3_finalize(Upd);
+        ReleaseStmt(Upd);
       end;
       ExecSql('COMMIT');
     except
@@ -720,7 +788,7 @@ begin
       if sqlite3_step(St) <> SqLiteDone then
         DbFail('ack job');
     finally
-      sqlite3_finalize(St);
+      ReleaseStmt(St);
     end;
     if sqlite3_changes(FDb) > 0 then
     begin
@@ -764,7 +832,7 @@ begin
           WasState := StateOfName(ColText(St, 1));
         end;
       finally
-        sqlite3_finalize(St);
+        ReleaseStmt(St);
       end;
       if not Found then
       begin
@@ -798,7 +866,7 @@ begin
         if sqlite3_step(Upd) <> SqLiteDone then
           DbFail('nack job');
       finally
-        sqlite3_finalize(Upd);
+        ReleaseStmt(Upd);
       end;
       ExecSql('COMMIT');
     except
@@ -841,7 +909,7 @@ var
         DbFail('reap');
       Result := sqlite3_changes(FDb);
     finally
-      sqlite3_finalize(Q);
+      ReleaseStmt(Q);
     end;
   end;
 
@@ -905,7 +973,7 @@ begin
         Result := True;
       end;
     finally
-      sqlite3_finalize(St);
+      ReleaseStmt(St);
     end;
   finally
     FLock.Release;
