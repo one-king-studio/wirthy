@@ -83,6 +83,15 @@ type
     VisibilityMs: Integer;
   end;
 
+  { ONE QUEUE'S PUSH COUNT, for the lost-wakeup guard. A push that lands while
+    a BPOP's one-shot pop is in flight increments this; the empty pop outcome
+    then sees that the count moved and re-submits instead of parking a waiter
+    for a job that is already there. }
+  TQueueGen = record
+    Queue: string;
+    Gen: Int64;
+  end;
+
   { THE QUEUE HOST: an IProtocolHost and an IQueueHost over one work pool. }
   TQueueHost = class(TInterfacedObject, IProtocolHost, IQueueHost)
   private
@@ -108,6 +117,17 @@ type
       table. FIFO: the first waiter for a queue is the one a push wakes. }
     FWaiters: array of TQueueWaiter;
     FWaiterCount: Integer;
+    { THE LOST-WAKEUP GUARD. A push can land while a BPOP's one-shot pop is in
+      flight: the pop answered Empty, the push's outcome then drains and finds
+      NO waiter registered yet, and the waiter that registers a moment later
+      waits its whole timeout for a job that is already there. Counting pushes
+      PER QUEUE closes it: a BPOP records the count at submission, and an empty
+      outcome whose queue has been pushed since is re-submitted rather than
+      registered. Both sides run on the reactor thread, so the count is a plain
+      field. }
+    FQueueGen: array of TQueueGen;
+    FQueueGenCount: Integer;
+    FSlotGen: array of Int64;
     { ONE REAP IN FLIGHT AT A TIME. The reaper is a SQLite write, so it runs on
       the pool like every other store call - and a turn that fires every
       millisecond must not queue a reap behind every other job. Cleared when
@@ -119,6 +139,10 @@ type
     procedure RemoveWaiter(AIndex: Integer);
     { The first waiter for AQueue, or -1. }
     function FirstWaiterOf(const AQueue: string): Integer;
+    { ONE QUEUE'S PUSH COUNT - the lost-wakeup guard. Reading returns the
+      current count; Bump records that a push landed. }
+    function QueueGenOf(const AQueue: string): Int64;
+    procedure BumpQueueGen(const AQueue: string);
     { Answer a waiting slot "nothing arrived" and resume it. }
     procedure AnswerWaiter(ASlot: Integer);
     { The pop job a woken waiter is handed. }
@@ -377,6 +401,7 @@ begin
   SetLength(FSlotQueue, CoreMaxConnections);
   SetLength(FSlotDeadline, CoreMaxConnections);
   SetLength(FSlotVisibility, CoreMaxConnections);
+  SetLength(FSlotGen, CoreMaxConnections);
   for I := 0 to CoreMaxConnections - 1 do
   begin
     FParked[I] := False;
@@ -387,6 +412,7 @@ begin
     FSlotQueue[I] := '';
     FSlotDeadline[I] := 0;
     FSlotVisibility[I] := 0;
+    FSlotGen[I] := 0;
   end;
 end;
 
@@ -424,6 +450,10 @@ begin
   FSlotDeadline[ASlot] := 0;
   if (AOp.Kind = qoBlockPop) and (AOp.TimeoutMs > 0) then
     FSlotDeadline[ASlot] := FStore.NowMsForHost + AOp.TimeoutMs;
+  { THE LOST-WAKEUP GUARD: record this queue's push count at submission, so an
+    EMPTY outcome can tell whether a push landed while the pop was in flight. }
+  if AOp.Kind = qoBlockPop then
+    FSlotGen[ASlot] := QueueGenOf(AOp.Queue);
   Result := True;
 end;
 
@@ -484,6 +514,24 @@ begin
       ExpireWaiters) and a push wakes it (below). }
     if (FSlotOpKind[Slot] = qoBlockPop) and (Outcome.Status = QueueOpEmpty) then
     begin
+      { THE LOST-WAKEUP GUARD. A push may have landed while this pop was in
+        flight: its outcome drained and found no waiter yet, and this outcome
+        then parks one for a job that is already there - it would wait its
+        whole timeout. If the queue's push count moved since submission, try
+        again rather than register. Both sides run on this thread, so the
+        count is a plain field and there is no race. }
+      if QueueGenOf(FSlotQueue[Slot]) <> FSlotGen[Slot] then
+      begin
+        { A PUSH LANDED: re-submit the pop rather than park a waiter. The
+          deadline is the one this slot already has, so the timeout is not
+          extended. }
+        FSlotGen[Slot] := QueueGenOf(FSlotQueue[Slot]);
+        if not FPool.SubmitJob(Slot, TQueueWorkJob.Create(FStore,
+          BlockPopOp(FSlotQueue[Slot], FSlotVisibility[Slot]))) then
+          { The pool refused: answer "nothing" rather than leave it parked. }
+          AnswerWaiter(Slot);
+        Continue;
+      end;
       Waiter.Slot := Slot;
       Waiter.Queue := FSlotQueue[Slot];
       Waiter.DeadlineMs := FSlotDeadline[Slot];
@@ -503,6 +551,9 @@ begin
     if (FSlotOpKind[Slot] = qoPush) and (Outcome.Status = QueueOpOk)
       and (Length(FSlotQueue[Slot]) > 0) then
     begin
+      { COUNT THE PUSH: a BPOP whose one-shot pop is still in flight reads this
+        and re-submits instead of parking a waiter for the job just written. }
+      BumpQueueGen(FSlotQueue[Slot]);
       W := FirstWaiterOf(FSlotQueue[Slot]);
       if W >= 0 then
       begin
@@ -639,6 +690,35 @@ begin
     if FWaiters[I].Queue = AQueue then
       Exit(I);
   Result := -1;
+end;
+
+function TQueueHost.QueueGenOf(const AQueue: string): Int64;
+var
+  I: Integer;
+begin
+  { THE PUSH COUNT for this queue. Absent means 0 - a queue nobody has pushed
+    to has had no push land since anything. }
+  for I := 0 to FQueueGenCount - 1 do
+    if FQueueGen[I].Queue = AQueue then
+      Exit(FQueueGen[I].Gen);
+  Result := 0;
+end;
+
+procedure TQueueHost.BumpQueueGen(const AQueue: string);
+var
+  I: Integer;
+begin
+  for I := 0 to FQueueGenCount - 1 do
+    if FQueueGen[I].Queue = AQueue then
+    begin
+      Inc(FQueueGen[I].Gen);
+      Exit;
+    end;
+  if FQueueGenCount >= Length(FQueueGen) then
+    SetLength(FQueueGen, FQueueGenCount + 16);
+  FQueueGen[FQueueGenCount].Queue := AQueue;
+  FQueueGen[FQueueGenCount].Gen := 1;
+  Inc(FQueueGenCount);
 end;
 
 function TQueueHost.BlockPopOp(const AQueue: string;

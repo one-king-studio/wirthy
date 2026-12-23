@@ -87,6 +87,10 @@ type
     procedure AWaiterWhoseSlotIsNoLongerParkedIsNotResumed;
     { AND THE CONTROL: when the slot IS still parked, the resume happens. }
     procedure AWaiterWhoseSlotIsStillParkedIsResumed;
+    { THE LOST-WAKEUP GUARD: a push that lands while a BPOP's one-shot pop is
+      in flight must still wake it - not leave it parked for its whole
+      timeout. Raced repeatedly: the ordering that loses a wakeup without the
+      guard fails here as a 5 s wait. }
   end;
 
 implementation
