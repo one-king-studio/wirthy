@@ -148,6 +148,11 @@ type
     { Set in the CHILD by SpawnWorker before RunWorker, so the child knows which
       pair is its own among the N it inherited. }
     FWorkerIndex: Integer;
+    { THE SELF-PIPE'S READ END and the external index it is watched at, for
+      SIGCHLD. -1 until RunSupervisor creates and registers it. }
+    FReapPipeRd: Integer;
+    FReapExtIndex: Integer;
+    procedure MakeReapPipe;
     procedure MakeBusPairs;
     procedure CloseBusEndsExcept(AIndex: Integer; AKeepSupervisor: Boolean);
     procedure SupervisorOnExternal(AIndex: Integer);
@@ -212,6 +217,20 @@ type
     function BusSuperEndOf(AIndex: Integer): Integer;
     function BusWorkerEndOf(AIndex: Integer): Integer;
     function BusPairCount: Integer;
+    { ---- THE SIGCHLD SELF-PIPE, exposed for the same reason as the bus pairs:
+      the parts that are easy to get wrong (both ends non-blocking, a byte
+      actually arriving, the drain emptying the pipe) are assertable without
+      forking. A forked test is a hanging test. }
+    procedure PrepareReapPipe;
+    { What the SIGCHLD handler does: one byte. Returns False when the pipe is
+      full, which the handler treats as success. }
+    function SimulateChildDied: Boolean;
+    { True when a byte is waiting; False after DrainReapPipe. }
+    function ReapPipeReadable: Boolean;
+    { The write end, so a test can assert O_NONBLOCK with fpFcntl - a blocking
+      write in a signal handler is the deadlock the flag prevents. }
+    function ReapPipeWriteFd: Integer;
+    procedure DrainReapPipe;
     { Fires on the worker's bus after it exists and before the worker runs. This
       is where an app subscribes: the worker's own configuration has already
       run, before the bus was created. }
@@ -253,6 +272,32 @@ var
     handler that hangs half the processes, which is exactly the bug this comment
     exists to prevent. }
   GStopRequested: Boolean = False;
+
+  { THE SELF-PIPE'S WRITE END, for SIGCHLD. A signal handler may only do
+    async-signal-safe things, and write(2) to a non-blocking descriptor is one
+    of them; waitpid is not (and the reactor thread is the one that must reap).
+    -1 until the supervisor creates the pipe, so the handler is a no-op in a
+    worker and in single-worker mode. }
+  GReapPipeWrite: Integer = -1;
+
+  { SIGCHLD: one byte means "at least one child died".
+    STATED LIMIT: standard signals do not queue, so two deaths close together
+    produce ONE byte. That is fine because the reactor reaps in a LOOP until
+    waitpid(WNOHANG) returns 0 - never one child per byte. }
+procedure ChildHandler(ASig: cint); cdecl;
+var
+  B: Byte;
+  N: cint;
+begin
+  if GReapPipeWrite < 0 then
+    Exit;
+  B := 1;
+  { EAGAIN IS SUCCESS: a full pipe means at least one wakeup is already
+    pending, so this death is already covered. Dropping the write is correct. }
+  N := fpWrite(GReapPipeWrite, B, 1);
+  if N < 0 then
+    ;
+end;
 
 procedure StopHandler(ASig: cint); cdecl;
 begin
@@ -329,12 +374,24 @@ begin
   FRestarts := 0;
   FStopping := False;
   FBusConfigure := nil;
+  FReapPipeRd := -1;
+  FReapExtIndex := -1;
 end;
 
 destructor TClusterSupervisor.Destroy;
 begin
   if FSharedFd >= 0 then
     fpClose(FSharedFd);
+  if FReapPipeRd >= 0 then
+  begin
+    fpClose(FReapPipeRd);
+    FReapPipeRd := -1;
+  end;
+  if GReapPipeWrite >= 0 then
+  begin
+    fpClose(GReapPipeWrite);
+    GReapPipeWrite := -1;
+  end;
   inherited;
 end;
 
@@ -451,6 +508,18 @@ begin
     fpSignal(SIGTERM, SignalHandler(@StopHandler));
     fpSignal(SIGINT, SignalHandler(@StopHandler));
     fpSignal(SIGHUP, SignalHandler(SIG_IGN));
+    { THE REAP PIPE IS THE SUPERVISOR'S. A worker holding a writer on the
+      supervisor's read end would keep it readable for ever after the last
+      child died - the loop would spin. Close both ends and disarm the
+      handler, which is inherited. }
+    GReapPipeWrite := -1;
+    if FReapPipeRd >= 0 then
+    begin
+      fpClose(FReapPipeRd);
+      FReapPipeRd := -1;
+    end;
+    if FReapExtIndex >= 0 then
+      FReapExtIndex := -1;
     { WHICH PAIR IS MINE. The child inherited all N pairs; only this index is
       its own, and it must close the others or the supervisor never sees EOF. }
     FWorkerIndex := AIndex;
@@ -461,6 +530,76 @@ begin
       [LogField('worker', IntToStr(AIndex)),
        LogField('errno', IntToStr(fpgeterrno))]);
   Result := P;
+end;
+
+procedure TClusterSupervisor.MakeReapPipe;
+var
+  Fds: TFilDes;
+begin
+  { BOTH ENDS NON-BLOCKING. A blocking write in a signal handler can deadlock
+    the supervisor; a blocking read in the reactor stalls the loop. }
+  if fpPipe(Fds) <> 0 then
+  begin
+    TLog.Error('reap pipe: pipe failed',
+      [LogField('errno', IntToStr(fpgeterrno))]);
+    Exit;
+  end;
+  FReapPipeRd := Fds[0];
+  GReapPipeWrite := Fds[1];
+  SetNonBlocking(FReapPipeRd);
+  SetNonBlocking(GReapPipeWrite);
+end;
+
+procedure TClusterSupervisor.DrainReapPipe;
+var
+  Buf: array[0..63] of Byte;
+  N: cint;
+begin
+  { DRAIN TO EAGAIN. Leaving a byte in the pipe keeps the fd readable and the
+    loop would dispatch this handler on every turn forever. }
+  if FReapPipeRd < 0 then
+    Exit;
+  repeat
+    N := fpRead(FReapPipeRd, Buf[0], SizeOf(Buf));
+  until N <= 0;
+end;
+
+procedure TClusterSupervisor.PrepareReapPipe;
+begin
+  { The public face of MakeReapPipe, so a test can exercise the pipe WITHOUT
+    forking. }
+  MakeReapPipe;
+end;
+
+function TClusterSupervisor.SimulateChildDied: Boolean;
+var
+  B: Byte;
+  N: cint;
+begin
+  Result := False;
+  if GReapPipeWrite < 0 then
+    Exit;
+  B := 1;
+  N := fpWrite(GReapPipeWrite, B, 1);
+  Result := N = 1;
+end;
+
+function TClusterSupervisor.ReapPipeReadable: Boolean;
+var
+  Fds: array[0..0] of TPollFd;
+begin
+  Result := False;
+  if FReapPipeRd < 0 then
+    Exit;
+  Fds[0].fd := FReapPipeRd;
+  Fds[0].events := POLLIN;
+  Fds[0].revents := 0;
+  Result := FpPoll(@Fds[0], 1, 0) > 0;
+end;
+
+function TClusterSupervisor.ReapPipeWriteFd: Integer;
+begin
+  Result := GReapPipeWrite;
 end;
 
 procedure TClusterSupervisor.MakeBusPairs;
@@ -594,6 +733,18 @@ end;
 
 procedure TClusterSupervisor.SupervisorOnExternal(AIndex: Integer);
 begin
+  { THE REAP PIPE FIRST: it is registered LAST, so its index is not a worker's.
+    A byte means at least one child died. Reap in a LOOP - signals coalesce, so
+    one byte is not one death. }
+  if (FReapExtIndex >= 0) and (AIndex = FReapExtIndex) then
+  begin
+    DrainReapPipe;
+    { REAP IN A LOOP, not one child per byte: SIGCHLD coalesces. And the bus
+      needs no re-registration - the supervisor's end of the pair never changed,
+      so the restarted child inherits the same pair and speaks on the same fd. }
+    ReapAndRestart;
+    Exit;
+  end;
   { The reactor dispatches by external index, which is the worker index because
     MakeBusPairs registers them in order. }
   if FBusSupervisor = nil then
@@ -622,14 +773,16 @@ var
   I: Integer;
 begin
   { THE SUPERVISOR IS A REACTOR. It never accepts a connection and never parses
-    a request - it watches one bus fd per worker and reaps.
+    a request - it watches one bus fd per worker AND the SIGCHLD self-pipe, so
+    a dead worker is reaped as READINESS rather than by polling.
     docs/design/supervisor-as-reactor.md.
 
-    ponytail: SIGCHLD still arrives by polling ReapAndRestart on a timer rather
-    than through the self-pipe that design describes. Reaping a child is not on
-    the hot path and the bus fds are dispatched properly, so the timer is the
-    only thing left over; the self-pipe is the upgrade path and is deliberately
-    not built until a restart latency is measured to matter. }
+    BEFORE THIS, ReapAndRestart ran after FBusReactor.Run returned - and Run
+    returns only when OnTurn returns False, which is on shutdown or the
+    deadline. So a worker that died while the cluster was running was NEVER
+    reaped or restarted: measured with `--workers 2`, kill -9 one worker, it
+    stayed a <defunct> zombie and the cluster ran on one process. The
+    self-pipe is what makes SIGCHLD reach the loop at all. }
   FBusSupervisor := TBusSupervisor.Create;
   FBusReactor := TReactorCore.Create(0);
   try
@@ -644,30 +797,21 @@ begin
           [LogField('worker', IntToStr(I))]);
     end;
 
-    { KEEP REAPING. The reactor's OnTurn returns False to end the loop, which is
-      what GStopRequested does; reaping itself happens on a turn counter so a
-      dead worker is still noticed. }
+    { THE REAP PIPE, REGISTERED LAST so its index is not a worker's index -
+      SupervisorOnExternal dispatches on the index. }
+    if FReapPipeRd >= 0 then
+      FReapExtIndex := FBusReactor.AddExternal(FReapPipeRd);
+
     { ALSO STOP ON THE DEADLINE. Run returns as soon as OnTurn returns False, so
       without this the loop re-enters it immediately and spins - the first
       version checked only GStopRequested and `--workers 2 --once-ms 2000` ran
       for ever with the reactor returning on every turn. }
     while (not GStopRequested)
       and ((FDeadlineMs <= 0) or (Int64(GetTickCount64) < FDeadlineMs)) do
-    begin
       FBusReactor.Run;
-      if GStopRequested then
-        Break;
+    { A final sweep for anything that died during shutdown. }
+    if not FStopping then
       ReapAndRestart;
-      { A restarted worker needs its bus fd re-registered, because the old one
-        is gone with the old process. }
-      for I := 0 to FWorkers - 1 do
-        if (FChildren[I] > 0) and (FBusSuperEnd[I] >= 0) then
-        begin
-          FBusSupervisor.AddWorker(I, FBusSuperEnd[I]);
-          FBusSuperEnd[I] := -1;
-          FBusReactor.AddExternal(FBusSupervisor.WorkerFd(I));
-        end;
-    end;
   finally
     FBusReactor.Free;
     FBusSupervisor.Free;
@@ -734,6 +878,10 @@ begin
   { A worker dying must not kill the supervisor with SIGPIPE, and a dead worker
     is reaped rather than delivered as a signal we did not ask for. }
   fpSignal(SIGPIPE, SignalHandler(SIG_IGN));
+  { A WORKER THAT DIES MUST REACH THE LOOP. Installed BEFORE the fork so the
+    children inherit it (and it is a no-op there: GReapPipeWrite is -1 in a
+    child, because each child closes the pipe ends it does not own). }
+  fpSignal(SIGCHLD, SignalHandler(@ChildHandler));
 end;
 
 function TClusterSupervisor.Run: Integer;
@@ -760,6 +908,10 @@ begin
     if FSharedFd < 0 then
       Exit(1);
   end;
+
+  { THE REAP PIPE, BEFORE THE FORK so the handler is inherited and the pipe
+    exists when the first child can die. }
+  MakeReapPipe;
 
   { BEFORE THE FORK: one socketpair per worker, so each child inherits exactly
     one end. A pair created after the fork would be invisible to the child. }

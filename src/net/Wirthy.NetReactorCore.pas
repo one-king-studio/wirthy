@@ -312,6 +312,16 @@ type
     property OnTurn: TCoreTurn read FOnTurn write FOnTurn;
     { A descriptor the core watches and dispatches back by index. }
     function AddExternal(AFd: Integer): Integer;
+    { Register AFd at a SPECIFIC index, replacing whatever was there. A
+      restarted child gets a NEW descriptor but must keep its OLD index: the
+      handler dispatches on the index, so a fresh index would send the new
+      worker's readiness to another worker's slot. }
+    function AddExternalAt(AIndex: Integer; AFd: Integer): Boolean;
+    { Release an external slot so a REPLACEMENT descriptor can take the same
+      index. Needed when a watched process is restarted: the new fd must be
+      dispatched to the same handler slot as the old one, or the index stops
+      meaning "which worker" - and the handler would act on the wrong one. }
+    function RemoveExternal(AIndex: Integer): Boolean;
     property OnExternal: TCoreExternal read FOnExternal write FOnExternal;
     { Descriptor exhaustion with a connection still pending. Nil closes it. }
     property OnRefuse: TCoreRefuseHook read FOnRefuse write FOnRefuse;
@@ -497,6 +507,35 @@ begin
       FMultiplexer.Watch(AFd, [BW_IORead], CoreExternalTagBase + PtrUInt(I));
       Exit(I);
     end;
+end;
+
+function TReactorCore.RemoveExternal(AIndex: Integer): Boolean;
+begin
+  Result := False;
+  if (AIndex < 0) or (AIndex >= CoreMaxExternal) then
+    Exit;
+  if FExtFds[AIndex] < 0 then
+    Exit;
+  { Unwatch BEFORE releasing the slot: the fd may already be closed by the
+    caller, and a closed descriptor left in the multiplexer is a readiness
+    event for whatever reuses the number. The caller closes the fd. }
+  FMultiplexer.Unwatch(FExtFds[AIndex]);
+  FExtFds[AIndex] := -1;
+  Result := True;
+end;
+
+function TReactorCore.AddExternalAt(AIndex: Integer; AFd: Integer): Boolean;
+begin
+  Result := False;
+  if (AIndex < 0) or (AIndex >= CoreMaxExternal) or (AFd < 0) then
+    Exit;
+  { Whatever was at this index is unwatched first: leaving it would dispatch
+    the OLD descriptor's readiness as this worker's. }
+  if FExtFds[AIndex] >= 0 then
+    FMultiplexer.Unwatch(FExtFds[AIndex]);
+  FExtFds[AIndex] := AFd;
+  FMultiplexer.Watch(AFd, [BW_IORead], CoreExternalTagBase + PtrUInt(AIndex));
+  Result := True;
 end;
 
 procedure TReactorCore.WantRead(AConn: PCoreConnection);

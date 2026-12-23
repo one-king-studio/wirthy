@@ -48,6 +48,12 @@ type
     procedure ChildKeepsExactlyOneEnd;
     procedure SupervisorModeKeepsOneEndPerWorker;
     procedure CloseIsIdempotent;
+    { ---- THE SIGCHLD SELF-PIPE. A dead worker must reach the loop as
+      READINESS, not be waited for until shutdown. }
+    procedure ReapPipeCarriesAChildDeathToTheLoop;
+    procedure ReapPipeIsDrainedToEmpty;
+    procedure ReapPipeIsNonBlocking;
+    procedure ReapPipeWriteIsANoOpWithoutThePipe;
   end;
 
 implementation
@@ -232,6 +238,88 @@ begin
     C.CloseChildEnds(0);
     AssertEquals('still closed, not re-closed', -1, C.BusSuperEndOf(0));
     AssertTrue('and the worker end is untouched', C.BusWorkerEndOf(0) >= 0);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TBusClusterTest.ReapPipeCarriesAChildDeathToTheLoop;
+var
+  C: TCluster;
+begin
+  { WHAT THE SIGCHLD HANDLER DOES, end to end: one byte in, readiness out.
+    Before this existed, a worker that died was never noticed - ReapAndRestart
+    only ran after Run returned, and Run returns only on shutdown. Measured:
+    kill -9 a worker and it stayed a <defunct> zombie. }
+  C := MakeCluster(1);
+  try
+    C.PrepareReapPipe;
+    AssertFalse('the pipe is quiet before any child dies',
+      C.ReapPipeReadable);
+    AssertTrue('a child death writes a byte', C.SimulateChildDied);
+    AssertTrue('and the loop can SEE it', C.ReapPipeReadable);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TBusClusterTest.ReapPipeIsDrainedToEmpty;
+var
+  C: TCluster;
+begin
+  { DRAIN TO EAGAIN. A byte left in the pipe keeps the fd readable, so the
+    reactor would dispatch the handler on every turn forever. }
+  C := MakeCluster(1);
+  try
+    C.PrepareReapPipe;
+    { SIX deaths, which coalesce to as many bytes as fit - the point is that
+      the drain takes ALL of them, not one. }
+    C.SimulateChildDied;
+    C.SimulateChildDied;
+    C.SimulateChildDied;
+    AssertTrue('bytes are waiting', C.ReapPipeReadable);
+    C.DrainReapPipe;
+    AssertFalse('and the drain took every one of them', C.ReapPipeReadable);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TBusClusterTest.ReapPipeIsNonBlocking;
+var
+  C: TCluster;
+  WId: Integer;
+  Flags: cint;
+begin
+  { A BLOCKING WRITE IN A SIGNAL HANDLER CAN DEADLOCK THE SUPERVISOR, and a
+    blocking read in the reactor stalls the loop. ASSERT THE FLAG, not the
+    behaviour: a pipe that fits a few bytes would accept a write either way, so
+    "the write succeeded" cannot tell a blocking pipe from a non-blocking one. }
+  C := MakeCluster(1);
+  try
+    C.PrepareReapPipe;
+    WId := C.ReapPipeWriteFd;
+    AssertTrue('the write end exists', WId >= 0);
+    Flags := fpFcntl(WId, F_GETFL, 0);
+    AssertTrue('and it is O_NONBLOCK (flags=' + IntToStr(Flags) + ')',
+      (Flags and O_NONBLOCK) <> 0);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TBusClusterTest.ReapPipeWriteIsANoOpWithoutThePipe;
+var
+  C: TCluster;
+begin
+  { IN A WORKER AND IN SINGLE-WORKER MODE the pipe does not exist: GReapPipeWrite
+    is -1 throughout. A handler that wrote to fd -1 would be a stray EBADF on
+    every death, and one that BLOCKED would hang the process. }
+  C := MakeCluster(1);
+  try
+    AssertFalse('no pipe, no byte - and no crash',
+      C.SimulateChildDied);
+    AssertFalse('and nothing is readable', C.ReapPipeReadable);
   finally
     C.Free;
   end;
