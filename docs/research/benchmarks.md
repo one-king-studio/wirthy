@@ -126,9 +126,10 @@ the scripts directly. `BENCH_TLS=1` runs the endpoint table over https;
 | A per-request log line | **−16.7% to −23.5%** of throughput | `logcost.sh` |
 | Supervisor bus read ceiling | **1.4–1.7M events/s, 574 ns/event** | `make bus-bench` |
 | Bus, full path | **165,563 events/s, ~6,040 ns round trip** | `make buspath-bench` |
-| Queue `Push`, in-process (durable) | **53k jobs/s, 19 µs each** | `make queue-bench` |
-| Queue `POP`+`NACK`, over a socket | **343–495 jobs/s** | `make queue-bench` |
-| Queue `BPOP` wakeup, push → parked consumer | **p50 1.4–2.3 ms** | `make queue-bench` |
+| Queue `Push`, in-process (durable) | **42–53k jobs/s, 19–24 µs each** | `make queue-bench` |
+| Queue `PUSH`, over a socket | **8.6–9.3k jobs/s** | `make queue-bench` |
+| Queue `POP`+`NACK`, over a socket | **3.5–4.0k jobs/s** | `make queue-bench` |
+| Queue `BPOP` wakeup, push → parked consumer | **p50 237–321 µs** | `make queue-bench` |
 | Binary size, release | **1.62 MB** (demo app) | `docs/research/binary-size.md` |
 
 ## The endpoint table (1 worker, `SCALE=0.2` pass)
@@ -396,23 +397,68 @@ a TEMP SQLite file (`-O2`, `make queue-bench`, 3 s per measurement). **The
 in-process arm runs until the `MaxPending` bound (100,000) and stops**, so it
 prices 100,000 real `Push`es, not refusals.
 
-**Re-measured after `7f10379`** (the two O(n) fixes; see *What the first run
-actually measured* below). Three runs, 3 s each:
+**Re-measured after `24aa108`** (the reaper index fix; see *What the reaper was
+doing* below). Three runs, 3 s each:
 
-| Measurement | before | after |
-| --- | ---: | ---: |
-| store `Push` **in-process** (no socket, no reactor) | 3.1k jobs/s · 322 µs | **53k jobs/s · 19 µs** |
-| `PUSH` unpipelined over a socket | 1.3–1.6k jobs/s | 1.7–2.0k jobs/s |
-| `PUSH` pipelined, 64 per batch | 565–745 jobs/s | 919–1,064 jobs/s |
-| `POP`+`NACK` unpipelined (a job processed) | 320–440 jobs/s | 343–495 jobs/s |
-| `BPOP` wakeup (push → parked consumer) | p50 3.4 ms | **p50 1.4–2.3 ms, p99 3.3–4.7 ms** |
+| Measurement | first run | after the two O(n) fixes | **after the reaper indexes** |
+| --- | ---: | ---: | ---: |
+| store `Push` **in-process** (no socket, no reactor) | 3.1k jobs/s · 322 µs | 53k jobs/s · 19 µs | **42–53k jobs/s · 19–24 µs** |
+| `PUSH` unpipelined over a socket | 1.3–1.6k/s | 1.7–2.0k/s | **8.6–9.3k/s** |
+| `PUSH` pipelined, 64 per batch | 565–745/s | 919–1,064/s | **9.2–11.0k/s** |
+| `POP`+`NACK` unpipelined (a job processed) | 320–440/s | 343–495/s | **3.5–4.0k/s** |
+| `BPOP` wakeup (push → parked consumer) | p50 3.4 ms | p50 1.4–2.3 ms | **p50 237–321 µs, p99 344–503 µs** |
 
-**The floor is the in-process figure, 19 µs — and raw SQLite on this machine
+**The floor is the in-process figure, 19–24 µs — and raw SQLite on this machine
 inserts at 11 µs.** So the store is within ~2× of the engine and the rest is
 the reactor, the park seam and the socket. `/tmp` is **tmpfs**: no real fsync
 was paid, so on a disk with `synchronous=FULL` every one of these numbers is
 lower — the shape of the table is what is comparable, not the absolute rate.
-The 100,000-job in-process arm took 1.9 s for 100,000 durable inserts.
+The 100,000-job in-process arm took ~2 s for 100,000 durable inserts.
+
+**Pipelining still does not help much, and the earlier "it hurts" reading was
+the reaper.** With the scans gone, 64-in-flight reads about the same as one at
+a time (9.2–11.0k vs 8.6–9.3k) rather than 2× slower. Every store operation
+still parks the connection, so a batch cannot be in flight at once: the driver
+consumes one command, returns `paPark`, and the rest waits in the input buffer.
+The batch adds buffering and a per-turn loop and buys back almost nothing —
+unlike a cache, where pipelining is free.
+
+### What the reaper was doing
+
+`Reap` runs **once per turn** and its three conditional UPDATEs had no usable
+index — `EXPLAIN QUERY PLAN` said `SCAN jobs` on all three. So with a backlog
+of N, every turn walked the table three times **holding the writer lock**: the
+scans blocked the producer and the consumer as well.
+
+An A/B with `ReapEveryTurn := False` measured the whole of it:
+
+| arm | reaper on | reaper off |
+| --- | ---: | ---: |
+| `PUSH` unpipelined | 1.8k/s | **11.1k/s** |
+| `PUSH` pipelined ×64 | 954/s | **18.2k/s** |
+| `POP`+`NACK` | 334–495/s | **5.2k/s** |
+| `BPOP` wakeup p50 | 1.5–3.0 ms | **201 µs** |
+
+Two indexes (schema v3: `jobs(state, leased_until)` and `jobs(state, due_at)`)
+turn all three `SCAN`s into `SEARCH … USING INDEX` — verified against a real v3
+database — and the table above shows what that recovered. The reaper still
+runs every turn; it is just cheap now.
+
+**Enqueue and dequeue are not symmetrical, and two of the reasons are
+structural.** Store-level, in-process, no socket and no reaper:
+
+| store operation | µs each |
+| --- | ---: |
+| `Push` — one INSERT | 19.5 |
+| `Pop` — SELECT + UPDATE to leased | 23.7 |
+| `Nack` — SELECT attempts + UPDATE | 17.5 |
+| `Ack` — DELETE | 4.8 |
+
+A *processed* job is two operations in an at-least-once queue (lease it, then
+ack it) where a push is one — so `POP`+`NACK` at ~3.8k/s against `PUSH` at ~9k/s
+is the two-writes-per-job shape, not a bug. That also means the Redis row above
+is **not** like-for-like: `RPOP` removes on read with no ack at all, so it
+prices a one-operation dequeue against our two.
 
 ### What the first run actually measured — two bugs in our own code
 
@@ -446,33 +492,33 @@ for free is not available to a queue*, because a queue's every command is a
 wait. (A deeper batch would amortise the park only if the driver could park N
 commands at once, which it cannot: one park is one outcome.)
 
-**The `BPOP` wakeup is the waiter registry's own cost** — p50 1.4–2.3 ms from a
-`PUSH` landing to a parked consumer being answered. It is a chain of four
-offloaded operations (the push's write, its drain, the woken pop's lease, its
-drain), each on the pool, so the millisecond figure is the serialization of
-two SQLite operations plus two pool wakeups. A parked pop holds **no** thread,
-so this is the whole price of the blocking pop — and it is the number to
-compare against a polling design, not against a futex.
+**The `BPOP` wakeup is the waiter registry's own cost** — p50 237–321 µs, p99
+344–503 µs from a `PUSH` landing to a parked consumer being answered. It is a
+chain of four offloaded operations (the push's write, its drain, the woken
+pop's lease, its drain), each on the pool, so the sub-millisecond figure is the
+serialization of two SQLite operations plus two pool wakeups. A parked pop
+holds **no** thread, so this is the whole price of the blocking pop — and it is
+the number to compare against a polling design, not against a futex.
 
 **Where this sits in the published ranges** (order-of-magnitude guides only):
 SQLite-backed embedded queues are reported at **~1,000–8,500 jobs/s** for mixed
-produce/consume and **~1,100–14,700** for a drain. Our 343–495 jobs/s
-(pop+nack, which is two SQLite writes) sits **at the low end of the mixed
-band**, and our `PUSH` at 1.7–2.0k is inside it. Streaming brokers (Kafka
-~1.2M msg/s, Redis Streams ~650k, RabbitMQ ~450k) are three orders of
-magnitude away and are not our class: they pay nothing per message for an
-fsync.
+produce/consume and **~1,100–14,700** for a drain. Our `PUSH` at 8.6–9.3k is
+**at the top of the mixed band** and our `POP`+`NACK` at 3.5–4.0k is inside it
+— remembering that pop+nack is two SQLite writes per job against a push's one.
+Streaming brokers (Kafka ~1.2M msg/s, Redis Streams ~650k, RabbitMQ ~450k) are
+two orders of magnitude away and are not our class: they pay nothing per
+message for a durability guarantee.
 
 ### The Redis comparable (2026-12-23, same machine)
 
 Redis 8.12.2, same box, same `/tmp` (tmpfs), one client, a **7-byte payload**
 (matched to the queue bench's `'payload'`), `redis-benchmark -n 20000 -c 1 -d 7`:
 
-| | Redis 8.12.2 | ours |
+| | Redis 8.12.2 | ours (after the reaper indexes) |
 | --- | ---: | ---: |
-| enqueue, durable | **LPUSH 20,060/s** | **PUSH 1.8k/s** over a socket |
-| the same, in-process (no socket) | — | **Push 53k/s** |
-| dequeue / a job processed | RPOP **20,986/s** | POP+NACK 334–495/s |
+| enqueue, durable | **LPUSH 20,060/s** | **PUSH 8.6–9.3k/s** over a socket |
+| the same, in-process (no socket) | — | **Push 42–53k/s** |
+| dequeue / a job processed | RPOP **20,986/s** | POP+NACK 3.5–4.0k/s |
 | Streams | XADD **20,000/s** | — (no streams surface) |
 | p50 per command | 0.047 ms | — |
 
@@ -484,17 +530,24 @@ Identical within noise: on tmpfs neither is paying a real fsync. (Not
 investigated further: whether Redis batches `appendfsync always` with more
 clients than one. One client is the matched arm either way.)
 
-**The finding is the middle row.** Our in-process `Push` (53k/s) is *faster*
-than Redis's own LPUSH (20k/s) — SQLite is not the problem. The 30× between
-53k and 1.8k is the **park seam**: every store operation is a pool job plus a
-drain plus a resume, so a command costs two thread hand-offs before the reply
-is serialised. Redis answers LPUSH on the connection that sent it.
+**The gap is now ~2× on enqueue, and it is the park seam.** Our in-process
+`Push` (42–53k/s) is *faster* than Redis's own LPUSH (20k/s) — SQLite is not
+the problem. What separates 53k in-process from 9k over a socket is that every
+store operation is a pool job plus a drain plus a resume: two thread hand-offs
+before the reply is serialised, where Redis answers LPUSH on the connection
+that sent it.
 
-That is the cost of the design decision taken for the cache's disk mode
+That is the price of the decision taken for the cache's disk mode
 (`docs/research/blocking-io.md`): **the reactor never blocks on SQLite.** It is
-a deliberate trade — a blocking queue would answer at ~53k/s and hold the loop
-for the duration of every statement. The cost is now quantified rather than
-assumed, which is the point of measuring it.
+a deliberate trade — a blocking queue would answer at in-process speed and hold
+the loop for the duration of every statement.
+
+**The dequeue row is not like-for-like, and must not be read as if it were.**
+`RPOP` removes on read with no ack at all; our `POP`+`NACK` leases and then
+gives the job back, which is **two SQLite writes per job** (measured in-process
+at 23.7 µs + 17.5 µs against a 19.5 µs push). Redis's equivalent of at-least-once
+is Streams with a consumer group — `XREADGROUP` plus `XACK`, also two
+operations — and that is the row we do not have.
 
 **What this is not:** a broker comparison. Redis Streams with consumer groups
 (ack, pending-entry lists, `XREADGROUP BLOCK`) is the wider like-for-like we do
