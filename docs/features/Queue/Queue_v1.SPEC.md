@@ -23,6 +23,8 @@ dies mid-job.
 | 8 | Concurrency | One writer, many readers, from **WAL**; jobs are single-owner like cache keys (sharded by job id). |
 | 9 | Ordering | FIFO per queue. No global ordering across queues. |
 | 10 | Bound | `MaxPending` refuses (`-QUEUE FULL`) rather than growing without limit. |
+| 11 | Durability tier | `PRAGMA synchronous=NORMAL` (WAL). Measured: `FULL` = 2,446 µs a commit on this disk, `NORMAL` = 141 µs — so `NORMAL` is what lets an operation run synchronously on the reactor thread. Safe from corruption and survives a process crash; a **power loss can roll back the most recent commits**. |
+| 12 | Dispatch | Every op except a *waiting* `BPOP` is synchronous on the reactor thread; `BPOP` tries one inline pop and parks only when the queue is empty. One operation ≈ 140 µs on a real disk. |
 
 ## The mechanisms a queue needs (and where each comes from)
 

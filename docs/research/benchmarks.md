@@ -431,14 +431,25 @@ refused `qrFull` and the parked consumer waited out its timeout — the bench
 hung. The bench now raises `MaxPending`. The BPOP path was verified correct
 with a two-connection probe (park → push `:2` → woken with the job).
 
-**The floors, stated — and the real disk measured at last.** In-process `Push`
-20 µs against raw SQLite's 11 µs. Every socket arm above is on **tmpfs**; the
-same store on the real disk (**btrfs + LUKS**, `synchronous=NORMAL`) measures
-**Push 139 µs, Pop 120 µs** against **20 µs / 21 µs** on tmpfs — about **6–7×
-slower**, and that is the number an operator on a disk should expect. A
-synchronous op is ~120–140 µs there, which is still affordable on the reactor
-thread (a blocking call would be 2,446 µs at `FULL`), so the synchronous path
-holds on a real disk — it just runs at ~7k ops/s rather than ~50k.
+**The real disk, end to end (`queue-bench 2 127.0.0.1 build`).** `queue-bench`
+takes a database directory as its third argument; every socket figure above is
+**tmpfs** (`/tmp`), where no fsync is ever paid. On the real disk
+(**btrfs + LUKS**, `synchronous=NORMAL`), one run, 2 s:
+
+| arm | tmpfs | **real disk** |
+| --- | ---: | ---: |
+| in-process `Push` | 49k/s · 20 µs | **7.0k/s · 143 µs** |
+| `PUSH` unpipelined | 15.1k/s | **5.0k/s** |
+| `PUSH` pipelined ×64 | 40.8k/s | **6.6k/s** |
+| `POP`+`NACK` | 6.9k/s | **2.9k/s** |
+| `BPOP` wakeup p50 | 134 µs | **354 µs** (p99 18.7 ms) |
+
+**~6–7× slower, and that is the number an operator on a disk should expect.**
+A synchronous op is ~120–140 µs there, still affordable on the reactor thread —
+a blocking call would have been 2,446 µs at `FULL` — so the synchronous path
+holds on a real disk, it just runs at a few thousand ops/s rather than tens of
+thousands. Note the pipelined arm gains only 1.3× on disk (5.0k → 6.6k) against
+2.7× on tmpfs: on a disk the commit, not the hand-off, is the cost.
 
 **The floor is the in-process figure, 19–24 µs — and raw SQLite on this machine
 inserts at 11 µs.** So the store is within ~2× of the engine and the rest is

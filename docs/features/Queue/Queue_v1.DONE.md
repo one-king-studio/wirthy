@@ -116,3 +116,37 @@ here rather than left stale.
    in flight could have its slot handed to a new connection, which would then be
    answered. `ResumeIfParked` checks the core's slot state first — the same
    guard, applied in the same sitting, to `TCacheHost`.
+
+## Optimisation, after the benchmark (2026-12-23)
+
+The queue was slow and the benchmark said why — four separate causes, each
+measured before and after:
+
+1. **`Push` counted its own backlog** before every insert (`COUNT(*)` over a
+   state-only predicate cannot seek the index: 3 µs at 0 rows, 592 µs at
+   10,000). O(1) field now. **322 µs → 19 µs** a `Push` in-process.
+2. **`Pop` sorted every ready job** (`due_at <= ?` is a range predicate, so
+   `ORDER BY id` built a temp b-tree: **7,142 µs** at 100,000 ready). The filter
+   was redundant and a v2 index on `(queue, state, id)` makes it a seek: 5 µs.
+3. **The reaper's three UPDATEs were full table scans**, run once per turn
+   holding the writer lock. Two indexes (schema v3) turn all three into
+   `SEARCH`. Measured with the reaper off: `PUSH` 1.8k → 11.1k/s.
+4. **Every op parked on the work pool.** With `PRAGMA synchronous=NORMAL`
+   (measured: `FULL` 2,446 µs a commit on this disk, `NORMAL` 141 µs) a store
+   op is cheap enough to run inline: `PUSH`/`POP`/`ACK`/`NACK`/`QLEN` are
+   synchronous now, `BPOP` short-circuits (one inline pop, park only when
+   empty), and a synchronous push wakes a waiter. Plus a **prepared-statement
+   cache** (`prepare+finalize` was 1.55 µs each).
+
+**Result, tmpfs**: `PUSH` 8.6–9.3k → **15.1k/s** (40.8k pipelined),
+`POP`+`NACK` 3.5–4.0k → **6.9k/s**, `BPOP` wakeup 237–321 µs → **134 µs**.
+**On a real disk** (btrfs+LUKS, `synchronous=NORMAL`): `PUSH` **5.0k/s**,
+pipelined **6.6k/s**, `POP`+`NACK` **2.9k/s**, `BPOP` wakeup **354 µs**.
+
+**The durability trade, stated:** `synchronous=NORMAL` is safe from corruption
+and survives a process crash; a **power loss can roll back the most recent
+commits**. That is what bought the synchronous path.
+
+**Still open:** the lost-wakeup guard (`d8bd482`) has no direct test — a race
+test was written, it could not fail with the guard disabled, and it was
+reverted rather than left as a green test that checks nothing.
