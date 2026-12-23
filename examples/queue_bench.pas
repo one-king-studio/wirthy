@@ -264,6 +264,11 @@ begin
     own. A durable PUSH is BEGIN IMMEDIATE ... COMMIT, so this is the price of
     "written before the producer is acked". }
   SCfg := DefaultQueueStoreConfig;
+  { A BENCH IS NOT A BOUNDED QUEUE. MaxPending is ONE global counter: with the
+    default 100,000 the pipelined arm overran it, so the later BPOP arm's PUSH
+    was refused (qrFull) and the parked consumer waited its whole timeout - the
+    bench hung. Raised here so every arm measures pushes, not refusals. }
+  SCfg.MaxPending := 50000000;
   Store := TQueueStore.Create(QPath, SCfg);
   try
     Job := Default(TQueueJob);
