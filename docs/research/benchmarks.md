@@ -83,6 +83,38 @@ per-connection arena shrinks back after a big command (`dd939f6`), `SetBodyView`
 (`29ede88`), and the `/cache` route itself (`e7e85b9`). None of them changes a
 row outside `/cache` beyond the spread above.
 
+**Last full re-measure: 2026-12-23**, `make bench` at **SCALE=1** (5 s per
+measurement), **ten phases**, all PASS, at `08e244b` — after the cache-fill gate
+(`TCacheFill`), its `/cached-slow` route and the park-await seam. The tables
+below are **not rewritten** (a snapshot, per the convention above); this is what
+the pass read and what changed:
+
+- **Two NEW rows in the endpoint table: `/cached-slow GATE ON` and
+  `GATE OFF`** — the gate, measured over HTTP in the full run for the first
+  time (see *The cache-fill gate over HTTP* below for the dedicated measurement
+  and what the numbers mean). 1 worker: ON 76,548 req/s p95 10.70 ms,
+  **producer_runs 87**; OFF 72,506 req/s p95 95.85 ms, **producer_runs 1,550**.
+  2 workers: ON 129,043 / OFF 121,952, 86 vs 966 runs. 4 workers: ON 180,610 /
+  OFF 129,182, 85 vs 690 runs. ~18× fewer producer runs and ~9× better p95.
+- **`/health` 82,761 at 1 worker** (the table below says 82,321 — inside the
+  spread), `/probe` 81,824, `/json` 72,406, `/cache` 1 KiB 78,541,
+  `/static` 1 KiB 50,475.
+- **TLS cost −25.0%** (plain 91,348 → tls-self-signed 68,477).
+- **10,000 connections on one thread**: 10,000 established, 0 failures,
+  **31,760 KB** peak RSS, 40,235 req/s.
+- **TLS at 10,000 connections**: 10,000 established, **0 failures**, 279,624 KB
+  peak, p99 handshake 704.8 ms.
+- **Worker scaling**: 1 → 82,929, 2 → 158,325, 4 → 268,918, **6 → 335,466**,
+  8 → 322,766, 12 → 174,071 req/s — the 6-worker row is the peak again.
+- **Logging cost**: warn→info **−21.5%** (the table's −22.9%, the same).
+- **What changed since 12-19**: the cache-fill gate (`81b54f2`, `c8df664`), the
+  park-await seam (`ce98f6a`), the `/cached-slow` route (`3adccde`), a bridge
+  wake fix (`7e72cac` — `Post` now breaks the multiplexer wait, a posted answer
+  used to be up to 100 ms late), the SIGCHLD self-pipe (`0829d33`), the
+  socket-less outbound sweep (`8a9b97a`) and the supervisor's bus-end close
+  (`08e244b`). None of them moves a row outside `/cached-slow` beyond the spread.
+- **A tenth phase** (`cache-fill-bench`, `dbae72a`) — the in-process gate probe
+  is now part of the suite; both arms, `producer runs / burst` 1.00 vs 64.00.
 
 ## How to run it
 
@@ -91,7 +123,7 @@ make bench              # everything, ~3 minutes
 make bench SCALE=0.2   # quick pass: 1 s per measurement
 ```
 
-`scripts/bench_all.sh` runs seven phases in a fixed order and prints a summary of
+`scripts/bench_all.sh` runs ten phases in a fixed order and prints a summary of
 PASS / SKIP-with-reason per phase. **A skipped phase must not read as a passed
 one**, so a missing tool is named rather than silently omitted.
 
@@ -105,11 +137,23 @@ one**, so a missing tool is named rather than silently omitted.
 | 5 | `scale_workers.sh` | does throughput scale with worker processes |
 | 6 | `logcost.sh` | what a per-request log line costs the request path |
 | 7 | `queue-bench` | what the queue costs (its own worker, a temp SQLite file) |
+| 8 | `cache-fill-bench` | what the cache-fill gate buys (in-process, no socket) |
+
+Phase 8 is the stampede gate priced in the process: it asserts the **count**
+(`producer_runs` per burst, 1.00 with the gate and 64.00 without), so a defect
+that stopped the gate coalescing fails the phase on the number rather than on
+an exit code.
 
 Individual pieces also run standalone: `make bench` (whole set), `make poc`,
-`make queue-bench`, `make bus-bench`, `make log-bench`, `make buspath-bench`, or
-the scripts directly. `BENCH_TLS=1` runs the endpoint table over https;
-`BENCH_WORKERS=N` runs it on a cluster; `BENCH_BIN` overrides the binary.
+`make queue-bench`, `make cache-fill-bench`, `make bus-bench`, `make log-bench`,
+`make buspath-bench`, or the scripts directly. `BENCH_TLS=1` runs the endpoint
+table over https; `BENCH_WORKERS=N` runs it on a cluster; `BENCH_BIN` overrides
+the binary.
+
+`make cache-fill-bench` is phase 8 standalone — the gate priced in-process (no
+socket, no reactor): `producer runs / burst` is **1.00** with the gate and
+**64.00** without, with a page-cached 1 MiB arm and a 64 MiB `O_DIRECT` arm. Its
+own table is under *The cache-fill gate* below.
 
 ## The headline claims
 
@@ -130,6 +174,8 @@ the scripts directly. `BENCH_TLS=1` runs the endpoint table over https;
 | Queue `PUSH`, over a socket | **8.6–9.3k jobs/s** | `make queue-bench` |
 | Queue `POP`+`NACK`, over a socket | **3.5–4.0k jobs/s** | `make queue-bench` |
 | Queue `BPOP` wakeup, push → parked consumer | **p50 237–321 µs** | `make queue-bench` |
+| Cache-fill gate: producer runs per burst (64 callers) | **1.00 with the gate, 64.00 without** | `make cache-fill-bench` (phase 8) |
+| Cache-fill gate over HTTP (`/cached-slow`, 50 ms TTL) | **87 vs 1,550 producer runs; p95 10.7 vs 95.9 ms** (1 worker) | `bench.sh` rows |
 | Binary size, release | **1.62 MB** (demo app) | `docs/research/binary-size.md` |
 
 ## The endpoint table (1 worker, `SCALE=0.2` pass)
