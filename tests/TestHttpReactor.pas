@@ -104,6 +104,8 @@ type
       so the response gets Content-Length and no chunk framing. That combination
       was untested and was where Pipe silently dropped the body. }
     StreamFixedLeft: Int64;
+    { The slot a route that set Await was served on, so a test can resolve it. }
+    AwaitSlot: Integer;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     function Offload(const ARequest: TRequest; out APath: string;
@@ -130,6 +132,29 @@ type
       exclusive, and the precedence between them is the thing under test. }
     function RouteGet(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { A route that has NOT answered: it sets Await and remembers the slot the
+      dispatcher served it on, which is what the test resolves later. }
+    function RouteAwait(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+  end;
+
+  { Answers a parked slot ON THE REACTOR THREAD, through Post - which is exactly
+    how a producer that finished on a worker reports back. }
+  TResolveJob = class
+  public
+    Reactor: TReactor;
+    Slot: Integer;
+    Status: Word;
+    Body: string;
+    procedure Run;
+  end;
+
+  { Records that the reactor called the per-turn hook, and on WHICH thread. }
+  TTurnRecorder = class
+  public
+    Count: Integer;
+    LastThread: TThreadID;
+    procedure Note;
   end;
 
   { A protocol with no HTTP in it: answers every chunk with a fixed reply. If
@@ -353,6 +378,13 @@ type
       the buffers survive, and the replacement serves the next byte. This is what
       makes WebSocket a plugin rather than a branch in the accept loop. }
     procedure AnUpgradedConnectionIsServedByTheReplacement;
+    { PARK-AWAIT at the reactor level: a route that sets Await parks the
+      connection, the client gets NOTHING, and ResolveParked (posted from
+      another thread, which is how a worker reports back) answers it in full. }
+    procedure AnAwaitingRouteParksAndIsAnsweredByResolveParked;
+    { The per-turn hook fires, and it fires on the REACTOR thread - an app sweep
+      that ran on another thread would mutate reactor state off-thread. }
+    procedure OnTurnFiresOnTheReactorThread;
   end;
 
 implementation
@@ -801,6 +833,28 @@ begin
   AResponse.SetHeader('Content-Type', 'text/plain');
   AResponse.SetBodyText('route=' + SliceText(ARequest.Path));
   Result := True;
+end;
+
+function TTestHandler.RouteAwait(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+begin
+  { NOT YET. The slot is remembered so the test can answer it later - the way a
+    cache-aside handler names itself back to TReactor.ResolveParked. }
+  AwaitSlot := ACtx.Slot;
+  AResponse.Await := True;
+  Result := True;
+end;
+
+procedure TResolveJob.Run;
+begin
+  { ON THE REACTOR THREAD, because Post put it there. }
+  Reactor.ResolveParked(Slot, Status, Body);
+end;
+
+procedure TTurnRecorder.Note;
+begin
+  Inc(Count);
+  LastThread := GetCurrentThreadId;
 end;
 
 { ---------- fixture ---------- }
@@ -2686,6 +2740,107 @@ begin
     end;
   finally
     Maker.Free;
+  end;
+end;
+
+{ --- park-await at the reactor level ------------------------------------- }
+
+procedure THttpReactorTest.AnAwaitingRouteParksAndIsAnsweredByResolveParked;
+var
+  Fd, N, Tries: Integer;
+  Req, Got, Raw: AnsiString;
+  Buf: array[0..4095] of Byte;
+  Job: TResolveJob;
+  Answered: Boolean;
+begin
+  StartServer;
+  try
+    { A route that sets Await: it parks and sends NOTHING until something
+      answers it. This is the cache-aside shape - the producer has not run yet. }
+    FHandler.AwaitSlot := -1;
+    FReactor.Router := nil;   { keep the default fixture's dispatch out of it }
+    FReactor.ContextHandler := FHandler.RouteAwait;
+
+    Fd := ConnectToServer;
+    AssertTrue('connected', Fd >= 0);
+    try
+      Req := 'GET /cached HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      AssertEquals('request sent', Length(Req),
+        fpSend(Fd, @Req[1], Length(Req), 0));
+
+      { IT PARKED AND SAID NOTHING. The handler has answered; the client has no
+        bytes. A response here would mean the await flag did not park it. }
+      N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 250);
+      AssertTrue('nothing was sent while the route was awaiting (N=' +
+        IntToStr(N) + ')', N <= 0);
+      AssertTrue('the route ran and recorded its slot',
+        FHandler.AwaitSlot >= 0);
+
+      { THE ANSWER, posted from THIS thread: exactly what a producer that
+        finished on a work-pool thread does. Post lands it on the reactor. }
+      Job := TResolveJob.Create;
+      try
+        Job.Reactor := FReactor;
+        Job.Slot := FHandler.AwaitSlot;
+        Job.Status := 200;
+        Job.Body := 'filled by the leader'#10;
+        FReactor.Post(Job.Run);
+        { The posted closure is expected to run, and owns nothing else; the
+          object is ours to free after the reactor has run it. }
+        Answered := False;
+        Got := '';
+        Tries := 0;
+        while (not Answered) and (Tries < 100) do
+        begin
+          N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 60);
+          if N > 0 then
+          begin
+            SetString(Raw, PAnsiChar(@Buf[0]), N);
+            Got := Got + Raw;
+            Answered := Pos('filled by the leader', Got) > 0;
+          end;
+          Inc(Tries);
+        end;
+        AssertTrue('the answer arrived after ResolveParked: [' + Got + ']',
+          Pos('HTTP/1.1 200', Got) = 1);
+        AssertTrue('and it carries the stowed body', Answered);
+      finally
+        Job.Free;
+      end;
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
+  end;
+end;
+
+procedure THttpReactorTest.OnTurnFiresOnTheReactorThread;
+var
+  Rec: TTurnRecorder;
+  MainThread: TThreadID;
+begin
+  Rec := TTurnRecorder.Create;
+  try
+    StartServer;
+    try
+      MainThread := GetCurrentThreadId;
+      FReactor.OnTurn := Rec.Note;
+      { The loop turns continuously (the wait is bounded at 100 ms), so a short
+        bounded wait for at least one turn is honest. }
+      if Rec.Count = 0 then
+        Sleep(250);
+      AssertTrue('the per-turn hook fired (count=' + IntToStr(Rec.Count) + ')',
+        Rec.Count > 0);
+      { THE POINT: it ran on the reactor's thread, not the test's. A sweep on
+        the wrong thread would mutate reactor state off-thread. }
+      AssertTrue('and on ANOTHER thread than the test',
+        Rec.LastThread <> MainThread);
+    finally
+      StopServer;
+    end;
+  finally
+    Rec.Free;
   end;
 end;
 

@@ -255,6 +255,10 @@ type
       reactor thread at the start of each loop turn. Exposed to handlers via
       AsyncScheduler so futures can resolve onto the loop. }
     FBridge: TAsyncBridge;
+    { THE APPLICATION'S PER-TURN HOOK. Called once per turn from CoreOnTurn,
+      after the reactor's own work: an app sweep (the cache's fill gate expires
+      its overdue fills here). Nil costs one Assigned test per turn. }
+    FOnTurn: TNotify;
     FOffloadThreads: Integer;
     FOffloadDirect: Boolean;
     FOnConn: TConnEvent;
@@ -448,6 +452,23 @@ type
     function AdoptListener(AFd: Integer): Boolean;
     procedure Run;
     procedure Stop;
+
+    { ANSWER A PARKED SLOT. The application's half of TResponse.Await: the
+      handler set Await and returned, the connection parked, and this stows the
+      outcome and resumes the protocol - which serialises it through its own
+      encoder, exactly as an inline response would be framed.
+
+      MUST BE CALLED ON THE REACTOR THREAD. From a worker, Post it there.
+      A slot that is not waiting (closed, or already answered) is a silent
+      no-op: answering a recycled slot would reply to a connection that never
+      asked. }
+    procedure ResolveParked(ASlot: Integer; AStatus: Word;
+      const ABody: string);
+
+    { RUN THIS ON THE REACTOR THREAD. The async bridge's Post, exposed: safe
+      from ANY thread, runs on the next turn, in order. This is how a producer
+      that ran on a work-pool thread reports its result back. }
+    procedure Post(const AWork: TNotify);
     { Attach the worker's bus. Its fd becomes an external the reactor watches, so
       a delivered event is dispatched by READINESS rather than polled, and its
       deferred queue is pumped once per turn.
@@ -482,6 +503,10 @@ type
     property BufferBytes: Int64 read GetBufferBytes;
     property BufferBlocks: Integer read GetBufferBlocks;
     property OnConn: TConnEvent read FOnConn write FOnConn;
+    { ONCE PER TURN, after the reactor's own work. For an application sweep -
+      the cache's fill gate expires its overdue fills here. Nil costs one
+      Assigned test per turn. }
+    property OnTurn: TNotify read FOnTurn write FOnTurn;
     { Observe each request's lifecycle. NIL on the default path, so a server that
       does not care pays one Assigned test per transition and no allocation. }
     property OnStage: TStageObserver read GetOnStage write SetOnStage;
@@ -845,6 +870,40 @@ begin
   FBoundPort := FCore.BoundPort;
 end;
 
+procedure TReactor.ResolveParked(ASlot: Integer; AStatus: Word;
+  const ABody: string);
+var
+  P: PConnection;
+begin
+  { THE APPLICATION'S ANSWER to TResponse.Await. Stow the outcome where
+    TakeParked will find it and let OnResume serialise it - the same two steps
+    DrainWork takes for a work-pool outcome, and for the same reason: the
+    response must be framed by the protocol's ONE serialiser, not built here.
+
+    A slot that is not WAITING is a silent no-op. It may have closed (and been
+    recycled by a new connection), or it may have been answered already;
+    replying in either case would answer a connection that never asked. }
+  if (ASlot < 0) or (ASlot >= ConnectionCount) then
+    Exit;
+  P := Conn(ASlot);
+  if (P = nil) or (P^.State <> ccWaiting) then
+    Exit;
+  if FProtocols[ASlot] = nil then
+    Exit;
+  FParkedStatus[ASlot] := AStatus;
+  FParkedBody[ASlot] := ABody;
+  FParkedReady[ASlot] := True;
+  ResumeProtocol(ASlot);
+end;
+
+procedure TReactor.Post(const AWork: TNotify);
+begin
+  { SAFE FROM ANY THREAD. The bridge swaps its queue under a lock and drains it
+    on the reactor at the start of the next turn, so a producer that ran on a
+    work-pool thread can report its result without touching reactor state. }
+  FBridge.Post(AWork);
+end;
+
 procedure TReactor.Stop;
 begin
   { Idempotent by construction: the phase only moves forward, so a second
@@ -1167,6 +1226,15 @@ begin
     end;
 
     if Act = paClose then
+      Break;
+
+    { A PARKED PROTOCOL HAS NOTHING MORE TO SAY: asking it again returns
+      paContinue (its input is empty) and would overwrite the park, so the
+      csWaiting arm below never runs and the connection stays watched with a
+      parked protocol - the resume then finds it in the wrong state. The
+      offload path hid this because its host set csWaiting itself; a handler
+      that awaits has no host to do that for it. }
+    if Act = paPark then
       Break;
 
     { Nothing more to send: drain what the protocol already has buffered. }
@@ -1953,6 +2021,13 @@ begin
     FLastSweepMs := Now64;
     SweepTimeouts;
   end;
+
+  { THE APPLICATION'S TURN, LAST. After the reactor's own work, so an app
+    sweep sees what this turn produced - a fill that completed here has been
+    answered - and so it can never delay the bridge or the timeout sweep. Nil
+    costs one Assigned test per turn. }
+  if Assigned(FOnTurn) then
+    FOnTurn();
 end;
 
 { Descriptors ran out, or the table is full, and a connection is still pending.

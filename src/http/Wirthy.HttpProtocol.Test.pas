@@ -16,7 +16,9 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, Wirthy.Slice, Wirthy.NetProtocol,
-  Wirthy.HttpTypes, Wirthy.HttpParser, Wirthy.HttpResponse, Wirthy.HttpRouter, Wirthy.HttpContext, Wirthy.HttpProtocol;
+  Wirthy.NetOutbound,
+  Wirthy.HttpTypes, Wirthy.HttpParser, Wirthy.HttpResponse, Wirthy.HttpRouter, Wirthy.HttpContext, Wirthy.HttpProtocol,
+  Wirthy.HttpDispatch, Wirthy.HttpRequestState;
 
 type
   { Answers 200 with a fixed body, echoing the path so a test can tell WHICH
@@ -53,6 +55,38 @@ type
       var AResponse: TResponse): Boolean;
     function Produce(ABuf: PByte; AMax: Integer;
       out AWritten: Integer): TBodyState;
+  end;
+
+  { A HOST whose only job is to hold the answer the reactor would have stowed:
+    the park-await seam's TakeParked half, with no core and no sockets. }
+  TParkHostStub = class(TInterfacedObject, IProtocolHost)
+  public
+    Status: Word;
+    Body: string;
+    HasResult: Boolean;
+    Parked: Integer;
+    function ParkOnWork(ASlot: Integer; const APath: string;
+      ABusyMs: Integer): Boolean;
+    function ParkOnOutbound(ASlot: Integer; ACall: IOutboundCall): Boolean;
+    function TakeParked(ASlot: Integer; out AStatus: Word;
+      out ABody: string): Boolean;
+    procedure CountRequest(ASlot: Integer; ARejected: Boolean);
+    procedure NoteHandlerFailure;
+    { What TReactor.ResolveParked does in a real server: stow, then resume. }
+    procedure Stow(AStatus: Word; const ABody: string);
+  end;
+
+  { A HANDLER THAT HAS NOT ANSWERED YET: it sets Await and returns. It also
+    records the slot it was given, which is what a cache-aside handler needs in
+    order to name itself back to the reactor. }
+  TAwaitProbe = class
+  public
+    Calls: Integer;
+    LastSlot: Integer;
+    function Handle(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function HandleCtx(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
   end;
 
   THttpProtocolTest = class(TTestCase)
@@ -114,9 +148,111 @@ type
     { An empty slice is legal: the reactor drains buffered data with no new
       bytes. }
     procedure EmptyInputIsLegal;
+    { PARK-AWAIT: a handler that sets Await has not answered, so the protocol
+      parks the connection (paPark) and sends NOTHING - the answer arrives by a
+      later OnResume. This is what a cache-aside route needs. }
+    procedure AHandlerThatAwaitsParksAndSendsNothing;
+    { The answer the host stowed is serialised on resume, framed by the ONE
+      serialiser: status line, Content-Length, body, all the handler never set. }
+    procedure OnResumeSerialisesTheStowedAnswer;
+    { A resumed request keeps the connection: the response is framed keep-alive
+      when the request was, so a parked request is not the end of the socket. }
+    procedure AResumedKeepAliveRequestAnswersAndStaysOpen;
+    { THE SLOT the dispatcher served on reaches the handler through
+      TRequestContext - what a cache-aside handler needs to name itself back. }
+    procedure TheContextCarriesTheDispatchingSlot;
+    { A response record REUSED for a second request must not carry the first
+      one's await: an ordinary handler after an awaiting one still answers
+      inline. }
+    procedure AnOrdinaryRequestAfterAnAwaitingOneStillAnswersInline;
+    { A handler that sets a BODY and then Await has contradicted itself. The
+      body wins and the response is serialised - not parked, which would drop
+      those bytes in silence (SPEC decision 8). }
+    procedure AnAwaitWithABodyAlreadySetIsAnsweredNotParked;
   end;
 
 implementation
+
+{ --- the park-await host stub ---------------------------------------------- }
+
+function TParkHostStub.ParkOnWork(ASlot: Integer; const APath: string;
+  ABusyMs: Integer): Boolean;
+begin
+  Inc(Parked);
+  Result := True;
+end;
+
+function TParkHostStub.ParkOnOutbound(ASlot: Integer;
+  ACall: IOutboundCall): Boolean;
+begin
+  Result := False;
+end;
+
+function TParkHostStub.TakeParked(ASlot: Integer; out AStatus: Word;
+  out ABody: string): Boolean;
+begin
+  AStatus := Status;
+  ABody := Body;
+  Result := HasResult;
+end;
+
+procedure TParkHostStub.CountRequest(ASlot: Integer; ARejected: Boolean);
+begin
+  { The counters are the reactor's business; nothing to do here. }
+end;
+
+procedure TParkHostStub.NoteHandlerFailure;
+begin
+end;
+
+procedure TParkHostStub.Stow(AStatus: Word; const ABody: string);
+begin
+  Status := AStatus;
+  Body := ABody;
+  HasResult := True;
+end;
+
+{ --- the awaiting probe ---------------------------------------------------- }
+
+function TAwaitProbe.Handle(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  Inc(Calls);
+  if SliceEq(ARequest.Path, '/plain') then
+  begin
+    { AN ORDINARY ROUTE on the same protocol: answers inline, so a test can
+      prove a previous request's Await did not leak into this one. }
+    AResponse.Status := Status200OK;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    AResponse.SetBodyText('plain');
+    Exit(True);
+  end;
+  if SliceEq(ARequest.Path, '/await-body') then
+  begin
+    { A HANDLER THAT CONTRADICTS ITSELF: it sets a body and then asks to be
+      parked. The body wins - the response is serialised - rather than those
+      bytes vanishing into a park nobody can see (SPEC decision 8). }
+    AResponse.Status := Status200OK;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    AResponse.SetBodyText('I already answered');
+    AResponse.Await := True;
+    Exit(True);
+  end;
+  { NOT YET: no status, no body - the answer comes from the resume. }
+  AResponse.Await := True;
+  Result := True;
+end;
+
+function TAwaitProbe.HandleCtx(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+begin
+  Inc(Calls);
+  { THE SLOT THE DISPATCHER SERVED THIS REQUEST ON, which is what a
+    cache-aside handler names back to ResolveParked. }
+  LastSlot := ACtx.Slot;
+  AResponse.Await := True;
+  Result := True;
+end;
 
 function TProtocolProbe.Handle(const ARequest: TRequest;
   var AResponse: TResponse): Boolean;
@@ -421,6 +557,204 @@ begin
     error would break the drain path. }
   AssertTrue('an empty slice is a legal call', Feed('') = paContinue);
   AssertEquals('and serves nothing', 0, FProto.RequestsServed);
+end;
+
+{ --- park-await (docs/features/Cache_Fill/ParkAwait_v1) ------------------- }
+
+procedure THttpProtocolTest.AHandlerThatAwaitsParksAndSendsNothing;
+var
+  Probe: TAwaitProbe;
+  Host: TParkHostStub;
+  Out: AnsiString;
+begin
+  Probe := TAwaitProbe.Create;
+  Host := TParkHostStub.Create;
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Probe.Handle);
+    FProto.Host := Host;
+    FProto.Slot := 0;
+
+    AssertTrue('an awaiting handler parks the connection',
+      Feed('GET /await HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paPark);
+    AssertEquals('the handler ran once', 1, Probe.Calls);
+    Out := OutputText;
+    { NOTHING was sent: a half response would lie about its Content-Length,
+      and the answer is the resume's, not the handler's. }
+    AssertEquals('and nothing was sent: [' + Out + ']', 0, Length(Out));
+  finally
+    FProto.Host := nil;
+    Probe.Free;
+  end;
+end;
+
+procedure THttpProtocolTest.OnResumeSerialisesTheStowedAnswer;
+var
+  Probe: TAwaitProbe;
+  Host: TParkHostStub;
+  Out: AnsiString;
+  Act: TProtocolAction;
+begin
+  Probe := TAwaitProbe.Create;
+  Host := TParkHostStub.Create;
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Probe.Handle);
+    FProto.Host := Host;
+    FProto.Slot := 0;
+
+    AssertTrue('parks',
+      Feed('GET /await HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paPark);
+    OutputText;
+
+    { THE ANSWER, stowed by the reactor (TReactor.ResolveParked) after the
+      producer finished - the handler never set a status or a body. }
+    Host.Stow(Status200OK, 'filled by the leader'#10);
+    Act := FProto.OnResume;
+    AssertTrue('the resume answers', Act = paRespond);
+    Out := OutputText;
+    AssertTrue('a status line: ' + Copy(Out, 1, 60),
+      Pos('HTTP/1.1 200', Out) = 1);
+    AssertTrue('a Content-Length', Pos('Content-Length: ', Out) > 0);
+    AssertTrue('and the stowed body: ' + Copy(Out, 1, 160),
+      Pos('filled by the leader', Out) > 0);
+  finally
+    FProto.Host := nil;
+    Probe.Free;
+  end;
+end;
+
+procedure THttpProtocolTest.AResumedKeepAliveRequestAnswersAndStaysOpen;
+var
+  Probe: TAwaitProbe;
+  Host: TParkHostStub;
+  Out: AnsiString;
+begin
+  Probe := TAwaitProbe.Create;
+  Host := TParkHostStub.Create;
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Probe.Handle);
+    FProto.Host := Host;
+    FProto.Slot := 0;
+
+    AssertTrue('parks',
+      Feed('GET /await HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paPark);
+    OutputText;
+    Host.Stow(Status200OK, 'ok'#10);
+    { A KEEP-ALIVE REQUEST that parked and resumed must NOT close the socket:
+      the keep-alive decision was taken before the park and carried through it. }
+    AssertTrue('the resumed keep-alive request answers',
+      FProto.OnResume = paRespond);
+    Out := OutputText;
+    AssertTrue('and says keep-alive: ' + Copy(Out, 1, 120),
+      Pos('Connection: keep-alive', Out) > 0);
+  finally
+    FProto.Host := nil;
+    Probe.Free;
+  end;
+end;
+
+procedure THttpProtocolTest.TheContextCarriesTheDispatchingSlot;
+var
+  Probe: TAwaitProbe;
+  Host: TParkHostStub;
+  State: TRequestState;
+  Disp: THttpDispatcher;
+begin
+  Probe := TAwaitProbe.Create;
+  Host := TParkHostStub.Create;
+  { A WIDER REQUEST STATE: the protocol's own has ONE slot (it is built for a
+    direct drive), and slot 7 must be in range for the dispatcher to publish it.
+    Adopted through ApplyDispatch, which is the same path the reactor uses. }
+  State := TRequestState.Create(16);
+  Disp := THttpDispatcher.Create(nil, State);
+  try
+    FreeAndNil(FProto);
+    { No handler: the CONTEXT handler answers, which is the shape a
+      cache-aside route needs - it needs the slot to name itself back. }
+    FProto := THttpProtocol.Create(Limits, nil);
+    FProto.Host := Host;
+    FProto.ApplyDispatch(Disp, State);
+    FProto.Dispatcher.ContextHandler := Probe.HandleCtx;
+    FProto.Slot := 7;
+
+    AssertTrue('parks',
+      Feed('GET /await HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paPark);
+    { 7, not 0 - the default would pass even if the dispatcher never set it. }
+    AssertEquals('the handler saw the dispatching slot', 7, Probe.LastSlot);
+    AssertEquals('the handler ran once', 1, Probe.Calls);
+  finally
+    FProto.Host := nil;
+    Probe.Free;
+    { ApplyDispatch sets FOwnDispatch False, so the protocol does not free these
+      - the caller that created them does. }
+    Disp.Free;
+    State.Free;
+  end;
+end;
+
+procedure THttpProtocolTest.AnOrdinaryRequestAfterAnAwaitingOneStillAnswersInline;
+var
+  Probe: TAwaitProbe;
+  Host: TParkHostStub;
+  Out: AnsiString;
+begin
+  Probe := TAwaitProbe.Create;
+  Host := TParkHostStub.Create;
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Probe.Handle);
+    FProto.Host := Host;
+    FProto.Slot := 0;
+
+    { ONE protocol, one dispatcher, one response record - so a leaked Await on
+      the record would park this plain request forever. }
+    AssertTrue('the first request parks',
+      Feed('GET /await HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paPark);
+    OutputText;
+    Host.Stow(Status200OK, 'resumed'#10);
+    AssertTrue('its answer arrives on resume', FProto.OnResume = paRespond);
+    OutputText;
+
+    AssertTrue('the plain request answers INLINE',
+      Feed('GET /plain HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paRespond);
+    Out := OutputText;
+    AssertTrue('with its own body: ' + Copy(Out, 1, 160),
+      Pos('plain', Out) > 0);
+  finally
+    FProto.Host := nil;
+    Probe.Free;
+  end;
+end;
+
+procedure THttpProtocolTest.AnAwaitWithABodyAlreadySetIsAnsweredNotParked;
+var
+  Probe: TAwaitProbe;
+  Host: TParkHostStub;
+  Out: AnsiString;
+begin
+  Probe := TAwaitProbe.Create;
+  Host := TParkHostStub.Create;
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Probe.Handle);
+    FProto.Host := Host;
+    FProto.Slot := 0;
+
+    { THE CONTRADICTION: a body was set AND Await was set. The body wins - the
+      response is serialised - because parking would drop those bytes in
+      silence and answer from the resume instead: a wrong reply nobody could
+      diagnose from the outside. }
+    AssertTrue('the response is answered, not parked',
+      Feed('GET /await-body HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paRespond);
+    Out := OutputText;
+    AssertTrue('the body the handler set is on the wire: ' + Copy(Out, 1, 160),
+      Pos('I already answered', Out) > 0);
+  finally
+    FProto.Host := nil;
+    Probe.Free;
+  end;
 end;
 
 initialization

@@ -85,6 +85,10 @@ type
     FBodyOwned: Boolean;
     FBodyStarted: Boolean;
     FChunked: Boolean;
+    { NOT YET. A handler that sets this has not answered: the dispatcher does
+      not serialise and the protocol parks the connection, to be answered later
+      through TReactor.ResolveParked (docs/features/Cache_Fill/ParkAwait_v1). }
+    FAwait: Boolean;
     function HeaderBytes: Integer;
   public
     { Reserve header storage in AStorage. The response does not own the arena;
@@ -170,6 +174,14 @@ type
     property FixedLength: Int64 read FFixedLen;
     property Chunked: Boolean read FChunked;
     property BodyStarted: Boolean read FBodyStarted;
+    { NOT YET. Set this and return True and the handler has not answered: the
+      dispatcher does not serialise, and the protocol parks the connection until
+      the reactor is given the answer through TReactor.ResolveParked.
+
+      The handler must NOT also set a body - the answer is the resume's status
+      and body, and a response with bytes already in it would be a half-send.
+      See docs/features/Cache_Fill/ParkAwait_v1.SPEC.md. }
+    property Await: Boolean read FAwait write FAwait;
   end;
 
 { CR/LF in a name or value is response splitting. Exposed for tests. }
@@ -283,6 +295,10 @@ begin
   FBodyOwned := False;
   FBodyStarted := False;
   FChunked := False;
+  { A REUSED RECORD MUST NOT CARRY A PREVIOUS REQUEST'S AWAIT into the next
+    one: the one dispatcher's FResp is re-Init'd per request, so an await left
+    set would park an ordinary route forever. }
+  FAwait := False;
 end;
 
 function TResponse.HeaderBytes: Integer;

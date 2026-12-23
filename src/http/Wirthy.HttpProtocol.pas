@@ -681,6 +681,28 @@ begin
     end;
   end;
 
+  { NOT YET: THE HANDLER ASKED TO BE PARKED. A cache-aside route that missed
+    cannot answer before its producer runs, and the producer cannot run on the
+    reactor thread. Setting TResponse.Await is how it says so; the answer comes
+    later through TReactor.ResolveParked, which resumes this protocol and
+    serialises it exactly as an inline response would be (the ONE serialiser).
+
+    THE SAME SHAPE AS THE OFFLOAD PARK ABOVE - Delete, count, rsFollowup,
+    paPark - because it is the same state machine: the connection is csWaiting
+    and unwatched until something wakes it. rsResponded and the two Finish
+    calls are NOT reached here; they belong to the resume. }
+  if Ok and FDispatcher.Awaiting then
+  begin
+    FParkKeepAlive := KeepAlive;
+    Delete(FInput, 1, Res.Consumed);
+    Inc(FRequestsServed);
+    if FHost <> nil then
+      FHost.CountRequest(FSlot, False);
+    FParked := True;
+    FRequestState.AdvanceStage(FSlot, rsFollowup);
+    Exit(paPark);
+  end;
+
   { THE STREAMING DISPOSITION, read off the dispatcher rather than pushed
     through a callback: one dispatcher now serves every connection, so a
     per-connection callback would have to be re-bound around each dispatch. }

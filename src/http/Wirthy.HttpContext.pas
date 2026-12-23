@@ -39,6 +39,11 @@ type
     Scope: TServiceScope;
     { Matched route parameters. Count is 0 for an unrouted request. }
     Params: TRouteParams;
+    { THE CONNECTION SLOT this request is being served on. A handler that
+      answers LATER (TResponse.Await) needs it to name itself back to the
+      reactor: ResolveParked takes a slot. -1 when a handler is driven outside
+      a reactor (a unit test), which ResolveParked treats as a no-op. }
+    Slot: Integer;
     function Resolve(const AId: string): TService;
     function ParamText(const AName: string): string;
     function HasParam(const AName: string): Boolean;

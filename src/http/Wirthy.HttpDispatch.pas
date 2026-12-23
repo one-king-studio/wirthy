@@ -77,6 +77,11 @@ type
       on every branch, including the 405/404 BuildFixed paths, so it describes
       what went on the wire rather than only what a handler chose. }
     FLastStatus: Word;
+    { THE RESPONSE ASKED TO BE PARKED. Read after Run, exactly like StreamBody:
+      reported rather than pushed through a callback, because one dispatcher
+      serves every connection. Reset at the start of Run, so a caller that does
+      not check it cannot read the previous request's await. }
+    FAwaiting: Boolean;
     { The response scratch. One arena and one header array serve every connection
       on this thread, like the reactor's own parse scratch. }
     FRespHeaders: array[0..31] of THeader;
@@ -141,6 +146,11 @@ type
       Read after Run returns: a protocol asks it whether the application
       answered 101 and therefore wants the connection upgraded. }
     property LastStatus: Word read FLastStatus;
+    { THE RESPONSE ASKED TO BE PARKED: a handler set TResponse.Await and has
+      not answered. The protocol parks the connection on this and the reactor
+      resumes it later through ResolveParked. False for every ordinary
+      response. }
+    property Awaiting: Boolean read FAwaiting;
   end;
 
 implementation
@@ -197,6 +207,22 @@ var
   StreamMode: TBodyMode;
   Producer: TBodyProduce;
 begin
+  { NOT YET. The handler set Await: there is nothing to serialise and the
+    connection must park. Reported through FAwaiting exactly like the streaming
+    disposition - read after Run. Checked HERE, in the one function every
+    cascade branch reaches, so no branch can miss it and half-send a response. }
+  if FResp.Await and (not FResp.BodyStarted) then
+  begin
+    FAwaiting := True;
+    FLastStatus := FResp.Status;
+    Exit(True);
+  end;
+  { AN AWAIT RESPONSE MUST CARRY NOTHING (SPEC decision 8). A handler that set
+    a body and THEN asked to be parked has contradicted itself: the answer
+    would come from the resume and those bytes would vanish in silence, a wrong
+    response nobody can diagnose. So the body wins - the dispatcher serialises
+    what was set and does NOT park - which puts the bug in the reply where it
+    can be seen, rather than in a log nobody reads. }
   Result := Wirthy.HttpRespond.BuildResponseFromTo(ASink, FResp, AKeepAlive,
     CloseAfterWrite, StreamBody, StreamMode, Producer);
   { What went on the wire, for a caller that must react to the status - the
@@ -255,6 +281,9 @@ begin
   FStreamBody := False;
   FStreamMode := bmEmpty;
   FStreamProducer := nil;
+  { And the await, for the same reason: a parked request from the PREVIOUS
+    dispatch must not leave this one parked. }
+  FAwaiting := False;
 
   { THE SCOPE IS BOUND HERE, before dispatch, not only inside the terminal. A
     middleware that wants to resolve an auth guard from the container must see
@@ -262,6 +291,7 @@ begin
     empty scope. }
   Ctx := ACtx;
   Ctx.Scope := FRequestState.ScopeAt(ASlot);
+  Ctx.Slot := ASlot;
 
   { THE RESPONSE MUST EXIST BEFORE MIDDLEWARE RUNS. A link that sets a header
     before calling next would otherwise hit an uninitialised header array — the
