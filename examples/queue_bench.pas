@@ -224,11 +224,20 @@ var
 function ConnectTo(APort: Integer): TPeer;
 var
   A: TInetSockAddr;
+  Tmo: TTimeVal;
 begin
   Result.Fd := fpSocket(AF_INET, SOCK_STREAM, 0);
   Result.Buf := '';
   if Result.Fd < 0 then
     raise Exception.Create('socket failed');
+  { A RECEIVE TIMEOUT, so a stall FAILS instead of hanging. Without it a server
+    that stops answering blocks PeerFill's fpRecv for ever and the bench's
+    whole output is lost - which is exactly how its intermittent hang read
+    before this existed. With it, an unanswered reply raises at the recv and
+    the line that printed last says where. }
+  Tmo.tv_sec := 20;
+  Tmo.tv_usec := 0;
+  fpSetSockOpt(Result.Fd, SOL_SOCKET, SO_RCVTIMEO, @Tmo, SizeOf(Tmo));
   FillChar(A, SizeOf(A), 0);
   A.sin_family := AF_INET;
   A.sin_port := htons(Word(APort));
