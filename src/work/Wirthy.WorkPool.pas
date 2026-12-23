@@ -519,6 +519,8 @@ begin
 end;
 
 function TWorkPool.Take(out AOutcome: TWorkOutcome): Boolean;
+var
+  I: Integer;
 begin
   Result := False;
   FLock.Acquire;
@@ -526,8 +528,17 @@ begin
     if FDoneCount = 0 then
       Exit;
     AOutcome := FDone[0];
-    if FDoneCount > 1 then
-      Move(FDone[1], FDone[0], (FDoneCount - 1) * SizeOf(TWorkOutcome));
+    { ASSIGN, NEVER Move. TWorkOutcome holds a managed string (Body), so a
+      bitwise Move copies the POINTER without touching the reference count -
+      the record that was shifted from the end still holds it, and the same
+      buffer is then freed twice when the array is finalised. That was an
+      intermittent access violation in the pool's destructor (fpc_ansistr_decr_ref
+      <- fpc_finalize <- TWorkPool.Destroy). Assigning moves the reference
+      properly, and clearing the vacated slot drops the one the array still
+      owns. }
+    for I := 0 to FDoneCount - 2 do
+      FDone[I] := FDone[I + 1];
+    FDone[FDoneCount - 1] := Default(TWorkOutcome);
     Dec(FDoneCount);
     Result := True;
   finally
