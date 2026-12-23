@@ -154,6 +154,10 @@ type
     FReapExtIndex: Integer;
     procedure MakeReapPipe;
     procedure MakeBusPairs;
+    { ONE pair, for a RESTART: the supervisor closes its copy of every worker
+      end after the first fork, so a restarted child has to be handed a FRESH
+      pair. False when the socketpair fails. }
+    function MakeOneBusPair(AIndex: Integer): Boolean;
     procedure CloseBusEndsExcept(AIndex: Integer; AKeepSupervisor: Boolean);
     procedure SupervisorOnExternal(AIndex: Integer);
     function SupervisorOnTurn: Boolean;
@@ -213,6 +217,11 @@ type
       would mean the supervisor holds both halves of each pipe and so can never
       observe a worker dying. }
     procedure CloseSupervisorEnds;
+    { RE-PAIR ONE WORKER, the restart path: after CloseSupervisorEnds the
+      supervisor holds no worker end, so a restarted child has nothing to
+      inherit and needs a FRESH pair. Exposed so a test can prove the re-pair
+      works without forking. }
+    function RebuildBusPair(AIndex: Integer): Boolean;
     function BusEnabled: Boolean;
     function BusSuperEndOf(AIndex: Integer): Integer;
     function BusWorkerEndOf(AIndex: Integer): Integer;
@@ -602,10 +611,52 @@ begin
   Result := GReapPipeWrite;
 end;
 
+function TClusterSupervisor.RebuildBusPair(AIndex: Integer): Boolean;
+begin
+  { THE RESTART PATH. CloseSupervisorEnds dropped the supervisor's copy of every
+    worker end after the first fork, so there is nothing for a restarted child to
+    inherit: it needs a FRESH pair. }
+  Result := MakeOneBusPair(AIndex);
+end;
+
+function TClusterSupervisor.MakeOneBusPair(AIndex: Integer): Boolean;
+var
+  P: array[0..1] of cint;
+begin
+  Result := False;
+  if (AIndex < 0) or (AIndex > High(FBusSuperEnd)) then
+    Exit;
+  { An OLD supervisor end at this index is closed first, or a restart leaks one
+    descriptor per death - which is the leak this re-pairing exists to fix. }
+  if FBusSuperEnd[AIndex] >= 0 then
+  begin
+    fpClose(FBusSuperEnd[AIndex]);
+    FBusSuperEnd[AIndex] := -1;
+  end;
+  if FBusWorkerEnd[AIndex] >= 0 then
+  begin
+    fpClose(FBusWorkerEnd[AIndex]);
+    FBusWorkerEnd[AIndex] := -1;
+  end;
+  if fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @P[0]) <> 0 then
+  begin
+    TLog.Error('bus: socketpair failed',
+      [LogField('worker', IntToStr(AIndex)),
+       LogField('errno', IntToStr(fpgeterrno))]);
+    Exit;
+  end;
+  FBusSuperEnd[AIndex] := P[0];
+  FBusWorkerEnd[AIndex] := P[1];
+  { The supervisor drains to EAGAIN, which is impossible on a blocking fd. The
+    worker's end stays blocking on purpose: its writes must not silently
+    truncate mid-frame, and the supervisor always reads. }
+  SetNonBlocking(FBusSuperEnd[AIndex]);
+  Result := True;
+end;
+
 procedure TClusterSupervisor.MakeBusPairs;
 var
   I: Integer;
-  P: array[0..1] of cint;
 begin
   { BEFORE THE FORK. Each child must inherit exactly one end, so every pair is
     created before any child exists. Creating them after the fork would mean the
@@ -614,19 +665,13 @@ begin
   SetLength(FBusWorkerEnd, FWorkers);
   for I := 0 to FWorkers - 1 do
   begin
-    if fpSocketPair(AF_UNIX, SOCK_STREAM, 0, @P[0]) <> 0 then
+    FBusSuperEnd[I] := -1;
+    FBusWorkerEnd[I] := -1;
+    if not MakeOneBusPair(I) then
     begin
-      TLog.Error('bus: socketpair failed',
-        [LogField('worker', IntToStr(I)), LogField('errno', IntToStr(fpgeterrno))]);
       FBusEnabled := False;
       Exit;
     end;
-    FBusSuperEnd[I] := P[0];
-    FBusWorkerEnd[I] := P[1];
-    { The supervisor drains to EAGAIN, which is impossible on a blocking fd. The
-      worker's end stays blocking on purpose: its writes must not silently
-      truncate mid-frame, and the supervisor always reads. }
-    SetNonBlocking(FBusSuperEnd[I]);
   end;
   FBusEnabled := True;
 end;
@@ -845,8 +890,24 @@ begin
       restart and an outage. }
     if FRestarts > 5 then
       Sleep(200);
-    if not GStopRequested then
-      FChildren[I] := SpawnWorker(I);
+    if GStopRequested then
+      Continue;
+    { A FRESH BUS PAIR FOR THE NEW CHILD: the supervisor closed its copy of the
+      worker end after the first fork, so there is nothing left for the restart
+      to inherit. The supervisor's end is re-registered at the SAME external
+      index - the dispatch is by index, and a new one would deliver this
+      worker's readiness to another worker's slot. }
+    if FBusEnabled then
+    begin
+      if MakeOneBusPair(I) then
+      begin
+        FBusSupervisor.AddWorker(I, FBusSuperEnd[I]);
+        FBusSuperEnd[I] := -1;         { the supervisor now owns it }
+        if FBusReactor <> nil then
+          FBusReactor.AddExternalAt(I, FBusSupervisor.WorkerFd(I));
+      end;
+    end;
+    FChildren[I] := SpawnWorker(I);
   end;
 end;
 
@@ -920,6 +981,15 @@ begin
   SetLength(FChildren, FWorkers);
   for I := 0 to FWorkers - 1 do
     FChildren[I] := SpawnWorker(I);
+
+  { THE CHILDREN HAVE INHERITED THEIR ENDS, so the supervisor drops its copies:
+    keeping them means holding a WRITER open on its own reader, and so never
+    seeing EOF when a worker dies. Measured with --workers 4: 9 socket fds
+    before (both ends of every pair + the listener), 5 after.
+
+    A RESTART NEEDS A FRESH PAIR, which is what ReapAndRestart makes - so this
+    close and that re-pair are ONE change, not two. }
+  CloseSupervisorEnds;
 
   { THE SUPERVISOR IS A REACTOR. It watches one bus fd per worker instead of
     sleeping 50 ms and reaping on a timer, so a burst of events is dispatched as

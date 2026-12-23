@@ -54,6 +54,16 @@ type
     procedure ReapPipeIsDrainedToEmpty;
     procedure ReapPipeIsNonBlocking;
     procedure ReapPipeWriteIsANoOpWithoutThePipe;
+    { THE SUPERVISOR DROPS ITS COPIES OF THE WORKER ENDS after the first fork,
+      or it holds a WRITER open on its own reader and never sees EOF from a
+      dying worker. Measured with --workers 4: 9 socket fds before (both ends of
+      every pair + the listener), 5 after. }
+    procedure SupervisorClosesItsWorkerEndsAfterTheFork;
+    { AND A RESTART RE-PAIRS: with the supervisor's copies gone there is nothing
+      for a restarted child to inherit, so ReapAndRestart makes a fresh pair -
+      re-registered at the SAME external index, because the dispatch is by
+      index. }
+    procedure ARestartedWorkerGetsAFreshBusPair;
   end;
 
 implementation
@@ -320,6 +330,71 @@ begin
     AssertFalse('no pipe, no byte - and no crash',
       C.SimulateChildDied);
     AssertFalse('and nothing is readable', C.ReapPipeReadable);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TBusClusterTest.SupervisorClosesItsWorkerEndsAfterTheFork;
+var
+  C: TCluster;
+  I: Integer;
+begin
+  { THE SUPERVISOR MUST NOT HOLD THE WORKER ENDS. Keeping them means holding a
+    WRITER open on its own reader - so it can never see EOF when a worker dies,
+    and every pair costs it two descriptors instead of one. Measured with
+    --workers 4 before this: 9 socket fds (both ends of 4 pairs + the
+    listener); after: 5. }
+  C := MakeCluster(4);
+  try
+    C.CloseSupervisorEnds;
+    for I := 0 to C.BusPairCount - 1 do
+    begin
+      AssertTrue('the supervisor keeps its own end: ' + IntToStr(I),
+        C.BusSuperEndOf(I) >= 0);
+      AssertEquals('and drops the worker end', -1, C.BusWorkerEndOf(I));
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TBusClusterTest.ARestartedWorkerGetsAFreshBusPair;
+var
+  C: TCluster;
+  OldSuper, OldWorker: Integer;
+begin
+  { WITH THE SUPERVISOR'S COPIES GONE there is nothing for a restarted child to
+    inherit, so ReapAndRestart re-pairs. The new pair must be a DIFFERENT pair:
+    reusing the closed descriptors would hand the child a dead end. }
+  C := MakeCluster(2);
+  try
+    C.CloseSupervisorEnds;
+    { THE OLD SUPERVISOR END, captured BEFORE the re-pair - otherwise the
+      comparison below is against a constant and can never fail. }
+    OldSuper := C.BusSuperEndOf(1);
+    AssertTrue('the supervisor still holds its end before the re-pair',
+      OldSuper >= 0);
+    AssertEquals('and the worker end is gone', -1, C.BusWorkerEndOf(1));
+    AssertTrue('re-paired', C.RebuildBusPair(1));
+    AssertTrue('the supervisor has a new end', C.BusSuperEndOf(1) >= 0);
+    AssertTrue('and the worker has a new end', C.BusWorkerEndOf(1) >= 0);
+    AssertTrue('the two ends differ', C.BusSuperEndOf(1) <> C.BusWorkerEndOf(1));
+    { THE OLD END MUST BE CLOSED, and comparing fd NUMBERS cannot prove that -
+      the kernel recycles them, so the new pair may legitimately reuse the old
+      numbers. Ask the kernel instead: the old descriptor is either gone (the
+      fcntl fails) or, if its number was reused, it belongs to one of the new
+      ends. A LEAKED descriptor is still open AND is neither - which is exactly
+      the mutation "skip the close" and is how this assertion was found to be
+      vacuous the first time. }
+    AssertTrue('the old supervisor end is closed (or its number was reused)',
+      (fpFcntl(OldSuper, F_GETFL, 0) < 0)
+      or (OldSuper = C.BusSuperEndOf(1))
+      or (OldSuper = C.BusWorkerEndOf(1)));
+    { ITS SIBLING IS UNTOUCHED: re-pairing one worker must not disturb the
+      other, or a restart would break a healthy worker's bus. }
+    AssertTrue('worker 0 still has its supervisor end',
+      C.BusSuperEndOf(0) >= 0);
   finally
     C.Free;
   end;
