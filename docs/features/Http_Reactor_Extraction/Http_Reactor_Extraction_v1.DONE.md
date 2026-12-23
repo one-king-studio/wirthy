@@ -38,10 +38,16 @@ function remains in the reactor. What is left starts at the listed items.
 - [x] Implement `BuildResponse`, `BuildResponseFrom`, `ResetResponseState` in
       `src/http/Wirthy.HttpRespond.pas`, taking `P` and returning dispositions
 - [x] Add `TestHttpRespond` to `tests/WirthyTests.pas`
-- [ ] Rewire `TReactor`'s call sites to the extracted routines — **the ~15 call
-      sites still go through three thin adapters** (`TReactor.BuildResponse`,
-      `BuildResponseFrom`, `ResetResponseState`). Deliberately left for step 3,
-      where the dispatcher itself moves and the adapters disappear with it.
+- [x] Rewire `TReactor`'s call sites to the extracted routines. **CLOSED
+      IN `Http_As_Protocol` (phase 3), not here**: every connection is a
+      protocol, so the dispatcher serialises through `HttpRespond` directly and
+      the reactor's own response paths (the 502/503 refusals and the offload
+      completion) are the only callers left — one thin `TReactor.BuildResponse`
+      adapter, four call sites. `TReactor.BuildResponseFrom` is **gone**, and
+      `TReactor.ResetResponseState` has **no callers at all** (verified
+      2026-12-23) and is dead scaffolding.
+      The `TRequestContext.Slot` / `TResponse.Await` work added two adapter-free
+      hooks rather than more adapter call sites.
 - [x] Gate: `make check`; re-verify `/big` (1 KiB and 64 KiB) and `/stream`
       (40960 bytes) on the release binary — all correct, stderr clean
       (`52171da`)
@@ -67,11 +73,15 @@ function remains in the reactor. What is left starts at the listed items.
       (`efa27ed`, `1eb5424`)
 - [x] Prerequisite: the three handler types moved to `src/http/Wirthy.HttpContext.pas`
       — a `src/http` dispatcher cannot use a `src/server` unit
-- [ ] `ServeRequests`, `OnReadable`, `OnWritable` into the same unit — **not
-      done.** They read the connection table, the pool, the core hooks and the
-      per-slot buffers; that is a larger move than the cascade and it belongs
-      with step 4 (the protocol seam), where those accesses get replaced by the
-      seam rather than moved.
+- [x] `ServeRequests`, `OnReadable`, `OnWritable` into the same unit —
+      **CLOSED IN `Http_As_Protocol` (phase 3) AND SUPERSEDED, not moved.**
+      `ServeRequests` was **deleted** with the built-in byte path (every
+      connection is a protocol now, so there is no separate HTTP request path
+      to move — the dispatcher runs from `THttpProtocol`). `OnReadable` and
+      `OnWritable` remain as three-line delegations to `DriveProtocol` /
+      `DriveProtocolWritable`; they are reactor wiring, not HTTP, and moving
+      them would move the loop itself. The step's intent — HTTP out of the
+      reactor — is what phase 3 delivered.
 - [x] Gate: `make check` green (888 tests, leak, isolation, boot smoke at 1 and
       2 workers) and the release binary re-verified — `/health`, `/big` 64 KiB,
       `/stream` 40960 bytes, 404, JSON POST, `/config.toml`, stderr clean
@@ -87,9 +97,17 @@ function remains in the reactor. What is left starts at the listed items.
 
 ## Step 4 — TLS behind the protocol seam
 
-- [ ] `StartTls`, `DriveTls`, `CloseTls`, `FTlsSessions`, `FTlsFileBuf`,
-      `FHandshakeTimeoutMs` become a protocol implementation
-- [ ] Gate: `make check`; `TestTlsReactor` (21 tests) is the proof
+- [x] `StartTls`, `DriveTls`, `CloseTls`, `FTlsSessions`, `FTlsFileBuf`,
+      `FHandshakeTimeoutMs` become a protocol implementation — **DONE, in
+      `Http_As_Protocol` (see *Step 4 — DONE* below).** `StartTls`, `DriveTls`,
+      `CloseTls`, `FTlsSessions` and `FTlsFileBuf` are **deleted**;
+      `TTlsProtocol` (a decorator around every protocol) owns the handshake.
+      `FHandshakeTimeoutMs` stayed in the reactor as ONE sweep deadline, keyed
+      to `ITlsHandshakeProbe.HandshakePending` — the deadline is a loop policy,
+      not a TLS detail.
+- [x] Gate: `make check`; `TestTlsReactor` is the proof — **9 tests, not 21**
+      (the count in this plan was wrong; the suite is 9 `published` test
+      methods, 1183 tests in the whole suite, `make check` green).
 
 ## Step 5 — one deadline mechanism
 
@@ -161,9 +179,40 @@ in the reactor as the TLS-aware pair.
 
 ## Close out
 
-- [ ] `make check` green
-- [ ] Update `SPEC.md` where the implementation diverged
-- [ ] Rename this file to `.DONE.md`; update the `FEATURES.md` row
+- [x] `make check` green — **1183 tests**, leak gate, all three isolation gates,
+      boot smoke at 1 and 2 workers (2026-12-23).
+- [x] Update `SPEC.md` where the implementation diverged — the divergence is in
+      the *Step 3/4/5* sections below (`THttpDispatcher` not `THttpKernel`;
+      `HttpMaxResponseBytes` not `MaxResponseBytes`; the deadline mechanism
+      DELETED rather than registered on the core; step 3's remaining move
+      SUPERSEDED by `Http_As_Protocol`).
+- [x] Rename this file to `.DONE.md`; update the `FEATURES.md` row.
+
+### What "done" means for this feature, stated plainly
+
+The extraction's PURPOSE was "move HTTP out of `src/server` back into
+`src/http`". It landed **through `Http_As_Protocol`**, not by moving the four
+remaining `TReactor.*` methods one by one: every connection is a protocol, so
+the built-in HTTP path — and with it `ServeRequests` — is gone, the dispatcher
+lives in `src/http`, the serialiser in `HttpRespond`, the lifecycle in
+`HttpRequestState`, and TLS is a decorator. `src/server` keeps the loop and its
+plumbing, which is what a server layer is for.
+
+**Residue, named rather than hidden (verified 2026-12-23):**
+
+- `TReactor.TryOutbound` — **no callers anywhere**, and the only reason the
+  reactor still `uses Wirthy.HttpParser`. Dead.
+- `TReactor.ResetResponseState` — **no callers**; the dispatcher calls
+  `HttpRespond.ResetResponseState` directly. Dead.
+- `FStreamModes` / `FStreamProducers` — per-slot arrays that are only ever
+  ASSIGNED (`:= bmEmpty` / `:= nil`), never read: streaming state moved to the
+  protocol. Dead.
+- `TReactor.BuildResponse` remains as ONE thin adapter with four call sites
+  (the 502/503 refusals and the offload completion). Alive, and the last
+  adapter of its kind.
+
+None of the dead items changes behaviour; they are four small deletions, tracked
+as a follow-on rather than smuggled into a doc commit.
 
 ## Full plan reference
 

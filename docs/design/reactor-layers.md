@@ -1,11 +1,13 @@
 # The reactor core as the framework foundation
 
-**Status:** step 1 is done (`TReactorCore` exists and is HTTP-free) and the HTTP
-half is moving — see `docs/features/Http_Reactor_Extraction/` for the progress:
-the response serialiser, the lifecycle stage machine and the dispatch cascade
-have left the reactor, and the core's unused deadline path has been **deleted**
-(so the "register deadlines on the core" plan below was not taken — the reactor's
-three-policy sweep is the one mechanism). The detailed inventory is in
+**Status:** **done** (`docs/features/Http_Reactor_Extraction/` is closed out,
+2026-12-23). `TReactorCore` exists and is HTTP-free; the HTTP half has left the
+reactor — the response serialiser, the lifecycle stage machine and the dispatch
+cascade are in `src/http`, and `Http_As_Protocol` deleted the built-in byte path
+so every connection is a protocol with `TTlsProtocol` as a decorator. The core's
+unused deadline path was **deleted** (so the "register deadlines on the core"
+plan below was not taken — the reactor's three-policy sweep is the one
+mechanism). The detailed inventory is in
 [`server-http-reactor-decomposition.md`](server-http-reactor-decomposition.md).
 
 ## The goal this serves
@@ -179,7 +181,8 @@ abandonment, trickled handshakes, and plaintext exemption. They must stay green.
 
 1. **`TReactorCore` in `src/net`, no behaviour change.** Slot table, accept, watch,
    protocol dispatch, outbound dispatch, generic deadline sweep. `TReactor` keeps
-   HTTP and delegates. **652 tests are the proof.** ← *in progress*
+   HTTP and delegates. **DONE** — the core is HTTP-free and `TReactor` is the
+   HTTP binding; **1183 tests** are the proof.
 2. **Protocols become plugins** — move HTTP's deadline registration onto the core
    API; verify with the existing TLS/HTTP tests.
 3. **RESP framing in `src/cache`** — pure, byte-array testable, no loop needed.
