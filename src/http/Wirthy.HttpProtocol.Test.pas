@@ -57,6 +57,24 @@ type
       out AWritten: Integer): TBodyState;
   end;
 
+  { A PRODUCER THAT HAS NOTHING YET: returns bsNotReady AStalls times, then one
+    chunk and done. This is the shape a body whose next chunk comes from a
+    database or a worker has - and the shape the seam could not express before
+    the stall probe: TakeOutput returned an empty slice and the connection sat
+    waiting for a readable event that never comes. }
+  TStallProbe = class
+  private
+    FStalls: Integer;
+    Served: Boolean;
+  public
+    constructor Create(AStalls: Integer);
+    property StallCount: Integer read FStalls;
+    function Handle(const ARequest: TRequest;
+      var AResponse: TResponse): Boolean;
+    function Produce(ABuf: PByte; AMax: Integer;
+      out AWritten: Integer): TBodyState;
+  end;
+
   { A HOST whose only job is to hold the answer the reactor would have stowed:
     the park-await seam's TakeParked half, with no core and no sockets. }
   TParkHostStub = class(TInterfacedObject, IProtocolHost)
@@ -169,6 +187,18 @@ type
       body wins and the response is serialised - not parked, which would drop
       those bytes in silence (SPEC decision 8). }
     procedure AnAwaitWithABodyAlreadySetIsAnsweredNotParked;
+    { STREAMING STALL: a producer that reports bsNotReady has nothing to send
+      and no wake path - so TakeOutput comes back EMPTY and the connection used
+      to sit waiting for a readable event that never comes (the client is
+      waiting for the body, not sending). The protocol now SAYS so, and the
+      reactor parks the slot instead. }
+    procedure AStallingProducerReportsTheStall;
+    { The stall clears on resume, so the next pull gets the chunk - without it a
+      single bsNotReady would park the connection for ever. }
+    procedure TheStallClearsAndTheNextPullSendsTheChunk;
+    { A producer that never stalls reports nothing, so an ordinary stream is
+      untouched by the probe. }
+    procedure AReadyProducerNeverReportsAStall;
   end;
 
 implementation
@@ -312,6 +342,47 @@ begin
     Result := bsMore
   else
     Result := bsDone;
+end;
+
+{ --- the stalling producer ------------------------------------------------ }
+
+constructor TStallProbe.Create(AStalls: Integer);
+begin
+  inherited Create;
+  FStalls := AStalls;
+  Served := False;
+end;
+
+function TStallProbe.Handle(const ARequest: TRequest;
+  var AResponse: TResponse): Boolean;
+begin
+  AResponse.Status := Status200OK;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.Pipe(Produce);
+  Result := True;
+end;
+
+function TStallProbe.Produce(ABuf: PByte; AMax: Integer;
+  out AWritten: Integer): TBodyState;
+var
+  N: Integer;
+begin
+  AWritten := 0;
+  { NOT YET - and there is nothing to send. Each call burns one stall. }
+  if FStalls > 0 then
+  begin
+    Dec(FStalls);
+    Exit(bsNotReady);
+  end;
+  if Served then
+    Exit(bsDone);
+  Served := True;
+  N := 5;
+  if N > AMax then
+    N := AMax;
+  FillChar(ABuf^, N, Ord('s'));
+  AWritten := N;
+  Result := bsDone;
 end;
 
 procedure THttpProtocolTest.SetUp;
@@ -754,6 +825,119 @@ begin
   finally
     FProto.Host := nil;
     Probe.Free;
+  end;
+end;
+
+{ --- the streaming stall -------------------------------------------------- }
+
+procedure THttpProtocolTest.AStallingProducerReportsTheStall;
+var
+  Stall: TStallProbe;
+  Out: AnsiString;
+  Probe: IStreamStallProbe;
+begin
+  Stall := TStallProbe.Create(1);
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Stall.Handle);
+
+    AssertTrue('the streaming request answers',
+      Feed('GET /stream HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paRespond);
+    Out := OutputText;
+    AssertTrue('the head went out with chunked framing: ' + Copy(Out, 1, 120),
+      Pos('Transfer-Encoding: chunked', Out) > 0);
+
+    { THE FIRST PULL meets the stall. TakeOutput returns EMPTY - which is the
+      only signal it could carry, since it returns a slice and not an action. }
+    Out := OutputText;
+    AssertEquals('no bytes for a stalled producer', 0, Length(Out));
+
+    { SO THE PROTOCOL SAYS IT OUT LOUD, through the probe the reactor checks. }
+    AssertTrue('the protocol implements the probe',
+      Supports(FProto, IStreamStallProbe, Probe));
+    AssertTrue('and reports the stall', Probe.StreamStalled);
+  finally
+    { THE INTERFACE OWNS IT ONCE Supports HAS RUN. FProto is a CLASS reference
+      with RefCount 0, so the Supports reference is the only one: dropping it
+      destroys the protocol, and TearDown's FreeAndNil would then free a
+      dangling pointer - which is exactly the AV this comment exists to stop
+      the next reader re-introducing. }
+    Probe := nil;
+    FProto := nil;
+    Stall.Free;
+  end;
+end;
+
+procedure THttpProtocolTest.TheStallClearsAndTheNextPullSendsTheChunk;
+var
+  Stall: TStallProbe;
+  Out, All: AnsiString;
+  Probe: IStreamStallProbe;
+  S: TSlice;
+  Tries: Integer;
+begin
+  Stall := TStallProbe.Create(1);
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Stall.Handle);
+    AssertTrue('the request answers',
+      Feed('GET /stream HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paRespond);
+    All := OutputText;
+    OutputText;   { the empty pull that meets the stall }
+
+    AssertTrue('stalled', Supports(FProto, IStreamStallProbe, Probe) and
+      Probe.StreamStalled);
+
+    { THE RESUME: the reactor answers the park. The flag must go down or this
+      connection is parked for ever - a single bsNotReady would be fatal. }
+    AssertTrue('the resume answers the parked stream',
+      FProto.OnResume = paRespond);
+    AssertFalse('and the stall is cleared', Probe.StreamStalled);
+
+    { THE NEXT PULL gets the chunk the producer was holding. }
+    Tries := 0;
+    while Tries < 20 do
+    begin
+      S := FProto.TakeOutput;
+      if S.Len = 0 then
+        Break;
+      SetLength(Out, S.Len);
+      Move(S.P^, Out[1], S.Len);
+      All := All + Out;
+      Inc(Tries);
+    end;
+    AssertTrue('the stalled chunk arrived: [' + All + ']',
+      Pos('5'#13#10'sssss'#13#10, All) > 0);
+  finally
+    { See the note in AStallingProducerReportsTheStall: the Supports reference
+      is the only one this object has. }
+    Probe := nil;
+    FProto := nil;
+    Stall.Free;
+  end;
+end;
+
+procedure THttpProtocolTest.AReadyProducerNeverReportsAStall;
+var
+  Stream: TStreamProbe;
+  Probe: IStreamStallProbe;
+begin
+  { THE PROBE COSTS A READY STREAM NOTHING: a producer that never says
+    bsNotReady leaves the flag down, so an ordinary body is unaffected. }
+  Stream := TStreamProbe.Create(2);
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Stream.Handle);
+    AssertTrue('the request answers',
+      Feed('GET /stream HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paRespond);
+    OutputText;
+    AssertTrue('never stalled', Supports(FProto, IStreamStallProbe, Probe) and
+      (not Probe.StreamStalled));
+  finally
+    { See the note in AStallingProducerReportsTheStall. }
+    Probe := nil;
+    FProto := nil;
+    Stream.Free;
   end;
 end;
 

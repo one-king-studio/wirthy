@@ -106,8 +106,27 @@ type
       ARequestState: TRequestState);
   end;
 
+  { A STREAMED BODY WHOSE PRODUCER HAS NOTHING YET.
+
+    `TBodyState.bsNotReady` means "call me again when something happens" - and
+    TakeOutput returns a slice, so there is no room for an ACTION saying "park
+    me". This probe is how the protocol tells the reactor, checked after an
+    empty TakeOutput: if it says the stream is stalled, the reactor parks the
+    connection instead of re-arming read interest and waiting for an event that
+    may never come (the client is waiting for the body, not sending).
+
+    Optional, the same shape as ITlsHandshakeProbe: a protocol that never
+    streams pays one Supports per pull. }
+  IStreamStallProbe = interface
+    ['{B3D6F18C-4A27-4E59-9C81-6F2A7D0B5E34}']
+    function StreamStalled: Boolean;
+    { Called by the reactor when it resumes the slot: the stall is over and the
+      next TakeOutput should pull the producer again. }
+    procedure ClearStreamStall;
+  end;
+
   THttpProtocol = class(TInterfacedObject, IConnectionProtocol, IResumableProtocol,
-    IHttpHooks)
+    IHttpHooks, IStreamStallProbe)
   private
     FLimits: TParseLimits;
     { The loop's own surface (IProtocolHost). Nil in a unit test, and nil is a
@@ -169,6 +188,10 @@ type
     FStreamDone: Boolean;
     FStreamMode: TBodyMode;
     FStreamProducer: TBodyProduce;
+    { THE PRODUCER HAD NOTHING YET (bsNotReady). Read by the reactor through
+      IStreamStallProbe after an empty TakeOutput, so it can PARK the slot
+      instead of waiting for a readable event that may never come. }
+    FStreamStalled: Boolean;
     procedure SinkReserveBlock(ANeed: PtrUInt; out ADest: PByte);
     procedure SinkCommitBlock(AUsed: PtrUInt);
     function AppendBytes(const AData: PByte; ALen: PtrUInt): Boolean;
@@ -221,6 +244,10 @@ type
     procedure ApplyDispatch(ADispatcher: THttpDispatcher;
       ARequestState: TRequestState);
     function TakeOutput: TSlice;
+    { IStreamStallProbe: the producer reported bsNotReady, so the reactor should
+      park the slot rather than wait for a readable event that will not come. }
+    function StreamStalled: Boolean;
+    procedure ClearStreamStall;
     procedure OnClosed;
     function TakeUpgrade: IConnectionProtocol;
     function IsLongLived: Boolean;
@@ -266,6 +293,7 @@ begin
   FStreamDone := False;
   FStreamMode := bmEmpty;
   FStreamProducer := nil;
+  FStreamStalled := False;
   { No host by default: a unit test drives the protocol directly, and a hook
     that claims a request then gets a 503 rather than a stall. The reactor sets
     both through the factory's parameters. }
@@ -375,11 +403,16 @@ begin
 
   case State of
     bsNotReady:
-      { NOTHING TO SEND YET, and no wake path on this seam: the connection
-        returns to read interest and the next readable event tries again. The
-        built-in path parked with FCore.Unwatch and relied on the bridge; a
-        protocol has no such hook yet. Stated in the unit header. }
-      Exit;
+      { NOTHING TO SEND YET. The producer said "call me again when something
+        happens", and TakeOutput returns a slice so there is no room for an
+        ACTION saying so. The FLAG is the channel: IStreamStallProbe is how the
+        reactor learns it after an empty TakeOutput, and it PARKS the slot
+        rather than re-arming read interest for an event that may never come -
+        the client is waiting for the body, not sending. }
+      begin
+        FStreamStalled := True;
+        Exit;
+      end;
     bsError:
       begin
         { The producer failed mid-body. There is no way to un-send the
@@ -793,6 +826,19 @@ begin
   FOutLen := 0;
 end;
 
+function THttpProtocol.StreamStalled: Boolean;
+begin
+  Result := FStreamStalled;
+end;
+
+procedure THttpProtocol.ClearStreamStall;
+begin
+  { The reactor parked the slot on the stall and has now resumed it: the next
+    TakeOutput pulls the producer again, so the flag must be down or a single
+    bsNotReady would park this connection for ever. }
+  FStreamStalled := False;
+end;
+
 procedure THttpProtocol.OnClosed;
 begin
   { The connection is going, possibly mid-request or mid-park: finish the
@@ -852,6 +898,16 @@ begin
   { Whatever the connection parked on has finished. Take the result and
     serialise it through the ONE serialiser, so a resumed response is framed
     exactly as an inline one would have been. }
+  { A STALLED STREAM HAS NO PARKED RESULT TO TAKE: the body is half-sent and
+    the producer simply had nothing yet. Clear the flag and re-arm the pull, so
+    the reactor asks TakeOutput again and frames the next chunk. This is NOT the
+    awaited answer path below - that one serialises a whole response. }
+  if (not FParked) and FStreamStalled then
+  begin
+    ClearStreamStall;
+    Exit(paRespond);
+  end;
+
   Result := paContinue;
   if not FParked then
     Exit(paContinue);

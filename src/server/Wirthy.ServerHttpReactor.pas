@@ -337,6 +337,11 @@ type
       post-flush DRAIN, because both reach the same decision. }
     procedure ApplyProtocolAction(ASlot: Integer;
       const AAction: TProtocolAction);
+    { TRUE when the protocol's streamed body reported bsNotReady: its producer
+      has nothing yet and no readable event will come for a client that is
+      waiting for the body. TookOutput just returned EMPTY, which is what makes
+      this the only moment the answer is knowable. }
+    function StreamIsStalled(ASlot: Integer): Boolean;
     { The writable half: flush queued protocol output, then ask the protocol for
       more. Without this a protocol's SECOND response never reaches the socket -
       the first flushes and the connection then waits for a read that may never
@@ -998,7 +1003,17 @@ begin
   repeat
     OutSlice := FProtocols[ASlot].TakeOutput;
     if OutSlice.Len = 0 then
+    begin
+      { NOTHING TO SEND AND THE PRODUCER HAS NOTHING YET: park instead of
+        re-arming read interest for an event that may never come. }
+      if StreamIsStalled(ASlot) then
+      begin
+        P^.State := csWaiting;
+        FCore.Unwatch(P);
+        Exit;
+      end;
       Break;
+    end;
     if not SendOrQueue(ASlot, OutSlice, False) then
     begin
       if P^.State = csFree then
@@ -1216,7 +1231,15 @@ begin
     begin
       OutSlice := FProtocols[ASlot].TakeOutput;
       if OutSlice.Len = 0 then
+      begin
+        if StreamIsStalled(ASlot) then
+        begin
+          P^.State := csWaiting;
+          FCore.Unwatch(P);
+          Exit;
+        end;
         Break;
+      end;
       if not SendOrQueue(ASlot, OutSlice, Act = paClose) then
       begin
         if P^.State = csFree then
@@ -1490,6 +1513,23 @@ end;
 function TReactor.GetBufferBlocks: Integer;
 begin
   Result := FCore.Pool.BlocksLive;
+end;
+
+function TReactor.StreamIsStalled(ASlot: Integer): Boolean;
+var
+  Probe: IStreamStallProbe;
+begin
+  { A PROTOCOL THAT NEVER STREAMS pays one Supports and answers False. The
+    probe exists because TakeOutput returns a SLICE, so there is no room in it
+    for an action saying "park me" - this is the channel a bsNotReady producer
+    has. }
+  Result := False;
+  if (ASlot < 0) or (ASlot >= ConnectionCount) then
+    Exit;
+  if FProtocols[ASlot] = nil then
+    Exit;
+  if Supports(FProtocols[ASlot], IStreamStallProbe, Probe) then
+    Result := Probe.StreamStalled;
 end;
 
 procedure TReactor.ResetResponseState(ASlot: Integer; P: PConnection);
