@@ -227,6 +227,26 @@ function TlsParseKeyForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;
 function NewTlsSession: ITlsSession;
 function NewTlsMemorySession: ITlsMemorySession;
 
+{ RSA-OAEP (SHA-1, MGF1-SHA-1) encrypt with a PEM public key.
+
+  WHY IT LIVES HERE. It needs two things only this unit has: the mbedTLS link,
+  and the process-global DRBG with the lock that makes drawing from it safe from
+  several threads (see GRngLock). OAEP draws a random seed on every call, so a
+  caller that reached mbedtls_ctr_drbg_random itself would be re-creating the
+  data race this unit exists to prevent.
+
+  WHO WANTS IT. MySQL's caching_sha2_password full authentication over a
+  PLAINTEXT socket: the client asks the server for its public key and sends the
+  password encrypted with it. The padding is NOT negotiable - the server decrypts
+  with OAEP/SHA-1, which is a different construction from PKCS#1 v1.5, and the
+  two are not interchangeable.
+
+  Returns False with AErr on any failure (the key did not parse, the plaintext is
+  too long for the modulus, the RNG failed). Never raises: a caller is in the
+  middle of an authentication exchange. }
+function TlsRsaOaepEncryptSha1(const APublicKeyPem, APlain: AnsiString;
+  out ACipher: AnsiString; out AErr: string): Boolean;
+
 implementation
 
 uses
@@ -330,6 +350,19 @@ procedure mbedtls_pk_free(pk: Pointer); cdecl; external;
   cdecl call with too few arguments reads whatever is on the stack for the last
   two, so the call silently fails (or worse). mbedTLS needs the RNG only for
   ENCRYPTED private keys; nil is correct for an unencrypted one. }
+function mbedtls_pk_parse_public_key(pk: Pointer; key: PAnsiChar;
+  keylen: PtrUInt): cint; cdecl; external;
+{ mbedtls_rsa_context is the SECOND field of mbedtls_pk_context (pk_info at 0,
+  pk_ctx at 8 on x86-64). mbedtls_pk_rsa is a static inline in pk.h, so it is
+  not a linkable symbol - read pk_ctx through the record instead. That layout
+  assumption is already made in NetTlsCert's RsaOf; it is made here for the same
+  reason. }
+function mbedtls_pk_encrypt(ctx: Pointer; input: PByte; ilen: PtrUInt;
+  output: PByte; olen: PPtrUInt; osize: PtrUInt;
+  f_rng, p_rng: Pointer): cint; cdecl; external;
+function mbedtls_rsa_set_padding(ctx: Pointer; padding: cint;
+  hash_id: cint): cint; cdecl; external;
+function mbedtls_rsa_get_len(ctx: Pointer): PtrUInt; cdecl; external;
 function mbedtls_pk_parse_key(pk: Pointer; key: PAnsiChar; keylen: PtrUInt;
   pwd: PAnsiChar; pwdlen: PtrUInt; f_rng, p_rng: Pointer): cint; cdecl; external;
 function mbedtls_ssl_conf_own_cert(conf, own_cert, pk_key: Pointer): cint; cdecl; external;
@@ -966,6 +999,78 @@ begin
   mbedtls_x509_crt_init(@Crt.Data[0]);
   Result := mbedtls_x509_crt_parse(@Crt.Data[0], ABuf, ALen + 1);
   mbedtls_x509_crt_free(@Crt.Data[0]);
+end;
+
+function TlsRsaOaepEncryptSha1(const APublicKeyPem, APlain: AnsiString;
+  out ACipher: AnsiString; out AErr: string): Boolean;
+const
+  { mbedtls_md_type_t. SHA-1 is what MySQL's caching_sha2_password server
+    decrypts with; PKCS#1 v2.1 (OAEP) is MBEDTLS_RSA_PKCS_V21 = 1. }
+  MBEDTLS_MD_SHA1 = $05;
+  MBEDTLS_RSA_PKCS_V21 = 1;
+var
+  Pk: TTlsPkContext;
+  Rsa: Pointer;
+  N, Rc: cint;
+  Olen: PtrUInt;
+  Buf: AnsiString;
+begin
+  Result := False;
+  ACipher := '';
+  AErr := '';
+  if Length(APublicKeyPem) = 0 then
+  begin
+    AErr := 'no RSA public key was supplied';
+    Exit;
+  end;
+  { The DRBG is seeded on first use; a TLS session may not have started yet. }
+  EnsureRng;
+  mbedtls_pk_init(@Pk.Data[0]);
+  try
+    { mbedtls_pk_parse_public_key wants the PEM NUL-terminated and the length
+      to include it - the same rule pk_parse_key follows. }
+    if mbedtls_pk_parse_public_key(@Pk.Data[0], PAnsiChar(APublicKeyPem),
+      PtrUInt(Length(APublicKeyPem)) + 1) <> 0 then
+    begin
+      AErr := 'the RSA public key did not parse';
+      Exit;
+    end;
+    Rsa := Pointer(PPtrUInt(@Pk.Data[0] + 8)^);
+    if Rsa = nil then
+    begin
+      AErr := 'the RSA public key parsed without a key context';
+      Exit;
+    end;
+    { OAEP with SHA-1, explicitly. The default padding on a parsed key is
+      PKCS#1 v1.5, which MySQL cannot decrypt - the failure would show up as an
+      authentication error with no hint about the padding. }
+    if mbedtls_rsa_set_padding(Rsa, MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA1) <> 0 then
+    begin
+      AErr := 'RSA OAEP padding could not be selected';
+      Exit;
+    end;
+    N := Integer(mbedtls_rsa_get_len(Rsa));
+    if N <= 0 then
+    begin
+      AErr := 'the RSA key has no modulus';
+      Exit;
+    end;
+    SetLength(Buf, N);
+    Olen := 0;
+    Rc := mbedtls_pk_encrypt(@Pk.Data[0], PByte(PAnsiChar(APlain)),
+      PtrUInt(Length(APlain)), PByte(PAnsiChar(Buf)), @Olen, PtrUInt(N),
+      @TlsLockedRandom, @GCtrDrbg.Data[0]);
+    if Rc <> 0 then
+    begin
+      AErr := Format('RSA OAEP encryption failed (%d)', [Rc]);
+      Exit;
+    end;
+    SetLength(Buf, Olen);
+    ACipher := Buf;
+    Result := True;
+  finally
+    mbedtls_pk_free(@Pk.Data[0]);
+  end;
 end;
 
 function TlsParseKeyForTest(ABuf: PAnsiChar; ALen: PtrUInt): cint;

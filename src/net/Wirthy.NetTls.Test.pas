@@ -37,7 +37,9 @@ type
     class var FCertPem: string;
     class var FKeyPem: string;
     class var FHaveCert: Boolean;
+    class var FHaveRsaKey: Boolean;
     procedure EnsureCert;
+    procedure EnsureRsaKey;
     function ServerCred: TTlsCredentials;
     function ClientCred(VerifyPeer: Boolean): TTlsCredentials;
     { Drive a server and client session against each other over AF_UNIX sockets
@@ -82,9 +84,34 @@ type
     procedure TheCarryBufferRefusesPastItsCap;
     { HAZARD 2, borrow vs copy: a slice fed and then overwritten is fine. }
     procedure FeedingCopiesSoTheCallersSliceCanDie;
+
+    { THE RSA-OAEP HELPER. Fails against PKCS#1 v1.5 padding, against a key that
+      did not parse, and against a plaintext the modulus cannot hold - so it is
+      checked by DECRYPTING with openssl, not by asserting the length. }
+    procedure RsaOaepEncryptRoundTripsThroughOpenssl;
+    procedure RsaOaepEncryptIsRepeatableAndDiffers;
+    procedure RsaOaepEncryptRefusesABadKey;
+    procedure RsaOaepEncryptRefusesAnOversizedPlaintext;
   end;
 
 implementation
+
+procedure TNetTlsTest.EnsureRsaKey;
+var
+  Rc: Integer;
+begin
+  if FHaveRsaKey then
+    Exit;
+  Rc := system('mkdir -p build/tls 2>/dev/null && rm -f build/tls/rsa-key.pem ' +
+    'build/tls/rsa-pub.pem && ' +
+    'openssl genrsa -out build/tls/rsa-key.pem 2048 > /dev/null 2>&1 && ' +
+    'openssl rsa -in build/tls/rsa-key.pem -pubout ' +
+    '-out build/tls/rsa-pub.pem > /dev/null 2>&1');
+  if (Rc <> 0) or (not FileExists('build/tls/rsa-pub.pem')) then
+    raise Exception.Create(
+      'TestNetTls: could not generate an RSA keypair with openssl');
+  FHaveRsaKey := True;
+end;
 
 function ReadWholeFile(const APath: string): string;
 var
@@ -710,6 +737,89 @@ begin
   end;
   AssertTrue('the handshake completed despite every slice being scrubbed',
     (SrvSt = tsDone) and (CliSt = tsDone));
+end;
+
+procedure TNetTlsTest.RsaOaepEncryptRoundTripsThroughOpenssl;
+var
+  PubPem, Cipher, Files: string;
+  Err: string;
+  Rc: Integer;
+  F: TFileStream;
+begin
+  { THE LOAD-BEARING TEST. OAEP with the WRONG hash, or PKCS#1 v1.5 padding,
+    produces 256 bytes of ciphertext that decrypts to garbage - asserting the
+    length would pass for all three. So the ciphertext is DECRYPTED by openssl
+    with the matching private key and compared with what went in. }
+  EnsureRsaKey;
+  PubPem := ReadWholeFile('build/tls/rsa-pub.pem');
+  AssertTrue('encrypts', TlsRsaOaepEncryptSha1(PubPem,
+    'the quick brown fox', Cipher, Err));
+  AssertEquals('one modulus worth of ciphertext', 256, Length(Cipher));
+  AssertTrue('ciphertext is not the plaintext',
+    Pos('the quick brown fox', Cipher) = 0);
+
+  { openssl decrypts a FILE, so the ciphertext goes through one. }
+  F := TFileStream.Create('build/tls/rsa-cipher.bin', fmCreate);
+  try
+    F.WriteBuffer(PAnsiChar(Cipher)^, Length(Cipher));
+  finally
+    F.Free;
+  end;
+  Files := 'build/tls/rsa-plain.bin';
+  DeleteFile(Files);
+  Rc := system(PAnsiChar(AnsiString(
+    'openssl pkeyutl -decrypt -inkey build/tls/rsa-key.pem ' +
+    '-in build/tls/rsa-cipher.bin ' + '-out ' + Files + ' ' +
+    '-pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha1 ' +
+    '-pkeyopt rsa_mgf1_md:sha1 > /dev/null 2>&1')));
+  AssertEquals('openssl decrypted it', 0, Rc);
+  AssertEquals('and got the plaintext back', 'the quick brown fox',
+    ReadWholeFile(Files));
+end;
+
+procedure TNetTlsTest.RsaOaepEncryptIsRepeatableAndDiffers;
+var
+  PubPem, C1, C2, Err: string;
+begin
+  { OAEP DRAWS A RANDOM SEED, so two encryptions of the same plaintext MUST
+    differ. Equal ciphertexts would mean the seed is not random, which is the
+    failure mode that makes the encryption deterministic and breakable - and it
+    is invisible to a round-trip test. }
+  EnsureRsaKey;
+  PubPem := ReadWholeFile('build/tls/rsa-pub.pem');
+  AssertTrue('first', TlsRsaOaepEncryptSha1(PubPem, 'pencil', C1, Err));
+  AssertTrue('second', TlsRsaOaepEncryptSha1(PubPem, 'pencil', C2, Err));
+  AssertTrue('same length', Length(C1) = Length(C2));
+  AssertTrue('but different bytes', C1 <> C2);
+end;
+
+procedure TNetTlsTest.RsaOaepEncryptRefusesABadKey;
+var
+  C: AnsiString;
+  Err: string;
+begin
+  { A PEM that is not a public key, and an empty one. Both must refuse with a
+    reason rather than reaching mbedTLS with a half-parsed context. }
+  AssertFalse('garbage key', TlsRsaOaepEncryptSha1('not a pem at all',
+    'pencil', C, Err));
+  AssertTrue('with a reason', Err <> '');
+  Err := '';
+  AssertFalse('empty key', TlsRsaOaepEncryptSha1('', 'pencil', C, Err));
+  AssertTrue('with a reason', Err <> '');
+end;
+
+procedure TNetTlsTest.RsaOaepEncryptRefusesAnOversizedPlaintext;
+var
+  PubPem, C, Err: string;
+begin
+  { A 2048-bit modulus holds at most keysize - 2*20 - 2 = 214 bytes under
+    OAEP/SHA-1. A longer plaintext must be REFUSED, not truncated to fit -
+    truncating would send half a password and look like a wrong password. }
+  EnsureRsaKey;
+  PubPem := ReadWholeFile('build/tls/rsa-pub.pem');
+  AssertFalse('300 bytes will not fit', TlsRsaOaepEncryptSha1(PubPem,
+    StringOfChar('A', 300), C, Err));
+  AssertTrue('with a reason', Err <> '');
 end;
 
 initialization
