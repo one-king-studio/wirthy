@@ -501,3 +501,18 @@ points at the real cause on the first read.
   then `SetLength(32)`: **500 of 500** came back non-zero. So a passing run on a
   quiet process proves nothing here; it is the busy test binary that corrupts the
   bytes. Reproduce it with a dirty heap before trusting a fix for this class.
+
+## ADDITION: a socket from `TTcpConnect` is NON-BLOCKING — a blocking client must clear it
+
+- **Symptom:** a blocking client using `TTcpConnect` reports "the server closed
+  the connection" immediately after connecting. `fpSend`/`fpRecv` return -1 with
+  `EAGAIN`, which the client reported as a dead peer.
+- **Cause:** `TTcpConnect` calls `SetNonBlocking` (it must — a non-blocking
+  connect needs it), and it leaves the flag set after `TakeSocket`. A caller that
+  then treats the descriptor as blocking gets `EAGAIN` on the first read, before
+  the server has said anything at all. `FpPoll` saying "readable" does not make
+  the next `fpRecv` blocking-complete either.
+- **Rule:** after `TakeSocket`, clear `O_NONBLOCK` (2048 on Linux x86-64, the
+  same constant `SetNonBlocking` sets): `FpFcntl(fd, F_SETFL, FpFcntl(fd, F_GETFL,
+  0) and (not 2048))`. A non-blocking consumer (the reactor) keeps it set and
+  polls; a blocking one must clear it.

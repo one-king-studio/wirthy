@@ -1,7 +1,17 @@
 # Component Specification: Database Wire Protocols v1
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
-**Status:** planned — no code. Contracts only; the implementer decides the bodies.
+**Status:** building — Phases 1–5 landed:
+`Wirthy.PgProtocol.pas` (the message layer), `Wirthy.PgAuth.pas` (the
+authentication exchange), `Wirthy.PgQuery.pas` (the query and result layer),
+`Wirthy.DbPool.pas` (the bounded pool), `Wirthy.PgConn.pas` (one connection's
+state machine), `Wirthy.DbConnProtocol.pas` (the `IConnectionProtocol` adapter),
+`Wirthy.DbClient.pas` (the synchronous client) and `tests/TestPgLive.pas` (the
+live test against a real Postgres 19 with SCRAM auth). The protocol deliberately
+never returns `paPark` — a database reply arrives on its own descriptor.
+**Still open: Phase 6 (MySQL), migrations, and a reactor-side consumer that
+drives the pool.** The contracts below are the design; the landing notes per
+phase live in `DatabaseWireProtocols_v1.TODO.md`.
 
 ## Purpose
 

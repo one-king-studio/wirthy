@@ -20,7 +20,9 @@ uses
     tests, with a dotted unit name. A single-library test lives here. }
   Wirthy.Version.Test, Wirthy.Arena.Test, Wirthy.Slice.Test, Wirthy.Serializable.Test,
   Wirthy.Resp.Test, Wirthy.Json.Test, Wirthy.Toml.Test,
-  Wirthy.Hash.Test, Wirthy.Base64.Test,
+  Wirthy.Hash.Test, Wirthy.Base64.Test, Wirthy.PgProtocol.Test, Wirthy.PgAuth.Test,
+  Wirthy.PgQuery.Test, Wirthy.DbPool.Test, Wirthy.PgConn.Test,
+  Wirthy.DbConnProtocol.Test, Wirthy.DbClient.Test,
   Wirthy.CacheStore.Test, Wirthy.CacheProtocol.Test, Wirthy.CacheWorker.Test,
   Wirthy.SqliteDb.Test, Wirthy.CacheDisk.Test, Wirthy.CacheHost.Test,
   Wirthy.CacheDiskJob.Test, Wirthy.CacheFill.Test,
@@ -50,6 +52,7 @@ uses
   Wirthy.AsyncObservable.Test, Wirthy.AsyncSubject.Test, Wirthy.AsyncOperators.Test, Wirthy.AsyncTime.Test,
   Wirthy.AsyncContext.Test, Wirthy.AsyncConcurrency.Test,
   TestAsyncParity,
+  TestPgLive,
   TestArchitecture;
 
 var

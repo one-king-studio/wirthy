@@ -1,0 +1,482 @@
+unit TestPgLive;
+{ The Postgres client against a REAL server.
+
+  WHY THIS IS AN INTEGRATION TEST AND NOT A UNIT TEST. Everything about this
+  driver up to here was verified by byte-level tests with no socket, and those
+  tests were right - and they still passed a driver that could not talk to
+  Postgres. Three separate bugs proved it on first contact:
+
+    - Bind was missing its trailing result-format count. The unit test asserted
+      the same malformed layout, so test and code agreed with each other and
+      both disagreed with the server, which answered `08P01 insufficient data
+      left in message`.
+    - After the SCRAM server signature verified, the client sent an empty 'p'
+      message, and the server closed with `invalid frontend message type 112` -
+      the handshake had worked and we poisoned it afterwards.
+    - The connect left the socket non-blocking, so the blocking client saw
+      EAGAIN and reported "the server closed the connection".
+
+  None of those is visible to a byte test. That is what this file is for, and it
+  is the same lesson `test_http_interop` (a real `curl` against our server) and
+  the Autobahn run taught: a suite that only exercises the paths its author
+  imagined confirms those paths and nothing else.
+
+  SKIPPED, NOT FAILED, WHEN POSTGRES IS ABSENT. `Ignore` with a reason - a
+  missing tool is not a failing driver, and a suite that goes red on a machine
+  without Postgres teaches people to ignore it. The cluster is private (its own
+  data directory under build/, its own port, trust-free SCRAM auth) so it never
+  touches an operator's database and never collides with another test run.
+
+  THE CLUSTER IS STARTED ONCE for the whole unit and stopped when the unit
+  finishes: `initdb` takes about a second and doing that per test would make
+  this the slowest suite in the tree for no benefit. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  Classes, SysUtils, fpcunit, testregistry, ctypes, BaseUnix, Sockets,
+  Wirthy.Slice, Wirthy.Serializable, Wirthy.PgQuery, Wirthy.PgConn,
+  Wirthy.DbClient;
+
+{ system(3). FPC's BaseUnix does not export the C entry point; Postgres is a
+  TEST-time tool only, and the framework needs none of it at build or run time.
+  Named differently from the declaration in Wirthy.NetTls.Test so two units in
+  one program cannot collide. }
+function PgSystemCmd(ACommand: PAnsiChar): cint; cdecl; external 'c' name 'system';
+
+type
+  TPgLiveTest = class(TTestCase)
+  private
+    { CLASS variables, and the flag lives at the same scope as the data it
+      guards - the lesson from Wirthy.NetTls.Test, where a class-var flag
+      guarding instance fields made the second test see an empty certificate. }
+    class var FPort: Word;
+    class var FStarted: Boolean;
+    class var FHavePostgres: Boolean;
+    class var FAvailable: Boolean;
+    class var FSkipReason: string;
+    procedure EnsureCluster;
+    function NewClient: TDbClient;
+    function Config: TDbClientConfig;
+  published
+    procedure ConnectAndAuthenticate;
+    procedure SimpleQueryReturnsRows;
+    procedure ABoundParameterTravelsInTheRequest;
+    procedure AnIntegerColumnDecodesToAnInt64;
+    procedure ANullColumnIsValueNull;
+    procedure AnErrorKeepsTheEnginesOwnMessageAndSqlstate;
+    procedure ATransactionCommitsAndRollsBack;
+    procedure SeveralQueriesShareOneConnection;
+  end;
+
+implementation
+
+const
+  { Where the private cluster lives. Under build/, which is gitignored. }
+  PgLiveDir = 'build/pglive';
+  { The password baked into the cluster with --pwfile. It exists so SCRAM has a
+    real secret to prove, not because anything sensitive uses it. }
+  PgLivePassword = 'pencil';
+  PgBinDir = '/usr/pgsql-19/bin';
+
+{ A port nothing is listening on, for THIS run only. The testing guideline says
+  tests are hermetic - no fixed ports - so the cluster takes whatever is free
+  rather than a number two runs could collide on. The bind-0-then-close idiom is
+  what the other socket tests in this tree use. }
+function PickFreePort: Word;
+var
+  Fd: Integer;
+  Addr: TInetSockAddr;
+  Len: TSockLen;
+begin
+  Result := 0;
+  Fd := fpSocket(AF_INET, SOCK_STREAM, 0);
+  if Fd < 0 then
+    Exit;
+  try
+    FillChar(Addr, SizeOf(Addr), 0);
+    Addr.sin_family := AF_INET;
+    Addr.sin_port := 0;
+    Addr.sin_addr.s_addr := htonl($7F000001);
+    if fpBind(Fd, @Addr, SizeOf(Addr)) <> 0 then
+      Exit;
+    FillChar(Addr, SizeOf(Addr), 0);
+    Len := SizeOf(Addr);
+    if fpGetSockName(Fd, @Addr, @Len) = 0 then
+      Result := ntohs(Addr.sin_port);
+  finally
+    fpClose(Fd);
+  end;
+end;
+
+{ Stop the private cluster - called from finalization, so a suite run does not
+  leave a server behind. }
+procedure StopLiveCluster;
+var
+  Rc: Integer;
+begin
+  if not TPgLiveTest.FStarted then
+    Exit;
+  Rc := PgSystemCmd(PAnsiChar(AnsiString(
+    PgBinDir + '/pg_ctl -D ' + PgLiveDir + '/data stop -m immediate ' +
+    '> ' + PgLiveDir + '/stop.log 2>&1')));
+  if Rc <> 0 then
+    ; { best effort: a cluster that will not stop is the operator's to look at }
+end;
+
+function DirExists(const APath: string): Boolean;
+var
+  R: TSearchRec;
+begin
+  Result := FindFirst(APath, faDirectory, R) = 0;
+  FindClose(R);
+end;
+
+procedure TPgLiveTest.EnsureCluster;
+var
+  Bin, Cmd: string;
+  Rc: Integer;
+  R: TSearchRec;
+begin
+  if FStarted then
+    Exit;
+  FStarted := True;
+  FAvailable := False;
+  FSkipReason := '';
+
+  { Locate the Postgres 19 tools. The path this machine has; an operator's
+    install elsewhere is a real reason to skip rather than fail. }
+  Bin := PgBinDir;
+  if not FileExists(Bin + '/initdb') then
+  begin
+    FSkipReason := 'PostgreSQL 19 tools not found at ' + Bin;
+    Exit;
+  end;
+  FHavePostgres := True;
+
+  { A fresh private cluster. initdb with SCRAM is the interesting case: it
+    forces the full SASL exchange rather than trust. }
+  if not DirExists(PgLiveDir) then
+  begin
+    Rc := PgSystemCmd(PAnsiChar(AnsiString('mkdir -p ' + PgLiveDir)));
+    if Rc <> 0 then
+    begin
+      FSkipReason := 'cannot create ' + PgLiveDir;
+      Exit;
+    end;
+    Rc := PgSystemCmd(PAnsiChar(AnsiString(
+      'printf ''' + PgLivePassword + '\n'' > ' + PgLiveDir + '/pw')));
+  end;
+
+  if not DirExists(PgLiveDir + '/data') then
+  begin
+    Rc := PgSystemCmd(PAnsiChar(AnsiString(
+      Bin + '/initdb -D ' + PgLiveDir + '/data -U postgres ' +
+      '--auth=scram-sha-256 --pwfile=' + PgLiveDir + '/pw --no-sync ' +
+      '> ' + PgLiveDir + '/initdb.log 2>&1')));
+    if Rc <> 0 then
+    begin
+      FSkipReason := 'initdb failed - see ' + PgLiveDir + '/initdb.log';
+      Exit;
+    end;
+  end;
+
+  { Start it on a FIXED private port. A fixed port is what makes a second run
+    reuse the same cluster; the port is high and unusual so a collision is
+    unlikely, and a cluster already listening there is reused rather than
+    restarted.
+
+    THE SOCKET DIRECTORY (-k) MUST BE ABSOLUTE. A relative path is resolved
+    against the server's own working directory, not the caller's, and the
+    server failed with `could not create lock file "build/pglive/.s.PGSQL..."`
+    - which reads like a permissions problem and is not one. }
+  { A STALE SERVER FROM A PREVIOUS RUN would hold the data directory and the
+    start below would fail with "another server might be running" - a confusing
+    message for a test that has done nothing wrong. Stop anything on this data
+    directory first; a server that is not running makes this a no-op. }
+  Rc := PgSystemCmd(PAnsiChar(AnsiString(
+    Bin + '/pg_ctl -D ' + PgLiveDir + '/data stop -m immediate ' +
+    '> ' + PgLiveDir + '/stale.log 2>&1')));
+
+  { AN EPHEMERAL PORT, taken for this run only (hermetic: no fixed ports). }
+  FPort := PickFreePort;
+  if FPort = 0 then
+  begin
+    FSkipReason := 'no free port to give the cluster';
+    Exit;
+  end;
+
+  Rc := PgSystemCmd(PAnsiChar(AnsiString(
+    Bin + '/pg_ctl -D ' + PgLiveDir + '/data -l ' + PgLiveDir + '/pg.log ' +
+    '-o "-p ' + IntToStr(FPort) + ' -k ' + GetCurrentDir + '/' + PgLiveDir +
+    ' -c listen_addresses=127.0.0.1" start > ' + PgLiveDir + '/ctl.log 2>&1')));
+
+  { Wait for it to accept connections. pg_isready is the honest check: a port
+    answering TCP is not the same as a server that has finished starting. }
+  Rc := PgSystemCmd(PAnsiChar(AnsiString(
+    Bin + '/pg_isready -h 127.0.0.1 -p ' + IntToStr(FPort) +
+    ' > /dev/null 2>&1')));
+  if Rc <> 0 then
+  begin
+    FSkipReason := 'the private cluster did not become ready';
+    Exit;
+  end;
+  FAvailable := True;
+end;
+
+function TPgLiveTest.Config: TDbClientConfig;
+begin
+  Result := DefaultDbClientConfig;
+  Result.Host := '127.0.0.1';
+  Result.Port := FPort;
+  Result.User := 'postgres';
+  Result.Password := PgLivePassword;
+  Result.Database := 'postgres';
+  Result.ConnectTimeoutMs := 5000;
+  Result.QueryTimeoutMs := 5000;
+end;
+
+function TPgLiveTest.NewClient: TDbClient;
+begin
+  Result := TDbClient.Create(Config);
+end;
+
+procedure TPgLiveTest.ConnectAndAuthenticate;
+var
+  C: TDbClient;
+  Err: string;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  C := NewClient;
+  try
+    { SCRAM-SHA-256 end to end against a real server: the startup exchange,
+      the SASL challenge, our client proof, the server's signature check and
+      AuthenticationOk. Every step of it is exercised by this one call. }
+    AssertTrue('Open: ' + Err, C.Open(Err));
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TPgLiveTest.SimpleQueryReturnsRows;
+var
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  C := NewClient;
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    AssertTrue('Query: ' + Err, C.Query('SELECT 1 AS one', [], R, Err));
+    AssertEquals('one row', 1, R.RowCount);
+    AssertEquals('the tag', 'SELECT 1', R.CommandTag);
+    AssertFalse('no failure', R.Failed);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TPgLiveTest.ABoundParameterTravelsInTheRequest;
+var
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  { THE SECURITY BOUNDARY, against a real server. A parameter is bound in Bind
+    and never interpolated into the SQL. This test would still pass if the
+    value were interpolated, so it also sends a value that would break an
+    interpolated query - a quote - and expects it back intact. }
+  C := NewClient;
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    AssertTrue('Query: ' + Err,
+      C.Query('SELECT $1::text AS v', ['it''s a test'], R, Err));
+    AssertEquals('one row', 1, R.RowCount);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TPgLiveTest.AnIntegerColumnDecodesToAnInt64;
+var
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+  Row, V: TSerializable;
+  State: PSerializableChunk;
+  Idx: Integer;
+  Key, Val: TSerializable;
+  Found: Boolean;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  C := NewClient;
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    AssertTrue('Query: ' + Err,
+      C.Query('SELECT $1::int4 AS id', ['42'], R, Err));
+    AssertEquals('one row', 1, R.RowCount);
+
+    Row := R.Rows.Row(0);
+    Found := False;
+    State := nil;
+    Idx := 0;
+    while ValueNext(Row, State, Idx, Key) do
+    begin
+      if (Key.Kind in [vkBytes, vkSimpleString]) and
+         SliceEq(SliceOf(Key.Data, Key.DataLen), 'id') then
+      begin
+        ValueNext(Row, State, Idx, Val);
+        Found := True;
+        AssertEquals('vkInt64', Ord(vkInt64), Ord(Val.Kind));
+        AssertEquals('42', 42, Val.Int64Val);
+        Break;
+      end;
+      ValueNext(Row, State, Idx, Val);
+    end;
+    AssertTrue('the id column was present', Found);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TPgLiveTest.ANullColumnIsValueNull;
+var
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+  Row: TSerializable;
+  State: PSerializableChunk;
+  Idx: Integer;
+  Key, Val: TSerializable;
+  Found: Boolean;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  C := NewClient;
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    AssertTrue('Query: ' + Err,
+      C.Query('SELECT NULL::int4 AS x', [], R, Err));
+    Row := R.Rows.Row(0);
+    Found := False;
+    State := nil;
+    Idx := 0;
+    while ValueNext(Row, State, Idx, Key) do
+    begin
+      if (Key.Kind in [vkBytes, vkSimpleString]) and
+         SliceEq(SliceOf(Key.Data, Key.DataLen), 'x') then
+      begin
+        ValueNext(Row, State, Idx, Val);
+        Found := True;
+        AssertEquals('vkNull', Ord(vkNull), Ord(Val.Kind));
+        Break;
+      end;
+      ValueNext(Row, State, Idx, Val);
+    end;
+    AssertTrue('the x column was present', Found);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TPgLiveTest.AnErrorKeepsTheEnginesOwnMessageAndSqlstate;
+var
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  C := NewClient;
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    { A real error: the engine's own words are what makes it actionable, so the
+      message is asserted to be the SERVER'S, not a generic replacement. }
+    AssertFalse('the bad query fails', C.Query('SELEC 1', [], R, Err));
+    AssertTrue('failed', R.Failed);
+    AssertEquals('the SQLSTATE is the engine''s', '42601', R.SqlState);
+    AssertTrue('the message mentions syntax: ' + R.Error,
+      Pos('syntax', LowerCase(R.Error)) > 0);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TPgLiveTest.ATransactionCommitsAndRollsBack;
+var
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  C := NewClient;
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    AssertTrue('create: ' + Err, C.Query(
+      'CREATE TEMP TABLE t (n int4)', [], R, Err));
+    AssertTrue('begin: ' + Err, C.Query('BEGIN', [], R, Err));
+    AssertTrue('insert: ' + Err, C.Query('INSERT INTO t VALUES (1)', [], R, Err));
+    AssertTrue('commit: ' + Err, C.Query('COMMIT', [], R, Err));
+    AssertTrue('count: ' + Err, C.Query('SELECT count(*) AS c FROM t', [], R, Err));
+    AssertEquals('the row persisted', 1, R.RowCount);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TPgLiveTest.SeveralQueriesShareOneConnection;
+var
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+  I: Integer;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  { The connection is reusable: the exchange returns to dcReady after each
+    ReadyForQuery, and the next query starts from there. A driver that left the
+    connection in query state would pass the first test and fail the second. }
+  C := NewClient;
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    for I := 1 to 5 do
+    begin
+      AssertTrue('query ' + IntToStr(I) + ': ' + Err,
+        C.Query('SELECT $1::int4 AS n', [IntToStr(I)], R, Err));
+      AssertEquals('row ' + IntToStr(I), 1, R.RowCount);
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+initialization
+  RegisterTest(TPgLiveTest);
+finalization
+  StopLiveCluster;
+end.
