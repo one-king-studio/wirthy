@@ -72,8 +72,31 @@ type
     destructor Destroy; override;
 
     function Open(out AError: string): Boolean;
+
+    { A simple query (COM_QUERY): the SQL is sent as text with no parameters.
+      Use Prepare+Execute when a value must be BOUND, never interpolated. }
     function Query(const ASql: string; out AResult: TMyResult;
       out AError: string): Boolean;
+
+    { Prepare a statement. Returns its statement id (0 on failure).
+      The SQL keeps its `?` placeholders - no value is ever in it. }
+    function Prepare(const ASql: string; out AStatementId: LongWord;
+      out AParamCount: Integer; out AError: string): Boolean;
+
+    { Execute a prepared statement with parameters BOUND in COM_STMT_EXECUTE.
+
+      ATypes is the MySQL field type per parameter (MyTypeLongLong for an
+      integer, MyTypeVarString for text). AValues holds the parameter's bytes
+      in the type's wire form: 8 little-endian bytes for LONGLONG, 4 for LONG,
+      or the text for a VAR_STRING. }
+    function Execute(AStatementId: LongWord;
+      const ATypes: array of Byte; const AValues: array of AnsiString;
+      const AIsNull: array of Boolean; out AResult: TMyResult;
+      out AError: string): Boolean;
+
+    { Close a prepared statement (COM_STMT_CLOSE, which has no reply). }
+    procedure CloseStatement(AStatementId: LongWord);
+
     procedure Close;
     property Closed: Boolean read FClosed;
   end;
@@ -476,6 +499,176 @@ begin
     Exit;
   end;
   Result := True;
+end;
+
+function TMyClient.Prepare(const ASql: string; out AStatementId: LongWord;
+  out AParamCount: Integer; out AError: string): Boolean;
+var
+  Pkt: TMyPacket;
+  Err: string;
+  Ok: TMyPrepareOk;
+  State: TMyResultState;
+  PrepErr: TMyError;
+  Guard: Integer;
+begin
+  Result := False;
+  AError := '';
+  AStatementId := 0;
+  AParamCount := 0;
+  if FClosed then
+  begin
+    AError := 'the client is not connected';
+    Exit;
+  end;
+
+  if not SendAll(MyFrame(0, MyPrepareStatement(ASql))) then
+  begin
+    AError := 'cannot send the prepare';
+    Exit;
+  end;
+  if not ReadOnePacket(Pkt, FConfig.QueryTimeoutMs, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  if Pkt.Data[0] = $FF then
+  begin
+    MyParseError(Pkt, PrepErr);
+    AError := PrepErr.Message;
+    FreeMem(Pkt.Data);
+    Exit;
+  end;
+  if not MyParsePrepareOk(Pkt, Ok) then
+  begin
+    FreeMem(Pkt.Data);
+    AError := 'the prepare reply was not a prepare-OK packet';
+    Exit;
+  end;
+  AStatementId := Ok.StatementId;
+  AParamCount := Ok.NumParams;
+  FreeMem(Pkt.Data);
+
+  { The server now sends the parameter definitions and the column
+    definitions, each followed by an EOF. They are drained here: the statement
+    id is all the caller needs. }
+  Guard := 0;
+  if Ok.NumParams > 0 then
+  begin
+    repeat
+      Inc(Guard);
+      if not ReadOnePacket(Pkt, FConfig.QueryTimeoutMs, Err) then
+      begin
+        AError := Err;
+        Exit;
+      end;
+      State := myNeedRows;
+      if Pkt.Data[0] = $FE then
+      begin
+        FreeMem(Pkt.Data);
+        Break;
+      end;
+      FreeMem(Pkt.Data);
+    until Guard > 256;
+  end;
+  if Ok.NumColumns > 0 then
+  begin
+    Guard := 0;
+    repeat
+      Inc(Guard);
+      if not ReadOnePacket(Pkt, FConfig.QueryTimeoutMs, Err) then
+      begin
+        AError := Err;
+        Exit;
+      end;
+      if Pkt.Data[0] = $FE then
+      begin
+        FreeMem(Pkt.Data);
+        Break;
+      end;
+      FreeMem(Pkt.Data);
+    until Guard > 256;
+  end;
+  if Guard < 0 then
+    State := myNeedRows;   { silence an unused-state hint }
+  Result := True;
+end;
+
+function TMyClient.Execute(AStatementId: LongWord;
+  const ATypes: array of Byte; const AValues: array of AnsiString;
+  const AIsNull: array of Boolean; out AResult: TMyResult;
+  out AError: string): Boolean;
+var
+  State: TMyResultState;
+  Err: string;
+  Guard: Integer;
+begin
+  Result := False;
+  AError := '';
+  AResult.Rows := FResult;
+  AResult.RowCount := 0;
+  AResult.AffectedRows := 0;
+  AResult.LastInsertId := 0;
+  AResult.Error := '';
+  AResult.SqlState := '';
+  AResult.Code := 0;
+  AResult.Failed := False;
+
+  if FClosed then
+  begin
+    AError := 'the client is not connected';
+    Exit;
+  end;
+
+  FResult.Reset;
+  FResult.SetBinaryRows(True);
+  FSeq := 0;
+  if not SendAll(MyFrame(0, MyExecuteStatement(AStatementId, ATypes, AValues,
+    AIsNull))) then
+  begin
+    AError := 'cannot send the execute';
+    Exit;
+  end;
+
+  Guard := 0;
+  repeat
+    Inc(Guard);
+    if Guard > 100000 then
+    begin
+      AError := 'the execute did not finish';
+      Exit;
+    end;
+    State := FeedOne(FConfig.QueryTimeoutMs, Err);
+    if Err <> '' then
+    begin
+      AError := Err;
+      Exit;
+    end;
+  until (State = myDone) or (State = myFailed);
+
+  AResult.RowCount := FResult.RowCount;
+  AResult.AffectedRows := FResult.AffectedRows;
+  AResult.LastInsertId := FResult.LastInsertId;
+  if FResult.HaveError then
+  begin
+    AResult.Error := FResult.Error.Message;
+    AResult.SqlState := FResult.Error.SqlState;
+    AResult.Code := FResult.Error.Code;
+    AResult.Failed := True;
+    AError := FResult.Error.Message;
+    Exit;
+  end;
+  Result := True;
+end;
+
+procedure TMyClient.CloseStatement(AStatementId: LongWord);
+begin
+  if FClosed then
+    Exit;
+  { COM_STMT_CLOSE has no reply - fire and forget. }
+  SendAll(MyFrame(0, MyCommand(MyComStmtClose, AnsiChar(AStatementId and $FF) +
+    AnsiChar((AStatementId shr 8) and $FF) +
+    AnsiChar((AStatementId shr 16) and $FF) +
+    AnsiChar((AStatementId shr 24) and $FF))));
 end;
 
 end.

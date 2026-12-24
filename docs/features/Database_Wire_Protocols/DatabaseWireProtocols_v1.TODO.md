@@ -297,8 +297,11 @@ protobuf, and **MySQL classic is what gets built** (see
       9.7.4 (root, no password), `Ignore`d with a reason when absent
 - [x] **Benchmark** — `make my-bench` (parse floor 2.17 µs/row; blocking 17.6–22.4k
       q/s; mysqlslap reference 20.3k)
-- [ ] **Prepared statements** (`COM_STMT_PREPARE`/`EXECUTE`) — NOT done; only
-      `COM_QUERY` is implemented
+- [x] **Prepared statements** (`COM_STMT_PREPARE`/`EXECUTE`) — bound
+      parameters, never interpolated (SPEC decision 6). `MyPrepareStatement`,
+      `MyParsePrepareOk`, `MyExecuteStatement` in MyProtocol; `Prepare` /
+      `Execute` / `CloseStatement` in MyClient; binary-row parsing
+      (`SetBinaryRows`) in MyQuery. **Four new byte tests + 2 live tests.**
 - [ ] **A reactor fanout adapter** (an `IConnectionProtocol` over MyProtocol) —
       NOT done; the units are pure and it could be written over the multiplexer
 - [ ] **Full `caching_sha2_password` auth** (TLS or the RSA public-key exchange)
@@ -318,6 +321,16 @@ and `mysql_native_password` = `XOR(SHA1(pw), SHA1(scramble || SHA1(SHA1(pw))))`.
 Both are in the test file as hex vectors computed independently. **An empty
 password is an EMPTY auth response** — scrambling `''` and sending 32 bytes is
 refused.
+
+**Prepared statements found two real bugs, both by running against the server:**
+1. `MyExecuteStatement` wrote param type bytes as `AnsiChar(t) + #$80`
+   (unsigned) — the server wanted the flag byte `#$00`; and
+2. **`Copy(PAnsiChar(@Bitmap[0]), 1, BitmapLen)` for the null bitmap was
+   EMPTY**: `Copy` on a `PAnsiChar` stops at the first NUL, and a bitmap with
+   no NULLs IS a zero byte — so the payload shifted by one and the server
+   answered `Incorrect arguments to mysqld_stmt_execute`. Replaced with an
+   explicit loop. The byte-level test would have caught it if the test had
+   asserted the bitmap byte — it did not at first.
 
 **What MySQL 9.7 does not have:** `mysql_native_password` is gone (ERROR 1524);
 only `caching_sha2_password` and `sha256_password` ship. The client handles an

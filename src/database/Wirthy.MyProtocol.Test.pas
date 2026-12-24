@@ -39,6 +39,13 @@ type
     procedure HandshakeResponseCarriesTheUserAndAuth;
     procedure HandshakeResponseWithADatabaseAddsIt;
 
+    { ---- prepared statements ---- }
+    procedure PrepareStatementKeepsThePlaceholders;
+    procedure ParsesPrepareOk;
+    procedure ExecuteStatementHasTypesThenValues;
+    procedure ExecuteStatementSetsTheNullBitmap;
+    procedure ExecuteStatementRefusesMismatchedArrays;
+
     { ---- the packets after the handshake ---- }
     procedure QueryIsCommandThreePlusSql;
     procedure ParsesOkAndItsCounters;
@@ -271,6 +278,114 @@ end;
 procedure TMyProtocolTest.QueryIsCommandThreePlusSql;
 begin
   AssertEquals('COM_QUERY', #$03'SELECT 1', MyQuery('SELECT 1'));
+end;
+
+{ ===== prepared statements ===== }
+
+procedure TMyProtocolTest.PrepareStatementKeepsThePlaceholders;
+var
+  S: AnsiString;
+begin
+  { The SQL keeps its `?` - no value ever appears in the prepare. That is the
+    security boundary: the value travels in COM_STMT_EXECUTE. }
+  S := MyPrepareStatement('SELECT ? AS id, ? AS name');
+  AssertEquals('COM_STMT_PREPARE', 22, Ord(S[1]));
+  AssertEquals('the SQL with its placeholders',
+    'SELECT ? AS id, ? AS name', Copy(S, 2, Length(S) - 1));
+  AssertTrue('no value in it', Pos('alice', S) = 0);
+end;
+
+procedure TMyProtocolTest.ParsesPrepareOk;
+var
+  P: TMyPacket;
+  Ok: TMyPrepareOk;
+  Err: string;
+  Raw: AnsiString;
+begin
+  { 0x00, statement id 1 (4 LE), num columns 2, num params 2 }
+  Raw := MyFrame(1, #$00#$01#$00#$00#$00#$02#$00#$02#$00 + #$00#$00#$00);
+  AssertEquals('frame', Ord(myOk),
+    Ord(MyReadPacket(PByte(PAnsiChar(Raw)), Length(Raw), MyDefaultMaxPacket, P, Err)));
+  AssertTrue('parsed', MyParsePrepareOk(P, Ok));
+  AssertEquals('statement id', 1, Ok.StatementId);
+  AssertEquals('columns', 2, Ok.NumColumns);
+  AssertEquals('params', 2, Ok.NumParams);
+end;
+
+procedure TMyProtocolTest.ExecuteStatementHasTypesThenValues;
+var
+  T: array[0..1] of Byte;
+  V: array[0..1] of AnsiString;
+  N: array[0..1] of Boolean;
+  S: AnsiString;
+  I, Pos: Integer;
+begin
+  { TYPES FIRST, THEN VALUES - the layout a first attempt got wrong and the
+    server answered `Incorrect arguments to mysqld_stmt_execute`. }
+  T[0] := MyTypeLongLong; T[1] := MyTypeVarString;
+  V[0] := AnsiChar(42) + StringOfChar(#0, 7);
+  V[1] := 'alice';
+  N[0] := False; N[1] := False;
+  S := MyExecuteStatement(1, T, V, N);
+
+  { LAYOUT, 1-based: cmd 1, stmt-id 2..5, flags 6, iteration 7..10, null
+    bitmap 11, new-params-bound 12, types 13..16 (two bytes each), then the
+    values at 17. }
+  AssertEquals('COM_STMT_EXECUTE', 23, Ord(S[1]));
+  AssertEquals('stmt id', 1, Ord(S[2]));
+  AssertEquals('flags', 0, Ord(S[6]));
+  AssertEquals('iteration', 1, Ord(S[7]));
+  AssertEquals('null bitmap', 0, Ord(S[11]));
+  AssertEquals('new-params-bound', 1, Ord(S[12]));
+  { the types: LONGLONG then VAR_STRING, each with a flag byte }
+  AssertEquals('type 0', MyTypeLongLong, Ord(S[13]));
+  AssertEquals('type 1', MyTypeVarString, Ord(S[15]));
+  { then the values: 8 raw bytes for the LONGLONG, then len+text }
+  AssertEquals('value 0 first byte', 42, Ord(S[17]));
+  AssertEquals('value 1 length', 5, Ord(S[25]));
+  AssertEquals('value 1 text', 'alice', Copy(S, 26, 5));
+  AssertEquals('no trailing bytes', 30, Length(S));
+end;
+
+procedure TMyProtocolTest.ExecuteStatementSetsTheNullBitmap;
+var
+  T: array[0..1] of Byte;
+  V: array[0..1] of AnsiString;
+  N: array[0..1] of Boolean;
+  S: AnsiString;
+begin
+  { A NULL parameter sets its bit in the bitmap (offset 0 for parameters) and
+    contributes NO value bytes. }
+  T[0] := MyTypeLongLong; T[1] := MyTypeVarString;
+  V[0] := StringOfChar(#0, 8);
+  V[1] := 'x';
+  N[0] := True; N[1] := False;
+  S := MyExecuteStatement(1, T, V, N);
+  AssertEquals('bit 0 of the bitmap', 1, Ord(S[11]));
+  { the NULL param contributes no 8 bytes, so after the two types (13..16)
+    comes param 1's length byte directly at 17. }
+  AssertEquals('value 1 length is next', 1, Ord(S[17]));
+  AssertEquals('value 1 text', 'x', Copy(S, 18, 1));
+  AssertEquals('total length', 18, Length(S));
+end;
+
+procedure TMyProtocolTest.ExecuteStatementRefusesMismatchedArrays;
+var
+  T: array[0..0] of Byte;
+  V: array[0..1] of AnsiString;
+  N: array[0..0] of Boolean;
+  Raised: Boolean;
+begin
+  T[0] := MyTypeLongLong;
+  V[0] := 'a'; V[1] := 'b';
+  N[0] := False;
+  Raised := False;
+  try
+    MyExecuteStatement(1, T, V, N);
+  except
+    on E: Exception do Raised := True;
+  end;
+  AssertTrue('refused rather than mis-framed', Raised);
 end;
 
 procedure TMyProtocolTest.ParsesOkAndItsCounters;

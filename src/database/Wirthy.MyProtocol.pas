@@ -45,11 +45,31 @@ const
   MyClientLongFlag      = $00000004;
   MyClientTransactions  = $00200000;
 
+  { MySQL field type codes. The framing unit owns the wire numbers; MyQuery
+    and the statement binder both read them from here. }
+  MyTypeDecimal = 0;
+  MyTypeTiny = 1;
+  MyTypeShort = 2;
+  MyTypeLong = 3;
+  MyTypeFloat = 4;
+  MyTypeDouble = 5;
+  MyTypeNull = 6;
+  MyTypeLongLong = 8;
+  MyTypeInt24 = 9;
+  MyTypeYear = 13;
+  MyTypeVarString = 253;
+  MyTypeString = 254;
+
   { Command bytes. }
   MyComQuit = $01;
   MyComQuery = $03;
   MyComPing = $0e;
   MyComInitDb = $02;
+  { The prepared-statement commands. COM_STMT_EXECUTE is what makes a parameter
+    BOUND rather than interpolated - the security boundary the SPEC names. }
+  MyComStmtPrepare = $16;
+  MyComStmtExecute = $17;
+  MyComStmtClose = $19;
 
 type
   { One framed packet. Data is a VIEW into the caller's buffer. }
@@ -149,6 +169,40 @@ function MyReadLenEncInt(AData: PByte; ALen: Integer; var APos: Integer;
   (0xfb) yields False with AIsNull set. The result is a VIEW into AData. }
 function MyReadLenEncString(AData: PByte; ALen: Integer; var APos: Integer;
   out AValue: PByte; out AValueLen: Integer; out AIsNull: Boolean): Boolean;
+
+{ ---- the prepared-statement packets ---- }
+
+{ The COM_STMT_PREPARE payload: the command byte then the SQL. The SQL keeps
+  its `?` placeholders - the values never appear here. }
+function MyPrepareStatement(const ASql: string): AnsiString;
+
+{ The prepared-statement OK packet: statement id, the column count and the
+  parameter count. }
+type
+  TMyPrepareOk = record
+    StatementId: LongWord;
+    NumColumns: Word;
+    NumParams: Word;
+  end;
+
+function MyParsePrepareOk(const APkt: TMyPacket; out AOk: TMyPrepareOk): Boolean;
+
+{ COM_STMT_EXECUTE, with parameters BOUND.
+
+  THE BOUND PARAMETERS ARE TYPES FIRST, THEN VALUES - a layout a first
+  attempt got wrong (interleaving them earns `Incorrect arguments to
+  mysqld_stmt_execute` from the server). The null bitmap covers the parameters:
+  one bit per parameter, in bytes of (count + 7) div 8, starting at bit 0 for
+  the FIRST parameter (a binary row's bitmap starts at bit 2 - they differ).
+
+  ATypes is the MySQL field type per parameter; AValues the raw bytes in the
+  same order, already formatted for the type (an 8-byte little-endian LONGLONG,
+  or the text of a VAR_STRING). An AIsNull[i] True parameter contributes no
+  value bytes and its bit is set. }
+function MyExecuteStatement(AStatementId: LongWord;
+  const ATypes: array of Byte; const AValues: array of AnsiString;
+  const AIsNull: array of Boolean): AnsiString;
+
 
 implementation
 
@@ -447,9 +501,101 @@ begin
   Result := AnsiChar(Acmd) + APayload;
 end;
 
+{ ---- the prepared-statement packets ---- }
+
+{ The COM_STMT_PREPARE payload: the command byte then the SQL. The SQL keeps
+  its `?` placeholders - the values never appear here. }
+function MyPrepareStatement(const ASql: string): AnsiString;
+begin
+  Result := AnsiChar(MyComStmtPrepare) + AnsiString(ASql);
+end;
+
 function MyQuery(const ASql: string): AnsiString;
 begin
   Result := AnsiChar(MyComQuery) + AnsiString(ASql);
+end;
+
+function MyParsePrepareOk(const APkt: TMyPacket; out AOk: TMyPrepareOk): Boolean;
+begin
+  AOk.StatementId := 0;
+  AOk.NumColumns := 0;
+  AOk.NumParams := 0;
+  Result := False;
+  { 0x00, statement id (4, little-endian), num columns (2), num params (2) }
+  if (APkt.Data = nil) or (APkt.Len < 9) or (APkt.Data[0] <> $00) then
+    Exit;
+  Move((APkt.Data + 1)^, AOk.StatementId, 4);
+  AOk.NumColumns := Word(APkt.Data[5]) or (Word(APkt.Data[6]) shl 8);
+  AOk.NumParams := Word(APkt.Data[7]) or (Word(APkt.Data[8]) shl 8);
+  Result := True;
+end;
+
+function MyExecuteStatement(AStatementId: LongWord;
+  const ATypes: array of Byte; const AValues: array of AnsiString;
+  const AIsNull: array of Boolean): AnsiString;
+var
+  N, I, BitmapLen, NulBit: Integer;
+  Bitmap: array[0..63] of Byte;
+  Types, Values, BitmapStr: AnsiString;
+begin
+  N := Length(ATypes);
+  if (Length(AValues) <> N) or (Length(AIsNull) <> N) then
+    raise Exception.CreateFmt(
+      'MyExecuteStatement: %d types, %d values, %d null flags - they must match',
+      [N, Length(AValues), Length(AIsNull)]);
+
+  BitmapLen := (N + 7) div 8;
+  if BitmapLen > SizeOf(Bitmap) then
+    raise Exception.CreateFmt('MyExecuteStatement: %d parameters is above the ' +
+      '%d this client builds a null bitmap for', [N, SizeOf(Bitmap) * 8]);
+  FillChar(Bitmap, SizeOf(Bitmap), 0);
+  for I := 0 to N - 1 do
+    if AIsNull[I] then
+    begin
+      { For COM_STMT_EXECUTE the null bitmap starts at offset 0 for the FIRST
+        parameter (unlike a binary row, which has an offset of 2). }
+      NulBit := I;
+      Bitmap[NulBit div 8] := Bitmap[NulBit div 8] or (1 shl (NulBit mod 8));
+    end;
+
+  { TYPES FIRST, THEN VALUES. }
+  Types := '';
+  for I := 0 to N - 1 do
+    Types := Types + AnsiChar(ATypes[I]) + #$00;   { the flag byte: 0 = signed }
+
+  Values := '';
+  for I := 0 to N - 1 do
+  begin
+    if AIsNull[I] then
+      Continue;
+    { A STRING carries a length-encoded prefix; a fixed-width number is written
+      RAW, little-endian, with no prefix. The caller has already formatted the
+      bytes for its type (an 8-byte LONGLONG, or the text of a VAR_STRING). }
+    if ATypes[I] in [MyTypeVarString, MyTypeString, MyTypeDecimal] then
+      Values := Values + AnsiChar(Length(AValues[I])) + AValues[I]
+    else
+      Values := Values + AValues[I];
+  end;
+
+  { THE NULL BITMAP, WITH AN EXPLICIT LOOP. `Copy(PAnsiChar(@Bitmap[0]), 1,
+    BitmapLen)` looks right and is not: Copy on a PAnsiChar reads to the first
+    NUL, and a bitmap with no NULLs IS a zero byte - so it produced an EMPTY
+    string and the whole payload shifted one byte, which the server answers
+    `Incorrect arguments to mysqld_stmt_execute`. }
+  BitmapStr := '';
+  for I := 0 to BitmapLen - 1 do
+    BitmapStr := BitmapStr + AnsiChar(Bitmap[I]);
+
+  Result := AnsiChar(MyComStmtExecute) +
+    AnsiChar(AStatementId and $FF) +
+    AnsiChar((AStatementId shr 8) and $FF) +
+    AnsiChar((AStatementId shr 16) and $FF) +
+    AnsiChar((AStatementId shr 24) and $FF) +
+    #$00 +                                { flags: CURSOR_TYPE_NO_CURSOR }
+    #$01#$00#$00#$00 +                    { iteration count = 1 }
+    BitmapStr +
+    #$01 +                                { new-params-bound-flag = 1 }
+    Types + Values;
 end;
 
 function MyReadLenEncInt(AData: PByte; ALen: Integer; var APos: Integer;

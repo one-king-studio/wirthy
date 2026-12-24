@@ -17,7 +17,8 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, ctypes,
-  Wirthy.Slice, Wirthy.Serializable, Wirthy.MyClient, Wirthy.MyQuery;
+  Wirthy.Slice, Wirthy.Serializable, Wirthy.MyClient, Wirthy.MyQuery,
+  Wirthy.MyProtocol;
 
 { system(3) for the reachability probe. }
 function MyLiveSystem(ACommand: PAnsiChar): cint; cdecl; external 'c' name 'system';
@@ -37,6 +38,8 @@ type
     procedure ANullColumnIsValueNull;
     procedure AnErrorKeepsTheEnginesOwnMessage;
     procedure SeveralQueriesShareOneConnection;
+    procedure APreparedStatementBindsParameters;
+    procedure ABoundParameterWithAQuoteSurvives;
   end;
 
 implementation
@@ -224,6 +227,109 @@ begin
     for I := 1 to 5 do
       AssertTrue('query ' + IntToStr(I) + ': ' + Err,
         C.Query('SELECT ' + IntToStr(I) + ' AS n', R, Err));
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMyLiveTest.APreparedStatementBindsParameters;
+var
+  C: TMyClient;
+  Err: string;
+  R: TMyResult;
+  StmtId: LongWord;
+  Params: Integer;
+  T: array[0..1] of Byte;
+  V: array[0..1] of AnsiString;
+  N: array[0..1] of Boolean;
+  Row, K, Val: TSerializable;
+  St: PSerializableChunk;
+  Idx: Integer;
+  Name: string;
+  SawId, SawName: Boolean;
+begin
+  Err := '';
+  EnsureServer;
+  if not FAvailable then begin Ignore('MySQL not available: ' + FSkipReason); Exit; end;
+  C := TMyClient.Create(Config);
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    AssertTrue('Prepare: ' + Err,
+      C.Prepare('SELECT ? AS id, ? AS name', StmtId, Params, Err));
+    AssertEquals('two parameters', 2, Params);
+    T[0] := MyTypeLongLong; T[1] := MyTypeVarString;
+    V[0] := AnsiChar(42) + StringOfChar(#0, 7);
+    V[1] := 'alice';
+    N[0] := False; N[1] := False;
+    AssertTrue('Execute: ' + Err, C.Execute(StmtId, T, V, N, R, Err));
+    AssertEquals('one row', 1, R.RowCount);
+
+    Row := R.Rows.Row(0);
+    St := nil; Idx := 0;
+    SawId := False; SawName := False;
+    while ValueNext(Row, St, Idx, K) do
+    begin
+      Name := SliceText(SliceOf(K.Data, K.DataLen));
+      ValueNext(Row, St, Idx, Val);
+      if Name = 'id' then
+      begin
+        AssertEquals('id is int64', Ord(vkInt64), Ord(Val.Kind));
+        AssertEquals('42', 42, Val.Int64Val);
+        SawId := True;
+      end
+      else if Name = 'name' then
+      begin
+        AssertEquals('name', 'alice', SliceText(SliceOf(Val.Data, Val.DataLen)));
+        SawName := True;
+      end;
+    end;
+    AssertTrue('both columns seen', SawId and SawName);
+    C.CloseStatement(StmtId);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMyLiveTest.ABoundParameterWithAQuoteSurvives;
+var
+  C: TMyClient;
+  Err: string;
+  R: TMyResult;
+  StmtId: LongWord;
+  Params: Integer;
+  T: array[0..0] of Byte;
+  V: array[0..0] of AnsiString;
+  N: array[0..0] of Boolean;
+  Row, K, Val: TSerializable;
+  St: PSerializableChunk;
+  Idx: Integer;
+begin
+  Err := '';
+  EnsureServer;
+  if not FAvailable then begin Ignore('MySQL not available: ' + FSkipReason); Exit; end;
+  C := TMyClient.Create(Config);
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    AssertTrue('Prepare: ' + Err,
+      C.Prepare('SELECT ? AS v', StmtId, Params, Err));
+    { THE SECURITY BOUNDARY, against a real server: a value that would break an
+      INTERPOLATED query (a quote) travels in COM_STMT_EXECUTE and comes back
+      intact. An implementation that built the SQL by concatenation would fail
+      this - either a syntax error or a truncated value. }
+    T[0] := MyTypeVarString;
+    V[0] := 'it''s a test';
+    N[0] := False;
+    AssertTrue('Execute: ' + Err, C.Execute(StmtId, T, V, N, R, Err));
+    AssertEquals('one row', 1, R.RowCount);
+    Row := R.Rows.Row(0);
+    St := nil; Idx := 0;
+    while ValueNext(Row, St, Idx, K) do
+    begin
+      ValueNext(Row, St, Idx, Val);
+      AssertEquals('the quote survived', 'it''s a test',
+        SliceText(SliceOf(Val.Data, Val.DataLen)));
+    end;
+    C.CloseStatement(StmtId);
   finally
     C.Free;
   end;

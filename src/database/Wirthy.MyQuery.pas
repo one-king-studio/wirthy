@@ -26,21 +26,6 @@ interface
 uses
   SysUtils, Wirthy.Arena, Wirthy.Serializable, Wirthy.MyProtocol;
 
-const
-  { MySQL field type codes this client decodes. The rest stay bytes. }
-  MyTypeDecimal = 0;
-  MyTypeTiny = 1;
-  MyTypeShort = 2;
-  MyTypeLong = 3;
-  MyTypeFloat = 4;
-  MyTypeDouble = 5;
-  MyTypeNull = 6;
-  MyTypeLongLong = 8;
-  MyTypeInt24 = 9;
-  MyTypeYear = 13;
-  MyTypeVarString = 253;
-  MyTypeString = 254;
-
 type
   { One column from a ColumnDefinition packet. }
   TMyColumn = record
@@ -74,14 +59,21 @@ type
     FExpectedColumns: Integer;
     FColumnSeen: Integer;
     FIsResultSet: Boolean;
+    { COM_STMT_EXECUTE returns BINARY rows, COM_QUERY returns TEXT rows: the
+      same packet type byte (0x00 for a binary row, the first lenenc byte for a
+      text row) with entirely different payloads. }
+    FIsBinaryRows: Boolean;
     procedure ParseColumnDefinition(const APkt: TMyPacket);
     procedure ParseRow(const APkt: TMyPacket);
+    procedure ParseBinaryRow(AData: PByte; ALen: Integer);
   public
     constructor Create;
     destructor Destroy; override;
 
-    { Reset for a new query. }
+    { Reset for a new query. SetBinaryRows before feeding a COM_STMT_EXECUTE
+      reply: its rows are binary, and a binary row read as text is garbage. }
     procedure Reset;
+    procedure SetBinaryRows(AValue: Boolean);
 
     { Feed ONE packet payload (already framed). Returns the new state. }
     function Feed(AFirst: Byte; AData: PByte; ALen: Integer): TMyResultState;
@@ -198,6 +190,11 @@ destructor TMyQueryResult.Destroy;
 begin
   FArena.Done;
   inherited Destroy;
+end;
+
+procedure TMyQueryResult.SetBinaryRows(AValue: Boolean);
+begin
+  FIsBinaryRows := AValue;
 end;
 
 procedure TMyQueryResult.Reset;
@@ -378,7 +375,10 @@ begin
       { Some servers send rows straight after the definitions when
         CLIENT_DEPRECATE_EOF is on — that flag is NOT sent by this client, so
         this is a row. }
-      ParseRow(Pkt);
+      if FIsBinaryRows then
+        ParseBinaryRow(Pkt.Data, Pkt.Len)
+      else
+        ParseRow(Pkt);
       Exit(FState);
     end;
 
@@ -390,13 +390,145 @@ begin
         FState := myDone;
         Exit(myDone);
       end;
-      ParseRow(Pkt);
+      if FIsBinaryRows then
+        ParseBinaryRow(Pkt.Data, Pkt.Len)
+      else
+        ParseRow(Pkt);
       Exit(FState);
     end;
   else
     Exit(FState);
   end;
 end;
+
+procedure TMyQueryResult.ParseBinaryRow(AData: PByte; ALen: Integer);
+var
+  Pos, I, BitmapLen, Bit, ValueLen: Integer;
+  Row, V: TSerializable;
+  Raw: AnsiString;
+  I64: Int64;
+  D: Double;
+  NullBit: Boolean;
+  P: PByte;
+  U: LongWord;
+  W: Word;
+begin
+  if (AData = nil) or (ALen < 2) then
+  begin
+    FHaveError := True;
+    FError.Message := 'a binary row is empty';
+    FState := myFailed;
+    Exit;
+  end;
+
+  { A BINARY row: 0x00 header, then the null bitmap, then the values IN ORDER.
+    THE BITMAP HAS AN OFFSET OF 2: bit 2 is the first column (bit 0 is the
+    header byte, bit 1 unused). COM_STMT_EXECUTE's PARAMETER bitmap has offset
+    0 - the two differ, and getting it wrong shifts every null by two columns. }
+  BitmapLen := (FExpectedColumns + 7 + 2) div 8;
+  Pos := 1 + BitmapLen;
+  if Pos > ALen then
+  begin
+    FHaveError := True;
+    FError.Message := 'a binary row is shorter than its null bitmap';
+    FState := myFailed;
+    Exit;
+  end;
+
+  Row := ValueAggregate(vkMap);
+  for I := 0 to FExpectedColumns - 1 do
+  begin
+    Bit := I + 2;
+    NullBit := (AData[1 + (Bit div 8)] and (1 shl (Bit mod 8))) <> 0;
+
+    if NullBit then
+      V := ValueNull
+    else
+      case FColumns[I].FieldType of
+        MyTypeTiny:
+        begin
+          if Pos + 1 > ALen then begin FState := myFailed; FHaveError := True; Exit; end;
+          { sign-extend from 8 bits without a range-checked conversion }
+          U := AData[Pos];
+          if U >= 128 then
+            I64 := Int64(U) - 256
+          else
+            I64 := Int64(U);
+          V := ValueInt64(I64);
+          Inc(Pos, 1);
+        end;
+        MyTypeShort, MyTypeYear:
+        begin
+          if Pos + 2 > ALen then begin FState := myFailed; FHaveError := True; Exit; end;
+          W := Word(AData[Pos]) or (Word(AData[Pos + 1]) shl 8);
+          if W >= $8000 then
+            I64 := Int64(W) - 65536
+          else
+            I64 := Int64(W);
+          V := ValueInt64(I64);
+          Inc(Pos, 2);
+        end;
+        MyTypeLong, MyTypeInt24:
+        begin
+          if Pos + 4 > ALen then begin FState := myFailed; FHaveError := True; Exit; end;
+          U := LongWord(AData[Pos]) or (LongWord(AData[Pos + 1]) shl 8) or
+               (LongWord(AData[Pos + 2]) shl 16) or (LongWord(AData[Pos + 3]) shl 24);
+          if U >= $80000000 then
+            I64 := Int64(U) - Int64($100000000)
+          else
+            I64 := Int64(U);
+          V := ValueInt64(I64);
+          Inc(Pos, 4);
+        end;
+        MyTypeLongLong:
+        begin
+          if Pos + 8 > ALen then begin FState := myFailed; FHaveError := True; Exit; end;
+          Move((AData + Pos)^, I64, 8);
+          V := ValueInt64(I64);
+          Inc(Pos, 8);
+        end;
+        MyTypeDouble:
+        begin
+          if Pos + 8 > ALen then begin FState := myFailed; FHaveError := True; Exit; end;
+          Move((AData + Pos)^, D, 8);
+          V := ValueDouble(D);
+          Inc(Pos, 8);
+        end;
+        MyTypeFloat:
+        begin
+          if Pos + 4 > ALen then begin FState := myFailed; FHaveError := True; Exit; end;
+          D := 0;
+          Move((AData + Pos)^, D, 4);
+          V := ValueDouble(D);
+          Inc(Pos, 4);
+        end;
+      else
+        begin
+          { every variable-width type is a length-encoded string here }
+          P := nil;
+          ValueLen := 0;
+          if not MyReadLenEncString(AData, ALen, Pos, P, ValueLen, NullBit) then
+          begin
+            FHaveError := True;
+            FError.Message := 'a binary row''s value is truncated';
+            FState := myFailed;
+            Exit;
+          end;
+          SetLength(Raw, ValueLen);
+          if ValueLen > 0 then
+            Move(P^, Raw[1], ValueLen);
+          V := ValueBytes(@FArena, PByte(PAnsiChar(Raw)), PtrUInt(ValueLen));
+        end;
+      end;
+
+    ValueAppend(@FArena, Row, ValueString(@FArena, FColumns[I].Name));
+    ValueAppend(@FArena, Row, V);
+  end;
+
+  SetLength(FRows, Length(FRows) + 1);
+  FRows[High(FRows)] := Row;
+end;
+
 
 function TMyQueryResult.RowCount: Integer;
 begin
