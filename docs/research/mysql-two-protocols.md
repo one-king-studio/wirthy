@@ -102,6 +102,20 @@ the tree:
    consumer may not have; a first-party RSA would be a significant new unit.
 3. **`sha256_password`** — same RSA requirement, no better.
 
+**RESOLVED, both ways — the tree now does 1 AND 2.** The outbound TLS upgrade
+landed (SPEC's v1.1 follow-on), and the RSA exchange landed beside it:
+`TlsRsaOaepEncryptSha1` in `Wirthy.NetTls` (mbedTLS already linked, and it owns
+the DRBG whose lock OAEP's random seed needs) plus `MyRsaPasswordObfuscate` in
+`Wirthy.MyAuth`. The wire shape was verified against the live 9.7.4 — see the
+Phase 6 landing notes in `DatabaseWireProtocols_v1.TODO.md`, including the
+two things that cost a round: the key reply is `01` + PEM (there is no `0x02`
+marker byte in it), and the padding is OAEP/**SHA-1**, not PKCS#1 v1.5.
+
+**The residual weakness, stated plainly:** the RSA path takes the server's
+public key from the same unauthenticated plaintext socket, so it defends
+against passive eavesdropping and not against a man in the middle who
+substitutes a key. That is why TLS exists and why the tree offers both.
+
 ## Protobuf as a serialization format: the mismatch
 
 The three codecs we ship — RESP3, JSON, TOML — are **self-describing**: the

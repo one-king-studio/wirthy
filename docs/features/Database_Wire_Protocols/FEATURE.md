@@ -98,7 +98,8 @@ connection/await model.
 - [ ] MySQL: the later step — the handshake, `caching_sha2_password` (note:
       `mysql_native_password` is GONE in MySQL 9.7 — ERROR 1524), COM_QUERY and
       prepared statements. **Also a `caching_sha2_password` auth needs TLS or the
-      RSA public-key exchange over a plaintext connection** — see
+      RSA public-key exchange over a plaintext connection** — both are
+      implemented — see
       `docs/research/mysql-two-protocols.md` for what both MySQL protocols cost
       and why protobuf is not a self-describing codec beside JSON/TOML.
 - [ ] A connection pool on the reactor: borrow, use, return; a bounded pool

@@ -302,14 +302,22 @@ protobuf, and **MySQL classic is what gets built** (see
       `MyParsePrepareOk`, `MyExecuteStatement` in MyProtocol; `Prepare` /
       `Execute` / `CloseStatement` in MyClient; binary-row parsing
       (`SetBinaryRows`) in MyQuery. **Four new byte tests + 2 live tests.**
-- [ ] **A reactor fanout adapter** (an `IConnectionProtocol` over MyProtocol) —
-      NOT done; the units are pure and it could be written over the multiplexer
+- [x] **A reactor fanout adapter** (an `IConnectionProtocol` over MyProtocol) —
+      `Wirthy.MyConnProtocol`: a `TMyConn` behind the `OnData`/`TakeOutput` seam,
+      calling `FeedBytes` so it does TLS without knowing TLS exists.
+      (`examples/my_bench.pas` arm 3 drives 92k q/s through it on one thread.)
 - [x] **Full `caching_sha2_password` auth over TLS** — `MySslRequest` (32
       bytes, CLIENT_SSL) + the TLS upgrade + the `0x04` step (password
       NUL-terminated over the secure channel). `UseTls`/`TlsPolicy` on the
       client config. PROVEN against the server with a password user: TLSv1.3,
-      `0x04` challenge, password, OK. **Not implemented: the RSA public-key
-      exchange** (a plaintext alternative to TLS).
+      `0x04` challenge, password, OK.
+- [x] **The RSA public-key exchange** (the PLAINTEXT alternative to TLS) —
+      `MyRsaPasswordObfuscate` (MyAuth) + `TlsRsaOaepEncryptSha1` (NetTls, which
+      already owns the mbedTLS link and the locked DRBG); `TMyClient` and
+      `TMyConn` (`mcRsaKeyRequest`) take it when the socket is plaintext and the
+      server sends `0x04`. PROVEN against the server with a password user and a
+      cold cache: `0x02` key request → OAEP/SHA-1 ciphertext → OK → a query that
+      returns a row.
 
 Landing notes (Phase 6, `Wirthy.MyProtocol` 19 tests, `Wirthy.MyAuth` 7,
 `Wirthy.MyClient`+`TestMyLive` 6 live):
@@ -352,17 +360,100 @@ now calls `FeedBytes` — so the reactor adapter does TLS without changing shape
 PROVEN against a real SSL-enabled Postgres 19: SSLRequest → TLSv1.3 → encrypted
 StartupMessage → SCRAM-SHA-256 → `dcReady`.
 
+**THE MYSQL STATE MACHINE'S `Query` RETURNED PLAINTEXT** (found by the live
+state-machine TLS test, fixed this session) — the SECOND instance of exactly the
+bug Postgres's `Query` had. With TLS on it handed back the COM_QUERY frame
+unencrypted; the server cannot read it and closes the connection without a word,
+so the symptom is a **timeout**, not an error. Fixed: `Query` encrypts through
+`FTls.WritePlain` when TLS is on.
+
+Two tests cover it, deliberately at two levels:
+- `Wirthy.MyLiveTest.TheStateMachineCompletesAHandshakeOverTls` — drives `TMyConn`
+  against the real 9.7.4 over a socket: handshake → `mcReady` → `SELECT 1` → a
+  row. **This is the test that found the bug.**
+- `Wirthy.MyConnTest.AQueryOverTlsIsEncrypted` — the gate-level guard, because a
+  live test SKIPS when MySQL is absent. Asserts the SQL text is not visible in
+  what goes on the wire and that the leading byte is a TLS application-data
+  record (`0x17`). Mutating `Query` back to plaintext fails it (`expected 0, got
+  6`).
+
+**The adapter TLS paths are TESTS now, not spikes** (this session):
+`WithUseTlsTheStartQueuesTheSslRequestAndSProducesAClientHello` asserts the
+8-byte SSLRequest goes through `TakeOutput` and that feeding the one-byte `'S'`
+answer produces a ClientHello (`0x16`) — the adapter has no TLS code at all, so
+this is the whole chain through the seam. `ARefusedSslRequestFailsTheProtocol`
+covers the `'N'` answer (it must close rather than send an encrypted startup down
+a plaintext socket). The MySQL twin is
+`WithUseTlsTheGreetingProducesSslRequestAndClientHello`, where the SSLRequest and
+the ClientHello arrive in the SAME call because MySQL sends no `'S'`.
+
 Three bugs found by running it: (1) nothing sent the StartupMessage after the
 handshake — the server waited for a message that never came; (2) `FeedTls`'s
 plaintext dispatch re-entered the TLS branch and recursed — fixed with a
 `FInPlainFeed` guard; (3) `FState := dcStartup` on every later call clobbered
 the authentication state.
 
+**THE MYSQL STATE MACHINE'S TLS PATH WAS DEAD CODE** (found while writing the
+adapter test, fixed this session). The Postgres path had been run; the MySQL one
+had never been, and three separate gaps meant it could not work:
+
+1. **Nothing ever created the TLS session.** `FTls` was only ever assigned
+   `nil`, and no code handled `mcTlsRequest` — a connection with `UseTls` sent
+   the SSLRequest and then waited forever for a greeting that had already
+   arrived.
+2. **MySQL has no `'S'` answer.** Postgres replies ONE BYTE to an SSLRequest;
+   MySQL does not reply at all — the next bytes are a TLS ClientHello. So the
+   handshake must start in the SAME call that queues the SSLRequest, not lazily
+   on the next read. This is the structural difference between the two, and it
+   is why the Postgres `dcTlsRequest` shape could not simply be copied.
+3. **The encrypted handshake response was sequence 3.** It must be **2**:
+   greeting 0, SSLRequest 1, response 2. The blocking client had already proved
+   this against the live server; the state machine's copy was never exercised.
+
+`FeedTls` also handed the decrypted bytes to `Feed` as ONE blob with a guessed
+reply kind and sequence 0 — it now loops whole packets the way `FeedBytes`
+does, so `AuthMoreData` and a row's own sequence id survive the TLS path.
+
+Proven by two tests in `Wirthy.MyConn.Test`: `UseTlsQueuesTheSslRequestAndAClientHello`
+(the request AND a ClientHello in one call) and
+`TheEncryptedHandshakeResponseUsesSequenceTwo`, which pumps a real TLS handshake
+against an in-memory server session and asserts the decrypted response carries
+sequence 2. Mutating the id back to 3 fails it.
+
 **What MySQL 9.7 does not have:** `mysql_native_password` is gone (ERROR 1524);
 only `caching_sha2_password` and `sha256_password` ship. The client handles an
-empty password and the caching_sha2 fast path; a server **without** a warm
-password cache demands full auth, which needs TLS or the RSA exchange — neither
-is implemented, so the client fails with a named reason rather than hanging.
+empty password, the caching_sha2 fast path, and full auth over **both** TLS and
+the RSA public-key exchange.
+
+**The RSA exchange, and the bug the live test found** (this session):
+`caching_sha2_password` full auth over a PLAINTEXT socket. The verified wire
+shape is: handshake response → `01 04` at seq 2 (full auth demanded) → the
+client sends **one byte `0x02`** at seq 3 (request the public key) → the server
+answers `01` **followed directly by the PEM** at seq 4 → the client sends
+`XOR(password || NUL, scramble)` encrypted RSA-OAEP/**SHA-1** at seq 5 → OK at
+seq 6. A pinned-key variant (skip the `0x02` and encrypt straight away) also
+works.
+
+1. **The key reply is `01` + PEM, NOT `01 02` + PEM.** The `0x02` is what the
+   client SENT to ask; the reply's second byte is `-` from
+   `-----BEGIN PUBLIC KEY-----`. Treating it as a marker byte produced
+   "unexpected reply to the public-key request" against the live server.
+2. **The OAEP hash is SHA-1.** PKCS#1 v1.5 is the default padding on a parsed
+   mbedTLS key and is what the server cannot decrypt — the failure surfaces as
+   an authentication error with no hint about padding.
+3. **The password is NUL-terminated BEFORE the XOR**, and the scramble repeats
+   cyclically: it is 20 bytes and a password is not.
+
+The helper lives in `Wirthy.NetTls` (`TlsRsaOaepEncryptSha1`) rather than in the
+database library because OAEP draws a random seed on every call and NetTls
+already owns the process-global DRBG and the lock that makes drawing from it
+safe from several threads. `mbedtls_pk_rsa` is a static inline, so `pk_ctx` is
+read at offset 8 — the same assumption `NetTlsCert.RsaOf` already makes.
+
+**The honest ceiling:** the public key arrives unauthenticated over the same
+plaintext socket, so a man in the middle can substitute his own. This protects
+against passive eavesdropping only. TLS is the stronger option, and `UseTls` is
+how to ask for it.
 
 ## Dependencies & Ordering
 
