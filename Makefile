@@ -242,6 +242,67 @@ $(RELEASE_BIN)/transcode-bench: $(EXAMPLES)/transcode_bench.pas $(LIB_SRCS)
 transcode-bench: $(RELEASE_BIN)/transcode-bench
 > @$(RELEASE_BIN)/transcode-bench 20000
 
+# WHAT THE POSTGRES DRIVER COSTS, and whether the reactor claim holds.
+#
+# TWO ARMS. `parse` is the in-process floor - a recorded 16-column DataRow fed
+# to PgParseDataRow, no server - so it prices OUR side (framing, per-type
+# decoding, building the row map in the arena). `fanout` is the claim itself:
+# N connections on ONE thread driven by the multiplexer, all in flight at once.
+# If that number is flat in N, one thread is the cap and the feature's headline
+# ("thousands of queries in flight on one thread") is false.
+#
+# IT NEEDS A SERVER. `make pg-bench` starts a private SCRAM cluster under
+# build/pgbench on a fixed port (54400) and stops it after; `make pg-bench-parse`
+# needs nothing. pgbench is run beside the fan-out arm as the reference client -
+# the same reason `ab` is used for the HTTP numbers: our own load generator
+# cannot be trusted to referee our own server.
+#
+# USAGE: make pg-bench PG_BENCH_DUR=2 PG_BENCH_N=64   (or `make pg-bench-parse` alone)
+PG_BIN ?= /usr/pgsql-19/bin
+PG_BENCH_PORT ?= 54400
+PG_BENCH_N ?= 64
+PG_BENCH_DUR ?= 2
+
+$(RELEASE_BIN)/pg-bench: $(EXAMPLES)/pg_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/work -Fu$(SRC)/config \
+>     -Fu$(SRC)/log -Fu$(SRC)/events -Fu$(SRC)/cluster -Fu$(SRC)/cache \
+>     -Fu$(SRC)/queue -Fu$(SRC)/validation -Fu$(SRC)/storage \
+>     -Fu$(SRC)/database -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/pg_bench.pas
+
+pg-bench-parse: $(RELEASE_BIN)/pg-bench
+> @$(RELEASE_BIN)/pg-bench parse 16 20000
+
+pg-bench: $(RELEASE_BIN)/pg-bench
+> @mkdir -p build/pgbench
+> @[ -f build/pgbench/pw ] || printf 'pencil\n' > build/pgbench/pw
+> @[ -d build/pgbench/data ] || $(PG_BIN)/initdb -D $(CURDIR)/build/pgbench/data \
+>     -U postgres --auth=scram-sha-256 --pwfile=build/pgbench/pw --no-sync \
+>     > build/pgbench/initdb.log 2>&1
+> @$(PG_BIN)/pg_ctl -D $(CURDIR)/build/pgbench/data stop -m immediate \
+>     > build/pgbench/stale.log 2>&1 || true
+> @$(PG_BIN)/pg_ctl -D $(CURDIR)/build/pgbench/data -l $(CURDIR)/build/pgbench/pg.log \
+>     -o "-p $(PG_BENCH_PORT) -k $(CURDIR)/build/pgbench -c listen_addresses=127.0.0.1 -c max_connections=200" \
+>     start > build/pgbench/ctl.log 2>&1
+> @$(PG_BIN)/pg_isready -h 127.0.0.1 -p $(PG_BENCH_PORT) > /dev/null
+> @echo '--- the parse floor (in process, no server) ---'
+> @$(RELEASE_BIN)/pg-bench parse 16 20000
+> @echo
+> @echo '--- the reactor claim: N connections on ONE thread ---'
+> @for n in 1 2 4 8 32 64 128; do \
+>    $(RELEASE_BIN)/pg-bench fanout 127.0.0.1 $(PG_BENCH_PORT) postgres pencil postgres $$n $(PG_BENCH_DUR); \
+>  done
+> @echo
+> @echo '--- the reference client (pgbench, same query, extended protocol) ---'
+> @printf 'SELECT 1::int4 AS id;\n' > build/pgbench/q.sql
+> @PGPASSWORD=pencil $(PG_BIN)/pgbench -h 127.0.0.1 -p $(PG_BENCH_PORT) \
+>     -U postgres -d postgres -f build/pgbench/q.sql -c $(PG_BENCH_N) -j 1 \
+>     -T $(PG_BENCH_DUR) -n -M extended 2>&1 | grep -E 'tps|latency'
+> @$(PG_BIN)/pg_ctl -D $(CURDIR)/build/pgbench/data stop -m immediate \
+>     > build/pgbench/stop.log 2>&1 || true
+
 # TWO REAL PROCESSES EXCHANGING AN EVENT. The last unverified claim in Events,
 # and an example rather than a test because a forked fpcunit test hangs the
 # runner. Needs the mbedTLS flags because it links the server (the reactor), not

@@ -138,6 +138,7 @@ one**, so a missing tool is named rather than silently omitted.
 | 6 | `logcost.sh` | what a per-request log line costs the request path |
 | 7 | `queue-bench` | what the queue costs (its own worker, a temp SQLite file) |
 | 8 | `cache-fill-bench` | what the cache-fill gate buys (in-process, no socket) |
+| — | `pg-bench` | what the Postgres driver costs, and whether N connections scale on one thread |
 
 Phase 8 is the stampede gate priced in the process: it asserts the **count**
 (`producer_runs` per burst, 1.00 with the gate and 64.00 without), so a defect
@@ -154,6 +155,12 @@ the binary.
 socket, no reactor): `producer runs / burst` is **1.00** with the gate and
 **64.00** without, with a page-cached 1 MiB arm and a 64 MiB `O_DIRECT` arm. Its
 own table is under *The cache-fill gate* below.
+
+`make pg-bench` is not a `make bench` phase (it needs a Postgres cluster, which
+the bench phases do not). It starts a private SCRAM cluster under
+`build/pgbench` on port 54400, runs an in-process parse arm and a concurrency
+sweep, runs `pgbench` beside them as the reference client, and stops the
+cluster. `make pg-bench-parse` is the parse arm alone and needs no server.
 
 ## The headline claims
 
@@ -735,6 +742,85 @@ reactor to wake.
 page-cached; `--direct` exists but the bench rows do not pass it), and any
 worker count above one — the gate is per process, so `--workers 4` can fill one
 key up to four times while `/stats` reports one worker's counters.
+
+## The Postgres driver (`make pg-bench`, 2026-12-24)
+
+`examples/pg_bench.pas` — two arms, because they answer two questions.
+**Measured on Postgres 19.0 (SCRAM-SHA-256 auth) on localhost, private cluster
+under `build/pgbench`, port 54400, `max_connections=200`.**
+
+### Arm 1 — the parse floor (in process, no server)
+
+`PgParseDataRow` on a recorded 16-column int4 `DataRow`, 20,000 iterations,
+arena reset each time:
+
+| | us/row | rows/s |
+| --- | ---: | ---: |
+| 16 columns, int4 | **2.0–2.7** | 370,000–490,000 |
+
+That is what OUR side costs per row: framing, decoding each column by type OID,
+building a `TSerializable` map in the arena. A 1000-row result set is ~2 ms of
+client CPU — small next to the round trip, so the client is not the thing to
+optimise first.
+
+### Arm 2 — the reactor claim: N connections on ONE thread
+
+The feature's headline is *"thousands of queries in flight on one thread, no
+thread per connection, which a blocking client library hides"*. So the
+measurement is a sweep: if the number is flat in N, the single thread is the cap
+and the claim is false.
+
+| connections | queries/s | failed |
+| ---: | ---: | ---: |
+| 1 | 18,239–22,377 (5 runs, ~19.4k median) | 0 |
+| 2 | 46,131 | 0 |
+| 4 | 77,572 | 0 |
+| 8 | 78,211 | 0 |
+| 32 | 77,378 | 0 |
+| 64 | 76,734 | 0 |
+| 128 | 74,385 | 0 |
+
+**What this says.** Concurrency does pay — ~19k on one connection to ~78k at
+four — and then it **plateaus**. That is the honest reading: at four
+connections one thread already saturates, so 64 and 128 connections buy
+nothing. The claim is true in the sense that matters (one thread drives 64
+in-flight connections with no thread per connection) and false in the sense it
+might be read (more connections do not mean more throughput).
+
+**Where the ceiling is, measured not guessed:** the client process was at
+**~70% CPU** at both 8 and 64 connections (`/usr/bin/time`), so our thread is
+NOT the cap. The plateau is the server: Postgres is process-per-connection, so
+64 connections is 64 backend processes on a 12-core machine, and the server is
+what runs out.
+
+### The reference client
+
+`pgbench`, same query, `-M extended` (the protocol mode we speak), `-c 8`:
+
+| | tps | latency |
+| --- | ---: | ---: |
+| pgbench (extended, c=8) | 95,290–96,388 | 0.083 ms |
+| wirthy `pg_bench fanout` (8) | 78,211 | — |
+| pgbench (extended, c=1) | 23,050 | 0.043 ms |
+| wirthy `pg_bench fanout` (1) | 18,239–22,377 | — |
+
+**At one connection we are ~15% behind pgbench (19.4k vs 23.0k); at eight we
+are ~81% of it.**
+
+**Caveat, and it is not small:** the two arms do not do the same work. pgbench
+reads the answer and discards it; our arm decodes every row into a
+`TSerializable` map (2.0–2.7 µs/row measured above). So the 19% is not a fair
+"overhead" figure — it is the price of materialising rows, which pgbench does
+not pay and an application does. A like-for-like would need a pgbench arm that
+built a map, or a wirthy arm that discarded the row. **Not done — stated rather
+than papered over.**
+
+**What this is not:** a comparison against `libpq`. There is no packaged client
+in this tree to compare with. `pgbench` is the reference because it is the
+Postgres project's own and is the equivalent of using `ab` for the HTTP numbers.
+
+**Reproduce:** `make pg-bench` (starts and stops the cluster itself),
+`make pg-bench-parse` for the parse arm alone.
 
 ## Binary size
 
