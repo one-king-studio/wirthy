@@ -32,8 +32,8 @@ interface
 
 uses
   SysUtils, BaseUnix, Sockets, Wirthy.Slice, Wirthy.Serializable,
-  Wirthy.NetMultiplexer, Wirthy.NetTcpConnect, Wirthy.PgQuery, Wirthy.PgConn,
-  Wirthy.DbConnProtocol;
+  Wirthy.NetMultiplexer, Wirthy.NetTcpConnect, Wirthy.NetTls, Wirthy.NetTlsClient,
+  Wirthy.PgQuery, Wirthy.PgConn, Wirthy.DbConnProtocol;
 
 const
   { How long a connect, and how long one query, may take. Generous enough for a
@@ -70,6 +70,9 @@ type
     Database: string;
     ConnectTimeoutMs: Integer;
     QueryTimeoutMs: Integer;
+    { Ask for TLS (an SSLRequest) before the startup message. }
+    UseTls: Boolean;
+    TlsPolicy: TTlsClientPolicy;
   end;
 
   TDbClient = class
@@ -112,6 +115,8 @@ begin
   Result.Database := '';
   Result.ConnectTimeoutMs := DbClientDefaultTimeoutMs;
   Result.QueryTimeoutMs := DbClientDefaultTimeoutMs;
+  Result.UseTls := False;
+  Result.TlsPolicy := DefaultTlsClientPolicy;
 end;
 
 constructor TDbClient.Create(const AConfig: TDbClientConfig);
@@ -285,7 +290,8 @@ begin
   end;
   FClosed := False;
 
-  Cfg.UseTls := False;
+  Cfg.UseTls := FConfig.UseTls;
+  Cfg.TlsPolicy := FConfig.TlsPolicy;
   Cfg.Host := FConfig.Host;
   Cfg.User := FConfig.User;
   Cfg.Password := FConfig.Password;

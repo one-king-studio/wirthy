@@ -454,13 +454,22 @@ begin
 end;
 
 function TDbConn.Query(const ASql: string; const AParams: array of string): AnsiString;
+var
+  Plain: AnsiString;
 begin
   Result := '';
   if FState <> dcReady then
     Exit;
   FQuery.StartExtended(ASql, AParams);
   FState := dcQuerySent;
-  Result := FQuery.Take;
+  Plain := FQuery.Take;
+  { THE QUERY GOES THROUGH THE TLS SESSION TOO. Returning the plaintext would
+    hand the caller bytes the server cannot read - and the query failed with
+    "the server closed the connection during the query". }
+  if FTls <> nil then
+    Result := FTls.WritePlain(Plain)
+  else
+    Result := Plain;
 end;
 
 end.

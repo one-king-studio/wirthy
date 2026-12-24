@@ -38,7 +38,7 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry, ctypes, BaseUnix, Sockets,
   Wirthy.Slice, Wirthy.Serializable, Wirthy.PgQuery, Wirthy.PgConn,
-  Wirthy.DbClient;
+  Wirthy.NetTlsClient, Wirthy.DbClient;
 
 { system(3). FPC's BaseUnix does not export the C entry point; Postgres is a
   TEST-time tool only, and the framework needs none of it at build or run time.
@@ -69,6 +69,7 @@ type
     procedure AnErrorKeepsTheEnginesOwnMessageAndSqlstate;
     procedure ATransactionCommitsAndRollsBack;
     procedure SeveralQueriesShareOneConnection;
+    procedure ConnectOverTls;
   end;
 
 implementation
@@ -192,6 +193,26 @@ begin
     against the server's own working directory, not the caller's, and the
     server failed with `could not create lock file "build/pglive/.s.PGSQL..."`
     - which reads like a permissions problem and is not one. }
+  { TLS: a self-signed certificate for the cluster, generated once, and the
+    three ssl settings appended to postgresql.conf. The TLS live test
+    (ConnectOverTls) needs them; without them the server answers N to the
+    SSLRequest. }
+  if not FileExists(PgLiveDir + '/data/server.crt') then
+  begin
+    PgSystemCmd(PAnsiChar(AnsiString(
+      'openssl req -x509 -newkey rsa:2048 -keyout ' + PgLiveDir +
+      '/data/server.key -out ' + PgLiveDir + '/data/server.crt -days 365 ' +
+      '-nodes -subj "/CN=localhost" ' +
+      '-addext "subjectAltName=DNS:localhost,IP:127.0.0.1" > ' +
+      PgLiveDir + '/openssl.log 2>&1')));
+    PgSystemCmd(PAnsiChar(AnsiString('chmod 600 ' + PgLiveDir + '/data/server.key')));
+  end;
+  if (Rc = 0) or True then
+    ;   { best effort - a cluster without TLS still runs the plaintext tests }
+  PgSystemCmd(PAnsiChar(AnsiString(
+    'printf "\nssl = on\nssl_cert_file = ''server.crt''\n' +
+    'ssl_key_file = ''server.key''\n" >> ' + PgLiveDir + '/data/postgresql.conf')));
+
   { A STALE SERVER FROM A PREVIOUS RUN would hold the data directory and the
     start below would fail with "another server might be running" - a confusing
     message for a test that has done nothing wrong. Stop anything on this data
@@ -470,6 +491,34 @@ begin
         C.Query('SELECT $1::int4 AS n', [IntToStr(I)], R, Err));
       AssertEquals('row ' + IntToStr(I), 1, R.RowCount);
     end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TPgLiveTest.ConnectOverTls;
+var
+  C: TDbClient;
+  Cfg: TDbClientConfig;
+  Err: string;
+  R: TDbResult;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  { THE SSLREQUEST PATH: the cluster has ssl=on and a self-signed certificate,
+    so the SSLRequest is answered 'S' and the whole exchange runs over
+    TLSv1.3. The policy is INSECURE only because the certificate is a fixture
+    this test just generated - verification is the default. }
+  Cfg := Config;
+  Cfg.UseTls := True;
+  Cfg.TlsPolicy := InsecureTlsClientPolicy;
+  C := TDbClient.Create(Cfg);
+  try
+    AssertTrue('Open over TLS: ' + Err, C.Open(Err));
+    AssertTrue('Query over TLS: ' + Err, C.Query('SELECT 1 AS one', [], R, Err));
+    AssertEquals('one row', 1, R.RowCount);
   finally
     C.Free;
   end;

@@ -18,7 +18,7 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry, ctypes,
   Wirthy.Slice, Wirthy.Serializable, Wirthy.MyClient, Wirthy.MyQuery,
-  Wirthy.MyProtocol;
+  Wirthy.MyProtocol, Wirthy.NetTlsClient;
 
 { system(3) for the reachability probe. }
 function MyLiveSystem(ACommand: PAnsiChar): cint; cdecl; external 'c' name 'system';
@@ -40,6 +40,7 @@ type
     procedure SeveralQueriesShareOneConnection;
     procedure APreparedStatementBindsParameters;
     procedure ABoundParameterWithAQuoteSurvives;
+    procedure ConnectOverTls;
   end;
 
 implementation
@@ -330,6 +331,32 @@ begin
         SliceText(SliceOf(Val.Data, Val.DataLen)));
     end;
     C.CloseStatement(StmtId);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMyLiveTest.ConnectOverTls;
+var
+  C: TMyClient;
+  Cfg: TMyClientConfig;
+  Err: string;
+  R: TMyResult;
+begin
+  Err := '';
+  EnsureServer;
+  if not FAvailable then begin Ignore('MySQL not available: ' + FSkipReason); Exit; end;
+  Cfg := Config;
+  { THE SSLREQUEST PATH: an SSLRequest goes out on the plaintext socket, the
+    socket is wrapped, and the handshake response is sent over TLS with
+    sequence 2. Root has no password, so no full-auth step is needed here. }
+  Cfg.UseTls := True;
+  Cfg.TlsPolicy := InsecureTlsClientPolicy;
+  C := TMyClient.Create(Cfg);
+  try
+    AssertTrue('Open over TLS: ' + Err, C.Open(Err));
+    AssertTrue('Query over TLS: ' + Err, C.Query('SELECT 1 AS one', R, Err));
+    AssertEquals('one row', 1, R.RowCount);
   finally
     C.Free;
   end;
