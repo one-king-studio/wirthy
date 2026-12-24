@@ -24,6 +24,7 @@ uses
   Wirthy.PgQuery.Test, Wirthy.DbPool.Test, Wirthy.PgConn.Test,
   Wirthy.MyProtocol.Test, Wirthy.MyAuth.Test, Wirthy.MyConn.Test,
   Wirthy.MyConnProtocol.Test,
+  Wirthy.DbOutbound.Test,
   Wirthy.DbConnProtocol.Test, Wirthy.DbClient.Test,
   Wirthy.CacheStore.Test, Wirthy.CacheProtocol.Test, Wirthy.CacheWorker.Test,
   Wirthy.SqliteDb.Test, Wirthy.CacheDisk.Test, Wirthy.CacheHost.Test,

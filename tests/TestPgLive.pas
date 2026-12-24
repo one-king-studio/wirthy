@@ -38,7 +38,8 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry, ctypes, BaseUnix, Sockets,
   Wirthy.Slice, Wirthy.Serializable, Wirthy.PgQuery, Wirthy.PgConn,
-  Wirthy.NetTlsClient, Wirthy.DbClient;
+  Wirthy.NetTlsClient, Wirthy.NetOutbound, Wirthy.NetMultiplexer,
+  Wirthy.DbClient, Wirthy.DbOutbound;
 
 { system(3). FPC's BaseUnix does not export the C entry point; Postgres is a
   TEST-time tool only, and the framework needs none of it at build or run time.
@@ -70,6 +71,12 @@ type
     procedure ATransactionCommitsAndRollsBack;
     procedure SeveralQueriesShareOneConnection;
     procedure ConnectOverTls;
+    { THE OUTBOUND WIRING, against the real cluster: `TDbOutbound` is the
+      deferred half of Phase 4 - a query as an `IOutboundCall` a reactor can
+      drive. Driven here with a multiplexer, which is what a reactor turn does:
+      watch the socket, step on readiness, repeat. The unit tests prove it
+      against a silent stub listener; only this proves it against Postgres. }
+    procedure AQueryThroughTheOutboundCallReturnsRows;
   end;
 
 implementation
@@ -521,6 +528,72 @@ begin
     AssertEquals('one row', 1, R.RowCount);
   finally
     C.Free;
+  end;
+end;
+
+procedure TPgLiveTest.AQueryThroughTheOutboundCallReturnsRows;
+var
+  Cfg: TDbOutboundConfig;
+  Call: TDbOutbound;
+  Mux: TIoMultiplexer;
+  Events: array[0..3] of TIoEvent;
+  St: TOutboundState;
+  Budget: Int64;
+  Status: Word;
+  Body: string;
+begin
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  { THE OUTBOUND WIRING: a query as an IOutboundCall, driven the way a reactor
+    drives one - watch the socket for the interest the call asks for, step it on
+    readiness, repeat. The unit tests prove it against a SILENT stub listener
+    (connect, send, read, timeout); this proves the whole exchange against
+    Postgres: SCRAM handshake, the query, ReadyForQuery. }
+  Cfg := DefaultDbOutboundConfig;
+  Cfg.Host := '127.0.0.1';
+  Cfg.Port := FPort;
+  Cfg.User := 'postgres';
+  Cfg.Password := PgLivePassword;
+  Cfg.Database := 'postgres';
+  Cfg.ConnectTimeoutMs := 5000;
+  Cfg.QueryTimeoutMs := 5000;
+
+  Call := TDbOutbound.Create(Cfg, 'SELECT 1 AS one', []);
+  Mux := CreateMultiplexer;
+  try
+    AssertEquals('not finished by the constructor', Ord(dbsConnecting),
+      Ord(Call.State));
+
+    Budget := Int64(GetTickCount64) + 5000;
+    repeat
+      if Call.Socket >= 0 then
+      begin
+        if Call.NeedsWrite then
+          Mux.Watch(Call.Socket, [BW_IOWrite], 1)
+        else
+          Mux.Watch(Call.Socket, [BW_IORead], 1);
+      end;
+      { A step per turn, and therefore per readiness event - never a loop
+        inside the call. That is the property the reactor relies on. }
+      St := Call.Step;
+      if St <> osPending then
+        Break;
+      if Call.Socket >= 0 then
+        Mux.Wait(@Events[0], Length(Events), 50);
+      if Int64(GetTickCount64) > Budget then
+        Break;
+    until False;
+
+    AssertEquals('the call finished: ' + Call.Error, Ord(osDone), Ord(St));
+    AssertEquals('one row', 1, Call.RowCount);
+    { The interface's result is HTTP-shaped; the answer is the call's own. }
+    AssertTrue('TakeResult', Call.TakeResult(Status, Body));
+    AssertEquals('200 means the server answered', 200, Status);
+    AssertTrue('and the rows are readable', Call.Rows <> nil);
+  finally
+    Mux.Free;
+    Call.Free;
   end;
 end;
 
