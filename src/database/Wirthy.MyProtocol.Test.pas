@@ -39,6 +39,9 @@ type
     procedure HandshakeResponseCarriesTheUserAndAuth;
     procedure HandshakeResponseWithADatabaseAddsIt;
 
+    { ---- the SSLRequest ---- }
+    procedure SslRequestIsThirtyTwoBytesWithClientSsl;
+
     { ---- prepared statements ---- }
     procedure PrepareStatementKeepsThePlaceholders;
     procedure ParsesPrepareOk;
@@ -278,6 +281,27 @@ end;
 procedure TMyProtocolTest.QueryIsCommandThreePlusSql;
 begin
   AssertEquals('COM_QUERY', #$03'SELECT 1', MyQuery('SELECT 1'));
+end;
+
+{ ===== the SSLRequest ===== }
+
+procedure TMyProtocolTest.SslRequestIsThirtyTwoBytesWithClientSsl;
+var
+  S: AnsiString;
+  Caps: LongWord;
+begin
+  { 32 bytes: capability flags with CLIENT_SSL, max packet, charset, 23 zeros.
+    Sent INSTEAD of the handshake response on the plaintext socket. }
+  S := MySslRequest;
+  AssertEquals('32 bytes', 32, Length(S));
+  Caps := LongWord(Ord(S[1])) or (LongWord(Ord(S[2])) shl 8) or
+    (LongWord(Ord(S[3])) shl 16) or (LongWord(Ord(S[4])) shl 24);
+  AssertTrue('CLIENT_SSL is set', (Caps and MyClientSSL) <> 0);
+  AssertTrue('protocol 41', (Caps and MyClientProtocol41) <> 0);
+  AssertEquals('charset 33', $21, Ord(S[9]));
+  { the 23 reserved bytes are zero }
+  AssertEquals('first reserved byte', 0, Ord(S[10]));
+  AssertEquals('last reserved byte', 0, Ord(S[32]));
 end;
 
 { ===== prepared statements ===== }

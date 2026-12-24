@@ -25,7 +25,8 @@ interface
 
 uses
   SysUtils, BaseUnix, Sockets, Wirthy.Arena, Wirthy.Serializable,
-  Wirthy.NetMultiplexer, Wirthy.NetTcpConnect, Wirthy.MyProtocol,
+  Wirthy.NetMultiplexer, Wirthy.NetTcpConnect, Wirthy.NetTls,
+  Wirthy.NetTlsClient, Wirthy.MyProtocol,
   Wirthy.MyAuth, Wirthy.MyQuery;
 
 const
@@ -40,6 +41,12 @@ type
     Database: string;
     ConnectTimeoutMs: Integer;
     QueryTimeoutMs: Integer;
+    { Ask the server for TLS (a 32-byte SSLRequest) before the handshake
+      response. REQUIRED for caching_sha2_password full auth, which is the
+      only way to authenticate with a password against a cold cache. }
+    UseTls: Boolean;
+    { What a TLS handshake must verify. The default is full verification. }
+    TlsPolicy: TTlsClientPolicy;
   end;
 
   TMyResult = record
@@ -60,6 +67,7 @@ type
     FClosed: Boolean;
     FResult: TMyQueryResult;
     FBuf: AnsiString;          { bytes received but not yet consumed }
+    FSession: ITlsSession;     { nil = plaintext }
     FSeq: Byte;
     function Connect: Boolean;
     function SendAll(const AData: AnsiString): Boolean;
@@ -114,6 +122,10 @@ begin
   Result.Database := '';
   Result.ConnectTimeoutMs := MyClientDefaultTimeoutMs;
   Result.QueryTimeoutMs := MyClientDefaultTimeoutMs;
+  { TLS OFF by default: an empty-password connection needs no TLS, and the
+    caller who wants full caching_sha2_password auth sets UseTls with a policy. }
+  Result.UseTls := False;
+  Result.TlsPolicy := DefaultTlsClientPolicy;
 end;
 
 function WaitReadable(AFd, ATimeoutMs: Integer): Boolean;
@@ -228,7 +240,16 @@ end;
 function TMyClient.SendAll(const AData: AnsiString): Boolean;
 var
   Sent, N: Integer;
+  Err: string;
 begin
+  if FSession <> nil then
+  begin
+    if Length(AData) = 0 then
+      Exit(True);
+    Result := TlsSendAll(FSession, FFd, FConfig.QueryTimeoutMs,
+      PAnsiChar(@AData[1]), Length(AData), Err);
+    Exit;
+  end;
   Sent := 0;
   while Sent < Length(AData) do
   begin
@@ -268,16 +289,29 @@ begin
     end;
     if Outcome <> myNeedMore then
       Exit(False);
-    if not WaitReadable(FFd, ATimeoutMs) then
+    if FSession <> nil then
     begin
-      AErr := 'timed out waiting for a MySQL packet';
-      Exit;
-    end;
-    N := fpRecv(FFd, @Buf[0], SizeOf(Buf), 0);
-    if N <= 0 then
+      if not TlsRecv(FSession, FFd, ATimeoutMs, @Buf[0], SizeOf(Buf), N, AErr) then
+        Exit;
+      if N <= 0 then
+      begin
+        AErr := 'the server closed the connection';
+        Exit;
+      end;
+    end
+    else
     begin
-      AErr := 'the server closed the connection';
-      Exit;
+      if not WaitReadable(FFd, ATimeoutMs) then
+      begin
+        AErr := 'timed out waiting for a MySQL packet';
+        Exit;
+      end;
+      N := fpRecv(FFd, @Buf[0], SizeOf(Buf), 0);
+      if N <= 0 then
+      begin
+        AErr := 'the server closed the connection';
+        Exit;
+      end;
     end;
     SetLength(FBuf, Length(FBuf) + N);
     Move(Buf[0], FBuf[Length(FBuf) - N + 1], N);
@@ -294,6 +328,9 @@ var
   Scramble: array[0..19] of Byte;
   Resp: AnsiString;
   AuthErr: TMyError;
+  Cred: TTlsCredentials;
+  St: TTlsStep;
+  NextSeq: Byte;
 begin
   Result := False;
   AError := '';
@@ -331,10 +368,44 @@ begin
     Exit;
   end;
 
+  { ---- TLS: the 32-byte SSLRequest on the PLAINTEXT socket, then wrap ----
+    REQUIRED for caching_sha2_password full auth: one palette password against a
+    cold cache asks for it, and without TLS there is only the RSA exchange. }
+  if FConfig.UseTls then
+  begin
+    FSeq := 1;
+    if not SendAll(MyFrame(1, MySslRequest)) then
+    begin
+      AError := 'cannot send the SSLRequest';
+      Exit;
+    end;
+    if not ResolveClientCredentials(FConfig.TlsPolicy, FConfig.Host, Cred, Err) then
+    begin
+      AError := 'TLS: ' + Err;
+      Exit;
+    end;
+    if not StartClientTls(Cred, FFd, FSession, St, Err) then
+    begin
+      AError := 'TLS: ' + Err;
+      Exit;
+    end;
+    if not DriveHandshakeBlocking(FSession, FFd, FConfig.ConnectTimeoutMs, St, Err) then
+    begin
+      FSession := nil;
+      AError := 'TLS: ' + Err;
+      Exit;
+    end;
+    FSeq := 2;
+  end;
+
   Move(Hs.Scramble[0], Scramble[0], 20);
   Resp := MyAuthResponse(Kind, FConfig.Password, @Scramble[0], Hs.ScrambleLen);
-  FSeq := 1;
-  if not SendAll(MyFrame(1, MyHandshakeResponse(Hs, FConfig.User,
+  { THE SEQUENCE ID CONTINUES ACROSS THE SSLRequest. Plain: greeting(0) then
+    response(1). TLS: greeting(0), SSLRequest(1), then the response is 2 - and
+    sending 1 earns `Got packets out of order` from the server. }
+  if not FConfig.UseTls then
+    FSeq := 1;
+  if not SendAll(MyFrame(FSeq, MyHandshakeResponse(Hs, FConfig.User,
     FConfig.Database, Hs.AuthPluginName, Resp))) then
   begin
     AError := 'cannot send the handshake response';
@@ -379,9 +450,45 @@ begin
       if (Pkt.Len >= 2) and (Pkt.Data[1] = $04) then
       begin
         FreeMem(Pkt.Data);
-        AError := 'MySQL requires full caching_sha2_password authentication ' +
-          '(the server had no cached password): this needs TLS or the RSA ' +
-          'public-key exchange, which this client does not implement';
+        { FULL AUTH. Over TLS the client sends the password NUL-terminated and
+          the server reads it from the secure channel; without TLS this would
+          need the RSA public-key exchange, which is not implemented. }
+        if FSession = nil then
+        begin
+          AError := 'MySQL requires full caching_sha2_password authentication ' +
+            '(no cached password): needs TLS (set UseTls) or the RSA ' +
+            'public-key exchange, which this client does not implement';
+          Exit;
+        end;
+        { FRAMED, with the NEXT sequence id: the AuthMoreData packet we just
+          read had a sequence number, and the reply must continue it. A bare
+          payload (no frame) earns Got packets out of order. }
+        NextSeq := Pkt.Seq + 1;
+        if not SendAll(MyFrame(NextSeq, AnsiString(FConfig.Password) + #0)) then
+        begin
+          AError := 'cannot send the full-auth password';
+          Exit;
+        end;
+        if not ReadOnePacket(Pkt, FConfig.QueryTimeoutMs, Err) then
+        begin
+          AError := Err;
+          Exit;
+        end;
+        if Pkt.Data[0] = $00 then
+        begin
+          FreeMem(Pkt.Data);
+          Exit(True);
+        end;
+        if Pkt.Data[0] = $FF then
+        begin
+          MyParseError(Pkt, AuthErr);
+          AError := Format('MySQL full auth failed (%d): %s',
+            [AuthErr.Code, AuthErr.Message]);
+          FreeMem(Pkt.Data);
+          Exit;
+        end;
+        FreeMem(Pkt.Data);
+        AError := 'unexpected reply after the full-auth password';
         Exit;
       end;
       FreeMem(Pkt.Data);

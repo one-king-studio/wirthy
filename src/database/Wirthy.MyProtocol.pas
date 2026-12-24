@@ -39,6 +39,7 @@ const
 
   { Capability flags we send. Only the ones this client implements. }
   MyClientProtocol41    = $00000200;
+  MyClientSSL           = $00000800;   { the client wants TLS }
   MyClientSecureConn    = $00008000;   { length-prefixed auth response }
   MyClientConnectWithDb = $00000008;
   MyClientPluginAuth    = $00080000;   { send the plugin name }
@@ -143,6 +144,12 @@ function MyParseHandshake(const APkt: TMyPacket; out AHs: TMyHandshake;
   (empty for an empty password). }
 function MyHandshakeResponse(const AHs: TMyHandshake; const AUser, ADatabase,
   APluginName: string; const AAuthResponse: AnsiString): AnsiString;
+
+{ The 32-byte SSLRequest: capability flags WITH CLIENT_SSL, max packet, the
+  charset byte, then 23 zero bytes. Sent INSTEAD of the handshake response, on
+  the plaintext socket; the server answers nothing - the CLIENT then wraps the
+  socket in TLS and sends the real handshake response over it. }
+function MySslRequest: AnsiString;
 
 { ---- the packets after the handshake ---- }
 
@@ -494,6 +501,22 @@ begin
     Result[N] := #0; Inc(N);
   end;
   SetLength(Result, N - 1);
+end;
+
+function MySslRequest: AnsiString;
+var
+  Caps: LongWord;
+begin
+  Caps := MyClientProtocol41 or MyClientSecureConn or MyClientPluginAuth or
+    MyClientLongFlag or MyClientTransactions or MyClientSSL;
+  SetLength(Result, 32);
+  Result[1] := AnsiChar(Caps and $FF);
+  Result[2] := AnsiChar((Caps shr 8) and $FF);
+  Result[3] := AnsiChar((Caps shr 16) and $FF);
+  Result[4] := AnsiChar((Caps shr 24) and $FF);
+  Result[5] := #0; Result[6] := #0; Result[7] := #0; Result[8] := #0;
+  Result[9] := #$21;
+  FillChar(Result[10], 23, 0);
 end;
 
 function MyCommand(Acmd: Byte; const APayload: AnsiString): AnsiString;

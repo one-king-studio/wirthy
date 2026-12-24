@@ -304,8 +304,12 @@ protobuf, and **MySQL classic is what gets built** (see
       (`SetBinaryRows`) in MyQuery. **Four new byte tests + 2 live tests.**
 - [ ] **A reactor fanout adapter** (an `IConnectionProtocol` over MyProtocol) —
       NOT done; the units are pure and it could be written over the multiplexer
-- [ ] **Full `caching_sha2_password` auth** (TLS or the RSA public-key exchange)
-      — NOT done; only the fast path and an empty password work
+- [x] **Full `caching_sha2_password` auth over TLS** — `MySslRequest` (32
+      bytes, CLIENT_SSL) + the TLS upgrade + the `0x04` step (password
+      NUL-terminated over the secure channel). `UseTls`/`TlsPolicy` on the
+      client config. PROVEN against the server with a password user: TLSv1.3,
+      `0x04` challenge, password, OK. **Not implemented: the RSA public-key
+      exchange** (a plaintext alternative to TLS).
 
 Landing notes (Phase 6, `Wirthy.MyProtocol` 19 tests, `Wirthy.MyAuth` 7,
 `Wirthy.MyClient`+`TestMyLive` 6 live):
@@ -331,6 +335,13 @@ refused.
    answered `Incorrect arguments to mysqld_stmt_execute`. Replaced with an
    explicit loop. The byte-level test would have caught it if the test had
    asserted the bitmap byte — it did not at first.
+
+**Two TLS sequence-id bugs, both found by running against the server:**
+1. The handshake response was hardcoded to sequence 1 — but after an
+   SSLRequest it must be **2** (`Got packets out of order`).
+2. The full-auth password was sent **unframed** — it needs a frame with the
+   packet's next sequence id (`Got packets out of order` again).
+The sequence id must CONTINUE across every step of the handshake.
 
 **What MySQL 9.7 does not have:** `mysql_native_password` is gone (ERROR 1524);
 only `caching_sha2_password` and `sha256_password` ship. The client handles an
