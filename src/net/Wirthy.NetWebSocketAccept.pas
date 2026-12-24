@@ -31,6 +31,8 @@ const
     handshake fail. }
   WsHandshakeGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
+{ Thin aliases over Wirthy.Base64 (src/support). Kept because the RFC 6455 code
+  reads in its own terms and a caller should not care where base64 lives. }
 function WsBase64Decode(const AText: string; out ABytes: TBytes): Boolean;
 function WsBase64Encode(ABytes: PByte; ALen: PtrUInt): string;
 
@@ -42,112 +44,40 @@ function WsAcceptKey(const AClientKey: string): string;
 implementation
 
 uses
-  sha1;
+  { BOTH LEAF UNITS IN src/support (index 1); this is index 2, so the edges
+    point up. SHA-1 is our own (Wirthy.Hash) and not the RTL's `sha1` unit: the
+    tree's hashing is first-party so it can be read in full and so the same
+    primitives serve the Postgres driver's SCRAM-SHA-256.
 
-const
-  B64Alphabet: array[0..63] of AnsiChar =
-    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-
-function B64Value(C: AnsiChar): Integer;
-begin
-  case C of
-    'A'..'Z': Result := Ord(C) - Ord('A');
-    'a'..'z': Result := Ord(C) - Ord('a') + 26;
-    '0'..'9': Result := Ord(C) - Ord('0') + 52;
-    '+': Result := 62;
-    '/': Result := 63;
-  else
-    Result := -1;
-  end;
-end;
+    BASE64 LIVES IN src/support BECAUSE TWO PROTOCOLS SHARE IT, not because the
+    rule forced it: `src/database` is index 13 and COULD use `src/net` (index
+    2 - the gate refuses only an edge to a HIGHER index). An earlier comment
+    here claimed otherwise and was wrong. A leaf shared by the WebSocket
+    handshake and SCRAM still belongs on the leaf shelf. }
+  Wirthy.Hash, Wirthy.Base64;
 
 function WsBase64Decode(const AText: string; out ABytes: TBytes): Boolean;
-var
-  I, Acc, Bits, OutLen: Integer;
-  V: Integer;
 begin
-  Result := False;
-  SetLength(ABytes, (Length(AText) * 3) div 4 + 3);
-  OutLen := 0;
-  Acc := 0;
-  Bits := 0;
-  for I := 1 to Length(AText) do
-  begin
-    if AText[I] = '=' then
-      Break;
-    V := B64Value(AText[I]);
-    { Whitespace is not legal base64, but some clients wrap long values. Treating
-      it as an error would reject a handshake a browser would accept. }
-    if V < 0 then
-    begin
-      if (AText[I] = ' ') or (AText[I] = #9) or (AText[I] = #10) or (AText[I] = #13) then
-        Continue;
-      Exit;
-    end;
-    Acc := (Acc shl 6) or V;
-    Inc(Bits, 6);
-    if Bits >= 8 then
-    begin
-      Dec(Bits, 8);
-      ABytes[OutLen] := Byte((Acc shr Bits) and $FF);
-      Inc(OutLen);
-    end;
-  end;
-  SetLength(ABytes, OutLen);
-  Result := True;
+  { A THIN ALIAS, not a wrapper with a second implementation: one base64 in the
+    tree. The RFC 6455 names stay so the WebSocket code reads as it did. }
+  Result := Base64Decode(AText, ABytes);
 end;
 
 function WsBase64Encode(ABytes: PByte; ALen: PtrUInt): string;
-var
-  I: PtrUInt;
-  Triple: Cardinal;
-  Have: Integer;
-  Out: AnsiString;
 begin
-  Result := '';
-  if (ABytes = nil) or (ALen = 0) then
-    Exit;
-  SetLength(Out, ((ALen + 2) div 3) * 4);
-  I := 0;
-  while I < ALen do
-  begin
-    Have := Integer(ALen - I);
-    if Have > 3 then
-      Have := 3;
-    Triple := Cardinal(ABytes[I]) shl 16;
-    if Have > 1 then
-      Triple := Triple or (Cardinal(ABytes[I + 1]) shl 8);
-    if Have > 2 then
-      Triple := Triple or Cardinal(ABytes[I + 2]);
-
-    Out[((I div 3) * 4) + 1] := B64Alphabet[(Triple shr 18) and $3F];
-    Out[((I div 3) * 4) + 2] := B64Alphabet[(Triple shr 12) and $3F];
-    if Have > 1 then
-      Out[((I div 3) * 4) + 3] := B64Alphabet[(Triple shr 6) and $3F]
-    else
-      Out[((I div 3) * 4) + 3] := '=';
-    if Have > 2 then
-      Out[((I div 3) * 4) + 4] := B64Alphabet[Triple and $3F]
-    else
-      Out[((I div 3) * 4) + 4] := '=';
-    Inc(I, 3);
-  end;
-  Result := string(Out);
+  Result := Base64Encode(ABytes, ALen);
 end;
 
 function WsAcceptKey(const AClientKey: string): string;
 var
   Src: AnsiString;
-  Digest: TSHA1Digest;
-  Ctx: TSHA1Context;
+  Digest: TSha1Digest;
 begin
   { The hash is over the client's base64 TEXT plus the GUID, not over the decoded
     nonce. Hashing the decoded bytes produces a plausible-looking accept value
     that every client rejects, which is the classic one-line mistake here. }
   Src := AnsiString(AClientKey + WsHandshakeGuid);
-  SHA1Init(Ctx);
-  SHA1Update(Ctx, PByte(PAnsiChar(Src))^, PtrUInt(Length(Src)));
-  SHA1Final(Ctx, Digest);
+  Digest := Sha1Of(PByte(PAnsiChar(Src)), PtrUInt(Length(Src)));
   Result := WsBase64Encode(PByte(@Digest[0]), SizeOf(Digest));
 end;
 

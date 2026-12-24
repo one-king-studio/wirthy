@@ -478,3 +478,26 @@ shape from the name.
 
 Both of these cost a compile cycle each on the event bus, and neither error
 points at the real cause on the first read.
+
+## ADDITION: `SetLength` does not zero the new region
+
+- **Symptom:** a byte buffer built with `SetLength(S, N)` and filled with
+  `Move` held junk between the filled spans — the Postgres startup message
+  encoded as `userspostgrestdatabase3test` where `user\0postgres\0…` was
+  expected, so the parameter terminators were whatever the heap happened to
+  hold. Every NUL-dependent encoder is silently wrong this way, and a round-trip
+  test that reads its own output back would NOT catch it.
+- **Cause:** the heap allocator returns a reused block. `SetLength` on a fresh
+  `AnsiString` reallocates and does not guarantee zeroed bytes (the
+  `ReAllocMem`/`SetLength` contract is "contents undefined", unlike `GetMem`'s
+  `FillChar` or a `class` instance's zeroed fields).
+- **Rule:** WRITE every byte you rely on — including terminators and padding —
+  with `Move`/`FillChar`/an assignment. Do not assume a newly sized string is
+  blank. Assert it with a byte-for-byte expected literal (the `PgStartupMessage`
+  test compares against `#0#0#0#37#0#3#0#0 + 'user'#0'postgres'#0…`), never with
+  a re-parse of the encoder's own output — a symmetric bug round-trips clean.
+- **Measured** (`FPC 3.3.1`): on a fresh heap `SetLength(32)` happens to be zero
+  — 0 of 2000. Allocate and free 500 strings of that size, dirtying them first,
+  then `SetLength(32)`: **500 of 500** came back non-zero. So a passing run on a
+  quiet process proves nothing here; it is the busy test binary that corrupts the
+  bytes. Reproduce it with a dirty heap before trusting a fix for this class.

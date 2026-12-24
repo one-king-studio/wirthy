@@ -78,8 +78,6 @@ procedure WsBuildRefusal(const ACheck: TWsUpgradeCheck; var AResp: TResponse);
 
 implementation
 
-uses
-  sha1;
 function WsChooseSubprotocol(const AOffered: string;
   const APreferred: array of string): string;
 var

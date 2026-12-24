@@ -20,6 +20,7 @@ uses
     tests, with a dotted unit name. A single-library test lives here. }
   Wirthy.Version.Test, Wirthy.Arena.Test, Wirthy.Slice.Test, Wirthy.Serializable.Test,
   Wirthy.Resp.Test, Wirthy.Json.Test, Wirthy.Toml.Test,
+  Wirthy.Hash.Test, Wirthy.Base64.Test,
   Wirthy.CacheStore.Test, Wirthy.CacheProtocol.Test, Wirthy.CacheWorker.Test,
   Wirthy.SqliteDb.Test, Wirthy.CacheDisk.Test, Wirthy.CacheHost.Test,
   Wirthy.CacheDiskJob.Test, Wirthy.CacheFill.Test,
