@@ -303,6 +303,46 @@ pg-bench: $(RELEASE_BIN)/pg-bench
 > @$(PG_BIN)/pg_ctl -D $(CURDIR)/build/pgbench/data stop -m immediate \
 >     > build/pgbench/stop.log 2>&1 || true
 
+# WHAT THE MYSQL DRIVER COSTS. Two arms, the same two the Postgres bench asks:
+# `parse` is the in-process floor (a 16-column result set fed to
+# TMyQueryResult - no server), and `seq` is the blocking client against the
+# local MySQL: one connection, one query at a time. mysqlslap (MySQL's own) is
+# run beside it as the reference client.
+#
+# THERE IS NO FANOUT ARM: the Postgres bench drives N connections on one
+# thread because Wirthy.DbConnProtocol is a reactor adapter. MySQL has no such
+# adapter yet - the units are pure and one could be written over the
+# multiplexer, but a number for something not built would be fiction.
+#
+# USAGE: make my-bench            (needs a local MySQL on 127.0.0.1:3306, root, no password)
+#        make my-bench-parse      (no server)
+MY_BENCH_PORT ?= 3306
+MY_BENCH_DUR ?= 2
+
+$(RELEASE_BIN)/my-bench: $(EXAMPLES)/my_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/work -Fu$(SRC)/config \
+>     -Fu$(SRC)/log -Fu$(SRC)/events -Fu$(SRC)/cluster -Fu$(SRC)/cache \
+>     -Fu$(SRC)/queue -Fu$(SRC)/validation -Fu$(SRC)/storage \
+>     -Fu$(SRC)/database -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/my_bench.pas
+
+my-bench-parse: $(RELEASE_BIN)/my-bench
+> @$(RELEASE_BIN)/my-bench parse 16 100 200
+
+my-bench: $(RELEASE_BIN)/my-bench
+> @echo '--- the parse floor (in process, no server) ---'
+> @$(RELEASE_BIN)/my-bench parse 16 100 200
+> @echo
+> @echo '--- sequential throughput, the blocking client ---'
+> @$(RELEASE_BIN)/my-bench seq 127.0.0.1 $(MY_BENCH_PORT) root "" $(MY_BENCH_DUR)
+> @echo
+> @echo '--- the reference client (mysqlslap, same query) ---'
+> @mysqlslap -h 127.0.0.1 -P $(MY_BENCH_PORT) -u root --create-schema= -c 1 \
+>     --iterations=1 --number-of-queries=20000 --query="SELECT 1 AS id" 2>&1 \
+>     | grep -E 'Average number of seconds|Number of clients'
+
 # TWO REAL PROCESSES EXCHANGING AN EVENT. The last unverified claim in Events,
 # and an example rather than a test because a forked fpcunit test hangs the
 # runner. Needs the mbedTLS flags because it links the server (the reactor), not

@@ -822,6 +822,52 @@ Postgres project's own and is the equivalent of using `ab` for the HTTP numbers.
 **Reproduce:** `make pg-bench` (starts and stops the cluster itself),
 `make pg-bench-parse` for the parse arm alone.
 
+## The MySQL driver (`make my-bench`, 2026-12-24)
+
+`examples/my_bench.pas` — the CLASSIC protocol (3306), MySQL 9.7.4 on
+localhost, root with an empty password. Two arms, the same two the Postgres
+bench asks.
+
+### Arm 1 — the parse floor (in process, no server)
+
+`TMyQueryResult` fed a recorded 16-column result set (100 rows per set, column
+definitions parsed once per set so the per-row number is comparable with the
+Postgres arm):
+
+| | us/row | rows/s |
+| --- | ---: | ---: |
+| 16 columns, LONG | **2.17** | 460,000 |
+
+Same order as the Postgres parse floor (2.0–2.7 µs/row) — expected, because
+both do the same work: length/count reads, per-type decode, an arena map build.
+
+### Arm 2 — sequential throughput, the **blocking** client
+
+| | queries/s |
+| --- | ---: |
+| `my_bench seq` (1 conn, blocking) | **17,606–22,436** |
+| mysqlslap (same query, 1 client) | **20,345** (20,000 in 0.983 s) |
+
+**At parity with the reference client** (86–110% across runs — the spread is the
+measurement, not a difference).
+
+### THERE IS NO FANOUT ARM — and that is the honest gap
+
+The Postgres bench drives **N connections on ONE thread** because
+`Wirthy.DbConnProtocol` is an `IConnectionProtocol` for the reactor. **MySQL
+has no such adapter.** Its units (`MyProtocol`/`MyAuth`/`MyQuery`) are pure, and
+a fanout could be written over the multiplexer — but it is not built, so it is
+not measured. A number for something that does not exist would be fiction, so
+the bench says so and stops at the blocking arm.
+
+**What that means for the thesis:** the reactor claim ("thousands of queries in
+flight on one thread") is *demonstrated for Postgres and not yet for MySQL*.
+What MySQL v1 has is a working wire client at parity with the server's own
+tool, and a benchmark that is honest about which arm is missing.
+
+**Reproduce:** `make my-bench` (needs MySQL on 127.0.0.1:3306, root, no
+password), `make my-bench-parse` (no server).
+
 ## Binary size
 
 Release, `-O2 -CX -XX -Xs`: baseline 129 KB, + mbedTLS 299 KB, minimal reactor
