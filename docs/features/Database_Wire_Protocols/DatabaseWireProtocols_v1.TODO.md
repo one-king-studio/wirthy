@@ -150,6 +150,9 @@ added, and the mutation now fails.
 - [x] **Test**: a query parks the caller and resumes on `ReadyForQuery`
 - [x] **Implement**: the reactor-facing adapter — `src/database/Wirthy.DbConnProtocol.pas`,
       `IConnectionProtocol` + `IResumableProtocol` over `TDbConn` (13 tests).
+- [x] **The outbound wiring** — `src/database/Wirthy.DbOutbound.pas`: one query
+      as an `IOutboundCall` over `TTcpConnect` + `TDbConnProtocol`, a reactor
+      driving it a Step per readiness event. 8 unit tests + a live one.
 - [ ] **DEFERRED, deliberately**: the `paPark`/`ResolveParked` wiring proper.
       `TDbConnProtocol` **never returns `paPark`**, and that is a decision, not
       an omission: `paPark` means "waiting for something THE LOOP owns" and the
@@ -158,12 +161,7 @@ added, and the mutation now fails.
       socket the reply arrives on. `paContinue` is the correct action. The await
       half of the SPEC belongs to the POOL (a borrow with no free connection
       queues the slot; a `Return` wakes it), which `TDbPool` already does with a
-      wake callback. **Not yet done: the wiring that takes an outbound socket
-      from `NetTcpConnect` and drives `TDbConnProtocol` over it** — the adapter
-      is socket-free (bytes in through `OnData`, bytes out through
-      `TakeOutput`), so that wiring is additive and touches none of it.
-      (`src/database`, index 13, MAY use `src/net`, index 2 — see correction
-      #117 — and must not use `src/server`, index 18.)
+      wake callback.
 
 Landing notes (Phase 4, `Wirthy.DbPool.pas` 14 tests, `Wirthy.PgConn.pas` 7):
 the pool is bounded and **allocates every connection at Create** rather than
@@ -214,6 +212,38 @@ pattern), so a returned slice stays readable.
 `OnData` → 1 failure; the retained-input buffer dropped → 1 failure
 (`AMessageSplitAcrossTwoReadsCompletes`, which is the property that matters
 under load).
+
+**The outbound wiring landed too** (`src/database/Wirthy.DbOutbound.pas`, 8 unit
+tests + 1 live): the deferred "takes an outbound socket from `NetTcpConnect` and
+drives `TDbConnProtocol` over it". `TDbOutbound` is ONE query as an
+`IOutboundCall` — connect, auth, one statement, done — so a reactor drives it a
+`Step` per readiness event. That loop had been hand-written twice already
+(`examples/my_bench.pas` and the blocking `Wirthy.DbClient`); this is the copy
+that runs on a reactor.
+
+**The result is a DATABASE shape, not an HTTP one** — the SPEC's own decision.
+`TakeResult` hands back 200 and '' (what the interface documents for a non-HTTP
+implementation) and the ROWS cross in the call's own object: `Rows`,
+`RowCount`, `SqlState`.
+
+Three things worth keeping:
+1. **`Step` never blocks** — it advances until it would have to wait. Proven by
+   the clock: `StepReturnsWhileTheServerIsSilent` asserts one Step returns in
+   under 150 ms against a listener that says nothing. A mutation making the Step
+   sleep 400 ms fails it.
+2. **Name resolution is in the CONSTRUCTOR, not in `Step`.** `getaddrinfo` has
+   no timeout; a Step that resolved would block the reactor for tens of seconds.
+   Same trade `THttpExchange.Restart` makes.
+3. **A partial send is normal** on a non-blocking socket, so unsent bytes live in
+   a field and are resumed — the `THttpExchange.StepSending` shape.
+
+`Fail` as a method name collides with FPC's `System.Fail`, so the private helper
+is `FailWith`.
+
+The live test (`AQueryThroughTheOutboundCallReturnsRows`, `TestPgLive`) drives
+the call with a multiplexer the way a reactor turn does — watch the socket for
+the interest the call asks for, step on readiness — against the real cluster,
+and asserts one row comes back.
 
 ### Phase 5 — the live test
 

@@ -6,6 +6,7 @@
 authentication exchange), `Wirthy.PgQuery.pas` (the query and result layer),
 `Wirthy.DbPool.pas` (the bounded pool), `Wirthy.PgConn.pas` (one connection's
 state machine), `Wirthy.DbConnProtocol.pas` (the `IConnectionProtocol` adapter),
+`Wirthy.DbOutbound.pas` (one query as an `IOutboundCall` a reactor can drive),
 `Wirthy.DbClient.pas` (the synchronous client) and `tests/TestPgLive.pas` (the
 live test against a real Postgres 19 with SCRAM auth). The protocol deliberately
 never returns `paPark` — a database reply arrives on its own descriptor.
