@@ -228,6 +228,20 @@ cache-fill-bench: $(RELEASE_BIN)/cache-fill-bench
 > @echo '--- 64 MiB with O_DIRECT (real disk, ~52 ms a run) ---'
 > @$(RELEASE_BIN)/cache-fill-bench build/bench/fill-64mb.bin 64 10 direct
 
+# WHAT A FUSED PASS BUYS OVER THE VALUE MODEL. Does skipping the graph pay, for a
+# payload that is only passing through? Three arms on one JSON document: the
+# current decode+encode path, a fused text-to-text span copier (no arena, no
+# TSerializable, no allocation), and the memcpy floor. Measured 5.40x - see
+# docs/research/transcoding.md.
+$(RELEASE_BIN)/transcode-bench: $(EXAMPLES)/transcode_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/transcode_bench.pas
+
+transcode-bench: $(RELEASE_BIN)/transcode-bench
+> @$(RELEASE_BIN)/transcode-bench 20000
+
 # TWO REAL PROCESSES EXCHANGING AN EVENT. The last unverified claim in Events,
 # and an example rather than a test because a forked fpcunit test hangs the
 # runner. Needs the mbedTLS flags because it links the server (the reactor), not
