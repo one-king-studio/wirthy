@@ -16,9 +16,9 @@ unit TestMyLive;
 interface
 
 uses
-  Classes, SysUtils, fpcunit, testregistry, ctypes,
+  Classes, SysUtils, fpcunit, testregistry, ctypes, BaseUnix, Sockets,
   Wirthy.Slice, Wirthy.Serializable, Wirthy.MyClient, Wirthy.MyQuery,
-  Wirthy.MyProtocol, Wirthy.NetTlsClient;
+  Wirthy.MyProtocol, Wirthy.MyConn, Wirthy.NetTlsClient;
 
 { system(3) for the reachability probe. }
 function MyLiveSystem(ACommand: PAnsiChar): cint; cdecl; external 'c' name 'system';
@@ -42,6 +42,11 @@ type
     procedure ABoundParameterWithAQuoteSurvives;
     procedure ConnectOverTls;
     procedure FullAuthOverPlaintextUsesTheRsaExchange;
+    { THE STATE MACHINE OVER TLS, against the real server. The in-memory tests
+      in Wirthy.MyConn.Test drive it against a peer session; only this drives
+      the whole chain against MySQL 9.7.4 - and the live suite until now
+      exercised the BLOCKING client only. }
+    procedure TheStateMachineCompletesAHandshakeOverTls;
   end;
 
 implementation
@@ -413,6 +418,160 @@ begin
     AssertEquals('one row', 1, R.RowCount);
   finally
     C.Free;
+  end;
+end;
+
+function ConnectBlockingTo(const AHost: string; APort: Word): Integer;
+var
+  Addr: TInetSockAddr;
+  Fd: Integer;
+begin
+  Result := -1;
+  Fd := fpSocket(AF_INET, SOCK_STREAM, 0);
+  if Fd < 0 then
+    Exit;
+  FillChar(Addr, SizeOf(Addr), 0);
+  Addr.sin_family := AF_INET;
+  Addr.sin_port := htons(APort);
+  Addr.sin_addr.s_addr := htonl($7F000001);
+  if fpConnect(Fd, @Addr, SizeOf(Addr)) <> 0 then
+  begin
+    fpClose(Fd);
+    Exit;
+  end;
+  Result := Fd;
+end;
+
+{ Write every byte. Loop rather than assume one send takes it all: a TLS flight
+  can be larger than a socket buffer. }
+function SendAllTo(AFd: Integer; const AData: AnsiString;
+  out AErr: string): Boolean;
+var
+  Sent, N: Integer;
+begin
+  Result := False;
+  AErr := '';
+  Sent := 0;
+  while Sent < Length(AData) do
+  begin
+    N := fpSend(AFd, PAnsiChar(@AData[Sent + 1]), Length(AData) - Sent, 0);
+    if N <= 0 then
+    begin
+      AErr := 'cannot send to the server';
+      Exit;
+    end;
+    Inc(Sent, N);
+  end;
+  Result := True;
+end;
+
+{ ONE STEP OF THE PUMP: feed whatever the socket has to the state machine, and
+  send back everything it produces. This is what a reactor does around
+  OnData/TakeOutput - written flat here so the test needs no reactor. }
+function PumpOnce(AFd: Integer; AConn: TMyConn; out AErr: string): Boolean;
+var
+  Buf: array[0..16383] of Byte;
+  Out_: AnsiString;
+  N: Integer;
+  Fds: array[0..0] of TPollFd;
+begin
+  Result := False;
+  AErr := '';
+  Fds[0].fd := AFd;
+  Fds[0].events := POLLIN;
+  Fds[0].revents := 0;
+  if FpPoll(@Fds[0], 1, 5000) <= 0 then
+  begin
+    AErr := 'timed out waiting for the server';
+    Exit;
+  end;
+  N := fpRecv(AFd, @Buf[0], SizeOf(Buf), 0);
+  if N <= 0 then
+  begin
+    AErr := 'the server closed the connection';
+    Exit;
+  end;
+  { FeedBytes takes ANY slice - a whole packet, half a packet, TLS ciphertext -
+    and returns every byte to write. }
+  Out_ := AConn.FeedBytes(@Buf[0], PtrUInt(N));
+  if Out_ = '' then
+    Exit(True);
+  Result := SendAllTo(AFd, Out_, AErr);
+end;
+
+procedure TMyLiveTest.TheStateMachineCompletesAHandshakeOverTls;
+var
+  Cfg: TMyConnConfig;
+  Conn: TMyConn;
+  Fd: Integer;
+  Err, QueryBytes: string;
+  I: Integer;
+begin
+  EnsureServer;
+  if not FAvailable then begin Ignore('MySQL not available: ' + FSkipReason); Exit; end;
+
+  Fd := ConnectBlockingTo('127.0.0.1', 3306);
+  AssertTrue('connected to MySQL', Fd >= 0);
+  Cfg.Host := '127.0.0.1';
+  Cfg.User := 'root';
+  Cfg.Password := '';
+  Cfg.Database := '';
+  Cfg.Slot := 1;
+  Cfg.Wake := nil;
+  { TLS ON. Root has no password, so no full-auth step - what this proves is the
+    TLS path of the STATE MACHINE against a real server: SSLRequest, the
+    handshake inside the state machine, then the encrypted handshake response
+    and the encrypted reply. }
+  Cfg.UseTls := True;
+  Cfg.TlsPolicy := InsecureTlsClientPolicy;
+
+  Conn := TMyConn.Create(Cfg);
+  try
+    Err := Conn.Start;
+    AssertEquals('MySQL speaks first: nothing to send', 0, Length(Err));
+
+    { Pump until the connection is ready or fails. The greeting arrives first
+      and the state machine answers with SSLRequest + ClientHello. }
+    I := 0;
+    while (I < 60) and (Conn.State <> mcReady) and (Conn.State <> mcFailed) do
+    begin
+      if not PumpOnce(Fd, Conn, Err) then
+      begin
+        Fail('the exchange stalled: ' + Err + ' (state ' + IntToStr(Ord(Conn.State)) + ')');
+        Break;
+      end;
+      Inc(I);
+    end;
+    if Conn.State = mcFailed then
+      Fail('the state machine failed: ' + Conn.ErrorText);
+    AssertEquals('ready over TLS', Ord(mcReady), Ord(Conn.State));
+
+    { A QUERY through the state machine, to prove the session is usable and not
+      only handshaken. Query parks; the wake fires on the EOF after the rows.
+
+      Query RETURNS the bytes to write - it does not send them - so they go out
+      here. Forgetting this is a 5-second timeout in the pump and looks exactly
+      like a broken TLS path. }
+    QueryBytes := Conn.Query('SELECT 1 AS one');
+    AssertTrue('the query was framed', Length(QueryBytes) > 0);
+    if not SendAllTo(Fd, QueryBytes, Err) then
+      Fail('cannot send the query: ' + Err);
+    I := 0;
+    while (I < 60) and (Conn.State = mcQuerySent) do
+    begin
+      if not PumpOnce(Fd, Conn, Err) then
+      begin
+        Fail('the query stalled: ' + Err);
+        Break;
+      end;
+      Inc(I);
+    end;
+    if Conn.State = mcFailed then
+      Fail('the query failed: ' + Conn.ErrorText);
+    AssertEquals('one row over TLS', 1, Conn.Results.RowCount);
+  finally
+    Conn.Free;
+    fpClose(Fd);
   end;
 end;
 

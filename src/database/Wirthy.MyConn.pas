@@ -165,6 +165,8 @@ var
   State: TMyResultState;
   ErrInfo: TMyError;
   PubKey, Obfus, Cipher: AnsiString;
+  Cred: TTlsCredentials;
+  CredErr: string;
 begin
   Result := '';
   if FState = mcFailed then
@@ -217,6 +219,27 @@ begin
       FState := mcTlsRequest;
       Result := MyFrame(1, MySslRequest);
 
+      { MYSQL HAS NO 'S' ANSWER. Postgres replies ONE BYTE to an SSLRequest and
+        the client waits for it. MySQL does not reply at all: the SSLRequest is
+        a plaintext prefix and the very next bytes are a TLS ClientHello. So the
+        handshake starts RIGHT HERE, in the same call that queued the request.
+        Starting it lazily on the next read would wait for bytes no server ever
+        sends, and the connection would sit in mcTlsRequest forever. }
+      FTls := TDbTls.Create;
+      CredErr := '';
+      if not ResolveClientCredentials(FConfig.TlsPolicy, FConfig.Host, Cred,
+        CredErr) then
+      begin
+        Fail('TLS: ' + CredErr);
+        Exit;
+      end;
+      Result := Result + FTls.Start(Cred, CredErr);
+      if CredErr <> '' then
+      begin
+        Fail('TLS: ' + CredErr);
+        Exit;
+      end;
+      FState := mcTlsHandshake;
       Exit;
     end;
 
@@ -246,8 +269,9 @@ begin
       end;
       mrAuthMoreData:
       begin
-        { 0x03 = fast auth success (an OK follows); 0x04 = full auth demanded,
-          which needs TLS or the RSA key exchange and is not implemented. }
+        { 0x03 = fast auth success (an OK follows); 0x04 = full auth demanded.
+          Over TLS the password goes down the secure channel; over PLAINTEXT it
+          is the RSA public-key exchange (mcRsaKeyRequest). }
         if (ALen >= 2) and (AData[1] = $03) then
         begin
           FState := mcAuthenticating;   { the final OK is still to come }
@@ -351,8 +375,11 @@ end;
 { Ciphertext in, ciphertext out. }
 function TMyConn.FeedTls(AData: PByte; ALen: PtrUInt): AnsiString;
 var
-  Err: string;
+  Err, Out_: string;
   Plain: AnsiString;
+  Pkt: TMyPacket;
+  Outcome: TMyFrameOutcome;
+  Off: Integer;
 begin
   Result := FTls.FeedCipher(AData, ALen, Err);
   if Err <> '' then
@@ -365,29 +392,52 @@ begin
     FState := mcTlsHandshake;
     Exit;
   end;
-  { The handshake just completed: send the handshake response ENCRYPTED. }
+  { The handshake just completed: send the handshake response ENCRYPTED.
+
+    SEQUENCE 2, NOT 3. The id continues across every step of the handshake:
+    greeting 0, SSLRequest 1, handshake response 2. The blocking client proved
+    this against the live server - sending 3 earns `Got packets out of order`.
+    The TLS handshake itself does not consume a MySQL sequence id; it is a
+    different protocol running inside the gap. }
   if FState = mcTlsHandshake then
   begin
-    FSeq := 3;
+    FSeq := 2;
     FState := mcAuthenticating;
-    Result := Result + FTls.WritePlain(MyFrame(3,
-      MyHandshakeResponse(FHs, FConfig.User, FConfig.Database,
-        FAuthPlugin, MyAuthResponse(FAuthKind, FConfig.Password,
-        @FScramble[0], FScrambleLen))));
+    Result := Result + FTls.WritePlain(MyFrame(2, HandshakeResponseBytes));
   end;
+
+  { Now the decrypted application bytes: whole MySQL packets, which must be
+    LOOPED and framed - not handed over as one blob with a guessed reply kind.
+    Each packet's own first byte says what it is (OK, ERR, AuthMoreData, a row)
+    and its own sequence id is what the reply must continue. }
   Plain := FTls.ReadPlain;
   if Length(Plain) = 0 then
     Exit;
   FTlsBuf := FTlsBuf + Plain;
-  { feed the plaintext packets to the ordinary Feed path }
-  FInPlainFeed := True;
-  try
-    Result := Result + FTls.WritePlain(Feed(mrRow,
-      PByte(PAnsiChar(FTlsBuf)), Length(FTlsBuf), 0));
-  finally
-    FInPlainFeed := False;
-  end;
-  FTlsBuf := '';
+  Off := 1;
+  repeat
+    if Off > Length(FTlsBuf) then
+      Break;
+    Outcome := MyReadPacket(PByte(PAnsiChar(FTlsBuf)) + Off - 1,
+      Length(FTlsBuf) - Off + 1, MyDefaultMaxPacket, Pkt, Err);
+    if Outcome <> myOk then
+      Break;
+    { FInPlainFeed stops Feed's TLS dispatch re-entering this function with the
+      decrypted bytes - the recursion guard, same as Postgres's. }
+    FInPlainFeed := True;
+    try
+      Out_ := Feed(MyReplyKindOf(Pkt.Data[0]), Pkt.Data, Pkt.Len, Pkt.Seq);
+    finally
+      FInPlainFeed := False;
+    end;
+    if Out_ <> '' then
+      Result := Result + FTls.WritePlain(Out_);
+    Inc(Off, MyPacketFramedLength(Pkt.Len));
+    if FState = mcFailed then
+      Break;
+  until False;
+  if Off > 1 then
+    Delete(FTlsBuf, 1, Off - 1);
 end;
 
 function TMyConn.FeedBytes(AData: PByte; ALen: PtrUInt): AnsiString;
@@ -433,6 +483,8 @@ begin
 end;
 
 function TMyConn.Query(const ASql: string): AnsiString;
+var
+  Plain: AnsiString;
 begin
   Result := '';
   if FState <> mcReady then
@@ -441,7 +493,16 @@ begin
   FResult.SetBinaryRows(False);
   FSeq := 0;
   FState := mcQuerySent;
-  Result := MyFrame(0, MyQuery(ASql));
+  Plain := MyFrame(0, MyQuery(ASql));
+  { THE QUERY GOES THROUGH THE TLS SESSION TOO. Returning the plaintext would
+    hand the caller bytes the server cannot read - and MySQL closes the
+    connection without a word, which looks like a timeout. This is the same bug
+    Postgres's Query had, found the same way: a live query over TLS and nothing
+    else catches it. }
+  if FTls <> nil then
+    Result := FTls.WritePlain(Plain)
+  else
+    Result := Plain;
 end;
 
 end.

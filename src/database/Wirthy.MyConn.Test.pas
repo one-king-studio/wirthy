@@ -15,7 +15,8 @@ interface
 
 uses
   SysUtils, fpcunit, testregistry,
-  Wirthy.MyProtocol, Wirthy.MyAuth, Wirthy.MyQuery, Wirthy.MyConn;
+  Wirthy.MyProtocol, Wirthy.MyAuth, Wirthy.MyQuery, Wirthy.MyConn,
+  Wirthy.NetTls, Wirthy.NetTlsClient, Wirthy.NetTlsCert;
 
 type
   TMyConnTest = class(TTestCase)
@@ -33,6 +34,11 @@ type
     function ColDef(const AName: string): AnsiString;
     { Drive the connection to mcReady: greeting, then an OK. }
     procedure ReachReady;
+    { Pump a real TLS handshake against an in-memory server session. AConn is
+      left handshaken, ASrv holds the peer, and ADecrypted is what the SERVER
+      received in the clear (the handshake response). }
+    procedure PumpTlsHandshake(out AConn: TMyConn;
+      out ASrv: ITlsMemorySession; out ADecrypted: AnsiString);
   protected
     procedure SetUp; override;
     procedure TearDown; override;
@@ -49,6 +55,20 @@ type
     procedure FullAuthDemandsTheRsaPublicKey;
     procedure TheRsaKeyReplyProducesTheEncryptedPassword;
     procedure ARsaKeyReplyThatIsNotAPemFails;
+
+    { THE TLS PATH OF THE STATE MACHINE. MySQL has NO 'S' answer like Postgres:
+      the client sends the SSLRequest and then IMMEDIATELY starts a TLS
+      handshake - so the same call that queues the SSLRequest must also produce
+      the ClientHello. Nothing else will, and a server waits for one forever. }
+    procedure UseTlsQueuesTheSslRequestAndAClientHello;
+    { The handshake response over TLS carries sequence id 2: greeting 0,
+      SSLRequest 1, response 2. Sending 3 earns `Got packets out of order`. }
+    procedure TheEncryptedHandshakeResponseUsesSequenceTwo;
+    { THE QUERY GOES THROUGH THE SESSION. A query returned as plaintext is
+      bytes the server cannot read - it closes the connection without a word,
+      which looks like a timeout. The live test caught this; this is the
+      gate-level guard, since a live test SKIPS when MySQL is absent. }
+    procedure AQueryOverTlsIsEncrypted;
   end;
 
 implementation
@@ -344,6 +364,219 @@ begin
     AssertTrue('with a reason', C.ErrorText <> '');
   finally
     C.Free;
+  end;
+end;
+
+procedure TMyConnTest.UseTlsQueuesTheSslRequestAndAClientHello;
+var
+  Raw, Reply: AnsiString;
+  C: TMyConn;
+  Cfg: TMyConnConfig;
+begin
+  { MYSQL HAS NO 'S' ANSWER. Postgres replies one byte to an SSLRequest; MySQL
+    does not reply at all - the very next bytes from the client are a TLS
+    ClientHello. So the SAME call that queues the SSLRequest must also start the
+    TLS session and return its first flight, or the server waits forever for a
+    handshake nobody begins. }
+  Cfg.Host := '127.0.0.1';
+  Cfg.User := 'root';
+  Cfg.Password := '';
+  Cfg.Database := '';
+  Cfg.Slot := 11;
+  Cfg.Wake := OnWake;
+  Cfg.UseTls := True;
+  Cfg.TlsPolicy := InsecureTlsClientPolicy;
+  C := TMyConn.Create(Cfg);
+  try
+    C.Start;
+    Raw := GreetingPayload;
+    { The greeting is a PAYLOAD here, not a framed packet: the other tests hand
+      Feed the payload directly. FeedBytes would want the 4-byte frame around it
+      and would wait for more bytes that never come. }
+    Reply := C.Feed(mrOk, PByte(PAnsiChar(Raw)), Length(Raw), 0);
+
+    { The SSLRequest first: 4 bytes of frame + the 32-byte payload. }
+    AssertTrue('the SSLRequest was framed', Length(Reply) >= 36);
+    AssertEquals('SSLRequest payload length', 32, Byte(Reply[1]) or
+      (Byte(Reply[2]) shl 8) or (Byte(Reply[3]) shl 16));
+    AssertEquals('SSLRequest is sequence 1', 1, Byte(Reply[4]));
+    { CLIENT_SSL is 0x800: it lives in the SECOND byte of the little-endian
+      capability word, not the first. Reading one byte and testing 0x08 there
+      would be testing a different flag entirely. }
+    AssertTrue('and CLIENT_SSL is set in its capability word',
+      ((LongWord(Byte(Reply[5])) or (LongWord(Byte(Reply[6])) shl 8) or
+        (LongWord(Byte(Reply[7])) shl 16) or
+        (LongWord(Byte(Reply[8])) shl 24)) and MyClientSSL) <> 0);
+
+    { AND A CLIENTHELLO AFTER IT, not just the request. A TLS record's first
+      byte is 0x16 (handshake); a reply that stopped at the SSLRequest fails
+      here. }
+    AssertTrue('a ClientHello follows the SSLRequest', Length(Reply) > 36);
+    AssertEquals('and it is a TLS handshake record', $16, Byte(Reply[37]));
+    AssertTrue('the state is now handshaking',
+      (C.State = mcTlsRequest) or (C.State = mcTlsHandshake));
+  finally
+    C.Free;
+  end;
+end;
+
+const
+  { The SSLRequest is a 4-byte frame around a 32-byte payload. It goes out on
+    the PLAINTEXT socket and is NOT part of the TLS stream, so the server side
+    never sees it. }
+  SslRequestFrameLen = 36;
+
+{ Pump a real TLS handshake between the state machine and an in-memory server
+  session. No socket, no live server: the connection is fed the peer's
+  ciphertext and returns its own, which is what a reactor does. AConn is left
+  handshaken (in mcAuthenticating, handshake response sent); ADecrypted is what
+  the SERVER received in the clear. }
+procedure TMyConnTest.PumpTlsHandshake(out AConn: TMyConn;
+  out ASrv: ITlsMemorySession; out ADecrypted: AnsiString);
+var
+  Cert: TSelfSignedCert;
+  Err: string;
+  Cfg: TMyConnConfig;
+  SrvCred: TTlsCredentials;
+  SrvSt: TTlsStep;
+  Raw, Out_, Plain: AnsiString;
+  Buf: array[0..8191] of Byte;
+  N: PtrUInt;
+  I, Got: Integer;
+begin
+  ADecrypted := '';
+  ASrv := nil;
+  AConn := nil;
+  AssertTrue('a certificate', GenerateLocalhostCert(Cert, Err));
+  if Err <> '' then ;
+  SrvCred := Default(TTlsCredentials);
+  SrvCred.Role := trServer;
+  SrvCred.CertPem := Cert.CertPem;
+  SrvCred.KeyPem := Cert.KeyPem;
+
+  ASrv := NewTlsMemorySession;
+  SrvSt := ASrv.StartMemory(SrvCred);
+
+  Cfg.Host := 'localhost';
+  Cfg.User := 'root';
+  Cfg.Password := '';
+  Cfg.Database := '';
+  Cfg.Slot := 12;
+  Cfg.Wake := OnWake;
+  Cfg.UseTls := True;
+  { Pinned, not insecure: the policy keeps the chain check and the name check,
+    so a client that failed to verify could not get through this either. }
+  Cfg.TlsPolicy := DefaultTlsClientPolicy;
+  Cfg.TlsPolicy.CaPem := Cert.CertPem;
+
+  AConn := TMyConn.Create(Cfg);
+  AConn.Start;
+  Raw := GreetingPayload;
+  Out_ := AConn.Feed(mrOk, PByte(PAnsiChar(Raw)), Length(Raw), 0);
+
+  { Everything after the SSLRequest is the ClientHello. }
+  AssertTrue('the ClientHello follows the SSLRequest',
+    Length(Out_) > SslRequestFrameLen);
+  Plain := Copy(Out_, SslRequestFrameLen + 1, Length(Out_));
+  AssertTrue('server accepts the ClientHello',
+    ASrv.FeedCiphertext(PByte(PAnsiChar(Plain)), PtrUInt(Length(Plain))));
+
+  for I := 1 to 400 do
+  begin
+    if SrvSt <> tsDone then
+      SrvSt := ASrv.Step;
+    while ASrv.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+    begin
+      Out_ := AConn.FeedBytes(@Buf[0], N);
+      if Out_ <> '' then
+        ASrv.FeedCiphertext(PByte(PAnsiChar(Out_)), PtrUInt(Length(Out_)));
+    end;
+    if SrvSt = tsDone then
+    begin
+      { Let the state machine produce its encrypted handshake response. }
+      Out_ := AConn.FeedBytes(nil, 0);
+      if Out_ <> '' then
+        ASrv.FeedCiphertext(PByte(PAnsiChar(Out_)), PtrUInt(Length(Out_)));
+      Break;
+    end;
+  end;
+  AssertEquals('the TLS handshake completed', Ord(tsDone), Ord(SrvSt));
+
+  { Drain the server's plaintext: the handshake response, decrypted. }
+  repeat
+    FillChar(Buf[0], SizeOf(Buf), 0);
+    Got := 0;
+    ASrv.Read(@Buf[0], SizeOf(Buf), Got);
+    if Got > 0 then
+    begin
+      SetLength(ADecrypted, Length(ADecrypted) + Got);
+      Move(Buf[0], ADecrypted[Length(ADecrypted) - Got + 1], Got);
+    end;
+  until Got = 0;
+end;
+
+procedure TMyConnTest.TheEncryptedHandshakeResponseUsesSequenceTwo;
+var
+  C: TMyConn;
+  Srv: ITlsMemorySession;
+  Plain: AnsiString;
+begin
+  { What this pins is the SEQUENCE ID of the encrypted handshake response -
+    greeting 0, SSLRequest 1, response 2 - which the blocking client proved
+    against the live server and which the state machine had hardcoded to 3. }
+  PumpTlsHandshake(C, Srv, Plain);
+  try
+    AssertTrue('the server received the handshake response',
+      Length(Plain) >= 4);
+    AssertEquals('SEQUENCE 2, not 3: greeting 0, SSLRequest 1, response 2',
+      2, Byte(Plain[4]));
+  finally
+    C.Free;
+    Srv.Close;
+  end;
+end;
+
+procedure TMyConnTest.AQueryOverTlsIsEncrypted;
+var
+  C: TMyConn;
+  Srv: ITlsMemorySession;
+  Plain, Said, Reply: AnsiString;
+  Buf: array[0..8191] of Byte;
+  N: PtrUInt;
+  Got: Integer;
+begin
+  { THE QUERY GOES THROUGH THE SESSION. `Query` used to return the COM_QUERY
+    frame as PLAINTEXT even with TLS on - bytes the server cannot read, so it
+    closes the connection without a word and the caller sees a timeout. The live
+    test caught it; THIS is the gate-level guard, because a live test SKIPS when
+    MySQL is absent. Asserted the same way the RSA password is: the plaintext
+    must not appear in what the connection hands back. }
+  PumpTlsHandshake(C, Srv, Plain);
+  try
+    { Send the encrypted OK so the connection reaches mcReady. }
+    Said := MyFrame(2, #$00#$00#$00#$02#$00#$00#$00);
+    Got := 0;
+    N := 0;
+    Srv.Write(PAnsiChar(Said), Length(Said), Got);
+    while Srv.TakeCiphertext(@Buf[0], SizeOf(Buf), N) do
+    begin
+      Reply := C.FeedBytes(@Buf[0], N);
+      if Reply <> '' then
+        Srv.FeedCiphertext(PByte(PAnsiChar(Reply)), PtrUInt(Length(Reply)));
+    end;
+    AssertEquals('ready after the OK', Ord(mcReady), Ord(C.State));
+
+    Reply := C.Query('SELECT 1 AS one');
+    AssertTrue('the query was framed', Length(Reply) > 0);
+    { THE ASSERTION: the SQL must NOT be readable in what goes on the wire. }
+    AssertEquals('the query text is not visible in the output', 0,
+      Pos('SELECT 1', Reply));
+    { And it is real ciphertext, not an empty frame: a TLS record's leading
+      byte is 0x17 (application data). }
+    AssertEquals('and it is a TLS application-data record', $17, Byte(Reply[1]));
+  finally
+    C.Free;
+    Srv.Close;
   end;
 end;
 
