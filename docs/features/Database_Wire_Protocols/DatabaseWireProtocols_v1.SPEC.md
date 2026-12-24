@@ -26,7 +26,7 @@ slot; this fills it with the driver the roadmap waited for.
 | 1 | Order | **Postgres first, then MySQL.** Postgres's framing is regular (a type byte, an int32 length, a payload) and `ReadyForQuery` delimits every exchange. |
 | 2 | Transport | **Non-blocking, driven by the reactor.** The socket is created by `NetTcpConnect` and driven by an outbound seam — never a blocking call, never a thread per connection. |
 | 3 | Framing | **Length-prefixed messages, a resumable parser** — the `Wirthy.Resp` discipline: stateless, byte-testable, `need more` consumes nothing. |
-| 4 | Auth | Postgres: cleartext, MD5, **SCRAM-SHA-256** (the modern default). MySQL: `caching_sha2_password`, `mysql_native_password`. |
+| 4 | Auth | Postgres: cleartext, MD5, **SCRAM-SHA-256** (the modern default). MySQL: `caching_sha2_password` — **`mysql_native_password` is GONE in 9.7** (ERROR 1524, the plugin is no longer shipped); `sha256_password` is the other one listed. **And MySQL's default auth cannot complete over a plaintext connection without the RSA public-key exchange** — see `docs/research/mysql-two-protocols.md`. |
 | 5 | Results | **Rows as `TSerializable`** — the value model already exists (int, double, bytes, list, map), so a row is a map and a result set is a list. |
 | 6 | Parameters | **Bound, never interpolated** — `$1` in Postgres, `?` in MySQL. The security boundary; a string-built query is a bug. |
 | 7 | Errors | **The engine's own message preserved** — never replaced by a generic one. |

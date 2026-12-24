@@ -95,8 +95,12 @@ connection/await model.
 - [ ] Postgres: the startup exchange (SSLRequest, StartupMessage), authentication
       (cleartext, MD5, SCRAM-SHA-256), simple query, extended query with
       parameters, and the ErrorResponse/ReadyForQuery/NoticeResponse handling.
-- [ ] MySQL: the later step — the handshake, caching_sha2_password /
-      mysql_native_password, COM_QUERY and prepared statements.
+- [ ] MySQL: the later step — the handshake, `caching_sha2_password` (note:
+      `mysql_native_password` is GONE in MySQL 9.7 — ERROR 1524), COM_QUERY and
+      prepared statements. **Also a `caching_sha2_password` auth needs TLS or the
+      RSA public-key exchange over a plaintext connection** — see
+      `docs/research/mysql-two-protocols.md` for what both MySQL protocols cost
+      and why protobuf is not a self-describing codec beside JSON/TOML.
 - [ ] A connection pool on the reactor: borrow, use, return; a bounded pool
       refuses rather than queueing without limit (the same rule as the work pool).
 - [ ] Parameterised queries: bind parameters, never string interpolation.
