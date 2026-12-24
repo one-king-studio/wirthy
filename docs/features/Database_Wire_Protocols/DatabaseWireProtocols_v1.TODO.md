@@ -343,6 +343,21 @@ refused.
    packet's next sequence id (`Got packets out of order` again).
 The sequence id must CONTINUE across every step of the handshake.
 
+**Postgres TLS landed too** (this session): `Wirthy.DbTls` — a client-side
+in-memory TLS upgrade shared by the state machines; `PgConn` gained
+`dcTlsRequest`/`dcTlsHandshake` states, a `FeedBytes` byte-level entry point
+(loops whole messages when plaintext, hands slices to TLS when not), and the
+encrypted StartupMessage sent when the handshake completes. `DbConnProtocol`
+now calls `FeedBytes` — so the reactor adapter does TLS without changing shape.
+PROVEN against a real SSL-enabled Postgres 19: SSLRequest → TLSv1.3 → encrypted
+StartupMessage → SCRAM-SHA-256 → `dcReady`.
+
+Three bugs found by running it: (1) nothing sent the StartupMessage after the
+handshake — the server waited for a message that never came; (2) `FeedTls`'s
+plaintext dispatch re-entered the TLS branch and recursed — fixed with a
+`FInPlainFeed` guard; (3) `FState := dcStartup` on every later call clobbered
+the authentication state.
+
 **What MySQL 9.7 does not have:** `mysql_native_password` is gone (ERROR 1524);
 only `caching_sha2_password` and `sha256_password` ship. The client handles an
 empty password and the caching_sha2 fast path; a server **without** a warm

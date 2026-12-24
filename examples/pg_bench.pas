@@ -323,7 +323,9 @@ begin
     begin
       FPeers[I].Fd := FConnect[I].Connect.TakeSocket;
       SetNonBlocking(FPeers[I].Fd);
-      Cfg.User := AUser;
+      Cfg.UseTls := False;
+  Cfg.Host := '';
+  Cfg.User := AUser;
       Cfg.Password := APass;
       Cfg.Database := ADb;
       Cfg.Slot := I + 1;

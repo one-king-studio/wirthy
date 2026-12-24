@@ -285,6 +285,8 @@ begin
   end;
   FClosed := False;
 
+  Cfg.UseTls := False;
+  Cfg.Host := FConfig.Host;
   Cfg.User := FConfig.User;
   Cfg.Password := FConfig.Password;
   Cfg.Database := FConfig.Database;

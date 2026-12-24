@@ -92,6 +92,8 @@ var
   Cfg: TDbConnConfig;
 begin
   FWakeLog := '';
+  Cfg.UseTls := False;
+  Cfg.Host := '';
   Cfg.User := 'user';
   Cfg.Password := 'pencil';
   Cfg.Database := 'test';

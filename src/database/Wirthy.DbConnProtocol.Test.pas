@@ -96,6 +96,8 @@ procedure TDbConnProtocolTest.SetUp;
 var
   Cfg: TDbConnConfig;
 begin
+  Cfg.UseTls := False;
+  Cfg.Host := '';
   Cfg.User := 'user';
   Cfg.Password := 'pencil';
   Cfg.Database := 'test';

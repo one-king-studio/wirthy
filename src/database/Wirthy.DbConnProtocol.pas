@@ -124,79 +124,34 @@ end;
 
 function TDbConnProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
 var
-  Off: PtrUInt;
-  Msg: TPgMessage;
-  Err: string;
-  Outcome: TPgParseOutcome;
   Out_: AnsiString;
-  Guard: Integer;
 begin
   if FClosed then
     Exit(paClose);
 
-  { The reactor may call with an empty slice when it has buffered bytes to
-    drain - `paContinue` rather than assuming progress. }
-  if AIncoming.Len > 0 then
-  begin
-    SetLength(FInput, Length(FInput) + Integer(AIncoming.Len));
-    Move(AIncoming.P^, FInput[Length(FInput) - Integer(AIncoming.Len) + 1],
-      AIncoming.Len);
-  end;
-  if Length(FInput) = 0 then
-    Exit(paContinue);
-
+  { THE ADAPTER NO LONGER KNOWS ABOUT FRAMING OR TLS. `FeedBytes` takes
+    whatever the socket had - half a message, several messages, TLS
+    ciphertext, the one-byte SSLRequest answer - and returns every byte to
+    write. Keeping the loop there is what lets the connection do TLS without
+    this unit changing its shape. }
   try
-    Off := 0;
-    Guard := 0;
-    while (Off < PtrUInt(Length(FInput))) and (Guard < 1024) do
+    Out_ := FConn.FeedBytes(AIncoming.P, AIncoming.Len);
+    if Out_ <> '' then
     begin
-      Inc(Guard);
-      Outcome := PgParseMessage(PByte(PAnsiChar(FInput)) + Off,
-        PtrUInt(Length(FInput)) - Off, PgDefaultMaxMessage, Msg, Err);
-      if Outcome = pgNeedMore then
-        Break;
-      if Outcome <> pgOk then
-      begin
-        { A frame that can never be valid: close rather than spin. }
-        FClosed := True;
-        Exit(paClose);
-      end;
-      { ONE WHOLE MESSAGE, with its type byte and length, as TDbConn.Feed
-        expects. }
-      Out_ := FConn.Feed(PByte(PAnsiChar(FInput)) + Off, Msg.TotalLen);
-      if Out_ <> '' then
-      begin
-        { Only the PENDING count matters: anything left in the buffer past
-          FOutLen is a slice a previous TakeOutput handed out, and reusing it
-          would corrupt what that slice points at. }
-        if FOutLen = 0 then
-          FOutput := Out_
-        else
-          FOutput := Copy(FOutput, 1, FOutLen) + Out_;
-        FOutLen := Length(FOutput);
-      end;
-      Inc(Off, Msg.TotalLen);
-      if FConn.State = dcFailed then
-      begin
-        FClosed := True;
-        Break;
-      end;
+      if FOutLen = 0 then
+        FOutput := Out_
+      else
+        FOutput := Copy(FOutput, 1, FOutLen) + Out_;
+      FOutLen := Length(FOutput);
     end;
-    if Off > 0 then
-      Delete(FInput, 1, Off);
   except
     { NOTHING RAISES PAST THE SEAM. }
     FClosed := True;
     Exit(paClose);
   end;
 
-  { A FAILED OR CLOSED CONNECTION CLOSES, whatever output is still pending:
-    paClose already means "flush whatever is pending, then close", so checking
-    it AFTER the output test sent a paRespond for a connection that must go
-    away. }
   if FClosed or (FConn.State = dcFailed) then
     Exit(paClose);
-
   if (FOutLen > 0) or FResumed then
     Exit(paRespond);
   Result := paContinue;
