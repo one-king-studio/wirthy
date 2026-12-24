@@ -1,0 +1,481 @@
+unit Wirthy.MyClient;
+{ A SYNCHRONOUS MySQL client over the CLASSIC protocol: connect, authenticate,
+  run a query, read rows.
+
+  IT IS THE POSTGRES CLIENT'S SHAPE (Wirthy.DbClient) FOR A DIFFERENT WIRE.
+  Blocking, deliberate, and reused from a CLI or a worker; a reactor would
+  drive the same units (MyProtocol/MyAuth/MyQuery) packet by packet instead.
+
+  THE PROTOCOL IS PACKET-BY-PACKET, NOT STREAMED. Every reply is a whole
+  packet; this loops recv → frame → feed until the result says myDone.
+
+  AUTH IS caching_sha2_password's FAST PATH ONLY. With a warm server cache it
+  finishes in one round trip (AuthMoreData 0x03). Without it the server demands
+  full authentication (0x04), which needs TLS or the RSA exchange — neither is
+  implemented, so the client FAILS with a named reason rather than hanging.
+  An empty password needs no scramble at all and always works.
+
+  See docs/research/mysql-two-protocols.md for why: MySQL 9.7 removed
+  mysql_native_password, and its remaining default cannot authenticate over
+  plaintext without TLS or the RSA public-key exchange. }
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, BaseUnix, Sockets, Wirthy.Arena, Wirthy.Serializable,
+  Wirthy.NetMultiplexer, Wirthy.NetTcpConnect, Wirthy.MyProtocol,
+  Wirthy.MyAuth, Wirthy.MyQuery;
+
+const
+  MyClientDefaultTimeoutMs = 5000;
+
+type
+  TMyClientConfig = record
+    Host: string;
+    Port: Word;
+    User: string;
+    Password: string;
+    Database: string;
+    ConnectTimeoutMs: Integer;
+    QueryTimeoutMs: Integer;
+  end;
+
+  TMyResult = record
+    Rows: TMyQueryResult;
+    RowCount: Integer;
+    AffectedRows: Int64;
+    LastInsertId: Int64;
+    Error: string;
+    SqlState: string;
+    Code: Word;
+    Failed: Boolean;
+  end;
+
+  TMyClient = class
+  private
+    FConfig: TMyClientConfig;
+    FFd: Integer;
+    FClosed: Boolean;
+    FResult: TMyQueryResult;
+    FBuf: AnsiString;          { bytes received but not yet consumed }
+    FSeq: Byte;
+    function Connect: Boolean;
+    function SendAll(const AData: AnsiString): Boolean;
+    function ReadOnePacket(out APkt: TMyPacket; ATimeoutMs: Integer;
+      out AErr: string): Boolean;
+    function FeedOne(ATimeoutMs: Integer; out AErr: string): TMyResultState;
+    function Authenticate(out AError: string): Boolean;
+  public
+    constructor Create(const AConfig: TMyClientConfig);
+    destructor Destroy; override;
+
+    function Open(out AError: string): Boolean;
+    function Query(const ASql: string; out AResult: TMyResult;
+      out AError: string): Boolean;
+    procedure Close;
+    property Closed: Boolean read FClosed;
+  end;
+
+function DefaultMyClientConfig: TMyClientConfig;
+
+implementation
+
+function DefaultMyClientConfig: TMyClientConfig;
+begin
+  Result.Host := '127.0.0.1';
+  Result.Port := 3306;
+  Result.User := '';
+  Result.Password := '';
+  Result.Database := '';
+  Result.ConnectTimeoutMs := MyClientDefaultTimeoutMs;
+  Result.QueryTimeoutMs := MyClientDefaultTimeoutMs;
+end;
+
+function WaitReadable(AFd, ATimeoutMs: Integer): Boolean;
+var
+  Fds: array[0..0] of TPollFd;
+  R: cint;
+  Deadline: Int64;
+  SliceMs: Integer;
+begin
+  Result := False;
+  Deadline := Int64(GetTickCount64) + Int64(ATimeoutMs);
+  while Int64(GetTickCount64) < Deadline do
+  begin
+    SliceMs := ATimeoutMs;
+    if SliceMs > 50 then
+      SliceMs := 50;
+    Fds[0].fd := AFd;
+    Fds[0].events := POLLIN;
+    Fds[0].revents := 0;
+    R := FpPoll(@Fds[0], 1, SliceMs);
+    if R > 0 then
+      Exit(True);
+    if R < 0 then
+      Exit(False);
+  end;
+end;
+
+constructor TMyClient.Create(const AConfig: TMyClientConfig);
+begin
+  inherited Create;
+  FConfig := AConfig;
+  FFd := -1;
+  FClosed := True;
+  FBuf := '';
+  FSeq := 0;
+  FResult := TMyQueryResult.Create;
+end;
+
+destructor TMyClient.Destroy;
+begin
+  Close;
+  FResult.Free;
+  inherited Destroy;
+end;
+
+procedure TMyClient.Close;
+begin
+  if FFd >= 0 then
+  begin
+    fpClose(FFd);
+    FFd := -1;
+  end;
+  FClosed := True;
+end;
+
+function TMyClient.Connect: Boolean;
+var
+  Addr: TResolvedAddr;
+  RR: TResolveResult;
+  C: TTcpConnect;
+  Mux: TIoMultiplexer;
+  R: TConnectResult;
+  Events: array[0..3] of TIoEvent;
+  Deadline: Int64;
+  Flags: cint;
+begin
+  Result := False;
+  RR := ResolveAddr(AnsiString(FConfig.Host), FConfig.Port, Addr);
+  if RR <> rrOk then
+    Exit;
+
+  C := TTcpConnect.Create;
+  Mux := CreateMultiplexer;
+  try
+    R := C.BeginConnect(Addr, FConfig.ConnectTimeoutMs);
+    if R = ccInProgress then
+    begin
+      Mux.Watch(C.Socket, [BW_IOWrite], 1);
+      Deadline := Int64(GetTickCount64) + Int64(FConfig.ConnectTimeoutMs);
+      while True do
+      begin
+        if Int64(GetTickCount64) >= Deadline then
+        begin
+          C.CheckTimeout;
+          R := ccTimedOut;
+          Break;
+        end;
+        if Mux.Wait(@Events[0], Length(Events), 50) > 0 then
+        begin
+          R := C.Advance;
+          if R <> ccInProgress then
+            Break;
+        end;
+      end;
+    end;
+    if R <> ccConnected then
+      Exit;
+    FFd := C.TakeSocket;
+    if FFd < 0 then
+      Exit;
+    { TTcpConnect leaves the socket NON-BLOCKING; this client is blocking. }
+    Flags := FpFcntl(FFd, F_GETFL, 0);
+    if Flags >= 0 then
+      FpFcntl(FFd, F_SETFL, Flags and (not 2048));
+    Result := True;
+  finally
+    Mux.Free;
+    C.Free;
+  end;
+end;
+
+function TMyClient.SendAll(const AData: AnsiString): Boolean;
+var
+  Sent, N: Integer;
+begin
+  Sent := 0;
+  while Sent < Length(AData) do
+  begin
+    N := fpSend(FFd, PAnsiChar(@AData[Sent + 1]), Length(AData) - Sent, 0);
+    if N <= 0 then
+      Exit(False);
+    Inc(Sent, N);
+  end;
+  Result := True;
+end;
+
+function TMyClient.ReadOnePacket(out APkt: TMyPacket; ATimeoutMs: Integer;
+  out AErr: string): Boolean;
+var
+  Buf: array[0..65535] of Byte;
+  N: Integer;
+  Outcome: TMyFrameOutcome;
+  Consumed: Integer;
+begin
+  Result := False;
+  AErr := '';
+  APkt.Seq := 0;
+  APkt.Data := nil;
+  APkt.Len := 0;
+  repeat
+    Outcome := MyReadPacket(PByte(PAnsiChar(FBuf)), Length(FBuf),
+      MyDefaultMaxPacket, APkt, AErr);
+    if Outcome = myOk then
+    begin
+      { Copy the payload out: the caller consumes it after FBuf shifts. }
+      Consumed := MyPacketFramedLength(APkt.Len);
+      GetMem(APkt.Data, APkt.Len);
+      if APkt.Len > 0 then
+        Move(PByte(PAnsiChar(FBuf) + 4)^, APkt.Data^, APkt.Len);
+      Delete(FBuf, 1, Consumed);
+      Exit(True);
+    end;
+    if Outcome <> myNeedMore then
+      Exit(False);
+    if not WaitReadable(FFd, ATimeoutMs) then
+    begin
+      AErr := 'timed out waiting for a MySQL packet';
+      Exit;
+    end;
+    N := fpRecv(FFd, @Buf[0], SizeOf(Buf), 0);
+    if N <= 0 then
+    begin
+      AErr := 'the server closed the connection';
+      Exit;
+    end;
+    SetLength(FBuf, Length(FBuf) + N);
+    Move(Buf[0], FBuf[Length(FBuf) - N + 1], N);
+  until False;
+end;
+
+function TMyClient.Authenticate(out AError: string): Boolean;
+var
+  Pkt: TMyPacket;
+  Hs: TMyHandshake;
+  Err: string;
+  Kind: TMyAuthKind;
+  Found: Boolean;
+  Scramble: array[0..19] of Byte;
+  Resp: AnsiString;
+  AuthErr: TMyError;
+begin
+  Result := False;
+  AError := '';
+  if not ReadOnePacket(Pkt, FConfig.ConnectTimeoutMs, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  if Pkt.Data[0] = $FF then
+  begin
+    AError := 'the server refused the connection';
+    Exit;
+  end;
+  if not MyParseHandshake(Pkt, Hs, Err) then
+  begin
+    FreeMem(Pkt.Data);
+    AError := Err;
+    Exit;
+  end;
+  FreeMem(Pkt.Data);
+
+  if Hs.AuthPluginName = '' then
+    Hs.AuthPluginName := 'caching_sha2_password';
+  Kind := MyAuthKindOf(Hs.AuthPluginName, Found);
+  if not Found then
+  begin
+    AError := 'unsupported MySQL auth plugin: ' + Hs.AuthPluginName;
+    Exit;
+  end;
+
+  if Kind = akSha256Password then
+  begin
+    AError := 'sha256_password needs TLS or the RSA public-key exchange, ' +
+      'which this client does not implement';
+    Exit;
+  end;
+
+  Move(Hs.Scramble[0], Scramble[0], 20);
+  Resp := MyAuthResponse(Kind, FConfig.Password, @Scramble[0], Hs.ScrambleLen);
+  FSeq := 1;
+  if not SendAll(MyFrame(1, MyHandshakeResponse(Hs, FConfig.User,
+    FConfig.Database, Hs.AuthPluginName, Resp))) then
+  begin
+    AError := 'cannot send the handshake response';
+    Exit;
+  end;
+
+  { Read the auth reply: OK, ERR, or AuthMoreData for caching_sha2_password. }
+  if not ReadOnePacket(Pkt, FConfig.QueryTimeoutMs, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  case Pkt.Data[0] of
+    $00:
+    begin
+      FreeMem(Pkt.Data);
+      Exit(True);
+    end;
+    $FF:
+    begin
+      MyParseError(Pkt, AuthErr);
+      AError := Format('MySQL auth failed (%d): %s', [AuthErr.Code,
+        AuthErr.Message]);
+      FreeMem(Pkt.Data);
+      Exit;
+    end;
+    $01:
+    begin
+      { AuthMoreData. 0x03 = fast auth success, 0x04 = full auth required. }
+      if (Pkt.Len >= 2) and (Pkt.Data[1] = $03) then
+      begin
+        FreeMem(Pkt.Data);
+        { After fast-auth success the server still sends the final OK. }
+        if not ReadOnePacket(Pkt, FConfig.QueryTimeoutMs, Err) then
+        begin
+          AError := Err;
+          Exit;
+        end;
+        FreeMem(Pkt.Data);
+        Exit(True);
+      end;
+      if (Pkt.Len >= 2) and (Pkt.Data[1] = $04) then
+      begin
+        FreeMem(Pkt.Data);
+        AError := 'MySQL requires full caching_sha2_password authentication ' +
+          '(the server had no cached password): this needs TLS or the RSA ' +
+          'public-key exchange, which this client does not implement';
+        Exit;
+      end;
+      FreeMem(Pkt.Data);
+      AError := 'unexpected AuthMoreData from MySQL';
+      Exit;
+    end;
+    $FE:
+    begin
+      { AuthSwitchRequest: a different plugin demanded. Refused, not guessed. }
+      AError := 'MySQL requested an auth switch, which this client does not ' +
+        'follow';
+      FreeMem(Pkt.Data);
+      Exit;
+    end;
+  else
+    begin
+      AError := 'unexpected MySQL auth reply byte ' + IntToStr(Pkt.Data[0]);
+      FreeMem(Pkt.Data);
+      Exit;
+    end;
+  end;
+end;
+
+function TMyClient.Open(out AError: string): Boolean;
+begin
+  Result := False;
+  AError := '';
+  if not Connect then
+  begin
+    AError := 'cannot connect to ' + FConfig.Host + ':' + IntToStr(FConfig.Port);
+    Exit;
+  end;
+  FClosed := False;
+  if not Authenticate(AError) then
+  begin
+    Close;
+    Exit;
+  end;
+  Result := True;
+end;
+
+function TMyClient.FeedOne(ATimeoutMs: Integer;
+  out AErr: string): TMyResultState;
+var
+  Pkt: TMyPacket;
+begin
+  AErr := '';
+  if not ReadOnePacket(Pkt, ATimeoutMs, AErr) then
+    Exit(myFailed);
+  try
+    Result := FResult.Feed(Pkt.Data[0], Pkt.Data, Pkt.Len);
+  finally
+    FreeMem(Pkt.Data);
+  end;
+end;
+
+function TMyClient.Query(const ASql: string; out AResult: TMyResult;
+  out AError: string): Boolean;
+var
+  State: TMyResultState;
+  Err: string;
+  Guard: Integer;
+begin
+  Result := False;
+  AError := '';
+  AResult.Rows := FResult;
+  AResult.RowCount := 0;
+  AResult.AffectedRows := 0;
+  AResult.LastInsertId := 0;
+  AResult.Error := '';
+  AResult.SqlState := '';
+  AResult.Code := 0;
+  AResult.Failed := False;
+
+  if FClosed then
+  begin
+    AError := 'the client is not connected';
+    Exit;
+  end;
+
+  FResult.Reset;
+  FSeq := 0;
+  if not SendAll(MyFrame(0, MyQuery(ASql))) then
+  begin
+    AError := 'cannot send the query';
+    Exit;
+  end;
+
+  Guard := 0;
+  repeat
+    Inc(Guard);
+    if Guard > 100000 then
+    begin
+      AError := 'the query did not finish';
+      Exit;
+    end;
+    State := FeedOne(FConfig.QueryTimeoutMs, Err);
+    if Err <> '' then
+    begin
+      AError := Err;
+      Exit;
+    end;
+  until (State = myDone) or (State = myFailed);
+
+  AResult.RowCount := FResult.RowCount;
+  AResult.AffectedRows := FResult.AffectedRows;
+  AResult.LastInsertId := FResult.LastInsertId;
+  if FResult.HaveError then
+  begin
+    AResult.Error := FResult.Error.Message;
+    AResult.SqlState := FResult.Error.SqlState;
+    AResult.Code := FResult.Error.Code;
+    AResult.Failed := True;
+    AError := FResult.Error.Message;
+    Exit;
+  end;
+  Result := True;
+end;
+
+end.

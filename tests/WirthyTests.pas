@@ -22,6 +22,7 @@ uses
   Wirthy.Resp.Test, Wirthy.Json.Test, Wirthy.Toml.Test,
   Wirthy.Hash.Test, Wirthy.Base64.Test, Wirthy.PgProtocol.Test, Wirthy.PgAuth.Test,
   Wirthy.PgQuery.Test, Wirthy.DbPool.Test, Wirthy.PgConn.Test,
+  Wirthy.MyProtocol.Test, Wirthy.MyAuth.Test,
   Wirthy.DbConnProtocol.Test, Wirthy.DbClient.Test,
   Wirthy.CacheStore.Test, Wirthy.CacheProtocol.Test, Wirthy.CacheWorker.Test,
   Wirthy.SqliteDb.Test, Wirthy.CacheDisk.Test, Wirthy.CacheHost.Test,
@@ -52,7 +53,7 @@ uses
   Wirthy.AsyncObservable.Test, Wirthy.AsyncSubject.Test, Wirthy.AsyncOperators.Test, Wirthy.AsyncTime.Test,
   Wirthy.AsyncContext.Test, Wirthy.AsyncConcurrency.Test,
   TestAsyncParity,
-  TestPgLive,
+  TestPgLive, TestMyLive,
   TestArchitecture;
 
 var

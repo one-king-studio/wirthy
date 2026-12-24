@@ -9,8 +9,10 @@ state machine), `Wirthy.DbConnProtocol.pas` (the `IConnectionProtocol` adapter),
 `Wirthy.DbClient.pas` (the synchronous client) and `tests/TestPgLive.pas` (the
 live test against a real Postgres 19 with SCRAM auth). The protocol deliberately
 never returns `paPark` — a database reply arrives on its own descriptor.
-**Still open: Phase 6 (MySQL), migrations, and a reactor-side consumer that
-drives the pool.** The contracts below are the design; the landing notes per
+**Phase 6 (MySQL classic) has landed a working client** — framing, auth,
+queries, a blocking client and a live test. **Still open: MySQL prepared
+statements, a MySQL reactor adapter, migrations, and a reactor-side consumer
+that drives the pool.** The X Protocol is tabled (docs/research/mysql-two-protocols.md). The contracts below are the design; the landing notes per
 phase live in `DatabaseWireProtocols_v1.TODO.md`.
 
 ## Purpose

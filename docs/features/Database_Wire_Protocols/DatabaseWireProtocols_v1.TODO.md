@@ -277,8 +277,53 @@ own cwd. Fixed with `GetCurrentDir + '/' + PgLiveDir`.
 
 ### Phase 6 — MySQL (v2, after Postgres lands)
 
-- [ ] The handshake, `caching_sha2_password`, `COM_QUERY`, prepared statements
-- [ ] The same phases above, byte-first
+**PARTLY DONE: the CLASSIC protocol works end to end against a live MySQL 9.7.4.**
+Committed by the operator: **the X Protocol is tabled** while they research
+protobuf, and **MySQL classic is what gets built** (see
+`docs/research/mysql-two-protocols.md`).
+
+- [x] **Framing** — `Wirthy.MyProtocol`: the 3-byte little-endian length +
+      sequence id, the v10 greeting, the client handshake response, OK/ERR/EOF,
+      the lenenc readers, and the split rule for payloads over `0xFFFFFF`
+- [x] **Auth** — `Wirthy.MyAuth`: `caching_sha2_password` and
+      `mysql_native_password` scrambles (vectors from an independent
+      implementation); an EMPTY password is an EMPTY response; `sha256_password`
+      is refused as it needs TLS/RSA
+- [x] **Queries** — `Wirthy.MyQuery`: `TMyQueryResult` fed packet by packet;
+      rows as `TSerializable` maps keyed by column name, NULL a present key with
+      a `vkNull` value
+- [x] **Client** — `Wirthy.MyClient`: the blocking client (like `Wirthy.DbClient`)
+- [x] **Live test** — `tests/TestMyLive.pas`, 6 tests against the local MySQL
+      9.7.4 (root, no password), `Ignore`d with a reason when absent
+- [x] **Benchmark** — `make my-bench` (parse floor 2.17 µs/row; blocking 17.6–22.4k
+      q/s; mysqlslap reference 20.3k)
+- [ ] **Prepared statements** (`COM_STMT_PREPARE`/`EXECUTE`) — NOT done; only
+      `COM_QUERY` is implemented
+- [ ] **A reactor fanout adapter** (an `IConnectionProtocol` over MyProtocol) —
+      NOT done; the units are pure and it could be written over the multiplexer
+- [ ] **Full `caching_sha2_password` auth** (TLS or the RSA public-key exchange)
+      — NOT done; only the fast path and an empty password work
+
+Landing notes (Phase 6, `Wirthy.MyProtocol` 19 tests, `Wirthy.MyAuth` 7,
+`Wirthy.MyClient`+`TestMyLive` 6 live):
+
+The classic protocol's framing is NOT Postgres's: a 3-byte **little-endian**
+length (excluding its own 4 bytes) plus a sequence id, and a 0xFFFFFF payload
+is split across frames with a trailing EMPTY packet when the length lands on
+the boundary — a rule my first `MyFrameSplit` got wrong and a test caught.
+
+The auth scrambles are the two documented ones:
+`caching_sha2_password` = `XOR(SHA256(pw), SHA256(SHA256(SHA256(pw)) || scramble))`
+and `mysql_native_password` = `XOR(SHA1(pw), SHA1(scramble || SHA1(SHA1(pw))))`.
+Both are in the test file as hex vectors computed independently. **An empty
+password is an EMPTY auth response** — scrambling `''` and sending 32 bytes is
+refused.
+
+**What MySQL 9.7 does not have:** `mysql_native_password` is gone (ERROR 1524);
+only `caching_sha2_password` and `sha256_password` ship. The client handles an
+empty password and the caching_sha2 fast path; a server **without** a warm
+password cache demands full auth, which needs TLS or the RSA exchange — neither
+is implemented, so the client fails with a named reason rather than hanging.
 
 ## Dependencies & Ordering
 
