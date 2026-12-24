@@ -14,7 +14,7 @@ interface
 uses
   SysUtils, fpcunit, testregistry,
   Wirthy.Slice, Wirthy.NetProtocol, Wirthy.MyProtocol, Wirthy.MyConn,
-  Wirthy.MyConnProtocol;
+  Wirthy.MyConnProtocol, Wirthy.NetTlsClient;
 
 type
   TMyConnProtocolTest = class(TTestCase)
@@ -35,6 +35,11 @@ type
     procedure OnClosedIsSticky;
     procedure TakeUpgradeIsNilAndItIsALongLivedConnection;
     procedure AnEmptySliceIsContinueNotProgress;
+    { THE ADAPTER DOES TLS WITHOUT KNOWING TLS EXISTS. `UseTls` makes the
+      greeting produce an SSLRequest AND a ClientHello through TakeOutput - the
+      adapter simply forwards FeedBytes' answer. This is the test the handoff
+      asked for: the previous TLS evidence for the adapter was a spike. }
+    procedure WithUseTlsTheGreetingProducesSslRequestAndClientHello;
   end;
 
 implementation
@@ -156,6 +161,48 @@ end;
 procedure TMyConnProtocolTest.AnEmptySliceIsContinueNotProgress;
 begin
   AssertEquals('continue', Ord(paContinue), Ord(Feed('')));
+end;
+
+procedure TMyConnProtocolTest.WithUseTlsTheGreetingProducesSslRequestAndClientHello;
+var
+  Act: TProtocolAction;
+  Out_: TSlice;
+  Cfg: TMyConnConfig;
+  Proto: TMyConnProtocol;
+begin
+  { A FRESH ADAPTER WITH UseTls, because the shared FProto in SetUp is
+    plaintext. The adapter itself has no TLS code - it calls FeedBytes and
+    forwards whatever comes back - so this asserts that the whole TLS start
+    (SSLRequest + the first ClientHello flight) reaches TakeOutput through the
+    seam unchanged. A spike proved this once; this is the test. }
+  Cfg.UseTls := True;
+  Cfg.Host := '127.0.0.1';
+  Cfg.User := 'root';
+  Cfg.Password := '';
+  Cfg.Database := '';
+  Cfg.Slot := 2;
+  Cfg.Wake := nil;
+  Cfg.TlsPolicy := InsecureTlsClientPolicy;
+  Proto := TMyConnProtocol.Create(nil, 2, Cfg);
+  try
+    Act := Proto.OnData(SliceOf(PByte(PAnsiChar(Greeting)),
+      PtrUInt(Length(Greeting))));
+    AssertEquals('wants to write', Ord(paRespond), Ord(Act));
+    Out_ := Proto.TakeOutput;
+    { 4-byte frame + 32-byte SSLRequest payload, then a TLS handshake record. }
+    AssertTrue('the SSLRequest and a ClientHello were queued',
+      Out_.Len > 36);
+    AssertEquals('SSLRequest payload length', 32,
+      Integer(Out_.P[0]) or (Integer(Out_.P[1]) shl 8) or
+      (Integer(Out_.P[2]) shl 16));
+    AssertEquals('SSLRequest is sequence 1', 1, Integer(Out_.P[3]));
+    AssertEquals('a TLS handshake record follows', $16, Integer(Out_.P[36]));
+    AssertTrue('and the connection is handshaking',
+      (Proto.Conn.State = mcTlsRequest) or
+      (Proto.Conn.State = mcTlsHandshake));
+  finally
+    Proto.Free;
+  end;
 end;
 
 initialization

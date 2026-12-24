@@ -16,7 +16,7 @@ interface
 uses
   SysUtils, fpcunit, testregistry,
   Wirthy.Slice, Wirthy.NetProtocol, Wirthy.PgProtocol, Wirthy.PgConn,
-  Wirthy.PgQuery, Wirthy.DbConnProtocol;
+  Wirthy.PgQuery, Wirthy.DbConnProtocol, Wirthy.NetTlsClient;
 
 type
   TDbConnProtocolTest = class(TTestCase)
@@ -42,6 +42,12 @@ type
     procedure OnClosedIsStickyAndClosesTheNextRead;
     procedure TakeUpgradeIsNilAndItIsALongLivedConnection;
     procedure OnResumeReturnsRespondWhenOutputIsPending;
+    { THE ADAPTER DOES TLS WITHOUT KNOWING TLS EXISTS. `UseTls` makes Start
+      queue the 8-byte SSLRequest, and feeding the one-byte 'S' answer makes the
+      connection produce a ClientHello through TakeOutput. Previously the adapter
+      TLS path was proven by a spike only. }
+    procedure WithUseTlsTheStartQueuesTheSslRequestAndSProducesAClientHello;
+    procedure ARefusedSslRequestFailsTheProtocol;
   end;
 
 implementation
@@ -280,6 +286,84 @@ begin
   AssertEquals('respond', Ord(paRespond), Ord(FProto.OnResume));
   FProto.TakeOutput;
   AssertEquals('then continue', Ord(paContinue), Ord(FProto.OnResume));
+end;
+
+procedure TDbConnProtocolTest.WithUseTlsTheStartQueuesTheSslRequestAndSProducesAClientHello;
+var
+  Cfg: TDbConnConfig;
+  Proto: TDbConnProtocol;
+  Act: TProtocolAction;
+  Out_: TSlice;
+begin
+  { A FRESH ADAPTER WITH UseTls. The adapter has no TLS code of its own: it
+    calls FeedBytes and forwards whatever comes back. This asserts the whole TLS
+    start reaches TakeOutput through the seam - the 8-byte SSLRequest, then a
+    ClientHello once the server's one-byte 'S' answer is fed. A spike proved
+    this once; this is the test. }
+  Cfg.UseTls := True;
+  Cfg.Host := '127.0.0.1';
+  Cfg.User := 'user';
+  Cfg.Password := 'pencil';
+  Cfg.Database := 'test';
+  Cfg.Slot := 4;
+  Cfg.ClientNonce := '';
+  Cfg.Wake := nil;
+  Cfg.TlsPolicy := InsecureTlsClientPolicy;
+  Proto := TDbConnProtocol.Create(nil, 4, Cfg);
+  try
+    { Start QUEUES the SSLRequest (one delivery path: TakeOutput). }
+    AssertEquals('the SSLRequest was queued', 8, Proto.Start);
+    Out_ := Proto.TakeOutput;
+    { 8 bytes, no type byte: int32 length 8, int32 code 80877103. }
+    AssertEquals('length prefix', 8, Integer(Out_.P[0]) shl 24 or
+      Integer(Out_.P[1]) shl 16 or Integer(Out_.P[2]) shl 8 or
+      Integer(Out_.P[3]));
+    AssertEquals('the SSLRequest code', 80877103, Integer(Out_.P[4]) shl 24 or
+      Integer(Out_.P[5]) shl 16 or Integer(Out_.P[6]) shl 8 or
+      Integer(Out_.P[7]));
+
+    { The server answers ONE BYTE, 'S': not a framed message. The connection
+      starts its in-memory TLS handshake and produces a ClientHello.
+      NOT through the Feed helper: that one targets the SetUp adapter, which is
+      plaintext - this is a different instance. }
+    Act := Proto.OnData(SliceOf(PByte(PAnsiChar('S')), 1));
+    AssertEquals('wants to write', Ord(paRespond), Ord(Act));
+    Out_ := Proto.TakeOutput;
+    AssertTrue('a ClientHello was produced', Out_.Len > 0);
+    AssertEquals('a TLS handshake record', $16, Integer(Out_.P[0]));
+  finally
+    Proto.Free;
+  end;
+end;
+
+procedure TDbConnProtocolTest.ARefusedSslRequestFailsTheProtocol;
+var
+  Cfg: TDbConnConfig;
+  Proto: TDbConnProtocol;
+  Act: TProtocolAction;
+begin
+  { An 'N' answer means the server will not do TLS. The connection must FAIL
+    with a reason and the protocol must close - staying open would send an
+    encrypted StartupMessage down a plaintext socket. }
+  Cfg.UseTls := True;
+  Cfg.Host := '127.0.0.1';
+  Cfg.User := 'user';
+  Cfg.Password := 'pencil';
+  Cfg.Database := 'test';
+  Cfg.Slot := 5;
+  Cfg.ClientNonce := '';
+  Cfg.Wake := nil;
+  Cfg.TlsPolicy := InsecureTlsClientPolicy;
+  Proto := TDbConnProtocol.Create(nil, 5, Cfg);
+  try
+    Proto.Start;
+    Proto.TakeOutput;
+    Act := Proto.OnData(SliceOf(PByte(PAnsiChar('N')), 1));
+    AssertEquals('closes', Ord(paClose), Ord(Act));
+    AssertTrue('and says why', Pos('TLS', Proto.Conn.ErrorText) > 0);
+  finally
+    Proto.Free;
+  end;
 end;
 
 initialization
