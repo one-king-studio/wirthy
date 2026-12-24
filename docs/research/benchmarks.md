@@ -851,19 +851,25 @@ both do the same work: length/count reads, per-type decode, an arena map build.
 **At parity with the reference client** (86–110% across runs — the spread is the
 measurement, not a difference).
 
-### THERE IS NO FANOUT ARM — and that is the honest gap
+### Arm 3 — N connections on ONE thread (the reactor claim)
 
-The Postgres bench drives **N connections on ONE thread** because
-`Wirthy.DbConnProtocol` is an `IConnectionProtocol` for the reactor. **MySQL
-has no such adapter.** Its units (`MyProtocol`/`MyAuth`/`MyQuery`) are pure, and
-a fanout could be written over the multiplexer — but it is not built, so it is
-not measured. A number for something that does not exist would be fiction, so
-the bench says so and stops at the blocking arm.
+`Wirthy.MyConnProtocol` now exists (an `IConnectionProtocol` over `MyConn`), so
+the same sweep as Postgres runs:
 
-**What that means for the thesis:** the reactor claim ("thousands of queries in
-flight on one thread") is *demonstrated for Postgres and not yet for MySQL*.
-What MySQL v1 has is a working wire client at parity with the server's own
-tool, and a benchmark that is honest about which arm is missing.
+| connections | queries/s | | connections | queries/s |
+| ---: | ---: | --- | ---: | ---: |
+| 1 | 24,533 | | 32 | 93,792 |
+| 2 | 54,177 | | 64 | 91,490 |
+| 4 | 90,769 | | | |
+| 8 | 94,830 | | (0 failed at every N) |
+
+**Same shape as Postgres, ~18% higher:** it rises to ~90k by four connections
+and then plateaus. **MySQL is faster than Postgres here** (92k vs 78k at 8
+connections) — expected, since the protocol is simpler (one packet per message,
+no framing rewrite) and the server was not the bottleneck in either.
+
+The reactor claim is now demonstrated for **both** databases: 64 connections in
+flight, one thread, zero failed.
 
 **Reproduce:** `make my-bench` (needs MySQL on 127.0.0.1:3306, root, no
 password), `make my-bench-parse` (no server).

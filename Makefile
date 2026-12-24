@@ -338,6 +338,11 @@ my-bench: $(RELEASE_BIN)/my-bench
 > @echo '--- sequential throughput, the blocking client ---'
 > @$(RELEASE_BIN)/my-bench seq 127.0.0.1 $(MY_BENCH_PORT) root "" $(MY_BENCH_DUR)
 > @echo
+> @echo '--- N connections on ONE thread (the reactor claim) ---'
+> @for n in 1 2 4 8 32 64; do \
+>    $(RELEASE_BIN)/my-bench fanout 127.0.0.1 $(MY_BENCH_PORT) root "" $$n $(MY_BENCH_DUR); \
+>  done
+> @echo
 > @echo '--- the reference client (mysqlslap, same query) ---'
 > @mysqlslap -h 127.0.0.1 -P $(MY_BENCH_PORT) -u root --create-schema= -c 1 \
 >     --iterations=1 --number-of-queries=20000 --query="SELECT 1 AS id" 2>&1 \
