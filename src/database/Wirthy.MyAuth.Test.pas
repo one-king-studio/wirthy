@@ -26,6 +26,9 @@ type
     procedure AnUnknownMechanismIsNotFound;
     procedure AuthKindsMapByName;
     procedure NativeAndCachingDifferForTheSameInput;
+    procedure RsaObfuscationMatchesTheVector;
+    procedure RsaObfuscationIncludesTheTerminator;
+    procedure RsaObfuscationRepeatsAShortScramble;
   end;
 
 implementation
@@ -138,6 +141,53 @@ begin
   AssertTrue('different lengths',
     Length(MyNativeScramble('pencil', @S[0], Length(S))) <>
     Length(MyCachingSha2Scramble('pencil', @S[0], Length(S))));
+end;
+
+procedure TMyAuthTest.RsaObfuscationMatchesTheVector;
+var
+  S: TBytes;
+  R: AnsiString;
+begin
+  S := ScrambleBytes;
+  R := MyRsaPasswordObfuscate('pencil', @S[0], Length(S));
+  { XOR(password || NUL, scramble repeated). The vector was computed by hand
+    from the definition, and the live MySQL 9.7.4 accepted a buffer built this
+    way and decrypted it under OAEP. }
+  AssertEquals('the vector', '71676d676c6a07', Hex(R));
+end;
+
+procedure TMyAuthTest.RsaObfuscationIncludesTheTerminator;
+var
+  S: TBytes;
+begin
+  S := ScrambleBytes;
+  { ONE MORE BYTE THAN THE PASSWORD: the server reads a C string, so a bare
+    password would have it reading past the end of the plaintext. }
+  AssertEquals('pencil + NUL', 7,
+    Length(MyRsaPasswordObfuscate('pencil', @S[0], Length(S))));
+  AssertEquals('an empty password is ONE byte', 1,
+    Length(MyRsaPasswordObfuscate('', @S[0], Length(S))));
+  { A single NUL XORed with the scramble's first byte. }
+  AssertEquals('the empty password masks to scramble[0]', '01',
+    Hex(MyRsaPasswordObfuscate('', @S[0], Length(S))));
+end;
+
+procedure TMyAuthTest.RsaObfuscationRepeatsAShortScramble;
+var
+  S: TBytes;
+  Sc: array[0..1] of Byte;
+  R: AnsiString;
+begin
+  { The scramble is 20 bytes and a password is not, so it repeats from the
+    beginning. Pinned with a 2-byte scramble so the wrap is unambiguous. }
+  Sc[0] := $10;
+  Sc[1] := $01;
+  R := MyRsaPasswordObfuscate('abc', @Sc[0], 2);
+  { 'a'^10, 'b'^01, 'c'^10, NUL^01 }
+  AssertEquals('wraps', '71637301', Hex(R));
+  S := ScrambleBytes;
+  AssertEquals('and a full-length scramble is the vector again', '71676d676c6a07',
+    Hex(MyRsaPasswordObfuscate('pencil', @S[0], Length(S))));
 end;
 
 initialization

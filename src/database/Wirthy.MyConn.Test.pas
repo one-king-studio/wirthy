@@ -43,11 +43,31 @@ type
     procedure AQueryParksAndResumesOnTheFinalEof;
     procedure AnAuthErrorFailsWithTheEnginesMessage;
     procedure AQueryErrorFailsWithTheEnginesMessage;
+    { FULL AUTH over a PLAINTEXT socket: the 0x04 challenge makes the state
+      machine ask for the server's RSA key, and the reply's PEM is what it
+      encrypts the password with. }
+    procedure FullAuthDemandsTheRsaPublicKey;
+    procedure TheRsaKeyReplyProducesTheEncryptedPassword;
+    procedure ARsaKeyReplyThatIsNotAPemFails;
   end;
 
 implementation
 
 const
+  { A throwaway 2048-bit RSA public key, generated with openssl, used only to
+    prove the state machine encrypts under the key it was GIVEN. Nothing secret
+    is here - it is a public key and it belongs to no one. }
+  TestRsaPublicKeyPem =
+    '-----BEGIN PUBLIC KEY-----'#10 +
+    'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxuDqXtdl+KPPzbedD0tV'#10 +
+    'VNEK+l6h6lBZdLUmFQHibNglN5CY0UA7I0AMyC5Jyq58CtoKX4ZlYnE1/Z8pMs+U'#10 +
+    's3UD0ApNexiGFGq8q7a+bFgiLTloP7LUo0VeNEorz+i4etH+iIkfkCHQj0BteQuH'#10 +
+    '1iznheHe0RiJaiInG78WPOIR0pA3OJVXuURL/32w0FEVoRq+4VmzrZ2whvJJslzS'#10 +
+    '8llpb6lasFUzBi8MUCcxqlDe//Pi+WKAX2WHOxTGzlI7tg/b6gcLVIMdWpOUm54G'#10 +
+    'Bgww/eXcDOK62CWU/BqFNyIoLZsJeyvqvicGELmoutgPr9q+bvCWKmJoFKUbMSXI'#10 +
+    'lwIDAQAB'#10 +
+    '-----END PUBLIC KEY-----'#10;
+
   GreetingBytes =
     #10'9.7.4'#0 +
     #$5E#$00#$00#$00 + 'b6-cH' + #$02 + #$12 +
@@ -218,6 +238,113 @@ begin
   AssertTrue('the engine''s own message', Pos('SQL syntax',
     FConn.ErrorText) > 0);
   AssertEquals('no wake on a failure', '', FWakeLog);
+end;
+
+procedure TMyConnTest.FullAuthDemandsTheRsaPublicKey;
+var
+  Raw, Reply: AnsiString;
+  C: TMyConn;
+  Cfg: TMyConnConfig;
+begin
+  { A PASSWORD USER over PLAINTEXT. The server answers the handshake response
+    with AuthMoreData 0x04 (full auth demanded), and with no TLS session the
+    only way forward is the RSA public-key exchange: ONE byte, 0x02, framed
+    continuing the packet's sequence id. }
+  Cfg.UseTls := False;
+  Cfg.Host := '';
+  Cfg.User := 'probe';
+  Cfg.Password := 'pencil';
+  Cfg.Database := '';
+  Cfg.Slot := 7;
+  Cfg.Wake := nil;
+  C := TMyConn.Create(Cfg);
+  try
+    C.Start;
+    Raw := GreetingPayload;
+    C.Feed(mrRow, PByte(PAnsiChar(Raw)), Length(Raw), 0);
+    AssertEquals('authenticating', Ord(mcAuthenticating), Ord(C.State));
+
+    Raw := #$01#$04;
+    Reply := C.Feed(mrAuthMoreData, PByte(PAnsiChar(Raw)), Length(Raw), 2);
+    AssertEquals('the key request is ONE payload byte', 1, Length(Reply) - 4);
+    AssertEquals('and it is 0x02', $02, Byte(Reply[5]));
+    AssertEquals('framed at the next sequence id', 3, Byte(Reply[4]));
+    AssertEquals('now waiting for the key', Ord(mcRsaKeyRequest), Ord(C.State));
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMyConnTest.TheRsaKeyReplyProducesTheEncryptedPassword;
+var
+  Raw, Reply: AnsiString;
+  C: TMyConn;
+  Cfg: TMyConnConfig;
+begin
+  { The reply is AuthMoreData 0x01 followed DIRECTLY by the PEM — there is no
+    0x02 marker byte in it (that was what the client sent to ask). The client
+    then encrypts the obfuscated password and frames it at the next sequence
+    id. Verified against the live server: the reply's second byte is '-'. }
+  Cfg.UseTls := False;
+  Cfg.Host := '';
+  Cfg.User := 'probe';
+  Cfg.Password := 'pencil';
+  Cfg.Database := '';
+  Cfg.Slot := 8;
+  Cfg.Wake := nil;
+  C := TMyConn.Create(Cfg);
+  try
+    C.Start;
+    Raw := GreetingPayload;
+    C.Feed(mrRow, PByte(PAnsiChar(Raw)), Length(Raw), 0);
+    Raw := #$01#$04;
+    C.Feed(mrAuthMoreData, PByte(PAnsiChar(Raw)), Length(Raw), 2);
+
+    Raw := #$01 + TestRsaPublicKeyPem;
+    Reply := C.Feed(mrAuthMoreData, PByte(PAnsiChar(Raw)), Length(Raw), 4);
+    { A 2048-bit modulus: the ciphertext is exactly one modulus wide. }
+    AssertEquals('one modulus of ciphertext', 256, Length(Reply) - 4);
+    AssertEquals('framed at the next sequence id', 5, Byte(Reply[4]));
+    AssertEquals('back to authenticating for the OK', Ord(mcAuthenticating),
+      Ord(C.State));
+    { THE PASSWORD MUST NOT BE IN THE CLEARTEXT OF THE PACKET. An
+      implementation that sent it uncovered would pass a length check. }
+    AssertEquals('the password is not visible in the output', 0,
+      Pos('pencil', Copy(Reply, 5, Length(Reply))));
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMyConnTest.ARsaKeyReplyThatIsNotAPemFails;
+var
+  Raw: AnsiString;
+  C: TMyConn;
+  Cfg: TMyConnConfig;
+begin
+  { A reply that is AuthMoreData but whose payload is not a key must FAIL with
+    a reason, not hand garbage to the encryptor and not hang. }
+  Cfg.UseTls := False;
+  Cfg.Host := '';
+  Cfg.User := 'probe';
+  Cfg.Password := 'pencil';
+  Cfg.Database := '';
+  Cfg.Slot := 9;
+  Cfg.Wake := nil;
+  C := TMyConn.Create(Cfg);
+  try
+    C.Start;
+    Raw := GreetingPayload;
+    C.Feed(mrRow, PByte(PAnsiChar(Raw)), Length(Raw), 0);
+    Raw := #$01#$04;
+    C.Feed(mrAuthMoreData, PByte(PAnsiChar(Raw)), Length(Raw), 2);
+    Raw := #$01'this is not a pem'#$00;
+    C.Feed(mrAuthMoreData, PByte(PAnsiChar(Raw)), Length(Raw), 4);
+    AssertEquals('failed', Ord(mcFailed), Ord(C.State));
+    AssertTrue('with a reason', C.ErrorText <> '');
+  finally
+    C.Free;
+  end;
 end;
 
 initialization

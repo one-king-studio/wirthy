@@ -36,6 +36,11 @@ type
     mcTlsRequest,
     { TLS: the handshake is in flight; ciphertext in, ciphertext out. }
     mcTlsHandshake,
+    { FULL AUTH over a PLAINTEXT socket: the one-byte public-key request is out,
+      and the server's reply (AuthMoreData 0x02 followed by its RSA key PEM) is
+      what is awaited. Next comes the encrypted password, then mcAuthenticating
+      again for the OK. }
+    mcRsaKeyRequest,
     mcAuthenticating, { the handshake response is out, auth is in flight }
     mcReady,        { authenticated and idle }
     mcQuerySent,    { a query is in flight }
@@ -159,6 +164,7 @@ var
   I: Integer;
   State: TMyResultState;
   ErrInfo: TMyError;
+  PubKey, Obfus, Cipher: AnsiString;
 begin
   Result := '';
   if FState = mcFailed then
@@ -199,7 +205,7 @@ begin
     end;
     if Kind = akSha256Password then
     begin
-      Fail('sha256_password needs TLS or the RSA exchange, not implemented');
+      Fail('sha256_password is not supported by this client');
       Exit;
     end;
     FAuthKind := Kind;
@@ -210,6 +216,7 @@ begin
       FSeq := 1;
       FState := mcTlsRequest;
       Result := MyFrame(1, MySslRequest);
+
       Exit;
     end;
 
@@ -250,8 +257,10 @@ begin
         begin
           if FTls = nil then
           begin
-            Fail('MySQL requires full caching_sha2_password auth (no cached ' +
-              'password): needs TLS (set UseTls) or the RSA exchange, not implemented');
+            { PLAINTEXT: the RSA public-key exchange. Ask for the key with one
+              byte, 0x02; the reply is the PEM. }
+            FState := mcRsaKeyRequest;
+            Result := MyFrame(ASeq + 1, #$02);
             Exit;
           end;
           { Over TLS: send the password NUL-terminated, framed, continuing the
@@ -272,6 +281,41 @@ begin
       Fail('unexpected MySQL auth reply');
       Exit;
     end;
+  end;
+
+  { ---- the RSA public key reply (plaintext full auth) ---- }
+  if FState = mcRsaKeyRequest then
+  begin
+    { AuthMoreData 0x02 then the PEM. Anything else is a refusal: an ERR, or a
+      different AuthMoreData we do not know how to answer. }
+    if AKind = mrError then
+    begin
+      MyParseError(Pkt, ErrInfo);
+      Fail(Format('MySQL refused the public-key request (%d): %s',
+        [ErrInfo.Code, ErrInfo.Message]));
+      Exit;
+    end;
+    if (AKind <> mrAuthMoreData) or (ALen < 2) then
+    begin
+      Fail('unexpected reply to the RSA public-key request');
+      Exit;
+    end;
+    { The 0x01 byte is the protocol marker; the PEM follows IMMEDIATELY. There
+      is no 0x02 - that was the request byte we sent. Verified against the live
+      server, where the reply's second byte is '-' from the PEM header. }
+    SetLength(PubKey, ALen - 1);
+    Move(PByte(AData + 1)^, PubKey[1], ALen - 1);
+    Obfus := MyRsaPasswordObfuscate(FConfig.Password,
+      @FScramble[0], FScrambleLen);
+    if not TlsRsaOaepEncryptSha1(PubKey, Obfus, Cipher, Err) then
+    begin
+      Fail('the RSA public-key exchange failed: ' + Err);
+      Exit;
+    end;
+    FSeq := ASeq + 1;
+    FState := mcAuthenticating;
+    Result := MyFrame(FSeq, Cipher);
+    Exit;
   end;
 
   { ---- the query exchange ---- }

@@ -9,11 +9,13 @@ unit Wirthy.MyClient;
   THE PROTOCOL IS PACKET-BY-PACKET, NOT STREAMED. Every reply is a whole
   packet; this loops recv → frame → feed until the result says myDone.
 
-  AUTH IS caching_sha2_password's FAST PATH ONLY. With a warm server cache it
-  finishes in one round trip (AuthMoreData 0x03). Without it the server demands
-  full authentication (0x04), which needs TLS or the RSA exchange — neither is
-  implemented, so the client FAILS with a named reason rather than hanging.
-  An empty password needs no scramble at all and always works.
+  AUTH COMPLETES ALL THREE WAYS. With a warm server cache it finishes in one
+  round trip (AuthMoreData 0x03). A cold cache demands full authentication
+  (0x04), and the client takes whichever path the transport allows: over TLS the
+  password goes down the secure channel, and over PLAINTEXT it is the RSA
+  public-key exchange (ask for the key, obfuscate the password with the
+  scramble, RSA-OAEP it). An empty password needs no scramble at all and always
+  works.
 
   See docs/research/mysql-two-protocols.md for why: MySQL 9.7 removed
   mysql_native_password, and its remaining default cannot authenticate over
@@ -75,6 +77,13 @@ type
       out AErr: string): Boolean;
     function FeedOne(ATimeoutMs: Integer; out AErr: string): TMyResultState;
     function Authenticate(out AError: string): Boolean;
+    { caching_sha2_password FULL auth over a PLAINTEXT socket: ask the server
+      for its RSA public key, obfuscate the password with the scramble, encrypt
+      under OAEP, and read the OK. ANextSeq is the sequence id the request must
+      carry (it continues the AuthMoreData packet). }
+    function FinishFullAuthOverRsa(ANextSeq: Byte;
+      const AScramble: array of Byte; AScrambleLen: Integer;
+      out AError: string): Boolean;
   public
     constructor Create(const AConfig: TMyClientConfig);
     destructor Destroy; override;
@@ -363,8 +372,8 @@ begin
 
   if Kind = akSha256Password then
   begin
-    AError := 'sha256_password needs TLS or the RSA public-key exchange, ' +
-      'which this client does not implement';
+    AError := 'sha256_password is not supported by this client ' +
+      '(it needs a TLS or RSA exchange this client does not perform for it)';
     Exit;
   end;
 
@@ -450,20 +459,24 @@ begin
       if (Pkt.Len >= 2) and (Pkt.Data[1] = $04) then
       begin
         FreeMem(Pkt.Data);
-        { FULL AUTH. Over TLS the client sends the password NUL-terminated and
-          the server reads it from the secure channel; without TLS this would
-          need the RSA public-key exchange, which is not implemented. }
+        { FULL AUTH. Two ways to finish, and which one we take depends on the
+          transport the server ALREADY sees:
+            - TLS: the password goes in the clear down the secure channel,
+              NUL-terminated.
+            - PLAINTEXT: the RSA public-key exchange. The server sends its
+              public key, and the password is XORed with the scramble and
+              RSA-OAEP encrypted with it. }
+        NextSeq := Pkt.Seq + 1;
         if FSession = nil then
         begin
-          AError := 'MySQL requires full caching_sha2_password authentication ' +
-            '(no cached password): needs TLS (set UseTls) or the RSA ' +
-            'public-key exchange, which this client does not implement';
-          Exit;
+          if not FinishFullAuthOverRsa(NextSeq, Scramble, Hs.ScrambleLen,
+            AError) then
+            Exit;
+          Exit(True);
         end;
         { FRAMED, with the NEXT sequence id: the AuthMoreData packet we just
           read had a sequence number, and the reply must continue it. A bare
           payload (no frame) earns Got packets out of order. }
-        NextSeq := Pkt.Seq + 1;
         if not SendAll(MyFrame(NextSeq, AnsiString(FConfig.Password) + #0)) then
         begin
           AError := 'cannot send the full-auth password';
@@ -474,21 +487,16 @@ begin
           AError := Err;
           Exit;
         end;
-        if Pkt.Data[0] = $00 then
-        begin
-          FreeMem(Pkt.Data);
-          Exit(True);
-        end;
+        Result := Pkt.Data[0] = $00;
         if Pkt.Data[0] = $FF then
         begin
           MyParseError(Pkt, AuthErr);
           AError := Format('MySQL full auth failed (%d): %s',
             [AuthErr.Code, AuthErr.Message]);
-          FreeMem(Pkt.Data);
-          Exit;
-        end;
+        end
+        else if Pkt.Data[0] <> $00 then
+          AError := 'unexpected reply after the full-auth password';
         FreeMem(Pkt.Data);
-        AError := 'unexpected reply after the full-auth password';
         Exit;
       end;
       FreeMem(Pkt.Data);
@@ -509,6 +517,90 @@ begin
       FreeMem(Pkt.Data);
       Exit;
     end;
+  end;
+end;
+
+function TMyClient.FinishFullAuthOverRsa(ANextSeq: Byte;
+  const AScramble: array of Byte; AScrambleLen: Integer;
+  out AError: string): Boolean;
+var
+  Err: string;
+  AuthErr: TMyError;
+  Obfus, PubKey, Cipher: AnsiString;
+  KeyReply, OkReply: TMyPacket;
+  CipherSeq: Byte;
+begin
+  Result := False;
+  AError := '';
+  { ---- 1. Ask for the server's RSA public key: ONE byte, 0x02. ---- }
+  if not SendAll(MyFrame(ANextSeq, #$02)) then
+  begin
+    AError := 'cannot send the public-key request';
+    Exit;
+  end;
+  if not ReadOnePacket(KeyReply, FConfig.QueryTimeoutMs, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  CipherSeq := KeyReply.Seq + 1;
+  try
+    { AuthMoreData 0x01 followed DIRECTLY by the PEM - there is no 0x02 marker
+      byte inside (the 0x02 was what we SENT to ask). Verified on the wire: the
+      reply's second byte is '-' from "-----BEGIN PUBLIC KEY-----". The 0x01 is
+      the protocol byte and not part of the key. }
+    if (KeyReply.Len < 2) or (KeyReply.Data[0] <> $01) then
+    begin
+      if KeyReply.Data[0] = $FF then
+      begin
+        MyParseError(KeyReply, AuthErr);
+        AError := Format('MySQL refused the public-key request (%d): %s',
+          [AuthErr.Code, AuthErr.Message]);
+      end
+      else
+        AError := 'unexpected reply to the public-key request';
+      Exit;
+    end;
+    SetLength(PubKey, KeyReply.Len - 1);
+    Move(PByte(KeyReply.Data + 1)^, PubKey[1], KeyReply.Len - 1);
+  finally
+    FreeMem(KeyReply.Data);
+  end;
+
+  { ---- 2. Obfuscate the password with the scramble, then RSA-OAEP it. ----
+    The XOR is NOT encryption: it exists so the password is never visible in a
+    decrypted buffer, and the server undoes it because it knows the scramble
+    from its own greeting. The RSA layer is what actually protects it. }
+  Obfus := MyRsaPasswordObfuscate(FConfig.Password,
+    @AScramble[0], AScrambleLen);
+  if not TlsRsaOaepEncryptSha1(PubKey, Obfus, Cipher, Err) then
+  begin
+    AError := 'the RSA public-key exchange failed: ' + Err;
+    Exit;
+  end;
+  if not SendAll(MyFrame(CipherSeq, Cipher)) then
+  begin
+    AError := 'cannot send the encrypted password';
+    Exit;
+  end;
+  if not ReadOnePacket(OkReply, FConfig.QueryTimeoutMs, Err) then
+  begin
+    AError := Err;
+    Exit;
+  end;
+  try
+    if OkReply.Data[0] = $00 then
+      Result := True
+    else if OkReply.Data[0] = $FF then
+    begin
+      MyParseError(OkReply, AuthErr);
+      AError := Format('MySQL full auth failed (%d): %s',
+        [AuthErr.Code, AuthErr.Message]);
+    end
+    else
+      AError := 'unexpected reply after the encrypted password';
+  finally
+    FreeMem(OkReply.Data);
   end;
 end;
 

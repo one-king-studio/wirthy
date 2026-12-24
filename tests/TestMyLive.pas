@@ -41,6 +41,7 @@ type
     procedure APreparedStatementBindsParameters;
     procedure ABoundParameterWithAQuoteSurvives;
     procedure ConnectOverTls;
+    procedure FullAuthOverPlaintextUsesTheRsaExchange;
   end;
 
 implementation
@@ -356,6 +357,59 @@ begin
   try
     AssertTrue('Open over TLS: ' + Err, C.Open(Err));
     AssertTrue('Query over TLS: ' + Err, C.Query('SELECT 1 AS one', R, Err));
+    AssertEquals('one row', 1, R.RowCount);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TMyLiveTest.FullAuthOverPlaintextUsesTheRsaExchange;
+var
+  C: TMyClient;
+  Cfg: TMyClientConfig;
+  Err: string;
+  R: TMyResult;
+  Rc: Integer;
+const
+  User = 'wirthy_rsa';
+  Pass = 'pencil';
+begin
+  Err := '';
+  EnsureServer;
+  if not FAvailable then begin Ignore('MySQL not available: ' + FSkipReason); Exit; end;
+
+  { A PASSWORD USER, and a COLD password cache.
+
+    Both are necessary: caching_sha2_password finishes in one round trip (0x03)
+    once the server has the password cached, and none of the RSA exchange runs.
+    FLUSH PRIVILEGES empties the cache - it is what makes the next connection
+    demand full auth.
+
+    The user is created here rather than assumed, so the test says what it needs
+    instead of depending on whatever happens to be in mysql.user. }
+  Rc := MyLiveSystem(PAnsiChar(AnsiString(
+    'mysql -h 127.0.0.1 -P 3306 -u root -e "CREATE USER IF NOT EXISTS ''' +
+    User + '''@''%'' IDENTIFIED BY ''' + Pass + '''; ' +
+    'GRANT ALL ON *.* TO ''' + User + '''@''%''; FLUSH PRIVILEGES;" ' +
+    '> /dev/null 2>&1')));
+  if Rc <> 0 then
+  begin
+    Ignore('cannot create the RSA test user (root access needed)');
+    Exit;
+  end;
+
+  Cfg := Config;
+  Cfg.User := User;
+  Cfg.Password := Pass;
+  { TLS OFF - that is the whole point. This is the plaintext path. }
+  Cfg.UseTls := False;
+  C := TMyClient.Create(Cfg);
+  try
+    AssertTrue('Open via the RSA public-key exchange: ' + Err, C.Open(Err));
+    { A QUERY, not only the handshake: the encrypted password has to be
+      ACCEPTED, and the only proof of that is a statement that returns a row. }
+    AssertTrue('Query after the RSA exchange: ' + Err,
+      C.Query('SELECT current_user() AS u', R, Err));
     AssertEquals('one row', 1, R.RowCount);
   finally
     C.Free;
