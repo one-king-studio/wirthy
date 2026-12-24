@@ -91,57 +91,24 @@ end;
 
 function TMyConnProtocol.OnData(const AIncoming: TSlice): TProtocolAction;
 var
-  Off, Guard: Integer;
-  Pkt: TMyPacket;
-  Err: string;
-  Outcome: TMyFrameOutcome;
   Out_: AnsiString;
 begin
   if FClosed then
     Exit(paClose);
 
-  if AIncoming.Len > 0 then
-  begin
-    SetLength(FInput, Length(FInput) + Integer(AIncoming.Len));
-    Move(AIncoming.P^, FInput[Length(FInput) - Integer(AIncoming.Len) + 1],
-      AIncoming.Len);
-  end;
-  if Length(FInput) = 0 then
-    Exit(paContinue);
-
+  { THE ADAPTER NO LONGER KNOWS ABOUT FRAMING OR TLS. `FeedBytes` takes
+    whatever the socket had - a whole packet, half a packet, TLS ciphertext -
+    and returns every byte to write. }
   try
-    Off := 1;
-    Guard := 0;
-    while (Off <= Length(FInput)) and (Guard < 1024) do
+    Out_ := FConn.FeedBytes(AIncoming.P, AIncoming.Len);
+    if Out_ <> '' then
     begin
-      Inc(Guard);
-      Outcome := MyReadPacket(PByte(PAnsiChar(FInput)) + Off - 1,
-        Length(FInput) - Off + 1, MyDefaultMaxPacket, Pkt, Err);
-      if Outcome = myNeedMore then
-        Break;
-      if Outcome <> myOk then
-      begin
-        FClosed := True;
-        Exit(paClose);
-      end;
-      Out_ := FConn.Feed(MyReplyKindOf(Pkt.Data[0]), Pkt.Data, Pkt.Len, Pkt.Seq);
-      if Out_ <> '' then
-      begin
-        if FOutLen = 0 then
-          FOutput := Out_
-        else
-          FOutput := Copy(FOutput, 1, FOutLen) + Out_;
-        FOutLen := Length(FOutput);
-      end;
-      Inc(Off, MyPacketFramedLength(Pkt.Len));
-      if FConn.State = mcFailed then
-      begin
-        FClosed := True;
-        Break;
-      end;
+      if FOutLen = 0 then
+        FOutput := Out_
+      else
+        FOutput := Copy(FOutput, 1, FOutLen) + Out_;
+      FOutLen := Length(FOutput);
     end;
-    if Off > 1 then
-      Delete(FInput, 1, Off - 1);
   except
     FClosed := True;
     Exit(paClose);
@@ -149,7 +116,6 @@ begin
 
   if FClosed or (FConn.State = mcFailed) then
     Exit(paClose);
-
   if (FOutLen > 0) or FResumed then
     Exit(paRespond);
   Result := paContinue;

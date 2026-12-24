@@ -25,12 +25,17 @@ unit Wirthy.MyConn;
 interface
 
 uses
-  SysUtils, Wirthy.MyProtocol, Wirthy.MyAuth, Wirthy.MyQuery;
+  SysUtils, Wirthy.NetTls, Wirthy.NetTlsClient, Wirthy.MyProtocol, Wirthy.MyAuth,
+  Wirthy.MyQuery, Wirthy.DbTls;
 
 type
   { Where the connection is. }
   TMyConnState = (
     mcGreeting,     { waiting for the server's v10 handshake }
+    { TLS: the SSLRequest is out; ciphertext is next (a TLS handshake). }
+    mcTlsRequest,
+    { TLS: the handshake is in flight; ciphertext in, ciphertext out. }
+    mcTlsHandshake,
     mcAuthenticating, { the handshake response is out, auth is in flight }
     mcReady,        { authenticated and idle }
     mcQuerySent,    { a query is in flight }
@@ -39,11 +44,17 @@ type
   TMyConnWake = procedure(ASlot: Integer) of object;
 
   TMyConnConfig = record
+    { For the TLS name check (SNI + certificate name) only. }
+    Host: string;
     User: string;
     Password: string;
     Database: string;
     Slot: Integer;
     Wake: TMyConnWake;
+    { Ask for TLS before the handshake response. REQUIRED for a password user
+      against a cold cache (caching_sha2_password full auth). }
+    UseTls: Boolean;
+    TlsPolicy: TTlsClientPolicy;
   end;
 
   TMyConn = class
@@ -58,7 +69,14 @@ type
     FScrambleLen: Integer;
     FAuthPlugin: string;
     FAuthKind: TMyAuthKind;
+    FTls: TDbTls;
+    FHs: TMyHandshake;
+    FTlsBuf: AnsiString;
+    FBytes: AnsiString;
+    FInPlainFeed: Boolean;
     procedure Fail(const AReason: string);
+    function FeedTls(AData: PByte; ALen: PtrUInt): AnsiString;
+    function HandshakeResponseBytes: AnsiString;
   public
     constructor Create(const AConfig: TMyConnConfig);
     destructor Destroy; override;
@@ -71,6 +89,11 @@ type
       response, or '' when nothing is due). Never blocks, never raises. }
     function Feed(AKind: TMyReplyKind; AData: PByte; ALen: Integer;
       ASeq: Byte): AnsiString;
+
+    { THE BYTE-LEVEL ENTRY POINT a reactor wants: feed whatever the socket had
+      (a whole packet, a partial one, TLS ciphertext) and get back every byte
+      to write. The caller never has to know whether TLS is on. }
+    function FeedBytes(AData: PByte; ALen: PtrUInt): AnsiString;
 
     { Submit a query (COM_QUERY). Returns the framed bytes to write. The caller
       PARKS; the wake fires when the exchange ends. Only legal in mcReady. }
@@ -95,11 +118,16 @@ begin
   FSeq := 0;
   FScrambleLen := 0;
   FAuthPlugin := '';
+  FTls := nil;
+  FTlsBuf := '';
+  FBytes := '';
+  FInPlainFeed := False;
   FResult := TMyQueryResult.Create;
 end;
 
 destructor TMyConn.Destroy;
 begin
+  FTls.Free;
   FResult.Free;
   inherited Destroy;
 end;
@@ -157,6 +185,7 @@ begin
     end;
     if Hs.AuthPluginName = '' then
       Hs.AuthPluginName := 'caching_sha2_password';
+    FHs := Hs;
     FAuthPlugin := Hs.AuthPluginName;
     for I := 0 to 19 do
       FScramble[I] := Hs.Scramble[I];
@@ -174,8 +203,17 @@ begin
       Exit;
     end;
     FAuthKind := Kind;
-    Resp := MyAuthResponse(Kind, FConfig.Password, @FScramble[0], FScrambleLen);
 
+    { ---- TLS: send the 32-byte SSLRequest INSTEAD of the response ---- }
+    if FConfig.UseTls then
+    begin
+      FSeq := 1;
+      FState := mcTlsRequest;
+      Result := MyFrame(1, MySslRequest);
+      Exit;
+    end;
+
+    Resp := MyAuthResponse(Kind, FConfig.Password, @FScramble[0], FScrambleLen);
     FSeq := 1;
     FState := mcAuthenticating;
     Result := MyFrame(1, MyHandshakeResponse(Hs, FConfig.User, FConfig.Database,
@@ -210,8 +248,16 @@ begin
         end;
         if (ALen >= 2) and (AData[1] = $04) then
         begin
-          Fail('MySQL requires full caching_sha2_password auth (no cached ' +
-            'password): needs TLS or the RSA exchange, not implemented');
+          if FTls = nil then
+          begin
+            Fail('MySQL requires full caching_sha2_password auth (no cached ' +
+              'password): needs TLS (set UseTls) or the RSA exchange, not implemented');
+            Exit;
+          end;
+          { Over TLS: send the password NUL-terminated, framed, continuing the
+            packet's sequence id. (The blocking client proved this works.) }
+          Result := FTls.WritePlain(MyFrame(ASeq + 1,
+            AnsiString(FConfig.Password) + #0));
           Exit;
         end;
         Fail('unexpected AuthMoreData from MySQL');
@@ -245,6 +291,101 @@ begin
     end;
     Exit;
   end;
+end;
+
+
+{ Send the handshake response ENCRYPTED (called once the TLS handshake is done). }
+function TMyConn.HandshakeResponseBytes: AnsiString;
+var
+  Resp: AnsiString;
+begin
+  Resp := MyAuthResponse(FAuthKind, FConfig.Password, @FScramble[0], FScrambleLen);
+  Result := MyHandshakeResponse(FHs, FConfig.User, FConfig.Database,
+    FAuthPlugin, Resp);
+end;
+
+{ Ciphertext in, ciphertext out. }
+function TMyConn.FeedTls(AData: PByte; ALen: PtrUInt): AnsiString;
+var
+  Err: string;
+  Plain: AnsiString;
+begin
+  Result := FTls.FeedCipher(AData, ALen, Err);
+  if Err <> '' then
+  begin
+    Fail('TLS: ' + Err);
+    Exit;
+  end;
+  if not FTls.HandshakeDone then
+  begin
+    FState := mcTlsHandshake;
+    Exit;
+  end;
+  { The handshake just completed: send the handshake response ENCRYPTED. }
+  if FState = mcTlsHandshake then
+  begin
+    FSeq := 3;
+    FState := mcAuthenticating;
+    Result := Result + FTls.WritePlain(MyFrame(3,
+      MyHandshakeResponse(FHs, FConfig.User, FConfig.Database,
+        FAuthPlugin, MyAuthResponse(FAuthKind, FConfig.Password,
+        @FScramble[0], FScrambleLen))));
+  end;
+  Plain := FTls.ReadPlain;
+  if Length(Plain) = 0 then
+    Exit;
+  FTlsBuf := FTlsBuf + Plain;
+  { feed the plaintext packets to the ordinary Feed path }
+  FInPlainFeed := True;
+  try
+    Result := Result + FTls.WritePlain(Feed(mrRow,
+      PByte(PAnsiChar(FTlsBuf)), Length(FTlsBuf), 0));
+  finally
+    FInPlainFeed := False;
+  end;
+  FTlsBuf := '';
+end;
+
+function TMyConn.FeedBytes(AData: PByte; ALen: PtrUInt): AnsiString;
+var
+  Pkt: TMyPacket;
+  Err, Out_: string;
+  Outcome: TMyFrameOutcome;
+  Off: Integer;
+begin
+  Result := '';
+  if (AData <> nil) and (ALen > 0) then
+  begin
+    SetLength(FBytes, Length(FBytes) + Integer(ALen));
+    Move(AData^, FBytes[Length(FBytes) - Integer(ALen) + 1], ALen);
+  end;
+
+  { While the stream is encrypted, the whole slice belongs to the TLS session. }
+  if (FTls <> nil) and (not FInPlainFeed) then
+  begin
+    Out_ := FeedTls(PByte(PAnsiChar(FBytes)), PtrUInt(Length(FBytes)));
+    FBytes := '';
+    if Out_ <> '' then
+      Result := Result + Out_;
+    Exit;
+  end;
+
+  Off := 1;
+  repeat
+    if Off > Length(FBytes) then
+      Break;
+    Outcome := MyReadPacket(PByte(PAnsiChar(FBytes)) + Off - 1,
+      Length(FBytes) - Off + 1, MyDefaultMaxPacket, Pkt, Err);
+    if Outcome <> myOk then
+      Break;
+    Out_ := Feed(MyReplyKindOf(Pkt.Data[0]), Pkt.Data, Pkt.Len, Pkt.Seq);
+    Result := Result + Out_;
+    Inc(Off, MyPacketFramedLength(Pkt.Len));
+    if FState = mcFailed then
+      Break;
+  until False;
+  if Off > 1 then
+    Delete(FBytes, 1, Off - 1);
 end;
 
 function TMyConn.Query(const ASql: string): AnsiString;

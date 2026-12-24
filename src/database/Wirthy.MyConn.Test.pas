@@ -94,6 +94,8 @@ var
   Cfg: TMyConnConfig;
 begin
   FWakeLog := '';
+  Cfg.UseTls := False;
+  Cfg.Host := '';
   Cfg.User := 'root';
   Cfg.Password := '';
   Cfg.Database := '';

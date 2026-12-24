@@ -67,6 +67,8 @@ procedure TMyConnProtocolTest.SetUp;
 var
   Cfg: TMyConnConfig;
 begin
+  Cfg.UseTls := False;
+  Cfg.Host := '';
   Cfg.User := 'root';
   Cfg.Password := '';
   Cfg.Database := '';

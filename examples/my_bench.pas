@@ -175,6 +175,8 @@ begin
   Cfg := DefaultMyClientConfig;
   Cfg.Host := AHost;
   Cfg.Port := APort;
+  Cfg.UseTls := False;
+  Cfg.Host := '';
   Cfg.User := AUser;
   Cfg.Password := APass;
   C := TMyClient.Create(Cfg);
@@ -354,7 +356,9 @@ begin
     begin
       MyPeers[I].Fd := MyConnects[I].C.TakeSocket;
       SetNonBlocking(MyPeers[I].Fd);
-      Cfg.User := AUser;
+      Cfg.UseTls := False;
+  Cfg.Host := '';
+  Cfg.User := AUser;
       Cfg.Password := APass;
       Cfg.Database := '';
       Cfg.Slot := I + 1;
