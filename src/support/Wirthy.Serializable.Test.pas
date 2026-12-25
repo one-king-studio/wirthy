@@ -14,7 +14,7 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  Wirthy.Arena, Wirthy.Serializable, Wirthy.Resp;
+  Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.Resp;
 
 type
   TSerializableTest = class(TTestCase)
@@ -59,6 +59,14 @@ type
     { The arena accounting the SPEC publishes. }
     procedure ChunkBytesAccountsForTheInlineFirstItem;
     procedure ValueChainBytesMatchesGeometricGrowth;
+
+    { ValueCopy: the deep copy a frame that OWNS values needs. }
+    procedure ValueCopyCopiesAScalar;
+    procedure ValueCopyCopiesBytesIntoTheDestination;
+    procedure ValueCopyCopiesAViewIntoOwnedBytes;
+    procedure ValueCopyCopiesANestedAggregate;
+    procedure ValueCopySurvivesTheSourceArenaBeingReset;
+    procedure ValueCopyOfAnEmptyAggregateKeepsItsKind;
   end;
 
 implementation
@@ -450,6 +458,139 @@ begin
   AssertEquals('5 items', ChunkBytes(4) + ChunkBytes(8), ValueChainBytes(5));
   AssertEquals('13 items', ChunkBytes(4) + ChunkBytes(8) + ChunkBytes(16),
     ValueChainBytes(13));
+end;
+
+procedure TSerializableTest.ValueCopyCopiesAScalar;
+var
+  V, C: TSerializable;
+begin
+  { A scalar has no pointer in its variant arm, so the copy is the record. }
+  V := ValueInt64(-77);
+  C := ValueCopy(@FArena, V);
+  AssertEquals('kind', Ord(vkInt64), Ord(C.Kind));
+  AssertEquals('value', Int64(-77), C.Int64Val);
+
+  V := ValueDouble(2.5);
+  C := ValueCopy(@FArena, V);
+  AssertEquals('double', 2.5, C.DoubleVal);
+
+  V := ValueBool(True);
+  C := ValueCopy(@FArena, V);
+  AssertTrue('bool', C.BoolVal);
+
+  C := ValueCopy(@FArena, ValueNull);
+  AssertEquals('null', Ord(vkNull), Ord(C.Kind));
+end;
+
+procedure TSerializableTest.ValueCopyCopiesBytesIntoTheDestination;
+var
+  V, C: TSerializable;
+begin
+  V := ValueBytesOf(@FArena, 'pencil');
+  C := ValueCopy(@FArena, V);
+  AssertEquals('same kind', Ord(vkBytes), Ord(C.Kind));
+  AssertEquals('same length', PtrUInt(6), C.DataLen);
+  AssertTrue('the bytes are the same', SliceText(SliceOf(C.Data, C.DataLen)) = 'pencil');
+  { IT IS A COPY, not the same pointer. }
+  AssertTrue('a different allocation', PtrUInt(C.Data) <> PtrUInt(V.Data));
+end;
+
+procedure TSerializableTest.ValueCopyCopiesAViewIntoOwnedBytes;
+var
+  S: AnsiString;
+  V, C: TSerializable;
+begin
+  { A VIEW (ValueBytesView) has no arena behind it. Copying it must make the
+    copy OWN its bytes - that is what makes a row safe to move out of the frame
+    it came from. }
+  S := 'viewed bytes';
+  V := ValueBytesView(PByte(PAnsiChar(S)), PtrUInt(Length(S)));
+  C := ValueCopy(@FArena, V);
+  AssertEquals('length', PtrUInt(Length(S)), C.DataLen);
+  AssertTrue('same text', SliceText(SliceOf(C.Data, C.DataLen)) = 'viewed bytes');
+  AssertTrue('and it is the arena copy, not the view', PtrUInt(C.Data) <> PtrUInt(V.Data));
+  { Clear the source: the copy must be unaffected. }
+  S := '';
+  AssertTrue('still intact after the source is cleared',
+    SliceText(SliceOf(C.Data, C.DataLen)) = 'viewed bytes');
+end;
+
+procedure TSerializableTest.ValueCopyCopiesANestedAggregate;
+var
+  Outer, Inner, C, Item: TSerializable;
+  State: PSerializableChunk;
+  Idx: Integer;
+  N: Integer;
+begin
+  { A map of an array of strings: the copy must be deep - the inner aggregate
+    and its strings are all in the destination. }
+  Outer := ValueAggregate(vkMap);
+  ValueAppend(@FArena, Outer, ValueString(@FArena, 'rows'));
+  Inner := ValueAggregate(vkArray);
+  ValueAppend(@FArena, Inner, ValueBytesOf(@FArena, 'a'));
+  ValueAppend(@FArena, Inner, ValueBytesOf(@FArena, 'bb'));
+  ValueAppend(@FArena, Outer, Inner);
+
+  C := ValueCopy(@FArena, Outer);
+  AssertEquals('kind', Ord(vkMap), Ord(C.Kind));
+  AssertEquals('same item count', 2, C.Total);
+
+  { Walk the copy: the array and its two strings must all be there. }
+  State := nil; Idx := 0; N := 0;
+  while ValueNext(C, State, Idx, Item) do
+  begin
+    Inc(N);
+    if N = 2 then
+    begin
+      AssertEquals('the inner array survived', Ord(vkArray), Ord(Item.Kind));
+      AssertEquals('with both items', 2, Item.Total);
+    end;
+  end;
+  AssertEquals('the map has 2 items', 2, N);
+end;
+
+procedure TSerializableTest.ValueCopySurvivesTheSourceArenaBeingReset;
+var
+  Src: TArena;
+  V, C: TSerializable;
+  Item: TSerializable;
+  State: PSerializableChunk;
+  Idx: Integer;
+begin
+  { THE REASON ValueCopy EXISTS: an arena is bulk-free. After the source is
+    reset - or Done - the copy in the destination must still read. }
+  Src.Init(4096, False);
+  try
+    V := ValueAggregate(vkArray);
+    ValueAppend(@Src, V, ValueBytesOf(@Src, 'first'));
+    ValueAppend(@Src, V, ValueBytesOf(@Src, 'second'));
+
+    C := ValueCopy(@FArena, V);
+    Src.Reset;
+    { Also scribble over the freed block so a stale pointer reads garbage. }
+    FillChar(Src.Base^, 64, $FF);
+
+    State := nil; Idx := 0;
+    AssertTrue('item 1', ValueNext(C, State, Idx, Item));
+    AssertTrue('first survived', SliceText(SliceOf(Item.Data, Item.DataLen)) = 'first');
+    AssertTrue('item 2', ValueNext(C, State, Idx, Item));
+    AssertTrue('second survived', SliceText(SliceOf(Item.Data, Item.DataLen)) = 'second');
+  finally
+    Src.Done;
+  end;
+end;
+
+procedure TSerializableTest.ValueCopyOfAnEmptyAggregateKeepsItsKind;
+var
+  V, C: TSerializable;
+begin
+  { An empty aggregate has no chain; the copy must still be the same kind and
+    empty - not nil and not something else. }
+  V := ValueAggregate(vkMap);
+  C := ValueCopy(@FArena, V);
+  AssertEquals('kind', Ord(vkMap), Ord(C.Kind));
+  AssertEquals('no items', 0, C.Total);
+  AssertTrue('no chain', C.Head = nil);
 end;
 
 initialization

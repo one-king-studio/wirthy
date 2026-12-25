@@ -170,6 +170,28 @@ type
   { The item at APos, or False when out of range. O(n): the chain has no index. }
   function ValueAt(const AList: TSerializable; APos: Integer; out AItem: TSerializable): Boolean;
 
+  { A DEEP COPY of AValue into AArena.
+
+    A scalar copies by value. A string-shaped value copies its BYTES (a view,
+    made by ValueBytesView, therefore becomes owned). An aggregate copies its
+    whole chunk chain and then every item in it - recursively - so a nested map
+    of arrays of strings is a genuine second copy, not a shared graph.
+
+    WHY IT EXISTS. TArena is bulk-free: a value built in one arena cannot outlive
+    it. Anything that OWNS values it did not build - a data frame fed from a
+    query's arena, a cache of decoded documents - has to move them, and there was
+    no way to do that: `ValueBytes` copies one string, nothing copied a graph.
+
+    A VIEW IS COPIED TOO, deliberately: a vkBytes whose Data points at a caller's
+    buffer becomes a value that owns its bytes. That is what makes it safe to copy
+    a row out of the frame the row came from.
+
+    The copy is a plain recursion with no depth guard: the value model has no
+    cycles (there are no refcounts, and no constructor can build one), so the only
+    bound is how deep the caller built the value. That is the same bet ValueNext
+    and the codecs make. }
+  function ValueCopy(AArena: PArena; const AValue: TSerializable): TSerializable;
+
   { True for the four aggregate kinds. }
   function ValueIsAggregate(AKind: TSerializableKind): Boolean;
   { True for the six string-shaped kinds. }
@@ -457,6 +479,42 @@ begin
       Exit(True);
     end;
     Inc(Seen);
+  end;
+end;
+
+function ValueCopy(AArena: PArena; const AValue: TSerializable): TSerializable;
+var
+  State: PSerializableChunk;
+  Idx: Integer;
+  Item, Copied: TSerializable;
+begin
+  { SCALARS COPY BY VALUE: the record has no pointer in those arms. }
+  case AValue.Kind of
+    vkNull, vkBool, vkInt64, vkDouble:
+      Exit(AValue);
+
+    vkBytes, vkSimpleString, vkSimpleError, vkBlobError, vkVerbatim, vkBignum:
+      { A string-shaped value copies its bytes - including a VIEW, so the copy
+        owns them. ValueKindOf allocates nothing for a zero length and returns
+        the same kind, which is exactly the behaviour wanted here. }
+      Exit(ValueKindOf(AArena, AValue.Kind, AValue.Data, AValue.DataLen));
+
+    vkArray, vkSet, vkMap, vkPush:
+      ;
+  end;
+
+  { AN AGGREGATE copies its chain item by item, recursively. The shape is
+    rebuilt by appending, so a copied aggregate has the same kind and the same
+    Total - and its chunks land in the DESTINATION arena, never shared. }
+  Result := ValueAggregate(AValue.Kind);
+  if AValue.Head = nil then
+    Exit;
+  State := nil;
+  Idx := 0;
+  while ValueNext(AValue, State, Idx, Item) do
+  begin
+    Copied := ValueCopy(AArena, Item);
+    ValueAppend(AArena, Result, Copied);
   end;
 end;
 
