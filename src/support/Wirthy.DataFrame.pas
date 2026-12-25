@@ -33,7 +33,7 @@ unit Wirthy.DataFrame;
 interface
 
 uses
-  SysUtils, Wirthy.Arena, Wirthy.Serializable;
+  SysUtils, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable;
 
 type
   { Raised when a frame operation is given something it cannot accept - a
@@ -59,6 +59,12 @@ type
     { True when the frame has a column of this name. }
     function Has(const AName: string): Boolean;
   end;
+
+  { A PREDICATE over one row; True = keep. }
+  TRowPredicate = function(const ARow: TRowView): Boolean of object;
+
+  { A DERIVED VALUE from one row. }
+  TRowFn = function(const ARow: TRowView): TSerializable of object;
 
   TDataFrame = class
   private
@@ -96,9 +102,100 @@ type
     { O(1) per field: the cell comes straight from its column array. }
     function Cell(ACol, ARow: Integer): TSerializable;
     function Row(AIndex: Integer): TRowView;
+
+    { ---- the transforms: each returns a NEW frame, the source is intact ---- }
+    function Filter(const APred: TRowPredicate): TDataFrame;
+    function Select(const ACols: array of string): TDataFrame;
+    function Drop(const ACols: array of string): TDataFrame;
+    function Rename(const AFrom, ATo: string): TDataFrame;
+    function Derive(const AName: string; const AFn: TRowFn;
+      AKind: TColumnKind = ckAny): TDataFrame;
+    function Cast(const ACol: string; ATo: TColumnKind): TDataFrame;
+    function FillNull(const ACol: string; const AFill: TSerializable): TDataFrame;
+    function Limit(AMax: Integer): TDataFrame;
   end;
 
 implementation
+
+{ Convert ONE cell to ATo. A value that cannot be converted becomes vkNull -
+  the row count is preserved and the failure is visible in the cell. Text is
+  allocated in AArena because a converted number has to live somewhere. }
+function ConvertValue(AArena: PArena; const V: TSerializable;
+  ATo: TColumnKind): TSerializable;
+var
+  S: AnsiString;
+  Code: Integer;
+  I64: Int64;
+  D: Double;
+begin
+  Result := ValueNull;
+  if V.Kind = vkNull then
+    Exit;
+  case ATo of
+    ckAny: Exit(ValueNull);
+
+    ckInt64:
+      case V.Kind of
+        vkInt64: Exit(V);
+        vkDouble: Exit(ValueInt64(Trunc(V.DoubleVal)));
+        vkBool: if V.BoolVal then Exit(ValueInt64(1)) else Exit(ValueInt64(0));
+        vkBytes, vkSimpleString, vkSimpleError, vkBlobError, vkVerbatim, vkBignum:
+          begin
+            SetString(S, PAnsiChar(V.Data), V.DataLen);
+            Val(string(S), I64, Code);
+            if Code = 0 then
+              Exit(ValueInt64(I64));
+          end;
+      else
+        Exit(ValueNull);   { an aggregate has no int64 form }
+      end;
+
+    ckDouble:
+      case V.Kind of
+        vkDouble: Exit(V);
+        vkInt64: Exit(ValueDouble(V.Int64Val));
+        vkBytes, vkSimpleString, vkSimpleError, vkBlobError, vkVerbatim, vkBignum:
+          begin
+            SetString(S, PAnsiChar(V.Data), V.DataLen);
+            Val(string(S), D, Code);
+            if Code = 0 then
+              Exit(ValueDouble(D));
+          end;
+      else
+        Exit(ValueNull);
+      end;
+
+    ckBool:
+      case V.Kind of
+        vkBool: Exit(V);
+        vkInt64: Exit(ValueBool(V.Int64Val <> 0));
+        vkBytes, vkSimpleString, vkSimpleError, vkBlobError, vkVerbatim, vkBignum:
+          begin
+            SetString(S, PAnsiChar(V.Data), V.DataLen);
+            if (string(S) = 't') or (string(S) = 'true') or (string(S) = '1') then
+              Exit(ValueBool(True));
+            if (string(S) = 'f') or (string(S) = 'false') or (string(S) = '0') then
+              Exit(ValueBool(False));
+          end;
+      else
+        Exit(ValueNull);
+      end;
+
+    ckText:
+      case V.Kind of
+        vkBytes, vkSimpleString, vkSimpleError, vkBlobError, vkVerbatim, vkBignum:
+          Exit(V);
+        vkInt64: Exit(ValueBytesOf(AArena, AnsiString(IntToStr(V.Int64Val))));
+        vkDouble: Exit(ValueBytesOf(AArena, AnsiString(FloatToStr(V.DoubleVal))));
+        vkBool: if V.BoolVal then
+            Exit(ValueBytesOf(AArena, 'true'))
+          else
+            Exit(ValueBytesOf(AArena, 'false'));
+      else
+        Exit(ValueNull);
+      end;
+  end;
+end;
 
 procedure TDataFrame.Fail(const AMsg: string);
 begin
@@ -264,6 +361,256 @@ end;
 function TRowView.Has(const AName: string): Boolean;
 begin
   Result := Frame.ColIndex(AName) >= 0;
+end;
+
+{ ---- the transforms: each builds a NEW frame; the source is never touched ---- }
+
+function TDataFrame.Filter(const APred: TRowPredicate): TDataFrame;
+var
+  I, C: Integer;
+  Row: array of TSerializable;
+begin
+  Result := TDataFrame.Create;
+  try
+    for C := 0 to ColumnCount - 1 do
+      Result.AddColumn(FColNames[C], FColKinds[C]);
+    SetLength(Row, ColumnCount);
+    for I := 0 to FRows - 1 do
+      if APred(Self.Row(I)) then
+      begin
+        for C := 0 to ColumnCount - 1 do
+          Row[C] := FCells[C][I];
+        { AddRow COPIES into the new frame's arena, so nothing is shared with
+          the source and the source may be freed. }
+        Result.AddRow(Row);
+      end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+function TDataFrame.Select(const ACols: array of string): TDataFrame;
+var
+  I, J: Integer;
+  Ord_: array of Integer;
+  Row: array of TSerializable;
+begin
+  Result := TDataFrame.Create;
+  try
+    SetLength(Ord_, Length(ACols));
+    for J := 0 to High(ACols) do
+    begin
+      Ord_[J] := ColIndex(ACols[J]);
+      if Ord_[J] < 0 then
+        Fail('DataFrame.Select: no column named "' + ACols[J] + '"');
+      Result.AddColumn(FColNames[Ord_[J]], FColKinds[Ord_[J]]);
+    end;
+    SetLength(Row, Length(ACols));
+    for I := 0 to FRows - 1 do
+    begin
+      for J := 0 to High(ACols) do
+        Row[J] := FCells[Ord_[J]][I];
+      Result.AddRow(Row);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+function TDataFrame.Drop(const ACols: array of string): TDataFrame;
+var
+  DropIt: array of Boolean;
+  I, C, J: Integer;
+  Row: array of TSerializable;
+  Kept: Integer;
+begin
+  Result := TDataFrame.Create;
+  try
+    SetLength(DropIt, ColumnCount);
+    for C := 0 to ColumnCount - 1 do
+      DropIt[C] := False;
+    for J := 0 to High(ACols) do
+    begin
+      C := ColIndex(ACols[J]);
+      if C < 0 then
+        Fail('DataFrame.Drop: no column named "' + ACols[J] + '"');
+      DropIt[C] := True;
+    end;
+    Kept := 0;
+    for C := 0 to ColumnCount - 1 do
+      if not DropIt[C] then
+      begin
+        Result.AddColumn(FColNames[C], FColKinds[C]);
+        Inc(Kept);
+      end;
+    SetLength(Row, Kept);
+    for I := 0 to FRows - 1 do
+    begin
+      Kept := 0;
+      for C := 0 to ColumnCount - 1 do
+        if not DropIt[C] then
+        begin
+          Row[Kept] := FCells[C][I];
+          Inc(Kept);
+        end;
+      Result.AddRow(Row);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+function TDataFrame.Rename(const AFrom, ATo: string): TDataFrame;
+var
+  From_: Integer;
+  I, C: Integer;
+  Row: array of TSerializable;
+begin
+  From_ := ColIndex(AFrom);
+  if From_ < 0 then
+    Fail('DataFrame.Rename: no column named "' + AFrom + '"');
+  if (ColIndex(ATo) >= 0) and (ATo <> AFrom) then
+    Fail('DataFrame.Rename: a column named "' + ATo + '" already exists');
+
+  Result := TDataFrame.Create;
+  try
+    for C := 0 to ColumnCount - 1 do
+      if C = From_ then
+        Result.AddColumn(ATo, FColKinds[C])
+      else
+        Result.AddColumn(FColNames[C], FColKinds[C]);
+    SetLength(Row, ColumnCount);
+    for I := 0 to FRows - 1 do
+    begin
+      for C := 0 to ColumnCount - 1 do
+        Row[C] := FCells[C][I];
+      Result.AddRow(Row);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+function TDataFrame.Derive(const AName: string; const AFn: TRowFn;
+  AKind: TColumnKind): TDataFrame;
+var
+  I, C, N: Integer;
+  Row: array of TSerializable;
+  Val: TSerializable;
+begin
+  Result := TDataFrame.Create;
+  try
+    for C := 0 to ColumnCount - 1 do
+      Result.AddColumn(FColNames[C], FColKinds[C]);
+    Result.AddColumn(AName, AKind);
+    N := ColumnCount + 1;
+    SetLength(Row, N);
+    for I := 0 to FRows - 1 do
+    begin
+      for C := 0 to ColumnCount - 1 do
+        Row[C] := FCells[C][I];
+      Val := AFn(Self.Row(I));
+      Row[N - 1] := Val;
+      Result.AddRow(Row);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+function TDataFrame.Cast(const ACol: string; ATo: TColumnKind): TDataFrame;
+var
+  C, I, J: Integer;
+  Row: array of TSerializable;
+begin
+  C := ColIndex(ACol);
+  if C < 0 then
+    Fail('DataFrame.Cast: no column named "' + ACol + '"');
+
+  Result := TDataFrame.Create;
+  try
+    for J := 0 to ColumnCount - 1 do
+      if J = C then
+        Result.AddColumn(FColNames[J], ATo)
+      else
+        Result.AddColumn(FColNames[J], FColKinds[J]);
+    SetLength(Row, ColumnCount);
+    for I := 0 to FRows - 1 do
+    begin
+      for J := 0 to ColumnCount - 1 do
+        Row[J] := FCells[J][I];
+      { The converted value is built in the DESTINATION's arena when the target
+        is text; AddRow then copies it once more. A value that will not convert
+        becomes vkNull and the row count is preserved. }
+      Row[C] := ConvertValue(@Result.FArena, FCells[C][I], ATo);
+      Result.AddRow(Row);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+function TDataFrame.FillNull(const ACol: string;
+  const AFill: TSerializable): TDataFrame;
+var
+  C, I, J: Integer;
+  Row: array of TSerializable;
+begin
+  C := ColIndex(ACol);
+  if C < 0 then
+    Fail('DataFrame.FillNull: no column named "' + ACol + '"');
+
+  Result := TDataFrame.Create;
+  try
+    for J := 0 to ColumnCount - 1 do
+      Result.AddColumn(FColNames[J], FColKinds[J]);
+    SetLength(Row, ColumnCount);
+    for I := 0 to FRows - 1 do
+    begin
+      for J := 0 to ColumnCount - 1 do
+        Row[J] := FCells[J][I];
+      if Row[C].Kind = vkNull then
+        Row[C] := AFill;
+      Result.AddRow(Row);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
+end;
+
+function TDataFrame.Limit(AMax: Integer): TDataFrame;
+var
+  I, C, N: Integer;
+  Row: array of TSerializable;
+begin
+  if AMax < 0 then
+    AMax := 0;
+  N := FRows;
+  if N > AMax then
+    N := AMax;
+
+  Result := TDataFrame.Create;
+  try
+    for C := 0 to ColumnCount - 1 do
+      Result.AddColumn(FColNames[C], FColKinds[C]);
+    SetLength(Row, ColumnCount);
+    for I := 0 to N - 1 do
+    begin
+      for C := 0 to ColumnCount - 1 do
+        Row[C] := FCells[C][I];
+      Result.AddRow(Row);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
 end;
 
 end.

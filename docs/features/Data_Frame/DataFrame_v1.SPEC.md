@@ -195,6 +195,14 @@ holds `TSerializable` cells in its arena safe.
 
 ## The transforms
 
+**A CALLER MUST FREE EACH STAGE — THERE IS NO FLUENT CHAIN.** Every transform
+returns a NEW `TDataFrame`, so `F.Filter(p).Derive(...).Select(...)` (or
+reassigning one variable) leaks every intermediate frame. The leak gate caught
+exactly that in the first version of the chain test. Held and freed one at a
+time (`S1 := F.Filter(p); S2 := S1.Derive(...); ... finally S2.Free; S1.Free`),
+a chain is correct. A fluent authoring form would need an owned-chain helper
+(a builder that frees the intermediates) — named here, not in v1.
+
 Each is a **new frame**; the source is untouched. This is what makes
 `df.Filter(p).Select([...])` readable and a frame safe to keep.
 
