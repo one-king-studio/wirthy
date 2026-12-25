@@ -19,7 +19,7 @@ uses
   { COLOCATED unit tests: `src/<lib>/<Unit>.Test.pas` beside the unit it
     tests, with a dotted unit name. A single-library test lives here. }
   Wirthy.Version.Test, Wirthy.Arena.Test, Wirthy.Slice.Test, Wirthy.Serializable.Test,
-  Wirthy.DataFrame.Test,
+  Wirthy.DataFrame.Test, Wirthy.Transform.Test,
   Wirthy.Resp.Test, Wirthy.Json.Test, Wirthy.Toml.Test,
   Wirthy.Hash.Test, Wirthy.Base64.Test, Wirthy.PgProtocol.Test, Wirthy.PgAuth.Test,
   Wirthy.PgQuery.Test, Wirthy.DbPool.Test, Wirthy.PgConn.Test,
