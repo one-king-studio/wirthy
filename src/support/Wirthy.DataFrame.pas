@@ -76,6 +76,8 @@ type
     FCells: array of array of TSerializable;
     FRows: Integer;
     procedure Fail(const AMsg: string);
+    { The column ordinal, or a named error - for the accumulators and casts. }
+    function MustFind(const ACol: string): Integer;
   public
     constructor Create;
     destructor Destroy; override;
@@ -113,6 +115,15 @@ type
     function Cast(const ACol: string; ATo: TColumnKind): TDataFrame;
     function FillNull(const ACol: string; const AFill: TSerializable): TDataFrame;
     function Limit(AMax: Integer): TDataFrame;
+
+    { ---- the accumulators: one TSerializable scalar each ---- }
+    function Count: Int64;
+    function Sum(const ACol: string): TSerializable;
+    function Min(const ACol: string): TSerializable;
+    function Max(const ACol: string): TSerializable;
+    function Mean(const ACol: string): TSerializable;
+    function Any(const APred: TRowPredicate): Boolean;
+    function All(const APred: TRowPredicate): Boolean;
   end;
 
 implementation
@@ -611,6 +622,199 @@ begin
     Result.Free;
     raise;
   end;
+end;
+
+{ ---- the accumulators: one TSerializable scalar each ---- }
+
+function TDataFrame.Count: Int64;
+begin
+  Result := FRows;
+end;
+
+{ The column ordinal, or a NAMED error - an accumulator on a missing column is a
+  caller mistake, not a silent zero. }
+function TDataFrame.MustFind(const ACol: string): Integer;
+begin
+  Result := ColIndex(ACol);
+  if Result < 0 then
+    Fail('DataFrame: no column named "' + ACol + '"');
+end;
+
+{ Sum is numeric: an int64 column sums to vkInt64, a double column to vkDouble.
+  Summing text is a caller mistake and raises. }
+function TDataFrame.Sum(const ACol: string): TSerializable;
+var
+  C, I: Integer;
+  I64: Int64;
+  D: Double;
+  K: TColumnKind;
+begin
+  C := MustFind(ACol);
+  K := ColumnKind(C);
+  if (K = ckText) or (K = ckBool) then
+    Fail('DataFrame.Sum: "' + ACol + '" is not a numeric column');
+  if K = ckDouble then
+  begin
+    D := 0;
+    for I := 0 to FRows - 1 do
+      if FCells[C][I].Kind = vkDouble then
+        D := D + FCells[C][I].DoubleVal
+      else if FCells[C][I].Kind = vkInt64 then
+        D := D + FCells[C][I].Int64Val;
+    Exit(ValueDouble(D));
+  end;
+  I64 := 0;
+  for I := 0 to FRows - 1 do
+    if FCells[C][I].Kind = vkInt64 then
+      I64 := I64 + FCells[C][I].Int64Val;
+  Result := ValueInt64(I64);
+end;
+
+function TDataFrame.Min(const ACol: string): TSerializable;
+var
+  C, I: Integer;
+  Seen: Boolean;
+  BestI: Int64;
+  BestD: Double;
+  K: TColumnKind;
+  V: TSerializable;
+begin
+  C := MustFind(ACol);
+  K := ColumnKind(C);
+  Seen := False;
+  BestI := 0;
+  BestD := 0;
+  for I := 0 to FRows - 1 do
+  begin
+    V := FCells[C][I];
+    if V.Kind = vkNull then
+      Continue;
+    if K = ckDouble then
+    begin
+      if V.Kind = vkDouble then
+      begin
+        if (not Seen) or (V.DoubleVal < BestD) then
+          BestD := V.DoubleVal;
+        Seen := True;
+      end
+      else if V.Kind = vkInt64 then
+      begin
+        if (not Seen) or (V.Int64Val < BestD) then
+          BestD := V.Int64Val;
+        Seen := True;
+      end;
+    end
+    else if V.Kind = vkInt64 then
+    begin
+      if (not Seen) or (V.Int64Val < BestI) then
+        BestI := V.Int64Val;
+      Seen := True;
+    end;
+  end;
+  if not Seen then
+    Exit(ValueNull);
+  if K = ckDouble then
+    Result := ValueDouble(BestD)
+  else
+    Result := ValueInt64(BestI);
+end;
+
+function TDataFrame.Max(const ACol: string): TSerializable;
+var
+  C, I: Integer;
+  Seen: Boolean;
+  BestI: Int64;
+  BestD: Double;
+  K: TColumnKind;
+  V: TSerializable;
+begin
+  C := MustFind(ACol);
+  K := ColumnKind(C);
+  Seen := False;
+  BestI := 0;
+  BestD := 0;
+  for I := 0 to FRows - 1 do
+  begin
+    V := FCells[C][I];
+    if V.Kind = vkNull then
+      Continue;
+    if K = ckDouble then
+    begin
+      if V.Kind = vkDouble then
+      begin
+        if (not Seen) or (V.DoubleVal > BestD) then
+          BestD := V.DoubleVal;
+        Seen := True;
+      end
+      else if V.Kind = vkInt64 then
+      begin
+        if (not Seen) or (V.Int64Val > BestD) then
+          BestD := V.Int64Val;
+        Seen := True;
+      end;
+    end
+    else if V.Kind = vkInt64 then
+    begin
+      if (not Seen) or (V.Int64Val > BestI) then
+        BestI := V.Int64Val;
+      Seen := True;
+    end;
+  end;
+  if not Seen then
+    Exit(ValueNull);
+  if K = ckDouble then
+    Result := ValueDouble(BestD)
+  else
+    Result := ValueInt64(BestI);
+end;
+
+{ Mean is ALWAYS a double, whatever the column's kind. }
+function TDataFrame.Mean(const ACol: string): TSerializable;
+var
+  C, I, N: Integer;
+  D: Double;
+  K: TColumnKind;
+begin
+  C := MustFind(ACol);
+  K := ColumnKind(C);
+  if (K = ckText) or (K = ckBool) then
+    Fail('DataFrame.Mean: "' + ACol + '" is not a numeric column');
+  D := 0;
+  N := 0;
+  for I := 0 to FRows - 1 do
+    if FCells[C][I].Kind = vkDouble then
+    begin
+      D := D + FCells[C][I].DoubleVal;
+      Inc(N);
+    end
+    else if FCells[C][I].Kind = vkInt64 then
+    begin
+      D := D + FCells[C][I].Int64Val;
+      Inc(N);
+    end;
+  if N = 0 then
+    Exit(ValueNull);
+  Result := ValueDouble(D / N);
+end;
+
+function TDataFrame.Any(const APred: TRowPredicate): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to FRows - 1 do
+    if APred(Row(I)) then
+      Exit(True);
+  Result := False;
+end;
+
+function TDataFrame.All(const APred: TRowPredicate): Boolean;
+var
+  I: Integer;
+begin
+  for I := 0 to FRows - 1 do
+    if not APred(Row(I)) then
+      Exit(False);
+  Result := True;
 end;
 
 end.

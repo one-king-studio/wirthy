@@ -61,6 +61,16 @@ type
     procedure LimitStopsAtN;
     procedure AThreeStageChainEqualsTheStagesByHand;
     procedure AMissingColumnRaises;
+
+    { ---- the accumulators: one TSerializable scalar each ---- }
+    procedure CountIsTheRowCount;
+    procedure SumAddsAnIntegerColumn;
+    procedure SumOnADoubleColumnAnswersADouble;
+    procedure MinAndMaxAcrossAKind;
+    procedure MeanIsADouble;
+    procedure AnyAndAllShortCircuitOnAPredicate;
+    procedure SumOnATextColumnRaises;
+    procedure AnAccumulatorOnAMissingColumnRaises;
   end;
 
 implementation
@@ -631,6 +641,148 @@ begin
         Raised := True;
     end;
     AssertTrue('a rename of a missing column raises', Raised);
+  finally
+    F.Free;
+  end;
+end;
+
+{ ---- the accumulators: one TSerializable scalar each ---- }
+
+procedure TDataFrameTest.CountIsTheRowCount;
+var
+  F: TDataFrame;
+begin
+  F := ThreeRows;
+  try
+    AssertEquals('three rows', Int64(3), F.Count);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.SumAddsAnIntegerColumn;
+var
+  F: TDataFrame;
+  R: TSerializable;
+begin
+  { ThreeRows: id = 1, 2, 3 -> 6. }
+  F := ThreeRows;
+  try
+    R := F.Sum('id');
+    AssertEquals('the right kind', Ord(vkInt64), Ord(R.Kind));
+    AssertEquals('the sum', Int64(6), R.Int64Val);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.SumOnADoubleColumnAnswersADouble;
+var
+  F: TDataFrame;
+  R: TSerializable;
+begin
+  { ThreeRows: amount = 10.5, 20.5, 30.5 -> 61.5. }
+  F := ThreeRows;
+  try
+    R := F.Sum('amount');
+    AssertEquals('a double column sums to a double', Ord(vkDouble), Ord(R.Kind));
+    AssertEquals('the sum', 61.5, R.DoubleVal);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.MinAndMaxAcrossAKind;
+var
+  F: TDataFrame;
+begin
+  F := ThreeRows;
+  try
+    AssertEquals('min id', Int64(1), F.Min('id').Int64Val);
+    AssertEquals('max id', Int64(3), F.Max('id').Int64Val);
+    AssertEquals('min amount', 10.5, F.Min('amount').DoubleVal);
+    AssertEquals('max amount', 30.5, F.Max('amount').DoubleVal);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.MeanIsADouble;
+var
+  F: TDataFrame;
+  R: TSerializable;
+begin
+  { ThreeRows: id 1+2+3 = 6 / 3 = 2.0, as a DOUBLE whatever the column's kind. }
+  F := ThreeRows;
+  try
+    R := F.Mean('id');
+    AssertEquals('mean of an int column is still a double', Ord(vkDouble),
+      Ord(R.Kind));
+    AssertEquals('the mean', 2.0, R.DoubleVal);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.AnyAndAllShortCircuitOnAPredicate;
+var
+  F: TDataFrame;
+begin
+  { IsEven: rows 1(even), 2(even) are even; 3 is odd. Any -> True; All -> False. }
+  F := ThreeRows;
+  try
+    AssertTrue('some row is even', F.Any(IsEven));
+    AssertFalse('not every row is even', F.All(IsEven));
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.SumOnATextColumnRaises;
+var
+  F: TDataFrame;
+  Raised: Boolean;
+begin
+  { A named error, not a silent zero: summing text is a caller mistake. }
+  F := ThreeRows;
+  try
+    Raised := False;
+    try
+      F.Sum('name');
+    except
+      on E: EDataFrame do
+        Raised := True;
+    end;
+    AssertTrue('a sum on a text column raises', Raised);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.AnAccumulatorOnAMissingColumnRaises;
+var
+  F: TDataFrame;
+  Raised: Boolean;
+begin
+  F := ThreeRows;
+  try
+    Raised := False;
+    try
+      F.Sum('nope');
+    except
+      on E: EDataFrame do
+        Raised := True;
+    end;
+    AssertTrue('a sum on a missing column raises', Raised);
+
+    Raised := False;
+    try
+      F.Mean('nope');
+    except
+      on E: EDataFrame do
+        Raised := True;
+    end;
+    AssertTrue('a mean on a missing column raises', Raised);
   finally
     F.Free;
   end;
