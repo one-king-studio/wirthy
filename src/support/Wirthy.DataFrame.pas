@@ -66,6 +66,34 @@ type
   { A DERIVED VALUE from one row. }
   TRowFn = function(const ARow: TRowView): TSerializable of object;
 
+  { THE GROUPBY ITERATOR (decision 18). It does NOT mutate the frame: it holds a
+    SORTED INDEX ARRAY and walks contiguous runs of it. `Group` hands back a
+    READ-ONLY TDataFrame view over the parent's columns plus the run, so nested
+    GroupBy works - a view is a frame too.
+
+    Order: keys ascending, nulls last (the same CmpCells comparison the Sort
+    uses). Iterate with Next; read Key/Start/Count; call Group for the frame.
+    The iterator is invalidated by any mutation of the parent. Caller frees it. }
+  TGroupBy = class
+  private
+    FParent: TDataFrame;
+    FIdx: array of Integer;   { the parent's row ordinals, sorted by FCol }
+    FPos: Integer;
+    FKey: TSerializable;
+    FStart: Integer;
+    FCount: Integer;
+    FCol: Integer;
+  public
+    constructor Create(AParent: TDataFrame; const ACol: string);
+    function Next: Boolean;
+    { The group's rows as a read-only TDataFrame view. Nil before the first
+      Next, and after Next returns False. }
+    function Group: TDataFrame;
+    property Key: TSerializable read FKey;
+    property Start: Integer read FStart;
+    property Count: Integer read FCount;
+  end;
+
   TDataFrame = class
   private
     FArena: TArena;
@@ -79,7 +107,19 @@ type
       after the last compaction, so waste can be estimated. }
     FUsedAfterCompact: PtrUInt;
     FCellsAfterCompact: Int64;
+    { ---- a VIEW over a parent's rows (decision 19) ----
+      FRowMap is nil on a root frame (row i is row i). On a view it maps a VIEW
+      row ordinal to the PARENT's row ordinal, so every read goes through
+      RowAt. The view shares the parent's column arrays (dynamic-array
+      assignment shares) and NEVER mutates: its mutators raise EDataFrame.
+      A view has no arena of its own (FArena.FOwned = False, so Done is safe). }
+    FParent: TDataFrame;
+    FRowMap: array of Integer;
     procedure Fail(const AMsg: string);
+    { The parent row ordinal for a view row (identity on a root frame). }
+    function RowAt(AIndex: Integer): Integer;
+    { Refuse a mutation on a view. }
+    procedure RequireMutable;
     { Compact when the arena's waste exceeds about half. Called by the mutators. }
     procedure MaybeCompact;
     { The column ordinal, or a named error - for the accumulators and casts. }
@@ -138,6 +178,14 @@ type
     { Distinct by one column, in place: the FIRST occurrence of each value in
       the column's current order is kept, the rest dropped. }
     function Distinct(const ACol: string): TDataFrame;
+
+    { THE GROUPBY ITERATOR (decision 18): does NOT mutate. Caller frees it. }
+    function GroupBy(const ACol: string): TGroupBy;
+
+    { A read-only VIEW over this frame's rows AMap (decision 19). The view
+      shares the parent's columns and has no arena; its mutators raise. Used by
+      GroupBy, and available to a streaming window. }
+    function ViewOf(const AMap: array of Integer): TDataFrame;
 
     { ---- branching: the ONLY copy of a frame ---- }
     function Clone: TDataFrame;
@@ -246,6 +294,21 @@ begin
   raise EDataFrame.Create(AMsg);
 end;
 
+function TDataFrame.RowAt(AIndex: Integer): Integer;
+begin
+  if FRowMap = nil then
+    Result := AIndex
+  else
+    Result := FRowMap[AIndex];
+end;
+
+procedure TDataFrame.RequireMutable;
+begin
+  if FRowMap <> nil then
+    Fail('DataFrame: this is a read-only VIEW over a parent frame; ' +
+      'Clone it to transform');
+end;
+
 constructor TDataFrame.Create;
 begin
   inherited Create;
@@ -259,6 +322,8 @@ begin
   SetLength(FCells, 0);
   FUsedAfterCompact := FArena.Used;
   FCellsAfterCompact := 0;
+  FParent := nil;
+  SetLength(FRowMap, 0);
 end;
 
 destructor TDataFrame.Destroy;
@@ -271,6 +336,7 @@ procedure TDataFrame.AddColumn(const AName: string; AKind: TColumnKind);
 var
   N, I: Integer;
 begin
+  RequireMutable;
   if ColIndex(AName) >= 0 then
     Fail('DataFrame: a column named "' + AName + '" already exists');
   N := Length(FColNames);
@@ -285,7 +351,7 @@ begin
     which made Cell raise ERangeError. }
   SetLength(FCells[N], FRows);
   for I := 0 to FRows - 1 do
-    FCells[N][I] := ValueNull;
+    FCells[N][RowAt(I)] := ValueNull;
 end;
 
 function TDataFrame.ColumnCount: Integer;
@@ -342,6 +408,7 @@ var
   I, N: Integer;
   Copied: TSerializable;
 begin
+  RequireMutable;
   N := Length(FColNames);
   if Length(AValues) <> N then
     Fail(Format('DataFrame: expected %d values, got %d row values',
@@ -366,6 +433,7 @@ procedure TDataFrame.Clear;
 var
   I: Integer;
 begin
+  RequireMutable;
   { The columns are KEPT (their names and kinds); only the rows go. The arena is
     reset so the memory is reusable rather than accumulating across queries. }
   FArena.Reset;
@@ -380,7 +448,7 @@ begin
     Fail(Format('DataFrame: no column at ordinal %d', [ACol]));
   if (ARow < 0) or (ARow >= FRows) then
     Fail(Format('DataFrame: no row at index %d', [ARow]));
-  Result := FCells[ACol][ARow];
+  Result := FCells[ACol][RowAt(ARow)];
 end;
 
 function TDataFrame.Row(AIndex: Integer): TRowView;
@@ -437,9 +505,9 @@ begin
     for I := 0 to FRows - 1 do
     begin
       for C := 0 to ColumnCount - 1 do
-        Row[C] := ValueCopy(@Fresh, FCells[C][I]);
+        Row[C] := ValueCopy(@Fresh, FCells[C][RowAt(I)]);
       for C := 0 to ColumnCount - 1 do
-        FCells[C][I] := Row[C];
+        FCells[C][RowAt(I)] := Row[C];
     end;
   except
     Fresh.Done;
@@ -478,6 +546,7 @@ end;
 
 procedure TDataFrame.SetCell(ACol, ARow: Integer; const AValue: TSerializable);
 begin
+  RequireMutable;
   if (ACol < 0) or (ACol >= Length(FCells)) then
     Fail(Format('DataFrame: no column at ordinal %d', [ACol]));
   if (ARow < 0) or (ARow >= FRows) then
@@ -504,7 +573,7 @@ begin
     for I := 0 to FRows - 1 do
     begin
       for C := 0 to ColumnCount - 1 do
-        Row[C] := FCells[C][I];
+        Row[C] := FCells[C][RowAt(I)];
       Result.AddRow(Row);
     end;
   except
@@ -520,6 +589,7 @@ var
   I, C, Keep: Integer;
   Kids: array of Integer;
 begin
+  RequireMutable;
   { Two passes: evaluate the predicate over the CURRENT rows, then move the
     kept cells down. NO CELL IS COPIED - the surviving cells keep their arena
     bytes; only the 24-byte records move. }
@@ -535,7 +605,7 @@ begin
   for C := 0 to ColumnCount - 1 do
   begin
     for I := 0 to Keep - 1 do
-      FCells[C][I] := FCells[C][Kids[I]];
+      FCells[C][RowAt(I)] := FCells[C][Kids[I]];
     SetLength(FCells[C], Keep);
   end;
   FRows := Keep;
@@ -551,6 +621,7 @@ var
   NewKinds: array of TColumnKind;
   NewCells: array of array of TSerializable;
 begin
+  RequireMutable;
   { VALIDATE FIRST - a bad name raises with the frame untouched. }
   SetLength(Ord_, Length(ACols));
   for J := 0 to High(ACols) do
@@ -586,6 +657,7 @@ var
   NewKinds: array of TColumnKind;
   NewCells: array of array of TSerializable;
 begin
+  RequireMutable;
   SetLength(DropIt, ColumnCount);
   for C := 0 to ColumnCount - 1 do
     DropIt[C] := False;
@@ -625,6 +697,7 @@ function TDataFrame.Rename(const AFrom, ATo: string): TDataFrame;
 var
   From_: Integer;
 begin
+  RequireMutable;
   From_ := ColIndex(AFrom);
   if From_ < 0 then
     Fail('DataFrame.Rename: no column named "' + AFrom + '"');
@@ -639,6 +712,7 @@ function TDataFrame.Derive(const AName: string; const AFn: TRowFn;
 var
   I, C: Integer;
 begin
+  RequireMutable;
   if ColIndex(AName) >= 0 then
     Fail('DataFrame.Derive: a column named "' + AName + '" already exists');
   { AddColumn pads the existing rows with vkNull (decision 16), so the shape
@@ -654,14 +728,15 @@ function TDataFrame.Cast(const ACol: string; ATo: TColumnKind): TDataFrame;
 var
   C, I: Integer;
 begin
+  RequireMutable;
   C := ColIndex(ACol);
   if C < 0 then
     Fail('DataFrame.Cast: no column named "' + ACol + '"');
   for I := 0 to FRows - 1 do
     { Convert into the frame's own arena (a text cast allocates) and copy the
       result in. A value that will not convert becomes vkNull. }
-    FCells[C][I] := ValueCopy(@FArena,
-      ConvertValue(@FArena, FCells[C][I], ATo));
+    FCells[C][RowAt(I)] := ValueCopy(@FArena,
+      ConvertValue(@FArena, FCells[C][RowAt(I)], ATo));
   FColKinds[C] := ATo;
   Result := Self;
 end;
@@ -671,12 +746,13 @@ function TDataFrame.FillNull(const ACol: string;
 var
   C, I: Integer;
 begin
+  RequireMutable;
   C := ColIndex(ACol);
   if C < 0 then
     Fail('DataFrame.FillNull: no column named "' + ACol + '"');
   for I := 0 to FRows - 1 do
-    if FCells[C][I].Kind = vkNull then
-      FCells[C][I] := ValueCopy(@FArena, AFill);
+    if FCells[C][RowAt(I)].Kind = vkNull then
+      FCells[C][RowAt(I)] := ValueCopy(@FArena, AFill);
   Result := Self;
 end;
 
@@ -684,6 +760,7 @@ function TDataFrame.Limit(AMax: Integer): TDataFrame;
 var
   C: Integer;
 begin
+  RequireMutable;
   if AMax < 0 then
     AMax := 0;
   if FRows > AMax then
@@ -832,6 +909,7 @@ var
   Idx: array of Integer;
   Col: array of TSerializable;
 begin
+  RequireMutable;
   C := ColIndex(ACol);
   if C < 0 then
     Fail('DataFrame.Sort: no column named "' + ACol + '"');
@@ -847,7 +925,7 @@ begin
   { Copy the sort key into a local array so the comparator reads it directly. }
   SetLength(Col, N);
   for I := 0 to N - 1 do
-    Col[I] := FCells[C][I];
+    Col[I] := FCells[C][RowAt(I)];
   SortIndices(Idx, C, Col, ADescending);
 
   { Every column is permuted by the SAME index array. }
@@ -865,6 +943,7 @@ var
   Col: array of TSerializable;
   Kids: array of Integer;
 begin
+  RequireMutable;
   C := ColIndex(ACol);
   if C < 0 then
     Fail('DataFrame.Distinct: no column named "' + ACol + '"');
@@ -879,7 +958,7 @@ begin
     Idx[I] := I;
   SetLength(Col, N);
   for I := 0 to N - 1 do
-    Col[I] := FCells[C][I];
+    Col[I] := FCells[C][RowAt(I)];
   SortIndices(Idx, C, Col, False);
 
   SetLength(Kids, N);
@@ -903,6 +982,104 @@ begin
   FRows := Keep;
   MaybeCompact;
   Result := Self;
+end;
+
+{ ---- the group-by iterator and the read-only view (decisions 18, 19) ---- }
+
+function TDataFrame.ViewOf(const AMap: array of Integer): TDataFrame;
+var
+  I: Integer;
+begin
+  Result := TDataFrame.Create;
+  { A VIEW HAS NO ARENA OF ITS OWN: release the one Create gave it, and leave
+    the frame unowned so its destructor is safe. }
+  Result.FArena.Done;
+  Result.FParent := Self;
+  SetLength(Result.FRowMap, Length(AMap));
+  for I := 0 to High(AMap) do
+  begin
+    if (AMap[I] < 0) or (AMap[I] >= FRows) then
+      Fail(Format('DataFrame.ViewOf: row %d is out of range', [AMap[I]]));
+    { COMPOSE through our own map, so a view of a view resolves to the root. }
+    Result.FRowMap[I] := RowAt(AMap[I]);
+  end;
+  Result.FRows := Length(AMap);
+  { Share the columns: a dynamic-array assignment shares the storage, and a
+    view never mutates, so nothing copies or writes back. }
+  Result.FCells := FCells;
+  Result.FColNames := FColNames;
+  Result.FColKinds := FColKinds;
+end;
+
+function TDataFrame.GroupBy(const ACol: string): TGroupBy;
+begin
+  Result := TGroupBy.Create(Self, ACol);
+end;
+
+constructor TGroupBy.Create(AParent: TDataFrame; const ACol: string);
+var
+  I, N: Integer;
+  Col: array of TSerializable;
+begin
+  inherited Create;
+  FParent := AParent;
+  FCol := AParent.ColIndex(ACol);
+  if FCol < 0 then
+    raise EDataFrame.Create('DataFrame.GroupBy: no column named "' + ACol + '"');
+  FPos := 0;
+  FCount := 0;
+  FStart := 0;
+  FKey := ValueNull;
+  N := AParent.RowCount;
+  SetLength(FIdx, N);
+  for I := 0 to N - 1 do
+    FIdx[I] := I;
+  { SORT THE INDEX ARRAY, NEVER THE FRAME - that is what makes GroupBy
+    non-mutating. The same stable merge sort Sort uses, so the group order and
+    the null-last rule agree with it. }
+  SetLength(Col, N);
+  for I := 0 to N - 1 do
+    Col[I] := AParent.Cell(FCol, I);
+  SortIndices(FIdx, FCol, Col, False);
+end;
+
+function TGroupBy.Next: Boolean;
+var
+  N: Integer;
+  K: TSerializable;
+begin
+  Result := False;
+  N := Length(FIdx);
+  if FPos >= N then
+    Exit;
+  FStart := FPos;
+  K := FParent.Cell(FCol, FIdx[FPos]);
+  FKey := K;
+  FCount := 0;
+  { One run of equal keys in the sorted index array - contiguous, so the group
+    is a slice with no hash table. }
+  while (FPos < N) and
+        (CmpCells(FParent.Cell(FCol, FIdx[FPos]), K, False) = 0) do
+  begin
+    Inc(FPos);
+    Inc(FCount);
+  end;
+  Result := True;
+end;
+
+function TGroupBy.Group: TDataFrame;
+var
+  M: array of Integer;
+  I: Integer;
+begin
+  if FCount = 0 then
+    Exit(nil);
+  SetLength(M, FCount);
+  for I := 0 to FCount - 1 do
+    M[I] := FIdx[FStart + I];
+  { A READ-ONLY FRAME: the group is a TDataFrame too, so Group.GroupBy(...)
+    nests and every read/accumulator works on it. }
+  Result := FParent.ViewOf(M);
 end;
 
 { ---- the accumulators: one TSerializable scalar each ---- }
@@ -938,16 +1115,16 @@ begin
   begin
     D := 0;
     for I := 0 to FRows - 1 do
-      if FCells[C][I].Kind = vkDouble then
-        D := D + FCells[C][I].DoubleVal
-      else if FCells[C][I].Kind = vkInt64 then
-        D := D + FCells[C][I].Int64Val;
+      if FCells[C][RowAt(I)].Kind = vkDouble then
+        D := D + FCells[C][RowAt(I)].DoubleVal
+      else if FCells[C][RowAt(I)].Kind = vkInt64 then
+        D := D + FCells[C][RowAt(I)].Int64Val;
     Exit(ValueDouble(D));
   end;
   I64 := 0;
   for I := 0 to FRows - 1 do
-    if FCells[C][I].Kind = vkInt64 then
-      I64 := I64 + FCells[C][I].Int64Val;
+    if FCells[C][RowAt(I)].Kind = vkInt64 then
+      I64 := I64 + FCells[C][RowAt(I)].Int64Val;
   Result := ValueInt64(I64);
 end;
 
@@ -967,7 +1144,7 @@ begin
   BestD := 0;
   for I := 0 to FRows - 1 do
   begin
-    V := FCells[C][I];
+    V := FCells[C][RowAt(I)];
     if V.Kind = vkNull then
       Continue;
     if K = ckDouble then
@@ -1016,7 +1193,7 @@ begin
   BestD := 0;
   for I := 0 to FRows - 1 do
   begin
-    V := FCells[C][I];
+    V := FCells[C][RowAt(I)];
     if V.Kind = vkNull then
       Continue;
     if K = ckDouble then
@@ -1063,14 +1240,14 @@ begin
   D := 0;
   N := 0;
   for I := 0 to FRows - 1 do
-    if FCells[C][I].Kind = vkDouble then
+    if FCells[C][RowAt(I)].Kind = vkDouble then
     begin
-      D := D + FCells[C][I].DoubleVal;
+      D := D + FCells[C][RowAt(I)].DoubleVal;
       Inc(N);
     end
-    else if FCells[C][I].Kind = vkInt64 then
+    else if FCells[C][RowAt(I)].Kind = vkInt64 then
     begin
-      D := D + FCells[C][I].Int64Val;
+      D := D + FCells[C][RowAt(I)].Int64Val;
       Inc(N);
     end;
   if N = 0 then
@@ -1115,7 +1292,7 @@ begin
     for C := 0 to ColumnCount - 1 do
     begin
       ValueAppend(AArena, Row, ValueString(AArena, FColNames[C]));
-      ValueAppend(AArena, Row, ValueCopy(AArena, FCells[C][I]));
+      ValueAppend(AArena, Row, ValueCopy(AArena, FCells[C][RowAt(I)]));
     end;
     ValueAppend(AArena, Result, Row);
   end;

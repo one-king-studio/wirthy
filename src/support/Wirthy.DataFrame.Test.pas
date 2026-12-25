@@ -76,6 +76,12 @@ type
     procedure SetCellFillsAcell;
     procedure SetCellOutOfRangeRaises;
 
+    { ---- GroupBy: an ITERATOR, non-mutating; a group is a read-only frame ---- }
+    procedure GroupByIteratesContiguousRuns;
+    procedure GroupByDoesNotMutateTheFrame;
+    procedure AGroupIsAReadOnlyFrameAndNests;
+    procedure AViewRefusesMutation;
+
     { ---- the accumulators: one TSerializable scalar each ---- }
     procedure CountIsTheRowCount;
     procedure SumAddsAnIntegerColumn;
@@ -981,6 +987,154 @@ begin
     if N > 0 then
       Move(Buf[0], Text[1], N);
     AssertEquals('an empty array', '[]', string(Text));
+  finally
+    F.Free;
+  end;
+end;
+
+{ ---- GroupBy: an iterator, non-mutating ---- }
+
+procedure TDataFrameTest.GroupByIteratesContiguousRuns;
+var
+  F: TDataFrame;
+  G: TGroupBy;
+  Keys, Counts: string;
+begin
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('name', ckText);
+    F.AddRow([AText('b')]);
+    F.AddRow([AText('a')]);
+    F.AddRow([AText('b')]);
+    F.AddRow([AText('c')]);
+    F.AddRow([AText('a')]);
+    G := F.GroupBy('name');
+    try
+      Keys := ''; Counts := '';
+      while G.Next do
+      begin
+        Keys := Keys + SliceText(SliceOf(G.Key.Data, G.Key.DataLen)) + ',';
+        Counts := Counts + IntToStr(G.Count) + ',';
+      end;
+      AssertEquals('the keys in sorted order', 'a,b,c,', Keys);
+      AssertEquals('with their counts', '2,2,1,', Counts);
+    finally
+      G.Free;
+    end;
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.GroupByDoesNotMutateTheFrame;
+var
+  F: TDataFrame;
+  G: TGroupBy;
+begin
+  F := ThreeRows;
+  try
+    G := F.GroupBy('name');
+    while G.Next do ;
+    G.Free;
+    AssertEquals('the row count', 3, F.RowCount);
+    AssertEquals('row 0 is still id 1', Int64(1), F.Cell(0, 0).Int64Val);
+    AssertEquals('row 2 is still id 3', Int64(3), F.Cell(0, 2).Int64Val);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.AGroupIsAReadOnlyFrameAndNests;
+var
+  F: TDataFrame;
+  G: TGroupBy;
+  Sub: TDataFrame;
+  H: TGroupBy;
+  Nested: Integer;
+begin
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('country', ckText);
+    F.AddColumn('region', ckText);
+    F.AddColumn('amount', ckInt64);
+    F.AddRow([AText('UK'), AText('N'), ValueInt64(10)]);
+    F.AddRow([AText('UK'), AText('S'), ValueInt64(20)]);
+    F.AddRow([AText('FR'), AText('N'), ValueInt64(5)]);
+    G := F.GroupBy('country');
+    try
+      AssertTrue('a group', G.Next);
+      AssertEquals('the first country is FR', 'FR',
+        SliceText(SliceOf(G.Key.Data, G.Key.DataLen)));
+      Sub := G.Group;
+      try
+        AssertTrue('the group is a frame', Sub <> nil);
+        AssertEquals('with its own row count', 1, Sub.RowCount);
+        AssertEquals('and it sums', 5, Sub.Sum('amount').Int64Val);
+        H := Sub.GroupBy('region');
+        try
+          Nested := 0;
+          while H.Next do
+            Inc(Nested);
+          AssertEquals('the nested grouping sees one group', 1, Nested);
+        finally
+          H.Free;
+        end;
+      finally
+        Sub.Free;
+      end;
+
+      AssertTrue('the second group', G.Next);
+      Sub := G.Group;
+      try
+        AssertEquals('UK has two rows', 2, Sub.RowCount);
+        AssertEquals('summing to 30', 30, Sub.Sum('amount').Int64Val);
+      finally
+        Sub.Free;
+      end;
+      AssertFalse('and no more groups', G.Next);
+    finally
+      G.Free;
+    end;
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.AViewRefusesMutation;
+var
+  F: TDataFrame;
+  Sub: TDataFrame;
+  Raised: Boolean;
+begin
+  F := ThreeRows;
+  try
+    Sub := F.ViewOf([0, 1]);
+    try
+      AssertEquals('the view has two rows', 2, Sub.RowCount);
+      AssertEquals('and reads the parent cells', Int64(1), Sub.Cell(0, 0).Int64Val);
+
+      Raised := False;
+      try
+        Sub.SetCell(0, 0, ValueInt64(9));
+      except
+        on E: EDataFrame do
+          Raised := True;
+      end;
+      AssertTrue('a view refuses SetCell', Raised);
+
+      Raised := False;
+      try
+        Sub.Limit(1);
+      except
+        on E: EDataFrame do
+          Raised := True;
+      end;
+      AssertTrue('a view refuses Limit', Raised);
+
+      AssertEquals('the parent row 0 is intact', Int64(1), F.Cell(0, 0).Int64Val);
+    finally
+      Sub.Free;
+    end;
   finally
     F.Free;
   end;
