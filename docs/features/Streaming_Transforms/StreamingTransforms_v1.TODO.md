@@ -1,7 +1,13 @@
-# Implementation Plan: Streaming Transforms v1
+# Implementation Plan: Streaming Transforms v1 (RETIRED)
 
 **Related Specification:** `StreamingTransforms_v1.SPEC.md`
 **Related Feature:** [FEATURE.md](FEATURE.md)
+
+> **RETIRED (2026-12-25).** This plan was built as `src/support/Wirthy.Transform.pas`
+> and then deleted: the stream frame (`TStreamFrame`, the lazy `TDataFrame`
+> subclass over a `TRowSource`, in `src/support/Wirthy.DataFrame.pas`) owns the
+> streaming path. See `docs/features/Data_Frame/` decision 21. The checkboxes
+> below are kept as the record of what the design covered.
 
 ## Overview
 
