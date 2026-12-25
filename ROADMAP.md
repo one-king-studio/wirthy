@@ -192,12 +192,16 @@ when a decision is actually made.
   is a variant record, so there is nothing to reflect over; and the explicit
   `case V.Kind` arms are exhaustive, which `-Sew` checks and RTTI would not.
   See also the no-ORM stance above.
-- **Database wire protocols (Postgres, MySQL) — deferred, not rejected.** The
-  reactor can drive them (`IOutboundCall`, `NetTcpConnect`, TLS), but the work
-  waits on a driver: `IOutboundCall`'s result shape is HTTP-shaped, an outbound
-  TLS upgrade does not exist, and there is no connection pool or await-the-query
-  model. Any core types a database needs (date/datetime, decimal) are added to
-  `TSerializable` **when a driver exists**, not before.
+- **Database wire protocols (Postgres, MySQL) — LANDED (was deferred).** The
+  reactor drives them (`IOutboundCall`, `NetTcpConnect`, TLS). The four blockers
+  that once held this back are settled: the result crosses in the caller's own
+  object rather than through `IOutboundCall`'s HTTP-shaped return, the outbound
+  TLS upgrade runs in memory (`Wirthy.DbTls`) so a state machine that owns no
+  descriptor can still do it, `TDbPool` is bounded, and the await model is the
+  pool's. **Still open: migrations** (the framework side) and a reactor-side
+  consumer that drives the pool. Any core types a database needs
+  (date/datetime, decimal) are added to `TSerializable` **when a driver needs
+  them**, not before.
 - **Class-based DI via RTTI auto-wiring.** Deferred. The container resolves by
   explicit registration and is interface-driven; auto-wiring by type would cost
   the RTTI binary above for no caller that needs it.
@@ -213,8 +217,11 @@ when a decision is actually made.
   `ResetResponseState` have no callers, `FStreamModes`/`FStreamProducers` are
   write-only, and `TryOutbound` is the only reason the reactor still `uses
   Wirthy.HttpParser` — four small deletions, tracked separately.
-  **The next live item is the `Database` wire protocols** — Postgres first, then
-  MySQL — with `Validation` deferred behind them.
+  **The `Database` wire protocols landed** (Postgres and MySQL, both wire
+  protocols, TLS, the RSA exchange, the pool and the outbound call) — see
+  `docs/features/Database_Wire_Protocols/`. Open on that row: a reactor-side
+  consumer that drives the pool, and migrations (deferred to the framework side).
+  `Validation` stays deferred behind them.
 
 ## Conventions for this document
 

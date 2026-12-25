@@ -1,6 +1,10 @@
 # Feature: Database Wire Protocols (Postgres, then MySQL)
 
-**Status:** planned — `FEATURE.md` only. No code.
+**Status:** building — Phases 1–7 landed (Postgres and MySQL: framing, auth, TLS,
+the RSA public-key exchange, queries, prepared statements, a bounded pool, both
+reactor adapters, the outbound call, live tests). **Still open: a reactor-side
+consumer that drives the pool, and migrations** (deferred to the framework side).
+See `DatabaseWireProtocols_v1.TODO.md` for the per-phase landing notes.
 
 ## Overview
 
@@ -25,8 +29,14 @@ This is the driver that fills it.
 Everything in the framework that needs persistent state (sessions, auth, the
 cache's disk tier excepted — that is SQLite, embedded) has nowhere to go.
 
-The roadmap recorded the deferral, and named the four things missing
-(`ROADMAP.md` § *Deferred and rejected*):
+> **LANDED since this was written** — `src/database` is no longer empty: both
+> wire protocols, TLS, the RSA exchange, the pool and the outbound call are in
+> and tested. What follows is the original problem statement, kept as the record
+> of why this was built.
+
+The roadmap recorded the deferral, and named the four things missing. The
+wording below is quoted as it then stood — the ROADMAP has since been updated to
+say they landed:
 
 > **Database wire protocols (Postgres, MySQL) — deferred, not rejected.** The
 > reactor can drive them (`IOutboundCall`, `NetTcpConnect`, TLS), but the work
@@ -92,41 +102,52 @@ connection/await model.
 
 ### Functional
 
-- [ ] Postgres: the startup exchange (SSLRequest, StartupMessage), authentication
+- [x] Postgres: the startup exchange (SSLRequest, StartupMessage), authentication
       (cleartext, MD5, SCRAM-SHA-256), simple query, extended query with
       parameters, and the ErrorResponse/ReadyForQuery/NoticeResponse handling.
-- [ ] MySQL: the later step — the handshake, `caching_sha2_password` (note:
+- [x] MySQL: the later step — the handshake, `caching_sha2_password` (note:
       `mysql_native_password` is GONE in MySQL 9.7 — ERROR 1524), COM_QUERY and
       prepared statements. **Also a `caching_sha2_password` auth needs TLS or the
       RSA public-key exchange over a plaintext connection** — both are
       implemented — see
       `docs/research/mysql-two-protocols.md` for what both MySQL protocols cost
       and why protobuf is not a self-describing codec beside JSON/TOML.
-- [ ] A connection pool on the reactor: borrow, use, return; a bounded pool
+- [x] A connection pool on the reactor: borrow, use, return; a bounded pool
       refuses rather than queueing without limit (the same rule as the work pool).
-- [ ] Parameterised queries: bind parameters, never string interpolation.
-- [ ] Errors map to a typed result — the engine's own message preserved, never
+- [x] Parameterised queries: bind parameters, never string interpolation.
+- [x] Errors map to a typed result — the engine's own message preserved, never
       replaced by a generic one.
-- [ ] The traffic is TLS-capable (Postgres `SSLRequest`, MySQL the TLS upgrade),
-      which needs an **outbound TLS upgrade** that does not exist yet.
+- [x] The traffic is TLS-capable (Postgres `SSLRequest`, MySQL the TLS upgrade),
+      which needs an **outbound TLS upgrade** — it exists: the TLS handshake runs
+      IN MEMORY inside both state machines (`Wirthy.DbTls`), so a connection that
+      owns no descriptor can still do TLS. A plaintext alternative is also
+      implemented for MySQL: the **RSA public-key exchange**.
 
 ### Non-Functional
 
-- [ ] **No blocking** on the reactor thread: every step is non-blocking, driven
+- [x] **No blocking** on the reactor thread: every step is non-blocking, driven
       by readiness.
-- [ ] **No lock and no thread per connection** (the pool is bounded).
-- [ ] Byte-testable: the protocol state machine takes bytes and returns them,
+- [x] **No lock and no thread per connection** (the pool is bounded).
+- [x] Byte-testable: the protocol state machine takes bytes and returns them,
       with no socket (the `Wirthy.Resp` model).
-- [ ] `make check` green, including the leak gate and the architecture gate
+- [x] `make check` green, including the leak gate and the architecture gate
       (`src/database` may use `support`, `log`, `storage`, and — by the one-way
       rule — everything above it).
-- [ ] A live test against a real server where available (Postgres 19 and MySQL
+- [x] A live test against a real server where available (Postgres 19 and MySQL
       9.7 are installed on this machine), skipped with a reason when absent.
+
+### Still open
+
+- [ ] **A reactor-side consumer** that drives the pool (the last named open item
+      of the feature).
+- [ ] **Migrations** — the other half of the roadmap's `Database` row. Explicitly
+      deferred: they belong to the framework side, and this is still runtime
+      libraries.
 
 ## What the roadmap already identified as missing
 
 From `ROADMAP.md` § *Deferred and rejected*, the four blockers, and what each
-needs:
+needed:
 
 1. **`IOutboundCall`'s result shape is HTTP-shaped** — `TakeResult(out AStatus,
    out ABody)`. A database wants rows, not an HTTP status and a body. Either the
@@ -138,8 +159,19 @@ needs:
 4. **No await-the-query model** — how a caller waits for a result the reactor
    drives.
 
-**Those four are the design work of the SPEC.** They are named here so the next
-artifact starts from them rather than rediscovering them.
+**Those four were the design work of the SPEC, and all four are settled:**
+
+1. **The database shape wins** — a query's result crosses in the caller's own
+   object (`TDbOutbound.Rows` / `TDbClient.TDbResult`), not through
+   `TakeResult`; the interface's HTTP-shaped return is left as 200 documentation.
+2. **The TLS upgrade runs IN MEMORY** — `Wirthy.DbTls` bridges
+   `ITlsMemorySession`, so a connection that owns no descriptor (a state machine)
+   can still do a handshake. No `IOutboundCall` change was needed.
+3. **`TDbPool`** — bounded, refuses rather than queueing without limit.
+4. **The await model is the pool's** — `paPark` is deliberately never returned
+   by the adapter (it would unwatch the fd the reply arrives on), and a borrow
+   with no free connection queues the slot and wakes it on `Return`. The outbound
+   half is `TDbOutbound`, one query as an `IOutboundCall`.
 
 ## Dependencies
 

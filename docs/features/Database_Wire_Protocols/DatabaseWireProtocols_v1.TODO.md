@@ -514,6 +514,6 @@ tests/WirthyTests.pas   (the colocated test units)
 
 ## Success Criteria
 
-- [ ] A `SELECT` with a bound parameter works against a real Postgres
-- [ ] The protocol is byte-testable with no socket
-- [ ] `make check` green (tests, leak, isolation, architecture)
+- [x] A `SELECT` with a bound parameter works against a real Postgres
+- [x] The protocol is byte-testable with no socket
+- [x] `make check` green (tests, leak, isolation, architecture)

@@ -113,10 +113,11 @@ binary.
 | **Event bus** — cross-process, supervisor-routed | ✔ |
 | **Logging** — fire-and-forget, bounded queue, per-turn drain | ✔ |
 | **DI container / config / routing** — scopes, boot-time resolution | ✔ |
-| **Validation, storage, database, session, auth, views** | next — see [`ROADMAP.md`](ROADMAP.md) |
+| **Database** — Postgres and MySQL wire protocols on the reactor, TLS, the RSA public-key exchange, a bounded pool | ✔ |
+| **Validation, storage, session, auth, views** | next — see [`ROADMAP.md`](ROADMAP.md) |
 | **The harness** | next — see below |
 
-**1,193 tests**, plus a leak gate, three isolation gates (the async core, the
+**1,426 tests**, plus a leak gate, three isolation gates (the async core, the
 cache and the queue each compile with only their own dependencies) and a boot
 smoke that starts the real binary — all under one command: `make check`.
 

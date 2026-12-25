@@ -42,8 +42,9 @@ What did **not** fit, in the order it was fixed — **all four are done**:
    `src/work/Wirthy.WorkPool.pas` (unit `WorkPool`), just above `container`. Verified by
    compiling it with only `async`/`support`/`net`/`container` on the `-Fu` path.
 3. ~~**`validation` sits at 11, behind `storage` and `database`.**~~ Moved up
-   above `storage`/`database`; still a `.gitkeep` slot, as are the other empty
-   libraries.
+   above `storage`/`database`; still a `.gitkeep` slot. (`cache`, `queue` and
+   `database` were `.gitkeep` slots too when this was written — all three now
+   hold units.)
 4. ~~**The documented ladder omits `src/net`.**~~ `wirthy.mk`'s `WIRTHY_LIBS` is
    now the only copy of the order. `LIBDIRS` derives from it, and
    `tests/TestArchitecture.pas` **reads** it rather than declaring its own — the
@@ -101,8 +102,9 @@ wants; the closure comes from the same table the gate enforces.
 ## What does not change
 
 - `src/<library>/` stays the vendoring unit; no directory is removed (the empty
-  placeholders — `auth`, `cache`, `queue`, `storage`, `database`, `validation`,
-  `session`, `view` — are slots the gate proves and the manifest lists).
+  placeholders — `auth`, `storage`, `validation`, `session`, `view` — are slots
+  the gate proves and the manifest lists; `cache`, `queue` and `database` have
+  since been filled).
 - Colocated `src/<lib>/*.Test.pas` stays; tests are inert to a consumer.
 - `src/server`'s name: with this plan it is the **HTTP server application**
   (`ServerHttpReactor`, HTTP `ServerSettings`, the HTTP half of the cluster),
