@@ -242,6 +242,35 @@ $(RELEASE_BIN)/transcode-bench: $(EXAMPLES)/transcode_bench.pas $(LIB_SRCS)
 transcode-bench: $(RELEASE_BIN)/transcode-bench
 > @$(RELEASE_BIN)/transcode-bench 20000
 
+# DOES COLUMNAR STORAGE PAY? Three layouts over the same 5-column rows - the row
+# map the drivers build today, column-major with boxed cells, and column-major
+# with typed arrays - measured for memory and for build / column-scan / filter /
+# random-row. Settled the dataframe's layout: columns are 0.31x the memory and
+# ~13x faster on a column scan. See docs/features/Data_Frame/.
+$(RELEASE_BIN)/transform-bench: $(EXAMPLES)/transform_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/transform_bench.pas
+
+transform-bench: $(RELEASE_BIN)/transform-bench
+> @$(RELEASE_BIN)/transform-bench 200000
+
+# WHAT A DATA FRAME COSTS ON A WIDE, LARGE TABLE. The layout argument is settled
+# above; this prices the chosen layout (boxed columns) at scale: 64 columns x
+# 200,000 rows = 12.8M cells, in ops/s and bytes/row (arena AND RSS).
+TRANSFORM_BENCH_ROWS ?= 200000
+TRANSFORM_BENCH_COLS ?= 64
+TRANSFORM_BENCH_REPS ?= 5
+$(RELEASE_BIN)/dataframe-bench: $(EXAMPLES)/dataframe_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/dataframe_bench.pas
+
+dataframe-bench: $(RELEASE_BIN)/dataframe-bench
+> @$(RELEASE_BIN)/dataframe-bench $(TRANSFORM_BENCH_ROWS) $(TRANSFORM_BENCH_COLS) $(TRANSFORM_BENCH_REPS)
+
 # WHAT THE POSTGRES DRIVER COSTS, and whether the reactor claim holds.
 #
 # TWO ARMS. `parse` is the in-process floor - a recorded 16-column DataRow fed
