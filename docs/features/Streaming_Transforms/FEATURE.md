@@ -1,6 +1,6 @@
 # Feature: Streaming Transforms (a piped row pipeline)
 
-**Status:** planned — `FEATURE.md` only. No code.
+**Status:** RETIRED (2026-12-25) — superseded by `docs/features/Data_Frame/` decision 21: the stream frame (`TStreamFrame`, a lazy `TDataFrame` subclass over a `TRowSource`) owns the stages and the accumulators, and its `EBlockingOperator` replaces this feature's refusal list. `src/support/Wirthy.Transform.pas` was built and then deleted in its favour. This chain is kept as the record of the design work.
 
 ## Overview
 

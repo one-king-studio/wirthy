@@ -1,7 +1,7 @@
 # Component Specification: Streaming Transforms v1
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
-**Status:** planned — no code. Contracts only; the implementer decides the bodies.
+**Status:** RETIRED — see FEATURE.md. The design below lives on as `TStreamFrame` in `Wirthy.DataFrame`.
 
 ## Purpose
 
