@@ -23,58 +23,58 @@ random row ~40× faster. v1 ships the boxed layout (`colmap`).
 
 ### Phase 1 — `ValueCopy`, the missing primitive
 
-- [ ] **Test**: a scalar copies by value; a string copies its bytes; a nested
+- [x] **Test**: a scalar copies by value; a string copies its bytes; a nested
       aggregate copies its chunk chain and every item; the copy survives the
       source arena being reset
-- [ ] **Implement**: `ValueCopy` in `src/support/Wirthy.Serializable.pas`
+- [x] **Implement**: `ValueCopy` in `src/support/Wirthy.Serializable.pas`
 
 ### Phase 2 — the frame's shape (no transforms)
 
-- [ ] **Test**: `AddColumn` / `AddRow` / `RowCount` / `ColumnCount` /
+- [x] **Test**: `AddColumn` / `AddRow` / `RowCount` / `ColumnCount` /
       `ColumnName` / `ColumnKind`; `ColIndex` finds a column and is -1 when absent
-- [ ] **Implement**: `Wirthy.DataFrame` — `TDataFrame`, `TColumnKind`, the
+- [x] **Implement**: `Wirthy.DataFrame` — `TDataFrame`, `TColumnKind`, the
       column arrays and the per-column kind
-- [ ] **Test**: `Cell(col, row)` and `Row(i)` agree; a row view reads by name and
+- [x] **Test**: `Cell(col, row)` and `Row(i)` agree; a row view reads by name and
       by ordinal
-- [ ] **Implement**: `TRowView`, `Cell`, `Row`
-- [ ] **Test**: `AddRow` COPIES — reset the producer's arena, then read the frame
-- [ ] **Implement**: the ownership rule (copy through `ValueCopy`)
+- [x] **Implement**: `TRowView`, `Cell`, `Row`
+- [x] **Test**: `AddRow` COPIES — reset the producer's arena, then read the frame
+- [x] **Implement**: the ownership rule (copy through `ValueCopy`)
 
 ### Phase 3 — the transforms
 
-- [ ] **Test** / **Implement**: `Filter` (keeps and drops; the source is intact)
-- [ ] **Test** / **Implement**: `Select` (project), `Drop`, `Rename`
-- [ ] **Test** / **Implement**: `Derive` (a callback over the row view)
-- [ ] **Test** / **Implement**: `Cast`, `FillNull`, `Limit`
-- [ ] **Test**: a 3-stage chain equals the stages applied by hand
-- [ ] **Test**: a missing column, a rename collision, a bad cast raise a named error
+- [x] **Test** / **Implement**: `Filter` (keeps and drops; the source is intact)
+- [x] **Test** / **Implement**: `Select` (project), `Drop`, `Rename`
+- [x] **Test** / **Implement**: `Derive` (a callback over the row view)
+- [x] **Test** / **Implement**: `Cast`, `FillNull`, `Limit`
+- [x] **Test**: a 3-stage chain equals the stages applied by hand
+- [x] **Test**: a missing column, a rename collision, a bad cast raise a named error
 
 ### Phase 4 — the accumulators
 
-- [ ] **Test** / **Implement**: `Count`, `Sum`, `Min`, `Max`, `Mean`
-- [ ] **Test** / **Implement**: `Any`, `All` (a predicate over a row view)
-- [ ] **Test**: each answers a `TSerializable` scalar **and the right kind**
-- [ ] **Test**: `Sum` on a text column raises a named error
+- [x] **Test** / **Implement**: `Count`, `Sum`, `Min`, `Max`, `Mean`
+- [x] **Test** / **Implement**: `Any`, `All` (a predicate over a row view)
+- [x] **Test**: each answers a `TSerializable` scalar **and the right kind**
+- [x] **Test**: `Sum` on a text column raises a named error
 
 ### Phase 5 — encoding, and the bridge to JSON
 
-- [ ] **Test**: `ToSerializable` → `JsonEncode` produces the expected JSON text
+- [x] **Test**: `ToSerializable` → `JsonEncode` produces the expected JSON text
       (assert the TEXT, not a row count)
-- [ ] **Implement**: `ToSerializable` (a `vkArray` of `vkMap`s in the caller's arena)
+- [x] **Implement**: `ToSerializable` (a `vkArray` of `vkMap`s in the caller's arena)
 
 ### Phase 6 — the producers
 
-- [ ] **Test**: a `TDataFrame` built from a `TPgQuery`'s rows matches the query's rows
-- [ ] **Implement**: `TPgQuery` exposes a frame (and its `Columns`)
-- [ ] **Test** / **Implement**: the MySQL twin (`TMyQueryResult` → `TDataFrame`)
+- [x] **Test**: a `TDataFrame` built from a `TPgQuery`'s rows matches the query's rows
+- [x] **Implement**: `TPgQuery` exposes a frame (and its `Columns`)
+- [x] **Test** / **Implement**: the MySQL twin (`TMyQueryResult` → `TDataFrame`)
 - [ ] **Test**: a `TDataFrame` as a `TRowSource` for `Streaming_Transforms`
 
 ### Phase 7 — the gate, and the measurement
 
 - [ ] **Bench**: re-run `examples/transform_bench.pas`; the frame must be at most
       the `colmap` arm's memory and speed
-- [ ] **Test unit registered** in `tests/WirthyTests.pas`
-- [ ] **Gate**: `make check` (tests, leak, isolation, architecture)
+- [x] **Test unit registered** in `tests/WirthyTests.pas`
+- [x] **Gate**: `make check` (tests, leak, isolation, architecture)
 - [ ] **Docs**: update `docs/features/Data_Frame/` if the implemented split differs
 
 ## Dependencies & Ordering

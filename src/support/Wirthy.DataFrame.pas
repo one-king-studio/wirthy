@@ -75,7 +75,13 @@ type
       count; every column array has at least that many entries. }
     FCells: array of array of TSerializable;
     FRows: Integer;
+    { Compaction baseline (decision 15): the arena bytes and cell count right
+      after the last compaction, so waste can be estimated. }
+    FUsedAfterCompact: PtrUInt;
+    FCellsAfterCompact: Int64;
     procedure Fail(const AMsg: string);
+    { Compact when the arena's waste exceeds about half. Called by the mutators. }
+    procedure MaybeCompact;
     { The column ordinal, or a named error - for the accumulators and casts. }
     function MustFind(const ACol: string): Integer;
   public
@@ -89,6 +95,8 @@ type
     { Append a row. Copies every value into the frame's own arena, so the
       producer's arena can be reset immediately afterwards. }
     procedure AddRow(const AValues: array of TSerializable);
+    { Replace one cell. Copies into the frame's own arena. }
+    procedure SetCell(ACol, ARow: Integer; const AValue: TSerializable);
     procedure Clear;
 
     { ---- shape ---- }
@@ -105,7 +113,9 @@ type
     function Cell(ACol, ARow: Integer): TSerializable;
     function Row(AIndex: Integer): TRowView;
 
-    { ---- the transforms: each returns a NEW frame, the source is intact ---- }
+    { ---- the transforms: MUTATE THIS FRAME IN PLACE and return Self ----
+      A chain is one object, one free, no copying. VALIDATE BEFORE MUTATING: a
+      bad column name raises with the frame untouched. }
     function Filter(const APred: TRowPredicate): TDataFrame;
     function Select(const ACols: array of string): TDataFrame;
     function Drop(const ACols: array of string): TDataFrame;
@@ -115,6 +125,11 @@ type
     function Cast(const ACol: string; ATo: TColumnKind): TDataFrame;
     function FillNull(const ACol: string; const AFill: TSerializable): TDataFrame;
     function Limit(AMax: Integer): TDataFrame;
+
+    { ---- branching: the ONLY copy of a frame ---- }
+    function Clone: TDataFrame;
+    { Rebuild the arena in place, reclaiming the bytes of dropped cells. }
+    procedure Compact;
 
     { ---- the accumulators: one TSerializable scalar each ---- }
     function Count: Int64;
@@ -229,6 +244,8 @@ begin
   SetLength(FColNames, 0);
   SetLength(FColKinds, 0);
   SetLength(FCells, 0);
+  FUsedAfterCompact := FArena.Used;
+  FCellsAfterCompact := 0;
 end;
 
 destructor TDataFrame.Destroy;
@@ -239,7 +256,7 @@ end;
 
 procedure TDataFrame.AddColumn(const AName: string; AKind: TColumnKind);
 var
-  N: Integer;
+  N, I: Integer;
 begin
   if ColIndex(AName) >= 0 then
     Fail('DataFrame: a column named "' + AName + '" already exists');
@@ -249,7 +266,13 @@ begin
   SetLength(FCells, N + 1);
   FColNames[N] := AName;
   FColKinds[N] := AKind;
-  SetLength(FCells[N], 0);
+  { THE SHAPE INVARIANT (decision 16): every column array is FRows long. A
+    column declared AFTER rows exist is padded with vkNull, which is what lets
+    Derive append a column to a populated frame. It used to be left empty,
+    which made Cell raise ERangeError. }
+  SetLength(FCells[N], FRows);
+  for I := 0 to FRows - 1 do
+    FCells[N][I] := ValueNull;
 end;
 
 function TDataFrame.ColumnCount: Integer;
@@ -379,254 +402,285 @@ begin
   Result := Frame.ColIndex(AName) >= 0;
 end;
 
-{ ---- the transforms: each builds a NEW frame; the source is never touched ---- }
+{ ---- the transforms: MUTATE THIS FRAME IN PLACE and return Self ----
+  One object, one free, no copying: `F.Filter(p).Select([...])` mutates F at
+  each step and returns Self. VALIDATE BEFORE MUTATING - a bad column name
+  raises with the frame untouched. }
 
-function TDataFrame.Filter(const APred: TRowPredicate): TDataFrame;
+{ ---- reclaim: dead slots always, arena garbage amortised (decision 15) ---- }
+
+procedure TDataFrame.Compact;
+var
+  I, C: Integer;
+  Fresh: TArena;
+  Row: array of TSerializable;
+begin
+  { REBUILD the arena: every live cell is deep-copied into the fresh arena, so
+    the bytes of dropped cells are reclaimed. The live cells are unchanged by
+    value; the one thing this replaces is every cell's arena pointer. }
+  Fresh.Init(1 shl 12, True);
+  try
+    SetLength(Row, ColumnCount);
+    for I := 0 to FRows - 1 do
+    begin
+      for C := 0 to ColumnCount - 1 do
+        Row[C] := ValueCopy(@Fresh, FCells[C][I]);
+      for C := 0 to ColumnCount - 1 do
+        FCells[C][I] := Row[C];
+    end;
+  except
+    Fresh.Done;
+    raise;
+  end;
+  FArena.Done;
+  FArena := Fresh;
+  FUsedAfterCompact := FArena.Used;
+  FCellsAfterCompact := Int64(FRows) * ColumnCount;
+end;
+
+procedure TDataFrame.MaybeCompact;
+var
+  LiveCells: Int64;
+  BytesPerCell, LiveBytes, Used: PtrUInt;
+begin
+  { WASTE exceeds about half. Estimate: the average bytes a cell took at the
+    last compaction, times the live cell count. Compacting on EVERY mutation
+    would deep-copy the live set per stage - the ~100x cost this design avoids. }
+  LiveCells := Int64(FRows) * ColumnCount;
+  Used := FArena.Used;
+  if (FCellsAfterCompact <= 0) or (LiveCells <= 0) then
+  begin
+    { Nothing to estimate from: compact only when no live cell remains. }
+    if (LiveCells = 0) and (Used > FUsedAfterCompact) then
+      Compact;
+    Exit;
+  end;
+  BytesPerCell := FUsedAfterCompact div PtrUInt(FCellsAfterCompact);
+  if BytesPerCell = 0 then
+    BytesPerCell := 1;
+  LiveBytes := PtrUInt(LiveCells) * BytesPerCell;
+  if Used > LiveBytes + (LiveBytes div 2) then
+    Compact;
+end;
+
+procedure TDataFrame.SetCell(ACol, ARow: Integer; const AValue: TSerializable);
+begin
+  if (ACol < 0) or (ACol >= Length(FCells)) then
+    Fail(Format('DataFrame: no column at ordinal %d', [ACol]));
+  if (ARow < 0) or (ARow >= FRows) then
+    Fail(Format('DataFrame: no row at index %d', [ARow]));
+  { The value is COPIED into this frame's arena, as AddRow does. }
+  FCells[ACol][ARow] := ValueCopy(@FArena, AValue);
+  if (FColKinds[ACol] = ckAny) and (AValue.Kind <> vkNull) then
+    FColKinds[ACol] := KindOfValue(AValue);
+end;
+
+function TDataFrame.Clone: TDataFrame;
 var
   I, C: Integer;
   Row: array of TSerializable;
 begin
+  { THE ONLY COPY OF A FRAME. Everything is deep-copied into the new frame's
+    own arena, so the two share nothing; mutating the clone leaves the original
+    unchanged. }
   Result := TDataFrame.Create;
   try
     for C := 0 to ColumnCount - 1 do
       Result.AddColumn(FColNames[C], FColKinds[C]);
     SetLength(Row, ColumnCount);
     for I := 0 to FRows - 1 do
-      if APred(Self.Row(I)) then
-      begin
-        for C := 0 to ColumnCount - 1 do
-          Row[C] := FCells[C][I];
-        { AddRow COPIES into the new frame's arena, so nothing is shared with
-          the source and the source may be freed. }
-        Result.AddRow(Row);
-      end;
-  except
-    Result.Free;
-    raise;
-  end;
-end;
-
-function TDataFrame.Select(const ACols: array of string): TDataFrame;
-var
-  I, J: Integer;
-  Ord_: array of Integer;
-  Row: array of TSerializable;
-begin
-  Result := TDataFrame.Create;
-  try
-    SetLength(Ord_, Length(ACols));
-    for J := 0 to High(ACols) do
     begin
-      Ord_[J] := ColIndex(ACols[J]);
-      if Ord_[J] < 0 then
-        Fail('DataFrame.Select: no column named "' + ACols[J] + '"');
-      Result.AddColumn(FColNames[Ord_[J]], FColKinds[Ord_[J]]);
-    end;
-    SetLength(Row, Length(ACols));
-    for I := 0 to FRows - 1 do
-    begin
-      for J := 0 to High(ACols) do
-        Row[J] := FCells[Ord_[J]][I];
+      for C := 0 to ColumnCount - 1 do
+        Row[C] := FCells[C][I];
       Result.AddRow(Row);
     end;
   except
     Result.Free;
     raise;
   end;
+end;
+
+{ ---- Filter: keep the rows the predicate accepts, compacting IN PLACE ---- }
+
+function TDataFrame.Filter(const APred: TRowPredicate): TDataFrame;
+var
+  I, C, Keep: Integer;
+  Kids: array of Integer;
+begin
+  { Two passes: evaluate the predicate over the CURRENT rows, then move the
+    kept cells down. NO CELL IS COPIED - the surviving cells keep their arena
+    bytes; only the 24-byte records move. }
+  SetLength(Kids, FRows);
+  Keep := 0;
+  for I := 0 to FRows - 1 do
+    if APred(Self.Row(I)) then
+    begin
+      Kids[Keep] := I;
+      Inc(Keep);
+    end;
+
+  for C := 0 to ColumnCount - 1 do
+  begin
+    for I := 0 to Keep - 1 do
+      FCells[C][I] := FCells[C][Kids[I]];
+    SetLength(FCells[C], Keep);
+  end;
+  FRows := Keep;
+  MaybeCompact;
+  Result := Self;
+end;
+
+function TDataFrame.Select(const ACols: array of string): TDataFrame;
+var
+  J: Integer;
+  Ord_: array of Integer;
+  NewNames: array of string;
+  NewKinds: array of TColumnKind;
+  NewCells: array of array of TSerializable;
+begin
+  { VALIDATE FIRST - a bad name raises with the frame untouched. }
+  SetLength(Ord_, Length(ACols));
+  for J := 0 to High(ACols) do
+  begin
+    Ord_[J] := ColIndex(ACols[J]);
+    if Ord_[J] < 0 then
+      Fail('DataFrame.Select: no column named "' + ACols[J] + '"');
+  end;
+
+  SetLength(NewNames, Length(ACols));
+  SetLength(NewKinds, Length(ACols));
+  SetLength(NewCells, Length(ACols));
+  for J := 0 to High(ACols) do
+  begin
+    NewNames[J] := FColNames[Ord_[J]];
+    NewKinds[J] := FColKinds[Ord_[J]];
+    { A projection MOVES each column array - it does not copy a single cell. }
+    NewCells[J] := FCells[Ord_[J]];
+  end;
+
+  FColNames := NewNames;
+  FColKinds := NewKinds;
+  FCells := NewCells;
+  MaybeCompact;
+  Result := Self;
 end;
 
 function TDataFrame.Drop(const ACols: array of string): TDataFrame;
 var
   DropIt: array of Boolean;
-  I, C, J: Integer;
-  Row: array of TSerializable;
-  Kept: Integer;
+  C, J, Kept: Integer;
+  NewNames: array of string;
+  NewKinds: array of TColumnKind;
+  NewCells: array of array of TSerializable;
 begin
-  Result := TDataFrame.Create;
-  try
-    SetLength(DropIt, ColumnCount);
-    for C := 0 to ColumnCount - 1 do
-      DropIt[C] := False;
-    for J := 0 to High(ACols) do
-    begin
-      C := ColIndex(ACols[J]);
-      if C < 0 then
-        Fail('DataFrame.Drop: no column named "' + ACols[J] + '"');
-      DropIt[C] := True;
-    end;
-    Kept := 0;
-    for C := 0 to ColumnCount - 1 do
-      if not DropIt[C] then
-      begin
-        Result.AddColumn(FColNames[C], FColKinds[C]);
-        Inc(Kept);
-      end;
-    SetLength(Row, Kept);
-    for I := 0 to FRows - 1 do
-    begin
-      Kept := 0;
-      for C := 0 to ColumnCount - 1 do
-        if not DropIt[C] then
-        begin
-          Row[Kept] := FCells[C][I];
-          Inc(Kept);
-        end;
-      Result.AddRow(Row);
-    end;
-  except
-    Result.Free;
-    raise;
+  SetLength(DropIt, ColumnCount);
+  for C := 0 to ColumnCount - 1 do
+    DropIt[C] := False;
+  for J := 0 to High(ACols) do
+  begin
+    C := ColIndex(ACols[J]);
+    if C < 0 then
+      Fail('DataFrame.Drop: no column named "' + ACols[J] + '"');
+    DropIt[C] := True;
   end;
+
+  Kept := 0;
+  for C := 0 to ColumnCount - 1 do
+    if not DropIt[C] then
+      Inc(Kept);
+  SetLength(NewNames, Kept);
+  SetLength(NewKinds, Kept);
+  SetLength(NewCells, Kept);
+  Kept := 0;
+  for C := 0 to ColumnCount - 1 do
+    if not DropIt[C] then
+    begin
+      NewNames[Kept] := FColNames[C];
+      NewKinds[Kept] := FColKinds[C];
+      NewCells[Kept] := FCells[C];
+      Inc(Kept);
+    end;
+
+  FColNames := NewNames;
+  FColKinds := NewKinds;
+  FCells := NewCells;
+  MaybeCompact;
+  Result := Self;
 end;
 
 function TDataFrame.Rename(const AFrom, ATo: string): TDataFrame;
 var
   From_: Integer;
-  I, C: Integer;
-  Row: array of TSerializable;
 begin
   From_ := ColIndex(AFrom);
   if From_ < 0 then
     Fail('DataFrame.Rename: no column named "' + AFrom + '"');
   if (ColIndex(ATo) >= 0) and (ATo <> AFrom) then
     Fail('DataFrame.Rename: a column named "' + ATo + '" already exists');
-
-  Result := TDataFrame.Create;
-  try
-    for C := 0 to ColumnCount - 1 do
-      if C = From_ then
-        Result.AddColumn(ATo, FColKinds[C])
-      else
-        Result.AddColumn(FColNames[C], FColKinds[C]);
-    SetLength(Row, ColumnCount);
-    for I := 0 to FRows - 1 do
-    begin
-      for C := 0 to ColumnCount - 1 do
-        Row[C] := FCells[C][I];
-      Result.AddRow(Row);
-    end;
-  except
-    Result.Free;
-    raise;
-  end;
+  FColNames[From_] := ATo;
+  Result := Self;
 end;
 
 function TDataFrame.Derive(const AName: string; const AFn: TRowFn;
   AKind: TColumnKind): TDataFrame;
 var
-  I, C, N: Integer;
-  Row: array of TSerializable;
-  Val: TSerializable;
+  I, C: Integer;
 begin
-  Result := TDataFrame.Create;
-  try
-    for C := 0 to ColumnCount - 1 do
-      Result.AddColumn(FColNames[C], FColKinds[C]);
-    Result.AddColumn(AName, AKind);
-    N := ColumnCount + 1;
-    SetLength(Row, N);
-    for I := 0 to FRows - 1 do
-    begin
-      for C := 0 to ColumnCount - 1 do
-        Row[C] := FCells[C][I];
-      Val := AFn(Self.Row(I));
-      Row[N - 1] := Val;
-      Result.AddRow(Row);
-    end;
-  except
-    Result.Free;
-    raise;
-  end;
+  if ColIndex(AName) >= 0 then
+    Fail('DataFrame.Derive: a column named "' + AName + '" already exists');
+  { AddColumn pads the existing rows with vkNull (decision 16), so the shape
+    invariant holds while the new column is filled. }
+  AddColumn(AName, AKind);
+  C := ColumnCount - 1;
+  for I := 0 to FRows - 1 do
+    SetCell(C, I, AFn(Self.Row(I)));
+  Result := Self;
 end;
 
 function TDataFrame.Cast(const ACol: string; ATo: TColumnKind): TDataFrame;
 var
-  C, I, J: Integer;
-  Row: array of TSerializable;
+  C, I: Integer;
 begin
   C := ColIndex(ACol);
   if C < 0 then
     Fail('DataFrame.Cast: no column named "' + ACol + '"');
-
-  Result := TDataFrame.Create;
-  try
-    for J := 0 to ColumnCount - 1 do
-      if J = C then
-        Result.AddColumn(FColNames[J], ATo)
-      else
-        Result.AddColumn(FColNames[J], FColKinds[J]);
-    SetLength(Row, ColumnCount);
-    for I := 0 to FRows - 1 do
-    begin
-      for J := 0 to ColumnCount - 1 do
-        Row[J] := FCells[J][I];
-      { The converted value is built in the DESTINATION's arena when the target
-        is text; AddRow then copies it once more. A value that will not convert
-        becomes vkNull and the row count is preserved. }
-      Row[C] := ConvertValue(@Result.FArena, FCells[C][I], ATo);
-      Result.AddRow(Row);
-    end;
-  except
-    Result.Free;
-    raise;
-  end;
+  for I := 0 to FRows - 1 do
+    { Convert into the frame's own arena (a text cast allocates) and copy the
+      result in. A value that will not convert becomes vkNull. }
+    FCells[C][I] := ValueCopy(@FArena,
+      ConvertValue(@FArena, FCells[C][I], ATo));
+  FColKinds[C] := ATo;
+  Result := Self;
 end;
 
 function TDataFrame.FillNull(const ACol: string;
   const AFill: TSerializable): TDataFrame;
 var
-  C, I, J: Integer;
-  Row: array of TSerializable;
+  C, I: Integer;
 begin
   C := ColIndex(ACol);
   if C < 0 then
     Fail('DataFrame.FillNull: no column named "' + ACol + '"');
-
-  Result := TDataFrame.Create;
-  try
-    for J := 0 to ColumnCount - 1 do
-      Result.AddColumn(FColNames[J], FColKinds[J]);
-    SetLength(Row, ColumnCount);
-    for I := 0 to FRows - 1 do
-    begin
-      for J := 0 to ColumnCount - 1 do
-        Row[J] := FCells[J][I];
-      if Row[C].Kind = vkNull then
-        Row[C] := AFill;
-      Result.AddRow(Row);
-    end;
-  except
-    Result.Free;
-    raise;
-  end;
+  for I := 0 to FRows - 1 do
+    if FCells[C][I].Kind = vkNull then
+      FCells[C][I] := ValueCopy(@FArena, AFill);
+  Result := Self;
 end;
 
 function TDataFrame.Limit(AMax: Integer): TDataFrame;
 var
-  I, C, N: Integer;
-  Row: array of TSerializable;
+  C: Integer;
 begin
   if AMax < 0 then
     AMax := 0;
-  N := FRows;
-  if N > AMax then
-    N := AMax;
-
-  Result := TDataFrame.Create;
-  try
+  if FRows > AMax then
+  begin
     for C := 0 to ColumnCount - 1 do
-      Result.AddColumn(FColNames[C], FColKinds[C]);
-    SetLength(Row, ColumnCount);
-    for I := 0 to N - 1 do
-    begin
-      for C := 0 to ColumnCount - 1 do
-        Row[C] := FCells[C][I];
-      Result.AddRow(Row);
-    end;
-  except
-    Result.Free;
-    raise;
+      SetLength(FCells[C], AMax);
+    FRows := AMax;
+    MaybeCompact;
   end;
+  Result := Self;
 end;
 
 { ---- the accumulators: one TSerializable scalar each ---- }

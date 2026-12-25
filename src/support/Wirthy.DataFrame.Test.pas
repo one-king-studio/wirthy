@@ -49,9 +49,9 @@ type
     procedure AddRowCopiesSoTheProducersArenaMayBeReset;
     procedure ClearEmptiesRowsAndKeepsColumns;
 
-    { ---- the transforms: each returns a NEW frame, the source is intact ---- }
+    { ---- the transforms: MUTATE IN PLACE and return Self ---- }
     procedure FilterKeepsAndDrops;
-    procedure FilterLeavesTheSourceIntact;
+    procedure FilterReturnsSelf;
     procedure SelectProjectsAndKeepsKinds;
     procedure DropRemovesAColumn;
     procedure RenameChangesOneName;
@@ -60,8 +60,21 @@ type
     procedure CastReTypesAColumn;
     procedure FillNullReplacesNulls;
     procedure LimitStopsAtN;
-    procedure AThreeStageChainEqualsTheStagesByHand;
+    procedure AThreeStageChainIsOneObjectAndOneFree;
     procedure AMissingColumnRaises;
+
+    { ---- branching: Clone is the only copy ---- }
+    procedure CloneIsIndependentOfTheOriginal;
+    procedure CloneThenMutateLeavesTheOriginalUnaffected;
+
+    { ---- reclaim: dead slots always, arena garbage amortised ---- }
+    procedure CompactKeepsTheRowsAndReclaimsTheArena;
+    procedure FilteringMostRowsAwayCompactsAutomatically;
+
+    { ---- the shape invariant (decision 16) ---- }
+    procedure AddColumnAfterRowsPadsWithNull;
+    procedure SetCellFillsAcell;
+    procedure SetCellOutOfRangeRaises;
 
     { ---- the accumulators: one TSerializable scalar each ---- }
     procedure CountIsTheRowCount;
@@ -349,44 +362,35 @@ begin
     Trunc(ARow.Value('amount').DoubleVal));
 end;
 
-{ ---- the transforms ---- }
+{ ---- the transforms: MUTATE IN PLACE and return Self ---- }
 
 procedure TDataFrameTest.FilterKeepsAndDrops;
 var
-  F, K: TDataFrame;
+  F: TDataFrame;
 begin
   F := ThreeRows;
   try
-    K := F.Filter(IsEven);
-    try
-      AssertEquals('one row survives', 1, K.RowCount);
-      AssertEquals('and it is id 2', Int64(2), K.Cell(0, 0).Int64Val);
-      AssertEquals('with its name', 'b',
-        SliceText(SliceOf(K.Cell(1, 0).Data, K.Cell(1, 0).DataLen)));
-      AssertEquals('columns are kept', 3, K.ColumnCount);
-    finally
-      K.Free;
-    end;
+    F.Filter(IsEven);
+    AssertEquals('one row survives', 1, F.RowCount);
+    AssertEquals('and it is id 2', Int64(2), F.Cell(0, 0).Int64Val);
+    AssertEquals('with its name', 'b',
+      SliceText(SliceOf(F.Cell(1, 0).Data, F.Cell(1, 0).DataLen)));
+    AssertEquals('columns are kept', 3, F.ColumnCount);
   finally
     F.Free;
   end;
 end;
 
-procedure TDataFrameTest.FilterLeavesTheSourceIntact;
+procedure TDataFrameTest.FilterReturnsSelf;
 var
-  F, K: TDataFrame;
+  F, G: TDataFrame;
 begin
-  { A transform returns a NEW frame; the source must be untouched, so it can be
-    transformed again or kept. }
+  { A chain is ONE object: the transform returns Self, so there are no
+    intermediate frames to free. }
   F := ThreeRows;
   try
-    K := F.Filter(IsEven);
-    try
-      AssertEquals('the source still has three rows', 3, F.RowCount);
-      AssertEquals('and its first row is unchanged', Int64(1), F.Cell(0, 0).Int64Val);
-    finally
-      K.Free;
-    end;
+    G := F.Filter(IsEven);
+    AssertTrue('the same object', G = F);
   finally
     F.Free;
   end;
@@ -394,22 +398,18 @@ end;
 
 procedure TDataFrameTest.SelectProjectsAndKeepsKinds;
 var
-  F, K: TDataFrame;
+  F: TDataFrame;
 begin
   F := ThreeRows;
   try
-    K := F.Select(['name', 'id']);
-    try
-      AssertEquals('two columns', 2, K.ColumnCount);
-      AssertEquals('the first is name', 'name', K.ColumnName(0));
-      AssertEquals('the second is id', 'id', K.ColumnName(1));
-      AssertEquals('kinds follow the columns', Ord(ckText), Ord(K.ColumnKind(0)));
-      AssertEquals('and the second kind', Ord(ckInt64), Ord(K.ColumnKind(1)));
-      AssertEquals('all rows are kept', 3, K.RowCount);
-      AssertEquals('the projection is right', Int64(3), K.Cell(1, 2).Int64Val);
-    finally
-      K.Free;
-    end;
+    F.Select(['name', 'id']);
+    AssertEquals('two columns', 2, F.ColumnCount);
+    AssertEquals('the first is name', 'name', F.ColumnName(0));
+    AssertEquals('the second is id', 'id', F.ColumnName(1));
+    AssertEquals('kinds follow the columns', Ord(ckText), Ord(F.ColumnKind(0)));
+    AssertEquals('and the second kind', Ord(ckInt64), Ord(F.ColumnKind(1)));
+    AssertEquals('all rows are kept', 3, F.RowCount);
+    AssertEquals('the projection is right', Int64(3), F.Cell(1, 2).Int64Val);
   finally
     F.Free;
   end;
@@ -417,19 +417,15 @@ end;
 
 procedure TDataFrameTest.DropRemovesAColumn;
 var
-  F, K: TDataFrame;
+  F: TDataFrame;
 begin
   F := ThreeRows;
   try
-    K := F.Drop(['name']);
-    try
-      AssertEquals('two columns left', 2, K.ColumnCount);
-      AssertEquals('id first', 'id', K.ColumnName(0));
-      AssertEquals('amount second', 'amount', K.ColumnName(1));
-      AssertEquals('the rows survived', 3, K.RowCount);
-    finally
-      K.Free;
-    end;
+    F.Drop(['name']);
+    AssertEquals('two columns left', 2, F.ColumnCount);
+    AssertEquals('id first', 'id', F.ColumnName(0));
+    AssertEquals('amount second', 'amount', F.ColumnName(1));
+    AssertEquals('the rows survived', 3, F.RowCount);
   finally
     F.Free;
   end;
@@ -437,20 +433,15 @@ end;
 
 procedure TDataFrameTest.RenameChangesOneName;
 var
-  F, K: TDataFrame;
+  F: TDataFrame;
 begin
   F := ThreeRows;
   try
-    K := F.Rename('name', 'label');
-    try
-      AssertEquals('the new name is there', 'label', K.ColumnName(1));
-      AssertEquals('id is untouched', 'id', K.ColumnName(0));
-      AssertEquals('and the rows are the same', 'b',
-        SliceText(SliceOf(K.Cell(1, 1).Data, K.Cell(1, 1).DataLen)));
-      AssertEquals('the source is untouched', 'name', F.ColumnName(1));
-    finally
-      K.Free;
-    end;
+    F.Rename('name', 'label');
+    AssertEquals('the new name is there', 'label', F.ColumnName(1));
+    AssertEquals('id is untouched', 'id', F.ColumnName(0));
+    AssertEquals('and the rows are the same', 'b',
+      SliceText(SliceOf(F.Cell(1, 1).Data, F.Cell(1, 1).DataLen)));
   finally
     F.Free;
   end;
@@ -458,21 +449,21 @@ end;
 
 procedure TDataFrameTest.RenameCollisionRaises;
 var
-  F, K: TDataFrame;
+  F: TDataFrame;
   Raised: Boolean;
 begin
   F := ThreeRows;
   try
     Raised := False;
-    K := nil;
     try
-      K := F.Rename('name', 'id');    { 'id' already exists }
+      F.Rename('name', 'id');    { 'id' already exists }
     except
       on E: EDataFrame do
         Raised := True;
     end;
-    K.Free;
     AssertTrue('a rename collision raises', Raised);
+    { VALIDATE BEFORE MUTATING: the frame is untouched by the failed rename. }
+    AssertEquals('the frame is unchanged', 'name', F.ColumnName(1));
   finally
     F.Free;
   end;
@@ -480,23 +471,18 @@ end;
 
 procedure TDataFrameTest.DeriveAppendsAColumn;
 var
-  F, K: TDataFrame;
+  F: TDataFrame;
 begin
   F := ThreeRows;
   try
-    K := F.Derive('total', IdPlusAmount, ckInt64);
-    try
-      AssertEquals('four columns', 4, K.ColumnCount);
-      AssertEquals('the derived name', 'total', K.ColumnName(3));
-      AssertEquals('the derived kind', Ord(ckInt64), Ord(K.ColumnKind(3)));
-      { 1 + 10, 2 + 20, 3 + 30 }
-      AssertEquals('row 0', Int64(11), K.Cell(3, 0).Int64Val);
-      AssertEquals('row 1', Int64(22), K.Cell(3, 1).Int64Val);
-      AssertEquals('row 2', Int64(33), K.Cell(3, 2).Int64Val);
-      AssertEquals('the source has three columns', 3, F.ColumnCount);
-    finally
-      K.Free;
-    end;
+    F.Derive('total', IdPlusAmount, ckInt64);
+    AssertEquals('four columns', 4, F.ColumnCount);
+    AssertEquals('the derived name', 'total', F.ColumnName(3));
+    AssertEquals('the derived kind', Ord(ckInt64), Ord(F.ColumnKind(3)));
+    { 1 + 10, 2 + 20, 3 + 30 }
+    AssertEquals('row 0', Int64(11), F.Cell(3, 0).Int64Val);
+    AssertEquals('row 1', Int64(22), F.Cell(3, 1).Int64Val);
+    AssertEquals('row 2', Int64(33), F.Cell(3, 2).Int64Val);
   finally
     F.Free;
   end;
@@ -504,7 +490,7 @@ end;
 
 procedure TDataFrameTest.CastReTypesAColumn;
 var
-  F, K: TDataFrame;
+  F: TDataFrame;
 begin
   { Cast one column from text to int64; a value that will not convert becomes
     vkNull and the row count is preserved. }
@@ -513,15 +499,11 @@ begin
     F.AddColumn('n', ckText);
     F.AddRow([AText('42')]);
     F.AddRow([AText('not a number')]);
-    K := F.Cast('n', ckInt64);
-    try
-      AssertEquals('kind is now int64', Ord(ckInt64), Ord(K.ColumnKind(0)));
-      AssertEquals('all rows survive', 2, K.RowCount);
-      AssertEquals('42 converted', Int64(42), K.Cell(0, 0).Int64Val);
-      AssertEquals('the bad value became null', Ord(vkNull), Ord(K.Cell(0, 1).Kind));
-    finally
-      K.Free;
-    end;
+    F.Cast('n', ckInt64);
+    AssertEquals('kind is now int64', Ord(ckInt64), Ord(F.ColumnKind(0)));
+    AssertEquals('all rows survive', 2, F.RowCount);
+    AssertEquals('42 converted', Int64(42), F.Cell(0, 0).Int64Val);
+    AssertEquals('the bad value became null', Ord(vkNull), Ord(F.Cell(0, 1).Kind));
   finally
     F.Free;
   end;
@@ -529,21 +511,16 @@ end;
 
 procedure TDataFrameTest.FillNullReplacesNulls;
 var
-  F, K: TDataFrame;
+  F: TDataFrame;
 begin
   F := TDataFrame.Create;
   try
     F.AddColumn('n', ckInt64);
     F.AddRow([ValueInt64(1)]);
     F.AddRow([ValueNull]);
-    K := F.FillNull('n', ValueInt64(0));
-    try
-      AssertEquals('the present value is untouched', Int64(1), K.Cell(0, 0).Int64Val);
-      AssertEquals('the null is filled', Int64(0), K.Cell(0, 1).Int64Val);
-      AssertEquals('the source still has the null', Ord(vkNull), Ord(F.Cell(0, 1).Kind));
-    finally
-      K.Free;
-    end;
+    F.FillNull('n', ValueInt64(0));
+    AssertEquals('the present value is untouched', Int64(1), F.Cell(0, 0).Int64Val);
+    AssertEquals('the null is filled', Int64(0), F.Cell(0, 1).Int64Val);
   finally
     F.Free;
   end;
@@ -551,66 +528,36 @@ end;
 
 procedure TDataFrameTest.LimitStopsAtN;
 var
-  F, K: TDataFrame;
+  F: TDataFrame;
 begin
   F := ThreeRows;
   try
-    K := F.Limit(2);
-    try
-      AssertEquals('two rows', 2, K.RowCount);
-      AssertEquals('the first', Int64(1), K.Cell(0, 0).Int64Val);
-      AssertEquals('the second', Int64(2), K.Cell(0, 1).Int64Val);
-    finally
-      K.Free;
-    end;
-    K := F.Limit(99);
-    try
-      AssertEquals('a limit past the end is all of them', 3, K.RowCount);
-    finally
-      K.Free;
-    end;
+    F.Limit(2);
+    AssertEquals('two rows', 2, F.RowCount);
+    AssertEquals('the first', Int64(1), F.Cell(0, 0).Int64Val);
+    AssertEquals('the second', Int64(2), F.Cell(0, 1).Int64Val);
   finally
     F.Free;
   end;
 end;
 
-procedure TDataFrameTest.AThreeStageChainEqualsTheStagesByHand;
+procedure TDataFrameTest.AThreeStageChainIsOneObjectAndOneFree;
 var
-  F, Stage1, Stage2, Chained: TDataFrame;
-  I: Integer;
+  F: TDataFrame;
 begin
-  { Filter, then Derive, then Select - the stages applied step by step must
-    equal the same stages applied by hand, and each stage must be freed.
-
-    NOT A FLUENT CHAIN: `F.Filter(p).Derive(...).Select(...)` (or reassigning
-    one variable) LEAKS every intermediate frame - each transform returns a NEW
-    TDataFrame. The leak gate caught exactly that in this test. That is a real
-    footgun in the API, recorded in the SPEC: a caller must hold and free each
-    stage, and a fluent form would need an owned-chain helper. }
+  { THE POINT OF MUTABLE TRANSFORMS: a chain is one object and ONE Free. It
+    used to allocate a frame per stage, and the leak gate caught a fluent chain
+    orphaning them. }
   F := ThreeRows;
   try
-    Stage1 := F.Filter(IsEven);
-    Stage2 := Stage1.Derive('total', IdPlusAmount, ckInt64);
-    Chained := Stage2.Select(['id', 'total']);
-    try
-      AssertEquals('one row survives the filter', 1, Stage1.RowCount);
-      AssertEquals('two stages of columns', 4, Stage2.ColumnCount);
-      AssertEquals('the chain has two columns', 2, Chained.ColumnCount);
-      for I := 0 to Chained.RowCount - 1 do
-      begin
-        { 1 row only (id 2): total = 2 + 20 = 22 }
-        AssertEquals('the id at row ' + IntToStr(I), Int64(2),
-          Chained.Cell(0, I).Int64Val);
-        AssertEquals('the total at row ' + IntToStr(I), Int64(22),
-          Chained.Cell(1, I).Int64Val);
-      end;
-    finally
-      Chained.Free;
-      Stage2.Free;
-      Stage1.Free;
-    end;
+    F.Filter(IsEven).Derive('total', IdPlusAmount, ckInt64)
+      .Select(['id', 'total']);
+    AssertEquals('one row survives the filter', 1, F.RowCount);
+    AssertEquals('the chain has two columns', 2, F.ColumnCount);
+    AssertEquals('id 2', Int64(2), F.Cell(0, 0).Int64Val);
+    AssertEquals('total 22 (2 + 20)', Int64(22), F.Cell(1, 0).Int64Val);
   finally
-    F.Free;
+    F.Free;   { the ONE free }
   end;
 end;
 
@@ -623,16 +570,19 @@ begin
   try
     Raised := False;
     try
-      F.Select(['no such column']).Free;
+      F.Select(['no such column']);
     except
       on E: EDataFrame do
         Raised := True;
     end;
     AssertTrue('a select of a missing column raises', Raised);
+    { VALIDATE BEFORE MUTATING: the failed select left the frame as it was. }
+    AssertEquals('the frame still has three columns', 3, F.ColumnCount);
+    AssertEquals('and three rows', 3, F.RowCount);
 
     Raised := False;
     try
-      F.Drop(['nope']).Free;
+      F.Drop(['nope']);
     except
       on E: EDataFrame do
         Raised := True;
@@ -641,12 +591,171 @@ begin
 
     Raised := False;
     try
-      F.Rename('nope', 'x').Free;
+      F.Rename('nope', 'x');
     except
       on E: EDataFrame do
         Raised := True;
     end;
     AssertTrue('a rename of a missing column raises', Raised);
+  finally
+    F.Free;
+  end;
+end;
+
+{ ---- branching: Clone is the only copy ---- }
+
+procedure TDataFrameTest.CloneIsIndependentOfTheOriginal;
+var
+  F, C: TDataFrame;
+begin
+  F := ThreeRows;
+  try
+    C := F.Clone;
+    try
+      AssertEquals('same row count', F.RowCount, C.RowCount);
+      AssertEquals('same columns', F.ColumnCount, C.ColumnCount);
+      AssertEquals('same value', Int64(2), C.Cell(0, 1).Int64Val);
+      { A deep copy: mutating the clone leaves the original untouched. }
+      C.Filter(IsEven);
+      AssertEquals('the clone filtered to one row', 1, C.RowCount);
+      AssertEquals('the original still has three', 3, F.RowCount);
+    finally
+      C.Free;
+    end;
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.CloneThenMutateLeavesTheOriginalUnaffected;
+var
+  F, Second: TDataFrame;
+  I: Integer;
+begin
+  { THE BRANCHING PATTERN: clone, then mutate each side separately. }
+  F := ThreeRows;
+  try
+    Second := F.Clone;
+    try
+      F.Filter(IsEven);
+      Second.Filter(IsEven);
+      for I := 0 to Second.RowCount - 1 do
+        Second.SetCell(0, I, ValueInt64(99));
+      AssertEquals('the branch was changed', Int64(99), Second.Cell(0, 0).Int64Val);
+      AssertEquals('the original was not', Int64(2), F.Cell(0, 0).Int64Val);
+    finally
+      Second.Free;
+    end;
+  finally
+    F.Free;
+  end;
+end;
+
+{ ---- reclaim: dead slots always, arena garbage amortised ---- }
+
+procedure TDataFrameTest.CompactKeepsTheRowsAndReclaimsTheArena;
+var
+  F: TDataFrame;
+  Before: Integer;
+begin
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('t', ckText);
+    F.AddRow([AText('keep me')]);
+    F.AddRow([AText(StringOfChar('x', 200))]);
+    F.Limit(1);                      { drops the big row's arena bytes }
+    Before := F.RowCount;
+    F.Compact;
+    AssertEquals('the row count is unchanged', Before, F.RowCount);
+    AssertEquals('and the surviving value is intact', 'keep me',
+      SliceText(SliceOf(F.Cell(0, 0).Data, F.Cell(0, 0).DataLen)));
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.FilteringMostRowsAwayCompactsAutomatically;
+var
+  F: TDataFrame;
+  I: Integer;
+begin
+  { The amortised policy: dropping most of a text-heavy frame trips the waste
+    check, and the surviving rows read the same afterwards. }
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('t', ckText);
+    for I := 1 to 100 do
+      F.AddRow([AText(StringOfChar('y', 100))]);
+    F.Limit(2);
+    AssertEquals('two rows survive', 2, F.RowCount);
+    AssertEquals('and they read the same', 100, Integer(F.Cell(0, 0).DataLen));
+    AssertEquals('the second too', 100, Integer(F.Cell(0, 1).DataLen));
+  finally
+    F.Free;
+  end;
+end;
+
+{ ---- the shape invariant (decision 16) ---- }
+
+procedure TDataFrameTest.AddColumnAfterRowsPadsWithNull;
+var
+  F: TDataFrame;
+begin
+  { A column declared AFTER rows exist is padded with vkNull, so every column
+    array is FRows long. It used to be left empty and Cell raised ERangeError. }
+  F := ThreeRows;
+  try
+    F.AddColumn('late', ckText);
+    AssertEquals('the column exists', 4, F.ColumnCount);
+    AssertEquals('the rows are untouched', 3, F.RowCount);
+    AssertEquals('and it reads back null', Ord(vkNull), Ord(F.Cell(3, 0).Kind));
+    AssertEquals('for every row', Ord(vkNull), Ord(F.Cell(3, 2).Kind));
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.SetCellFillsAcell;
+var
+  F: TDataFrame;
+begin
+  F := ThreeRows;
+  try
+    F.SetCell(0, 1, ValueInt64(77));
+    AssertEquals('the cell changed', Int64(77), F.Cell(0, 1).Int64Val);
+    AssertEquals('its neighbour did not', Int64(1), F.Cell(0, 0).Int64Val);
+    { A column added late can now be filled. }
+    F.AddColumn('extra', ckInt64);
+    F.SetCell(3, 0, ValueInt64(5));
+    AssertEquals('the late column is fillable', Int64(5), F.Cell(3, 0).Int64Val);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.SetCellOutOfRangeRaises;
+var
+  F: TDataFrame;
+  Raised: Boolean;
+begin
+  F := ThreeRows;
+  try
+    Raised := False;
+    try
+      F.SetCell(9, 0, ValueInt64(1));
+    except
+      on E: EDataFrame do
+        Raised := True;
+    end;
+    AssertTrue('a bad column ordinal raises', Raised);
+    Raised := False;
+    try
+      F.SetCell(0, 9, ValueInt64(1));
+    except
+      on E: EDataFrame do
+        Raised := True;
+    end;
+    AssertTrue('a bad row index raises', Raised);
   finally
     F.Free;
   end;

@@ -18,7 +18,7 @@ one call to a JSON-encodable value. Pure over `TSerializable` and `TArena`.
 | 3 | v1 cell representation | **Boxed `TSerializable`** (`colmap`) in v1; typed dense arrays (`coltyped`) are a measured follow-up behind the same API. |
 | 4 | Runtime typing | **A kind per column** — `ckAny`, `ckInt64`, `ckDouble`, `ckText`, `ckBool`. Set by a producer (OID / field type) or inferred on the first value. A label, not a type system. |
 | 5 | Ownership | **The frame copies.** `AddRow` deep-copies into the frame's own arena, so a driver's arena can be reset. Requires `ValueCopy`. |
-| 6 | Transforms | **Methods returning a NEW frame** (eager). `Filter`, `Select`, `Drop`, `Rename`, `Derive`, `Cast`, `FillNull`, `Limit`. |
+| 6 | Transforms | **MUTATE IN PLACE and return `Self`** (eager), so a chain is one object, one free and no copying. `Filter`, `Select`, `Drop`, `Rename`, `Derive`, `Cast`, `FillNull`, `Limit`. **`Clone` is the only copy** — for branching, or parallel work. |
 | 7 | Authoring surface | **Callbacks over a row view.** No expression DSL. |
 | 8 | Accumulators | **`Count`, `Sum`, `Min`, `Max`, `Mean`, `Any`, `All`** — each answers a `TSerializable` scalar. |
 | 9 | Encoding | **`ToSerializable(AArena): TSerializable`** → a `vkArray` of `vkMap`s → `JsonEncode` with no new codec. |
@@ -26,6 +26,9 @@ one call to a JSON-encodable value. Pure over `TSerializable` and `TArena`.
 | 11 | Placement | **`src/support`** (index 1) beside `TSerializable` — the value model it is built on. `database` (13) may produce it. |
 | 12 | Not `Transcode` | Different concern: `Transcode` is the lexical codec pass (5.40×, no graph); this reads values. |
 | 13 | No schema, no index | A column kind is a label; there is no schema object, no index, no planner. |
+| 14 | Immutability | **Mutable by default, `Clone` to branch.** A frame is a value you own; a transform changes it. Parallel work clones first, then operates on two separate frames. |
+| 15 | Reclaim | **Dead slots always, arena garbage amortised.** A mutator drops the dead cell slots for free; the arena is compacted when waste exceeds about half. `Compact` is public for a caller who knows. |
+| 16 | The shape invariant | **`Length(FCells[c]) = FRows` for every column `c`, always.** `AddColumn` after rows pads the new column with `vkNull`; `SetCell` fills it; a mutator validates BEFORE it changes anything. |
 
 ## Contracts
 
@@ -63,10 +66,15 @@ type
     { ---- building ---- }
     { Declare a column. Producers that know their field types (the database
       drivers) declare them first; ckAny is for a source that does not. }
+    { Declare a column. AFTER the first AddRow it PADS the existing rows with
+      vkNull so the shape invariant holds (decision 16) - which is what lets
+      Derive append a column to a populated frame. }
     procedure AddColumn(const AName: string; AKind: TColumnKind = ckAny);
     { Append a row. Copies every value into the frame's own arena, so the
       producer's arena can be reset immediately afterwards. }
     procedure AddRow(const AValues: array of TSerializable);
+    { Replace one cell. Copies into the frame's own arena. }
+    procedure SetCell(ACol, ARow: Integer; const AValue: TSerializable);
     procedure Clear;
 
     { ---- shape ---- }
@@ -83,7 +91,10 @@ type
     function Cell(ACol, ARow: Integer): TSerializable;
     function Row(AIndex: Integer): TRowView;
 
-    { ---- the transforms: each returns a NEW frame, eagerly ---- }
+    { ---- the transforms: MUTATE THIS FRAME IN PLACE and return Self ---- }
+    { One object, one free, no copying - a chain is `F.Filter(p).Select([...])`
+      and you free only the frame you started with. VALIDATE BEFORE MUTATING:
+      a bad column name raises with the frame untouched. }
     function Filter(const APred: TRowPredicate): TDataFrame;
     function Select(const ACols: array of string): TDataFrame;
     function Drop(const ACols: array of string): TDataFrame;
@@ -93,6 +104,15 @@ type
     function Cast(const ACol: string; ATo: TColumnKind): TDataFrame;
     function FillNull(const ACol: string; const AFill: TSerializable): TDataFrame;
     function Limit(AMax: Integer): TDataFrame;
+
+    { ---- branching: the ONLY copy of a frame ---- }
+    { A deep, independent copy - the one frame a caller frees besides the
+      original. For parallel work: clone, then mutate each separately. }
+    function Clone: TDataFrame;
+    { Rebuild the arena in place, reclaiming the string payloads of dropped
+      cells. Mutators call it when waste exceeds about half; a caller who knows
+      better may call it directly. }
+    procedure Compact;
 
     { ---- the accumulators: one TSerializable scalar each ---- }
     function Count: Int64;
@@ -185,39 +205,82 @@ outside the unit changes.
 ## The retention rule
 
 The frame **owns** its values: `AddRow` copies each into the frame's arena via
-`ValueCopy`, and a transform copies the survivors into the destination frame's
-arena. A caller may therefore reset its own arena straight after `AddRow`, and
-may free a transformed-away frame.
+`ValueCopy`, so a caller may reset its own arena straight after `AddRow`. A
+transform mutates in place and copies NOTHING — the surviving cells keep their
+arena bytes. `Clone` and `Compact` are the only two operations that deep-copy.
 
 The arena must not relocate under a live pointer — `TArena` grew that way until
 2026-12-25 (`a4dc9b0`, blocks are chained now), which is what makes a frame that
-holds `TSerializable` cells in its arena safe.
+holds `TSerializable` cells in its arena safe. `Compact` rebuilds the arena in
+place, which is the one moment an existing cell pointer is replaced.
 
-## The transforms
+## The transforms — MUTABLE, IN PLACE, RETURNING `Self`
 
-**A CALLER MUST FREE EACH STAGE — THERE IS NO FLUENT CHAIN.** Every transform
-returns a NEW `TDataFrame`, so `F.Filter(p).Derive(...).Select(...)` (or
-reassigning one variable) leaks every intermediate frame. The leak gate caught
-exactly that in the first version of the chain test. Held and freed one at a
-time (`S1 := F.Filter(p); S2 := S1.Derive(...); ... finally S2.Free; S1.Free`),
-a chain is correct. A fluent authoring form would need an owned-chain helper
-(a builder that frees the intermediates) — named here, not in v1.
+**A CHAIN IS ONE OBJECT.** `F.Filter(p).Derive(...).Select([...])` mutates `F`
+at each step and returns `Self`, so there are no intermediate frames to leak and
+one `Free` at the end. (It used to return a new frame per stage; the leak gate
+caught a fluent chain orphaning every intermediate, and the copy was also the
+cost — `dataframe_bench` measured SELECT at 8.9M rows/s against a 539M rows/s
+scan, ~100×, because it copied each cell.)
 
-Each is a **new frame**; the source is untouched. This is what makes
-`df.Filter(p).Select([...])` readable and a frame safe to keep.
+**`Clone` IS THE ONLY COPY.** Branching (`ByCountry := F.Clone; F.Filter(uk);
+ByCountry.Filter(2025)`), or parallel work: clone first, then mutate each
+separately.
 
-- **`Filter`** — keeps the rows the predicate accepts. Copies each kept row's
-  cells into the new frame.
+- **`Filter`** — keeps the rows the predicate accepts, compacting the column
+  arrays in place. No cell is copied; the surviving cells keep their arena bytes.
 - **`Select` / `Drop`** — projection by name; the columns keep their kinds.
 - **`Rename`** — renames one column; a collision is refused.
-- **`Derive`** — appends a column computed by a callback from the row view.
+- **`Derive`** — appends a column (`AddColumn` pads the existing rows with
+  `vkNull`) then fills it from a callback over the row view.
 - **`Cast`** — re-types one column (`ckText` ↔ `ckInt64` ↔ `ckDouble` ↔ `ckBool`);
   a value that cannot convert becomes `vkNull` and the row count is preserved.
 - **`FillNull`** — replaces `vkNull` cells in one column with a value.
-- **`Limit`** — the first N rows.
+- **`Limit`** — truncates to the first N rows.
+
+**VALIDATE BEFORE MUTATING.** A bad column name, a rename collision or a bad
+cast raises with the frame untouched — a failed transform must not leave a
+half-transformed frame.
 
 **Named errors** (not silent): a column that does not exist, a rename collision,
 a cast of a column kind, a `Sum` on a non-numeric column.
+
+### Reclaim: dead slots always, arena garbage amortised (decision 15)
+
+A cell is a 24-byte record in `FCells[c]`; the bytes it points at live in the
+frame's own arena. Dropping a row reclaims its SLOT for free (`Filter`/`Limit`
+move the records), but its string payload stays in the arena until the arena is
+rebuilt.
+
+- **Always:** the array reclaim is part of the mutator — no extra cost.
+- **Amortised:** after a compaction, record `(used, cells)`. The average
+  bytes-per-cell then estimates live bytes as `FRows * ColumnCount * bytesPerCell`;
+  compact when waste (arena `Used` minus that estimate) exceeds about half.
+  Dropping a column or 90% of rows trips it in one step; a chain that filters a
+  little at a time trips it occasionally. **`Compact`** is public for a caller
+  who knows.
+- **`Clear`** resets the arena and is the degenerate case.
+
+Compacting on EVERY mutation would deep-copy the live set per stage — exactly
+the ~100× cost the mutable design removes.
+
+### The shape invariant (decision 16)
+
+`Length(FCells[c]) = FRows` for every column `c`, **always**.
+
+- **`AddColumn` after rows** pads the new column with `vkNull` (it used to append
+  a zero-length array, which made `Cell` raise `ERangeError`).
+- **`SetCell(col, row, value)`** fills a cell (copied into the frame's arena) —
+  without it a column added late would be all nulls that can never be filled.
+  It is also the honest way to make a mutable frame editable.
+- Every mutator either preserves the invariant or restores it before returning.
+
+### A `TRowView` is invalidated by mutation
+
+A view holds `Frame` + `Index`; after an in-place `Filter`, index 3 is a different
+row. No memory unsafety — the view reads whatever is at that index — but it
+silently means something else. Same rule as a mutable container's iterators:
+re-take the view. Documented, not guarded.
 
 ## The accumulators
 
@@ -245,8 +308,17 @@ column's own kind for `Sum`/`Min`/`Max` — so a result encodes with the same co
   visits rows in order.
 - **Every transform**: a filter keeps and drops, a select projects, a derive
   reads two columns and emits a third, a cast re-types, a fill-null replaces,
-  a limit stops — each **returns a new frame and leaves the source intact**.
-- **Composition**: a 3-stage chain equals the stages applied by hand.
+  a limit stops — each **mutates the frame in place and returns Self**.
+- **Composition**: a 3-stage chain mutates the one frame and equals the stages
+  applied one at a time.
+- **`Clone`**: an independent deep copy; mutating the clone leaves the original
+  unchanged.
+- **`Compact`**: reclaims the arena garbage of dropped rows; the rows read the
+  same afterwards.
+- **The invariant**: `AddColumn` after rows pads with `vkNull`; `SetCell` fills
+  a cell; every column array is `FRows` long.
+- **Validate before mutating**: a bad select/rename/cast raises with the frame
+  unchanged.
 - **Accumulators**: each answers the right value *and the right kind*.
 - **Encoding**: `ToSerializable` → `JsonEncode` produces the expected JSON text
   (assert the text, not a row count).
