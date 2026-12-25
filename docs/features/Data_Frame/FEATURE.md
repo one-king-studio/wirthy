@@ -1,6 +1,6 @@
 # Feature: Data Frame (a columnar in-memory row set)
 
-**Status:** specced — `FEATURE.md` + `DataFrame_v1.SPEC.md` + `DataFrame_v1.TODO.md`. No code.
+**Status:** done — `TDataFrame` in `src/support/Wirthy.DataFrame.pas` (41 tests), both database producers, `examples/dataframe_bench.pas`. See `DataFrame_v1.DONE.md`.
 **Supersedes the non-goal in** `docs/features/Streaming_Transforms/FEATURE.md`
 ("No dataframe"), decided 2026-12-25. That feature's streaming stages stay valid
 as a later path for sources too big to materialise; this one is what a database

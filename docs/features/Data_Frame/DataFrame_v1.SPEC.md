@@ -1,7 +1,7 @@
 # Component Specification: Data Frame v1
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
-**Status:** specced — no code.
+**Status:** done — implemented in `src/support/Wirthy.DataFrame.pas`.
 
 ## Purpose
 

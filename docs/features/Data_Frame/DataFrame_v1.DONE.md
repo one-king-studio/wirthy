@@ -1,4 +1,4 @@
-# Implementation Plan: Data Frame v1
+# Implementation Plan: Data Frame v1 (DONE)
 
 **Related Specification:** `DataFrame_v1.SPEC.md`
 **Related Feature:** [FEATURE.md](FEATURE.md)
