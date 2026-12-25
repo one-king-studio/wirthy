@@ -1,37 +1,38 @@
 program dataframe_bench;
 {$mode delphi}{$H+}
-{ WHAT A DATA FRAME COSTS ON A WIDE, LARGE TABLE.
+{ WHAT THE REAL TDataFrame COSTS ON A WIDE, LARGE TABLE.
 
-  THE QUESTION. `transform_bench` compared THREE layouts over 5-column rows and
-  settled the layout argument (columns win). This bench prices the layout the
-  SPEC settles on - column-major, boxed `TSerializable` cells (v1, "colmap") -
-  on the shape a real reporting query returns: MANY COLUMNS, MANY ROWS.
+  THE QUESTION. `transform_bench` compared three LAYOUTS over 5-column rows and
+  settled the layout (columns win). This bench prices the SHIPPED TYPE —
+  `TDataFrame` in src/support — on the shape a reporting query returns: many
+  columns, many rows. (An earlier version of this bench drove a standalone
+  model of the layout; this one drives the real class, so the number that
+  justifies the design is the number the design actually delivers.)
 
   THE SHAPE, all synthetic, generated once and shared:
 
     column 0..N-1 : mixed kinds, cycling int64 / double / text / bool
-    ~64 columns x 200,000 rows = 12.8M cells
+    default 64 columns x 200,000 rows = 12.8M cells
 
-  THE OPERATIONS, in ops per second:
+  THE OPERATIONS, in rows/s:
 
-    BUILD     construct the frame from column arrays (rows/s, cells/s)
-    SCAN      sum one int64 column                 (the column operation)
-    MEAN      mean of one double column            (an accumulator)
-    FILTER    count rows where a column passes a predicate
-    DERIVE    compute a new column from two others into a fresh frame
-    SELECT    project 8 of the 64 columns into a fresh frame
-    ROW       read ALL columns of a random row     (the row-as-a-view cost)
+    BUILD     AddColumn + AddRow (the frame copies each cell into its arena)
+    SCAN      F.Sum('col0')     — the accumulator over an int64 column
+    MEAN      F.Mean('col1')    — the accumulator over a double column
+    ROW       Row(i).Value(...) — read ALL columns of a random row
+    CLONE     F.Clone           — THE only copy of a frame
+    FILTER    C.Filter(pred)    — in place: moves the kept cell records, no copy
+    SELECT    C.Select(8 cols)  — in place: moves the column arrays by pointer
+    DERIVE    C.Derive(...)     — in place: appends a column, fills it
 
-  THE MEMORY, both ways:
+  THE MEMORY: resident set size (/proc/self/statm) around each stage, because
+  TDataFrame's arena is private — RSS is the honest observable.
 
-    arena     the frame's own allocations, bytes per row and per cell
-    RSS       resident set size from /proc/self/statm, before and after the build
-
-  USAGE: dataframe_bench [rows] [cols]   (defaults below) }
+  USAGE: dataframe_bench [rows] [cols] [reps]  (defaults below) }
 
 uses
   {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
-  SysUtils, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable;
+  SysUtils, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.DataFrame;
 
 type
   TTimeSpec = record
@@ -45,11 +46,6 @@ const
   DefaultRows = 200000;
   DefaultCols = 64;
   DefaultReps = 5;
-  { The four cell kinds, cycled across the columns. }
-  KInt = 0;
-  KDouble = 1;
-  KText = 2;
-  KBool = 3;
 
 function clock_gettime(clk_id: TClockId; tp: PTimeSpec): cint; cdecl;
   external 'c' name 'clock_gettime';
@@ -63,11 +59,8 @@ begin
   Result := Ts.tv_sec * 1000000000 + Ts.tv_nsec;
 end;
 
-{ Resident set size in BYTES, from /proc/self/statm (field 2, in pages, times
-  the 4 KiB page size). Linux only, which is what this bench runs on - the same
-  source `mem_probe` uses. Named for what it returns: an earlier version of this
-  bench called it KiB and then multiplied by 1024 again, printing a memory
-  figure 1000x too large. }
+{ Resident set size in BYTES, from /proc/self/statm (field 2, pages, x4096).
+  Linux only, which is what this bench runs on. }
 function RssBytes: Int64;
 var
   F: TextFile;
@@ -103,77 +96,15 @@ begin
   end;
 end;
 
-type
-  { ONE COLUMN of the frame: the v1 layout the SPEC settles on - a contiguous
-    array of boxed TSerializable cells, indexed by row ordinal. }
-  TFrameCol = record
-    Name: AnsiString;
-    Kind: Integer;
-    Cells: array of TSerializable;
-    Valid: array of Byte;
-  end;
-
-  { THE FRAME. Column-major: each column is its own contiguous array. A row is
-    never stored; `Row` gathers the cells on demand. }
-  TFrame = class
-  private
-    FArena: TArena;
-  public
-    Cols: array of TFrameCol;
-    Rows: Integer;
-    constructor Create(AColCount: Integer);
-    destructor Destroy; override;
-    procedure SetCell(AOrdinal, ARow: Integer; const AValue: TSerializable);
-    function Cell(AOrdinal, ARow: Integer): TSerializable;
-    { Make room for ARows rows in every column. }
-    procedure Size(ARows: Integer);
-    property Arena: TArena read FArena;
-  end;
-
-constructor TFrame.Create(AColCount: Integer);
-begin
-  inherited Create;
-  FArena.Init(1 shl 20, True);
-  SetLength(Cols, AColCount);
-  Rows := 0;
-end;
-
-destructor TFrame.Destroy;
-begin
-  FArena.Done;
-  inherited Destroy;
-end;
-
-procedure TFrame.Size(ARows: Integer);
+{ The synthetic source values, generated once and shared by every arm so the
+  bench prices the frame and not the generator. }
 var
-  I: Integer;
-begin
-  for I := 0 to High(Cols) do
-  begin
-    SetLength(Cols[I].Cells, ARows);
-    SetLength(Cols[I].Valid, ARows);
-  end;
-  Rows := ARows;
-end;
-
-procedure TFrame.SetCell(AOrdinal, ARow: Integer; const AValue: TSerializable);
-begin
-  Cols[AOrdinal].Cells[ARow] := AValue;
-  Cols[AOrdinal].Valid[ARow] := 1;
-end;
-
-function TFrame.Cell(AOrdinal, ARow: Integer): TSerializable;
-begin
-  Result := Cols[AOrdinal].Cells[ARow];
-end;
-
-var
-  { The synthetic source values, one array per kind, generated once and shared
-    by every arm so the bench prices the frame and not the generator. }
   GInt: array of Int64;
   GDouble: array of Double;
   GText: array of AnsiString;
   GBool: array of Boolean;
+  { The scratch row array AddRow takes - rebuilt per row in the BUILD arm. }
+  GWork: array of TSerializable;
 
 procedure MakeData(ARows: Integer);
 var
@@ -192,243 +123,237 @@ begin
   end;
 end;
 
-{ ---- the operations, each on the built frame --------------------------- }
-
-{ SCAN: walk one int64 column and sum it. The column operation the layout is for:
-  a contiguous array, so this is a linear walk of 8-byte cells. }
-function OpSum(F: TFrame; ACol: Integer): Int64;
-var
-  I: Integer;
+{ The column kind for ordinal AC - cycling the four kinds. }
+function KindOf(AOrdinal: Integer): TColumnKind;
 begin
-  Result := 0;
-  for I := 0 to F.Rows - 1 do
-    if F.Cols[ACol].Cells[I].Kind = vkInt64 then
-      Result := Result + F.Cols[ACol].Cells[I].Int64Val;
-end;
-
-{ MEAN: the accumulator over a double column. }
-function OpMean(F: TFrame; ACol: Integer): Double;
-var
-  I, N: Integer;
-begin
-  Result := 0;
-  N := 0;
-  for I := 0 to F.Rows - 1 do
-    if F.Cols[ACol].Cells[I].Kind = vkDouble then
-    begin
-      Result := Result + F.Cols[ACol].Cells[I].DoubleVal;
-      Inc(N);
-    end;
-  if N > 0 then
-    Result := Result / N;
-end;
-
-{ FILTER: count the rows where a column passes a predicate. A boxed cell is
-  read straight from its column array - no chain walk, no key search. }
-function OpFilter(F: TFrame; ACol: Integer; AThreshold: Int64): Integer;
-var
-  I: Integer;
-begin
-  Result := 0;
-  for I := 0 to F.Rows - 1 do
-    if (F.Cols[ACol].Cells[I].Kind = vkInt64) and
-       (F.Cols[ACol].Cells[I].Int64Val > AThreshold) then
-      Inc(Result);
-end;
-
-{ DERIVE: compute a new column from two others into a fresh column array.
-  Measures the row-wise pass a Derive does: read two, write one. }
-procedure OpDerive(F: TFrame; ASrcA, ASrcB: Integer;
-  var ADst: array of TSerializable);
-var
-  I: Integer;
-begin
-  for I := 0 to F.Rows - 1 do
-    ADst[I] := ValueInt64(F.Cols[ASrcA].Cells[I].Int64Val +
-      F.Cols[ASrcB].Cells[I].Int64Val);
-end;
-
-{ SELECT: project AKeep columns into a fresh frame. Measures the columnar copy -
-  the whole point of keeping each column contiguous. }
-function OpSelect(F: TFrame; AKeep: Integer): TFrame;
-var
-  C, R: Integer;
-begin
-  Result := TFrame.Create(AKeep);
-  try
-    for C := 0 to AKeep - 1 do
-    begin
-      Result.Cols[C].Name := F.Cols[C].Name;
-      Result.Cols[C].Kind := F.Cols[C].Kind;
-    end;
-    Result.Size(F.Rows);
-    for C := 0 to AKeep - 1 do
-      for R := 0 to F.Rows - 1 do
-        Result.Cols[C].Cells[R] := F.Cols[C].Cells[R];
-  except
-    Result.Free;
-    raise;
+  case AOrdinal mod 4 of
+    0: Result := ckInt64;
+    1: Result := ckDouble;
+    2: Result := ckText;
+  else
+    Result := ckBool;
   end;
 end;
 
-{ ROW: read ALL columns of one row - the row-as-a-view cost. O(cols), one
-  subscript per field. }
-function OpRow(F: TFrame; ARow: Integer): Int64;
-var
-  C: Integer;
+type
+  { The row predicate the FILTER arm uses: keep the rows whose col0 > 50000. }
+  TBenchPred = class
+  public
+    function IsBig(const ARow: TRowView): Boolean;
+  end;
+
+function TBenchPred.IsBig(const ARow: TRowView): Boolean;
 begin
-  Result := 0;
-  for C := 0 to High(F.Cols) do
-    if F.Cols[C].Kind = KInt then
-      Result := Result + F.Cols[C].Cells[ARow].Int64Val;
+  Result := ARow.Value('col0').Int64Val > 50000;
+end;
+
+type
+  { The derive callback the DERIVE arm uses: col0 + col4. }
+  TBenchFn = class
+  public
+    function Total(const ARow: TRowView): TSerializable;
+  end;
+
+function TBenchFn.Total(const ARow: TRowView): TSerializable;
+begin
+  Result := ValueInt64(ARow.Value('col0').Int64Val + ARow.Value('col4').Int64Val);
 end;
 
 var
   Rows, Cols, Reps, I, C, K: Integer;
-  F, Narrow: TFrame;
-  Arr: array of TSerializable;
-  RSSBefore, RSSAfter, RSSNarrow: Int64;
+  F, Work: TDataFrame;
+  IntCols: array of Integer;
+  Pred: TBenchPred;
+  Fn: TBenchFn;
+  RowArena: TArena;
+  RSSBefore, RSSBuilt, RSSWork: Int64;
   T0, T1: Int64;
-  OpsSum, OpsMean, OpsFilter, OpsDerive, OpsSelect, OpsRow: Double;
-  SumV: Int64;
-  MeanV: Double;
-  CountV: Integer;
-  RowV: Int64;
   Seconds: Double;
+  OpsBuild, OpsScan, OpsMean, OpsRow, OpsClone, OpsFilter, OpsSelect, OpsDerive: Double;
+  RowV: Int64;
+  CountV: Integer;
 
 begin
   Rows := StrToIntDef(ParamStr(1), DefaultRows);
   Cols := StrToIntDef(ParamStr(2), DefaultCols);
+  Reps := StrToIntDef(ParamStr(3), DefaultReps);
   if Rows < 1 then Rows := 1;
   if Cols < 4 then Cols := 4;
+  if Reps < 1 then Reps := 1;
   MakeData(Rows);
 
-  WriteLn('dataframe_bench  rows=', Rows, '  cols=', Cols,
+  WriteLn('dataframe_bench (real TDataFrame)  rows=', Rows, '  cols=', Cols,
     '  cells=', Int64(Rows) * Cols);
   WriteLn;
+  WriteLn(Format('%-8s %12s %14s', ['op', 'rows/s', 'cells/s']));
+  WriteLn('------------------------------------------');
 
   RSSBefore := RssBytes;
 
-  { ---- BUILD: the columnar frame, boxed cells ------------------------- }
+  { ---- BUILD: the real TDataFrame, boxed cells, AddColumn + AddRow so the
+    frame COPIES each cell into its own arena (decision 5). ----------------- }
+  RowArena.Init(1 shl 16, False);
   T0 := NowNs;
-  F := TFrame.Create(Cols);
-  F.Size(Rows);
+  F := TDataFrame.Create;
   for C := 0 to Cols - 1 do
+    F.AddColumn('col' + IntToStr(C), KindOf(C));
+  SetLength(GWork, Cols);
+  for I := 0 to Rows - 1 do
   begin
-    F.Cols[C].Name := AnsiString('col' + IntToStr(C));
-    K := C mod 4;
-    F.Cols[C].Kind := K;
-    for I := 0 to Rows - 1 do
+    { RESET per row: AddRow COPIES each cell into the frame's own arena, so the
+      scratch arena can be reused - and a fixed 64 KiB arena would exhaust
+      otherwise. }
+    RowArena.Reset;
+    { One row at a time: a row needs all its cells at once, so the array is
+      rebuilt per row from the synthetic source. }
+    for C := 0 to Cols - 1 do
     begin
-      case K of
-        KInt:    F.SetCell(C, I, ValueInt64(GInt[I]));
-        KDouble: F.SetCell(C, I, ValueDouble(GDouble[I]));
-        KText:   F.SetCell(C, I, ValueBytes(@F.Arena, PByte(PAnsiChar(GText[I])),
-                   PtrUInt(Length(GText[I]))));
-      else       { KBool }
-        F.SetCell(C, I, ValueBool(GBool[I]));
+      case KindOf(C) of
+        ckInt64:  GWork[C] := ValueInt64(GInt[I]);
+        ckDouble: GWork[C] := ValueDouble(GDouble[I]);
+        ckText:   GWork[C] := ValueBytesOf(@RowArena, GText[I]);
+      else
+        GWork[C] := ValueBool(GBool[I]);
       end;
     end;
+    F.AddRow(GWork);
   end;
   T1 := NowNs;
   Seconds := (T1 - T0) / 1000000000;
-  WriteLn(Format('BUILD   %10.1f rows/s  %12.0f cells/s  (%.3f s)',
-    [Rows / Seconds, (Int64(Rows) * Cols) / Seconds, Seconds]));
+  OpsBuild := Rows / Seconds;
+  RSSBuilt := RssBytes;
+  WriteLn(Format('%-8s %12.0f %14.0f', ['BUILD', OpsBuild,
+    (Int64(Rows) * Cols) / Seconds]));
 
-  RSSAfter := RssBytes;
-  WriteLn(Format('        memory %10.1f B/row  %8.1f B/cell  arena=%d KiB  RSS +%d KiB',
-    [(RSSAfter - RSSBefore) / Rows,
-     (RSSAfter - RSSBefore) / (Int64(Rows) * Cols),
-     F.Arena.HighWater div 1024, (RSSAfter - RSSBefore) div 1024]));
+  WriteLn;
+  WriteLn(Format('memory   %10.1f B/row  %8.1f B/cell   RSS +%d KiB',
+    [(RSSBuilt - RSSBefore) / Rows,
+     (RSSBuilt - RSSBefore) / (Int64(Rows) * Cols),
+     (RSSBuilt - RSSBefore) div 1024]));
   WriteLn;
 
-  { ---- the operations -------------------------------------------------
-    EACH IS RUN REPS TIMES AND THE BEST TAKEN. A single pass over one column is
-    milliseconds, so one sample is noise-dominated - the first run of this bench
-    reported 464 MILLION rows/s for a column scan (buffered into a few ms). The
-    BEST of N is the steady-state number; the loop is long enough that the
-    timing is a rate, not a jitter measurement. }
-  Reps := StrToIntDef(ParamStr(3), DefaultReps);
-  if Reps < 1 then Reps := 1;
-
-  OpsSum := 0;
+  { ---- SCAN and MEAN: the accumulators, non-destructive ----------------- }
+  OpsScan := 0;
   for K := 1 to Reps do
   begin
     T0 := NowNs;
-    SumV := OpSum(F, 0);
+    if F.Sum('col0').Kind = vkNull then ;
     T1 := NowNs;
     Seconds := (T1 - T0) / 1000000000;
-    if Rows / Seconds > OpsSum then OpsSum := Rows / Seconds;
+    if Rows / Seconds > OpsScan then OpsScan := Rows / Seconds;
   end;
 
   OpsMean := 0;
   for K := 1 to Reps do
   begin
     T0 := NowNs;
-    MeanV := OpMean(F, 1);
+    if F.Mean('col1').Kind = vkNull then ;
     T1 := NowNs;
     Seconds := (T1 - T0) / 1000000000;
     if Rows / Seconds > OpsMean then OpsMean := Rows / Seconds;
   end;
 
-  OpsFilter := 0;
-  for K := 1 to Reps do
-  begin
-    T0 := NowNs;
-    CountV := OpFilter(F, 0, 50000);
-    T1 := NowNs;
-    Seconds := (T1 - T0) / 1000000000;
-    if Rows / Seconds > OpsFilter then OpsFilter := Rows / Seconds;
-  end;
-
-  SetLength(Arr, Rows);
-  OpsDerive := 0;
-  for K := 1 to Reps do
-  begin
-    T0 := NowNs;
-    OpDerive(F, 0, 4, Arr);
-    T1 := NowNs;
-    Seconds := (T1 - T0) / 1000000000;
-    if Rows / Seconds > OpsDerive then OpsDerive := Rows / Seconds;
-  end;
-
-  OpsSelect := 0;
-  Narrow := nil;
-  for K := 1 to Reps do
-  begin
-    Narrow.Free;
-    T0 := NowNs;
-    Narrow := OpSelect(F, 8);
-    T1 := NowNs;
-    Seconds := (T1 - T0) / 1000000000;
-    if Rows / Seconds > OpsSelect then OpsSelect := Rows / Seconds;
-  end;
-  RSSNarrow := RssBytes;
-
+  { ---- ROW: read ALL columns of a random row ------------------------------ }
+  { The int64 column ordinals, precomputed: the ROW arm reads ALL int64
+    columns of a random row, and a KindOf(C) call per cell would price the
+    benchmarking loop rather than the frame. }
+  SetLength(IntCols, 0);
+  for C := 0 to Cols - 1 do
+    if KindOf(C) = ckInt64 then
+    begin
+      SetLength(IntCols, Length(IntCols) + 1);
+      IntCols[High(IntCols)] := C;
+    end;
   OpsRow := 0;
   RowV := 0;
   for K := 1 to Reps do
   begin
     T0 := NowNs;
     for I := 0 to Rows - 1 do
-      RowV := RowV + OpRow(F, (I * 7919) mod Rows);
+      for C := 0 to High(IntCols) do
+        RowV := RowV + F.Cell(IntCols[C], (I * 7919) mod Rows).Int64Val;
     T1 := NowNs;
     Seconds := (T1 - T0) / 1000000000;
     if Rows / Seconds > OpsRow then OpsRow := Rows / Seconds;
   end;
-  if (SumV < 0) and (MeanV < 0) and (CountV < 0) and (RowV < 0) then ;
-  if (SumV = 77) or (MeanV = 77) or (CountV = 77) or (RowV = 77) then ;
 
-  WriteLn(Format('SCAN    %10.0f rows/s   (sum one int column)', [OpsSum]));
-  WriteLn(Format('MEAN    %10.0f rows/s   (mean one double column)', [OpsMean]));
-  WriteLn(Format('FILTER  %10.0f rows/s   (keep where col0 > 50000)', [OpsFilter]));
-  WriteLn(Format('DERIVE  %10.0f rows/s   (new column from two others)', [OpsDerive]));
-  WriteLn(Format('SELECT  %10.0f rows/s   (project 8 of %d columns)', [OpsSelect, Cols]));
-  WriteLn(Format('ROW     %10.0f rows/s   (read ALL %d columns of a row)', [OpsRow, Cols]));
+  { ---- CLONE: the ONLY copy of a frame ------------------------------------ }
+  OpsClone := 0;
+  Work := nil;
+  for K := 1 to Reps do
+  begin
+    Work.Free;
+    T0 := NowNs;
+    Work := F.Clone;
+    T1 := NowNs;
+    Seconds := (T1 - T0) / 1000000000;
+    if Rows / Seconds > OpsClone then OpsClone := Rows / Seconds;
+  end;
+  Work.Free;
+
+  { ---- FILTER: IN PLACE. Clone OUTSIDE the timed region, so the number is
+    the Filter alone; the clone is the CLONE arm above. --------------------- }
+  Pred := TBenchPred.Create;
+  Fn := TBenchFn.Create;
+  OpsFilter := 0;
+  for K := 1 to Reps do
+  begin
+    Work := F.Clone;
+    T0 := NowNs;
+    Work.Filter(Pred.IsBig);
+    T1 := NowNs;
+    Seconds := (T1 - T0) / 1000000000;
+    if Rows / Seconds > OpsFilter then OpsFilter := Rows / Seconds;
+    CountV := Work.RowCount;
+    Work.Free;
+  end;
+
+  { ---- SELECT: IN PLACE. A projection MOVES the column arrays ------------ }
+  OpsSelect := 0;
+  for K := 1 to Reps do
+  begin
+    Work := F.Clone;
+    T0 := NowNs;
+    Work.Select(['col0', 'col1', 'col2', 'col3', 'col4', 'col5', 'col6', 'col7']);
+    T1 := NowNs;
+    Seconds := (T1 - T0) / 1000000000;
+    if Rows / Seconds > OpsSelect then OpsSelect := Rows / Seconds;
+    RSSWork := RssBytes;
+    Work.Free;
+  end;
+
+  { ---- DERIVE: IN PLACE. AddColumn pads with vkNull, then SetCell fills -- }
+  OpsDerive := 0;
+  for K := 1 to Reps do
+  begin
+    Work := F.Clone;
+    T0 := NowNs;
+    Work.Derive('total', Fn.Total, ckInt64);
+    T1 := NowNs;
+    Seconds := (T1 - T0) / 1000000000;
+    if Rows / Seconds > OpsDerive then OpsDerive := Rows / Seconds;
+    Work.Free;
+  end;
+
+  WriteLn(Format('%-8s %12.0f %14s', ['SCAN', OpsScan, 'one column']));
+  WriteLn(Format('%-8s %12.0f %14s', ['MEAN', OpsMean, 'one column']));
+  WriteLn(Format('%-8s %12.0f %14s', ['ROW', OpsRow,
+    IntToStr(Length(IntCols)) + ' int cols']));
+  WriteLn(Format('%-8s %12.0f %14.0f', ['CLONE', OpsClone,
+    (Int64(Rows) * Cols) / (Rows / OpsClone)]));
+  WriteLn(Format('%-8s %12.0f %14.0f', ['FILTER', OpsFilter,
+    (Int64(Rows) * Cols) / (Rows / OpsFilter)]));
+  WriteLn(Format('%-8s %12.0f %14.0f', ['SELECT', OpsSelect,
+    (Int64(Rows) * Cols) / (Rows / OpsSelect)]));
+  WriteLn(Format('%-8s %12.0f %14.0f', ['DERIVE', OpsDerive,
+    (Int64(Rows) * Cols) / (Rows / OpsDerive)]));
   WriteLn;
-  WriteLn(Format('select frame: RSS +%d KiB  (%.1f B/row for 8 columns)',
-    [(RSSNarrow - RSSAfter) div 1024, (RSSNarrow - RSSAfter) / Rows]));
 
-  Narrow.Free;
+  if (RowV < 0) and (CountV < 0) then ;
+  if (RowV = 77) or (CountV = 77) then ;
+
   F.Free;
+  Pred.Free;
+  Fn.Free;
+  RowArena.Done;
 end.
