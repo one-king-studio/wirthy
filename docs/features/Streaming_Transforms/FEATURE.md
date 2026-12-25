@@ -66,8 +66,15 @@ whole-data-in-memory model this feature exists to avoid).
 ## Non-Goals
 
 - **Not pandas.** A subset, named explicitly.
-- **No dataframe** — no schema object, no column store, no indexing, no
-  in-memory table the caller mutates.
+- ~~**No dataframe** — no schema object, no column store, no indexing, no
+  in-memory table the caller mutates.~~ **SUPERSEDED 2026-12-25** by
+  `docs/features/Data_Frame/`. The database work changed the premise: a query
+  result is already materialised, so the question became "what layout is the
+  set?" — and `examples/transform_bench.pas` answered it (columnar is 0.31× the
+  memory, ~13× faster on a column scan, ~40× on a random row). A `TDataFrame`
+  is the owning set now, and can be handed to this pipeline as a `TRowSource`;
+  the streaming stages remain the right path for a source too large to
+  materialise.
 - **No expression/DSL parser.** A stage takes a callable.
 - **No join engine, no SQL planner, no group-by hash table** in v1.
 - **Not a codec.** The `transcode` research (`docs/research/transcoding.md`)
