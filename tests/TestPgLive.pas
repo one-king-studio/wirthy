@@ -39,6 +39,7 @@ uses
   Classes, SysUtils, fpcunit, testregistry, ctypes, BaseUnix, Sockets,
   Wirthy.Slice, Wirthy.Serializable, Wirthy.PgQuery, Wirthy.PgConn,
   Wirthy.NetTlsClient, Wirthy.NetOutbound, Wirthy.NetMultiplexer,
+  Wirthy.Arena, Wirthy.Json, Wirthy.DataFrame,
   Wirthy.DbClient, Wirthy.DbOutbound;
 
 { system(3). FPC's BaseUnix does not export the C entry point; Postgres is a
@@ -48,6 +49,25 @@ uses
 function PgSystemCmd(ACommand: PAnsiChar): cint; cdecl; external 'c' name 'system';
 
 type
+  { The FILTER arm of the end-to-end test: keep rows whose id > AId. }
+  TPgLiveFilter = class
+  public
+    MinId: Int64;
+    constructor Create(AMinId: Int64);
+    function IsBig(const ARow: TRowView): Boolean;
+  end;
+
+  { The DERIVE arm: a greeting from the row's name.
+
+    It holds the built text in a FIELD and returns a VIEW over it: `Derive`
+    calls SetCell, which ValueCopy's the value into the frame's own arena in the
+    same call, so the view only has to outlive the callback. }
+  TPgLiveGreet = class
+  public
+    Last: AnsiString;
+    function Greet(const ARow: TRowView): TSerializable;
+  end;
+
   TPgLiveTest = class(TTestCase)
   private
     { CLASS variables, and the flag lives at the same scope as the data it
@@ -77,6 +97,12 @@ type
       watch the socket, step on readiness, repeat. The unit tests prove it
       against a silent stub listener; only this proves it against Postgres. }
     procedure AQueryThroughTheOutboundCallReturnsRows;
+
+    { THE END-TO-END PIPELINE, against the real cluster: query -> TDataFrame ->
+      in-place transforms -> JsonEncode. This is the whole point of the
+      dataframe: a query result flows into an API consumer's JSON with no
+      intermediate copy and no new codec. }
+    procedure AQueryFlowsThroughTheFrameIntoJSON;
   end;
 
 implementation
@@ -140,6 +166,24 @@ var
 begin
   Result := FindFirst(APath, faDirectory, R) = 0;
   FindClose(R);
+end;
+
+constructor TPgLiveFilter.Create(AMinId: Int64);
+begin
+  inherited Create;
+  MinId := AMinId;
+end;
+
+function TPgLiveFilter.IsBig(const ARow: TRowView): Boolean;
+begin
+  Result := ARow.Value('id').Int64Val > MinId;
+end;
+
+function TPgLiveGreet.Greet(const ARow: TRowView): TSerializable;
+begin
+  Last := AnsiString('hi ' + SliceText(SliceOf(ARow.Value('name').Data,
+    ARow.Value('name').DataLen)));
+  Result := ValueBytesView(PByte(PAnsiChar(Last)), PtrUInt(Length(Last)));
 end;
 
 procedure TPgLiveTest.EnsureCluster;
@@ -594,6 +638,78 @@ begin
   finally
     Mux.Free;
     Call.Free;
+  end;
+end;
+
+procedure TPgLiveTest.AQueryFlowsThroughTheFrameIntoJSON;
+var
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+  F: TDataFrame;
+  Doc: TSerializable;
+  FLT: TPgLiveFilter;
+  GRT: TPgLiveGreet;
+  A: TArena;
+  Buf: array[0..4095] of Byte;
+  N: PtrUInt;
+  JE: TJsonError;
+  Text: AnsiString;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  C := NewClient;
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    AssertTrue('Query: ' + Err, C.Query(
+      'SELECT * FROM (VALUES (1, ''ada''), (2, ''grace''), (3, ''linus'')) ' +
+      'AS t(id, name)', [], R, Err));
+    AssertEquals('three rows', 3, R.RowCount);
+
+    F := R.Rows.ToDataFrame;
+    try
+      AssertEquals('the frame has the rows', 3, F.RowCount);
+      AssertEquals('and the columns', 2, F.ColumnCount);
+      AssertEquals('id is ckInt64 from the type OID', Ord(ckInt64),
+        Ord(F.ColumnKind(0)));
+      AssertEquals('name is ckText', Ord(ckText), Ord(F.ColumnKind(1)));
+
+      { THE PIPELINE: in place, one object, one free. Keep id > 1, project the
+        two columns, derive a greeting. }
+      FLT := TPgLiveFilter.Create(1);
+      GRT := TPgLiveGreet.Create;
+      try
+        F.Filter(FLT.IsBig).Derive('greeting', GRT.Greet, ckText)
+         .Select(['id', 'greeting']);
+      finally
+        FLT.Free;
+        GRT.Free;
+      end;
+      AssertEquals('two rows survive', 2, F.RowCount);
+      AssertEquals('two columns', 2, F.ColumnCount);
+
+      A.Init(1 shl 16, False);
+      try
+        Doc := F.ToSerializable(@A);
+        AssertTrue('encodes to JSON',
+          JsonEncode(TJsonValue(Doc), @Buf[0], SizeOf(Buf), N, JE));
+        SetLength(Text, N);
+        if N > 0 then
+          Move(Buf[0], Text[1], N);
+        { THE ASSERTION IS THE JSON TEXT — the whole point of the feature. }
+        AssertEquals('the JSON an API consumer gets',
+          '[{"id":2,"greeting":"hi grace"},{"id":3,"greeting":"hi linus"}]',
+          string(Text));
+      finally
+        A.Done;
+      end;
+    finally
+      F.Free;
+    end;
+  finally
+    C.Free;
   end;
 end;
 
