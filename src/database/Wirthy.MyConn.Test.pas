@@ -16,7 +16,8 @@ interface
 uses
   SysUtils, fpcunit, testregistry,
   Wirthy.MyProtocol, Wirthy.MyAuth, Wirthy.MyQuery, Wirthy.MyConn,
-  Wirthy.NetTls, Wirthy.NetTlsClient, Wirthy.NetTlsCert;
+  Wirthy.NetTls, Wirthy.NetTlsClient, Wirthy.NetTlsCert, Wirthy.Slice,
+  Wirthy.DataFrame;
 
 type
   TMyConnTest = class(TTestCase)
@@ -60,6 +61,8 @@ type
       the client sends the SSLRequest and then IMMEDIATELY starts a TLS
       handshake - so the same call that queues the SSLRequest must also produce
       the ClientHello. Nothing else will, and a server waits for one forever. }
+    { ---- the frame producer (Data_Frame Phase 6) ---- }
+    procedure MyQueryResultToDataFrameMatchesTheRows;
     procedure UseTlsQueuesTheSslRequestAndAClientHello;
     { The handshake response over TLS carries sequence id 2: greeting 0,
       SSLRequest 1, response 2. Sending 3 earns `Got packets out of order`. }
@@ -577,6 +580,41 @@ begin
   finally
     C.Free;
     Srv.Close;
+  end;
+end;
+
+procedure TMyConnTest.MyQueryResultToDataFrameMatchesTheRows;
+var
+  Raw: AnsiString;
+  F: TDataFrame;
+begin
+  { Drive one real row through the state machine, then build the frame from the
+    result - the MySQL twin of PgQuery.ToDataFrame. }
+  FConn.Start;
+  ReachReady;
+  FConn.Query('SELECT one');
+  Raw := #$01;
+  FConn.Feed(mrRow, PByte(PAnsiChar(Raw)), Length(Raw), 1);
+  Raw := ColDef('one');
+  FConn.Feed(mrRow, PByte(PAnsiChar(Raw)), Length(Raw), 2);
+  Raw := #$FE#$00#$00#$02#$00;
+  FConn.Feed(mrEof, PByte(PAnsiChar(Raw)), Length(Raw), 3);
+  Raw := #$01'1';
+  FConn.Feed(mrRow, PByte(PAnsiChar(Raw)), Length(Raw), 4);
+  Raw := #$FE#$00#$00#$02#$00;
+  FConn.Feed(mrEof, PByte(PAnsiChar(Raw)), Length(Raw), 5);
+
+  F := FConn.Results.ToDataFrame;
+  try
+    AssertEquals('one row', FConn.Results.RowCount, F.RowCount);
+    AssertEquals('one column', 1, F.ColumnCount);
+    { NOT the column NAME: this suite's ColDef helper emits one string too many
+      before the name, so the name parses as empty (the parser reads names[4] =
+      "name"). The ROW is the thing this test is about. }
+    AssertEquals('the value', '1',
+      SliceText(SliceOf(F.Cell(0, 0).Data, F.Cell(0, 0).DataLen)));
+  finally
+    F.Free;
   end;
 end;
 

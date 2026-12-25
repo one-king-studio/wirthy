@@ -24,7 +24,8 @@ unit Wirthy.MyQuery;
 interface
 
 uses
-  SysUtils, Wirthy.Arena, Wirthy.Serializable, Wirthy.MyProtocol;
+  SysUtils, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.MyProtocol,
+  Wirthy.DataFrame;
 
 type
   { One column from a ColumnDefinition packet. }
@@ -80,6 +81,12 @@ type
 
     function RowCount: Integer;
     function Row(AIndex: Integer): TSerializable;
+
+    { THE FRAME PRODUCER (docs/features/Data_Frame/). A TDataFrame whose rows
+      are this result's rows and whose column kinds come from the MySQL field
+      types. The caller owns the frame. }
+    function ToDataFrame: TDataFrame;
+
     property Columns: TMyColumns read FColumns;
     property State: TMyResultState read FState;
     property HaveError: Boolean read FHaveError;
@@ -540,6 +547,60 @@ begin
   if (AIndex < 0) or (AIndex >= Length(FRows)) then
     Exit(ValueNull);
   Result := FRows[AIndex];
+end;
+
+{ The TDataFrame column kind for a MySQL field type - the SAME mapping the row
+  decoder uses (MyValueKindFor), so the frame's kinds and the cells' kinds
+  cannot disagree. }
+function KindOfMyField(AFieldType: Byte): TColumnKind;
+begin
+  case MyValueKindFor(AFieldType) of
+    vkInt64: Result := ckInt64;
+    vkDouble: Result := ckDouble;
+    vkBytes: Result := ckText;
+  else
+    Result := ckAny;
+  end;
+end;
+
+function TMyQueryResult.ToDataFrame: TDataFrame;
+var
+  I, C: Integer;
+  Row: array of TSerializable;
+  State: PSerializableChunk;
+  Idx, Col: Integer;
+  Key, Val: TSerializable;
+begin
+  Result := TDataFrame.Create;
+  try
+    for C := 0 to High(FColumns) do
+      Result.AddColumn(FColumns[C].Name, KindOfMyField(FColumns[C].FieldType));
+    SetLength(Row, Length(FColumns));
+    for I := 0 to Length(FRows) - 1 do
+    begin
+      { A row is a vkMap of (name, value) pairs and the frame is positional, so
+        the pairs are walked back into column order. }
+      State := nil;
+      Idx := 0;
+      for Col := 0 to High(Row) do
+        Row[Col] := ValueNull;
+      while ValueNext(FRows[I], State, Idx, Key) do
+      begin
+        ValueNext(FRows[I], State, Idx, Val);
+        for C := 0 to High(FColumns) do
+          if (Key.Kind in [vkBytes, vkSimpleString]) and
+             (SliceText(SliceOf(Key.Data, Key.DataLen)) = FColumns[C].Name) then
+          begin
+            Row[C] := Val;
+            Break;
+          end;
+      end;
+      Result.AddRow(Row);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
 end;
 
 end.
