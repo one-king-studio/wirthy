@@ -71,11 +71,11 @@ random row ~40× faster. v1 ships the boxed layout (`colmap`).
 
 ### Phase 7 — the gate, and the measurement
 
-- [ ] **Bench**: re-run `examples/transform_bench.pas`; the frame must be at most
+- [x] **Bench**: re-run `examples/transform_bench.pas`; the frame must be at most
       the `colmap` arm's memory and speed
 - [x] **Test unit registered** in `tests/WirthyTests.pas`
 - [x] **Gate**: `make check` (tests, leak, isolation, architecture)
-- [ ] **Docs**: update `docs/features/Data_Frame/` if the implemented split differs
+- [x] **Docs**: update `docs/features/Data_Frame/` if the implemented split differs
 
 ## Dependencies & Ordering
 
@@ -111,11 +111,11 @@ docs/features/Streaming_Transforms/    (retire the "No dataframe" non-goal)
 
 ## Success Criteria
 
-- [ ] Every transform and every accumulator works over frames
-- [ ] `ToSerializable` → `JsonEncode` produces an array of objects
-- [ ] Both drivers produce a frame
-- [ ] The frame is at most the `colmap` bench arm's memory and speed
-- [ ] `make check` green
+- [x] Every transform and every accumulator works over frames
+- [x] `ToSerializable` → `JsonEncode` produces an array of objects
+- [x] Both drivers produce a frame
+- [x] The frame is at most the `colmap` bench arm's memory and speed
+- [x] `make check` green
 
 ## Notes & Considerations
 
