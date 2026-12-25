@@ -124,6 +124,11 @@ type
     function Mean(const ACol: string): TSerializable;
     function Any(const APred: TRowPredicate): Boolean;
     function All(const APred: TRowPredicate): Boolean;
+
+    { ---- encoding ---- }
+    { A vkArray of vkMap rows in AArena - the argument JsonEncode takes. The
+      caller owns AArena; the frame's own storage is not disturbed. }
+    function ToSerializable(AArena: PArena): TSerializable;
   end;
 
 implementation
@@ -815,6 +820,29 @@ begin
     if not APred(Row(I)) then
       Exit(False);
   Result := True;
+end;
+
+{ ---- encoding: the bridge to the existing codecs, with no new one ---- }
+
+function TDataFrame.ToSerializable(AArena: PArena): TSerializable;
+var
+  I, C: Integer;
+  Row: TSerializable;
+begin
+  { A vkArray of vkMap rows, allocated in AArena - the frame's own storage is
+    untouched. ValueCopy puts every cell into AArena, so the result outlives
+    this frame if the caller wants it to. }
+  Result := ValueAggregate(vkArray);
+  for I := 0 to FRows - 1 do
+  begin
+    Row := ValueAggregate(vkMap);
+    for C := 0 to ColumnCount - 1 do
+    begin
+      ValueAppend(AArena, Row, ValueString(AArena, FColNames[C]));
+      ValueAppend(AArena, Row, ValueCopy(AArena, FCells[C][I]));
+    end;
+    ValueAppend(AArena, Result, Row);
+  end;
 end;
 
 end.

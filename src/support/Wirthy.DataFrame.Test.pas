@@ -15,7 +15,8 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry,
-  Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.DataFrame;
+  Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.Json,
+  Wirthy.DataFrame;
 
 type
   TDataFrameTest = class(TTestCase)
@@ -71,6 +72,11 @@ type
     procedure AnyAndAllShortCircuitOnAPredicate;
     procedure SumOnATextColumnRaises;
     procedure AnAccumulatorOnAMissingColumnRaises;
+
+    { ---- encoding: ToSerializable -> JsonEncode ---- }
+    procedure ToSerializableIsAnArrayOfMaps;
+    procedure ToSerializableEncodesToJSONText;
+    procedure AnEmptyFrameEncodesAsAnEmptyArray;
   end;
 
 implementation
@@ -783,6 +789,89 @@ begin
         Raised := True;
     end;
     AssertTrue('a mean on a missing column raises', Raised);
+  finally
+    F.Free;
+  end;
+end;
+
+{ ---- encoding: ToSerializable -> JsonEncode ---- }
+
+procedure TDataFrameTest.ToSerializableIsAnArrayOfMaps;
+var
+  F: TDataFrame;
+  Doc: TSerializable;
+  State: PSerializableChunk;
+  Idx, N: Integer;
+  Item: TSerializable;
+begin
+  { A vkArray of vkMap rows, in the CALLER's arena. }
+  F := ThreeRows;
+  try
+    Doc := F.ToSerializable(@FArena);
+    AssertEquals('an array', Ord(vkArray), Ord(Doc.Kind));
+    AssertEquals('three rows', 3, Doc.Total);
+    State := nil; Idx := 0; N := 0;
+    while ValueNext(Doc, State, Idx, Item) do
+    begin
+      AssertEquals('each item is a map', Ord(vkMap), Ord(Item.Kind));
+      AssertEquals('a map of three columns', 6, Item.Total);   { key+value x3 }
+      Inc(N);
+    end;
+    AssertEquals('three maps', 3, N);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.ToSerializableEncodesToJSONText;
+var
+  F: TDataFrame;
+  Doc: TSerializable;
+  Buf: array[0..4095] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
+  Text: AnsiString;
+begin
+  { THE BRIDGE, asserted as TEXT - not a row count. The whole point of the
+    feature is that a frame encodes with the EXISTING codec, no new one. }
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('id', ckInt64);
+    F.AddColumn('name', ckText);
+    F.AddRow([ValueInt64(1), AText('ada')]);
+    F.AddRow([ValueInt64(2), AText('grace')]);
+    Doc := F.ToSerializable(@FArena);
+    AssertTrue('encoded', JsonEncode(TJsonValue(Doc), @Buf[0], SizeOf(Buf),
+      N, E));
+    SetLength(Text, N);
+    if N > 0 then
+      Move(Buf[0], Text[1], N);
+    AssertEquals('the JSON text',
+      '[{"id":1,"name":"ada"},{"id":2,"name":"grace"}]', string(Text));
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.AnEmptyFrameEncodesAsAnEmptyArray;
+var
+  F: TDataFrame;
+  Doc: TSerializable;
+  Buf: array[0..255] of Byte;
+  N: PtrUInt;
+  E: TJsonError;
+  Text: AnsiString;
+begin
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('id', ckInt64);
+    Doc := F.ToSerializable(@FArena);
+    AssertTrue('encoded', JsonEncode(TJsonValue(Doc), @Buf[0], SizeOf(Buf),
+      N, E));
+    SetLength(Text, N);
+    if N > 0 then
+      Move(Buf[0], Text[1], N);
+    AssertEquals('an empty array', '[]', string(Text));
   finally
     F.Free;
   end;
