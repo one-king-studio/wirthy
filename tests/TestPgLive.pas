@@ -387,11 +387,7 @@ var
   C: TDbClient;
   Err: string;
   R: TDbResult;
-  Row, V: TSerializable;
-  State: PSerializableChunk;
-  Idx: Integer;
-  Key, Val: TSerializable;
-  Found: Boolean;
+  Val: TSerializable;
 begin
   Err := '';
   EnsureCluster;
@@ -404,24 +400,12 @@ begin
       C.Query('SELECT $1::int4 AS id', ['42'], R, Err));
     AssertEquals('one row', 1, R.RowCount);
 
-    Row := R.Rows.Row(0);
-    Found := False;
-    State := nil;
-    Idx := 0;
-    while ValueNext(Row, State, Idx, Key) do
-    begin
-      if (Key.Kind in [vkBytes, vkSimpleString]) and
-         SliceEq(SliceOf(Key.Data, Key.DataLen), 'id') then
-      begin
-        ValueNext(Row, State, Idx, Val);
-        Found := True;
-        AssertEquals('vkInt64', Ord(vkInt64), Ord(Val.Kind));
-        AssertEquals('42', 42, Val.Int64Val);
-        Break;
-      end;
-      ValueNext(Row, State, Idx, Val);
-    end;
-    AssertTrue('the id column was present', Found);
+    { R.Rows IS a TDataFrame now (decision 20): read the row by name. }
+    AssertTrue('the id column is present', R.Rows.Row(0).Has('id'));
+    Val := R.Rows.Row(0).Value('id');
+    AssertEquals('vkInt64', Ord(vkInt64), Ord(Val.Kind));
+    AssertEquals('42', 42, Val.Int64Val);
+
   finally
     C.Free;
   end;
@@ -447,23 +431,12 @@ begin
     AssertTrue('Open: ' + Err, C.Open(Err));
     AssertTrue('Query: ' + Err,
       C.Query('SELECT NULL::int4 AS x', [], R, Err));
-    Row := R.Rows.Row(0);
-    Found := False;
-    State := nil;
-    Idx := 0;
-    while ValueNext(Row, State, Idx, Key) do
-    begin
-      if (Key.Kind in [vkBytes, vkSimpleString]) and
-         SliceEq(SliceOf(Key.Data, Key.DataLen), 'x') then
-      begin
-        ValueNext(Row, State, Idx, Val);
-        Found := True;
-        AssertEquals('vkNull', Ord(vkNull), Ord(Val.Kind));
-        Break;
-      end;
-      ValueNext(Row, State, Idx, Val);
-    end;
-    AssertTrue('the x column was present', Found);
+    { R.Rows IS a TDataFrame now (decision 20). A NULL column is a PRESENT
+      key whose value is vkNull. }
+    AssertTrue('the x column is present', R.Rows.Row(0).Has('x'));
+    Val := R.Rows.Row(0).Value('x');
+    AssertEquals('vkNull', Ord(vkNull), Ord(Val.Kind));
+
   finally
     C.Free;
   end;
@@ -668,7 +641,7 @@ begin
       'AS t(id, name)', [], R, Err));
     AssertEquals('three rows', 3, R.RowCount);
 
-    F := R.Rows.ToDataFrame;
+    F := R.Rows;   { already a TDataFrame (decision 20) }
     try
       AssertEquals('the frame has the rows', 3, F.RowCount);
       AssertEquals('and the columns', 2, F.ColumnCount);
@@ -706,7 +679,8 @@ begin
         A.Done;
       end;
     finally
-      F.Free;
+      { F is the CLIENT's frame (decision 20) - the client frees it, not us. }
+      if F = nil then ;
     end;
   finally
     C.Free;

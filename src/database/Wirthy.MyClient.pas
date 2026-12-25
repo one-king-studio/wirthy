@@ -29,7 +29,7 @@ uses
   SysUtils, BaseUnix, Sockets, Wirthy.Arena, Wirthy.Serializable,
   Wirthy.NetMultiplexer, Wirthy.NetTcpConnect, Wirthy.NetTls,
   Wirthy.NetTlsClient, Wirthy.MyProtocol,
-  Wirthy.MyAuth, Wirthy.MyQuery;
+  Wirthy.MyAuth, Wirthy.MyQuery, Wirthy.DataFrame;
 
 const
   MyClientDefaultTimeoutMs = 5000;
@@ -52,7 +52,9 @@ type
   end;
 
   TMyResult = record
-    Rows: TMyQueryResult;
+    { THE ROWS AS A FRAME (decision 20). The CLIENT owns it: rebuilt on the
+      next Query, freed with the client. }
+    Rows: TDataFrame;
     RowCount: Integer;
     AffectedRows: Int64;
     LastInsertId: Int64;
@@ -68,6 +70,8 @@ type
     FFd: Integer;
     FClosed: Boolean;
     FResult: TMyQueryResult;
+    { The owned frame behind TMyResult.Rows - rebuilt per Query. }
+    FFrame: TDataFrame;
     FBuf: AnsiString;          { bytes received but not yet consumed }
     FSession: ITlsSession;     { nil = plaintext }
     FSeq: Byte;
@@ -177,6 +181,7 @@ destructor TMyClient.Destroy;
 begin
   Close;
   FResult.Free;
+  FFrame.Free;
   inherited Destroy;
 end;
 
@@ -646,7 +651,6 @@ var
 begin
   Result := False;
   AError := '';
-  AResult.Rows := FResult;
   AResult.RowCount := 0;
   AResult.AffectedRows := 0;
   AResult.LastInsertId := 0;
@@ -685,6 +689,11 @@ begin
     end;
   until (State = myDone) or (State = myFailed);
 
+  { THE FRAME, built once the exchange finished (decision 20); the client owns
+    it, rebuilt per Query. }
+  FFrame.Free;
+  FFrame := FResult.ToDataFrame;
+  AResult.Rows := FFrame;
   AResult.RowCount := FResult.RowCount;
   AResult.AffectedRows := FResult.AffectedRows;
   AResult.LastInsertId := FResult.LastInsertId;
@@ -803,7 +812,6 @@ var
 begin
   Result := False;
   AError := '';
-  AResult.Rows := FResult;
   AResult.RowCount := 0;
   AResult.AffectedRows := 0;
   AResult.LastInsertId := 0;
@@ -844,6 +852,11 @@ begin
     end;
   until (State = myDone) or (State = myFailed);
 
+  { THE FRAME, built once the exchange finished (decision 20); the client owns
+    it, rebuilt per Query. }
+  FFrame.Free;
+  FFrame := FResult.ToDataFrame;
+  AResult.Rows := FFrame;
   AResult.RowCount := FResult.RowCount;
   AResult.AffectedRows := FResult.AffectedRows;
   AResult.LastInsertId := FResult.LastInsertId;

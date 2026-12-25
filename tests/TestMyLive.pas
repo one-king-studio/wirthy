@@ -135,25 +135,13 @@ begin
     AssertTrue('Query: ' + Err,
       C.Query('SELECT 7 AS id, ''alice'' AS name', R, Err));
     AssertEquals('one row', 1, R.RowCount);
-    Row := R.Rows.Row(0);
-    St := nil; Idx := 0; Seen := 0;
-    while ValueNext(Row, St, Idx, K) do
-    begin
-      Name := SliceText(SliceOf(K.Data, K.DataLen));
-      ValueNext(Row, St, Idx, V);
-      if Name = 'id' then
-      begin
-        AssertEquals('id is int64', Ord(vkInt64), Ord(V.Kind));
-        AssertEquals('7', 7, V.Int64Val);
-        Inc(Seen);
-      end
-      else if Name = 'name' then
-      begin
-        AssertEquals('name is text', 'alice', SliceText(SliceOf(V.Data, V.DataLen)));
-        Inc(Seen);
-      end;
-    end;
-    AssertEquals('both columns seen', 2, Seen);
+    { R.Rows IS a TDataFrame now (decision 20): read by name. }
+    AssertEquals('two columns', 2, R.Rows.ColumnCount);
+    V := R.Rows.Row(0).Value('id');
+    AssertEquals('id is int64', Ord(vkInt64), Ord(V.Kind));
+    AssertEquals('7', 7, V.Int64Val);
+    V := R.Rows.Row(0).Value('name');
+    AssertEquals('name is text', 'alice', SliceText(SliceOf(V.Data, V.DataLen)));
   finally
     C.Free;
   end;
@@ -176,21 +164,10 @@ begin
   try
     AssertTrue('Open: ' + Err, C.Open(Err));
     AssertTrue('Query: ' + Err, C.Query('SELECT NULL AS x', R, Err));
-    Row := R.Rows.Row(0);
-    Found := False;
-    St := nil; Idx := 0;
-    while ValueNext(Row, St, Idx, K) do
-    begin
-      if SliceEq(SliceOf(K.Data, K.DataLen), 'x') then
-      begin
-        ValueNext(Row, St, Idx, V);
-        Found := True;
-        AssertEquals('NULL is vkNull', Ord(vkNull), Ord(V.Kind));
-        Break;
-      end;
-      ValueNext(Row, St, Idx, V);
-    end;
-    AssertTrue('x column present', Found);
+    { R.Rows IS a TDataFrame: a NULL column is a PRESENT key with vkNull. }
+    AssertTrue('x column present', R.Rows.Row(0).Has('x'));
+    V := R.Rows.Row(0).Value('x');
+    AssertEquals('NULL is vkNull', Ord(vkNull), Ord(V.Kind));
   finally
     C.Free;
   end;
@@ -271,26 +248,12 @@ begin
     AssertTrue('Execute: ' + Err, C.Execute(StmtId, T, V, N, R, Err));
     AssertEquals('one row', 1, R.RowCount);
 
-    Row := R.Rows.Row(0);
-    St := nil; Idx := 0;
-    SawId := False; SawName := False;
-    while ValueNext(Row, St, Idx, K) do
-    begin
-      Name := SliceText(SliceOf(K.Data, K.DataLen));
-      ValueNext(Row, St, Idx, Val);
-      if Name = 'id' then
-      begin
-        AssertEquals('id is int64', Ord(vkInt64), Ord(Val.Kind));
-        AssertEquals('42', 42, Val.Int64Val);
-        SawId := True;
-      end
-      else if Name = 'name' then
-      begin
-        AssertEquals('name', 'alice', SliceText(SliceOf(Val.Data, Val.DataLen)));
-        SawName := True;
-      end;
-    end;
-    AssertTrue('both columns seen', SawId and SawName);
+    { R.Rows IS a TDataFrame: the bound parameters came back as values. }
+    Val := R.Rows.Row(0).Value('id');
+    AssertEquals('id is int64', Ord(vkInt64), Ord(Val.Kind));
+    AssertEquals('42', 42, Val.Int64Val);
+    Val := R.Rows.Row(0).Value('name');
+    AssertEquals('name', 'alice', SliceText(SliceOf(Val.Data, Val.DataLen)));
     C.CloseStatement(StmtId);
   finally
     C.Free;
@@ -328,14 +291,10 @@ begin
     N[0] := False;
     AssertTrue('Execute: ' + Err, C.Execute(StmtId, T, V, N, R, Err));
     AssertEquals('one row', 1, R.RowCount);
-    Row := R.Rows.Row(0);
-    St := nil; Idx := 0;
-    while ValueNext(Row, St, Idx, K) do
-    begin
-      ValueNext(Row, St, Idx, Val);
-      AssertEquals('the quote survived', 'it''s a test',
-        SliceText(SliceOf(Val.Data, Val.DataLen)));
-    end;
+    { R.Rows IS a TDataFrame: the quote survived the round trip. }
+    Val := R.Rows.Row(0).Value('v');
+    AssertEquals('the quote survived', 'it''s a test',
+      SliceText(SliceOf(Val.Data, Val.DataLen)));
     C.CloseStatement(StmtId);
   finally
     C.Free;

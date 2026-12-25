@@ -33,7 +33,7 @@ interface
 uses
   SysUtils, BaseUnix, Sockets, Wirthy.Slice, Wirthy.Serializable,
   Wirthy.NetMultiplexer, Wirthy.NetTcpConnect, Wirthy.NetTls, Wirthy.NetTlsClient,
-  Wirthy.PgQuery, Wirthy.PgConn, Wirthy.DbConnProtocol;
+  Wirthy.PgQuery, Wirthy.PgConn, Wirthy.DbConnProtocol, Wirthy.DataFrame;
 
 const
   { How long a connect, and how long one query, may take. Generous enough for a
@@ -53,7 +53,10 @@ type
     is the ENGINE'S OWN message (never a generic one), with the SQLSTATE
     beside it. }
   TDbResult = record
-    Rows: TPgQuery;          { the query object holding the rows }
+    { THE ROWS AS A FRAME (decision 20). The CLIENT owns it: rebuilt on the
+      next Query, freed with the client. Read it as a TDataFrame - Cell/Row/
+      Sum/Filter/ToSerializable. }
+    Rows: TDataFrame;
     Error: string;
     SqlState: string;
     CommandTag: string;
@@ -79,6 +82,8 @@ type
   private
     FConfig: TDbClientConfig;
     FProto: TDbConnProtocol;
+    { The owned frame behind TDbResult.Rows - rebuilt per Query. }
+    FFrame: TDataFrame;
     FFd: Integer;
     FClosed: Boolean;
     function Connect: Boolean;
@@ -131,6 +136,7 @@ end;
 destructor TDbClient.Destroy;
 begin
   Close;
+  FFrame.Free;
   FProto.Free;
   inherited Destroy;
 end;
@@ -391,7 +397,10 @@ begin
     end;
   end;
 
-  AResult.Rows := FProto.Conn.Results;
+  { THE FRAME, rebuilt per Query and owned by the client (decision 20). }
+  FFrame.Free;
+  FFrame := FProto.Conn.Results.ToDataFrame;
+  AResult.Rows := FFrame;
   AResult.RowCount := FProto.Conn.Results.RowCount;
   AResult.CommandTag := FProto.Conn.Results.CommandTag;
   AResult.Error := FProto.Conn.Results.Error.Message;
