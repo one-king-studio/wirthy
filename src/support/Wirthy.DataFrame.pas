@@ -126,6 +126,19 @@ type
     function FillNull(const ACol: string; const AFill: TSerializable): TDataFrame;
     function Limit(AMax: Integer): TDataFrame;
 
+    { ---- the ORDERING class: affordable because the set is materialised ----
+      These need the whole set, which is exactly what a TDataFrame has. A
+      STREAMING frame refuses them (they would need the whole set in memory). }
+
+    { Sort by one column, in place. STABLE (equal keys keep their order), and
+      NULLS LAST regardless of direction. Kind-aware: int64/double compare
+      numerically, text bytewise, bool false-before-true. }
+    function Sort(const ACol: string; ADescending: Boolean = False): TDataFrame;
+
+    { Distinct by one column, in place: the FIRST occurrence of each value in
+      the column's current order is kept, the rest dropped. }
+    function Distinct(const ACol: string): TDataFrame;
+
     { ---- branching: the ONLY copy of a frame ---- }
     function Clone: TDataFrame;
     { Rebuild the arena in place, reclaiming the bytes of dropped cells. }
@@ -680,6 +693,215 @@ begin
     FRows := AMax;
     MaybeCompact;
   end;
+  Result := Self;
+end;
+
+{ ---- the ordering class: in place, on a materialised set ---- }
+
+{ Compare two cells for ORDERING. Nulls sort LAST in both directions; numbers
+  compare numerically (an int64 and a double compare as doubles), text bytewise,
+  bool false-before-true. Kinds may differ between cells of a ckAny column, so
+  the decision is made from the two VALUES, not from the column kind. }
+function CmpCells(const A, B: TSerializable; ADescending: Boolean): Integer;
+var
+  ANull, BNull: Boolean;
+  AD, BD: Double;
+  SA, SB: AnsiString;
+begin
+  ANull := A.Kind = vkNull;
+  BNull := B.Kind = vkNull;
+  if ANull and BNull then Exit(0);
+  if ANull then Exit(1);        { nulls last, whatever the direction }
+  if BNull then Exit(-1);
+
+  if (A.Kind in [vkInt64, vkDouble]) and (B.Kind in [vkInt64, vkDouble]) then
+  begin
+    if A.Kind = vkInt64 then AD := A.Int64Val else AD := A.DoubleVal;
+    if B.Kind = vkInt64 then BD := B.Int64Val else BD := B.DoubleVal;
+    if AD < BD then Result := -1
+    else if AD > BD then Result := 1
+    else Result := 0;
+  end
+  else if (A.Kind = vkBool) and (B.Kind = vkBool) then
+  begin
+    if A.BoolVal = B.BoolVal then Result := 0
+    else if A.BoolVal then Result := 1    { false < true }
+    else Result := -1;
+  end
+  else
+  begin
+    SetString(SA, PAnsiChar(A.Data), A.DataLen);
+    SetString(SB, PAnsiChar(B.Data), B.DataLen);
+    if SA < SB then Result := -1
+    else if SA > SB then Result := 1
+    else Result := 0;
+  end;
+
+  if ADescending then
+    Result := -Result;
+end;
+
+{ A STABLE merge sort over the row indices of AC. Stability is why it is a
+  merge sort and not a quicksort: equal keys keep their original order, which
+  is what a caller sorting by a secondary column then a primary one expects. }
+procedure SortIndices(var AIdx: array of Integer; const AC: Integer;
+  const ADest: array of TSerializable; ADescending: Boolean);
+var
+  Tmp: array of Integer;
+  Width, L, Mid, R, N: Integer;
+  Cmp: Integer;
+
+  procedure Merge(ALo, AMid, AHi: Integer);
+  var
+    P, Q, Out_: Integer;
+  begin
+    P := ALo; Q := AMid + 1; Out_ := ALo;
+    while (P <= AMid) and (Q <= AHi) do
+    begin
+      Cmp := CmpCells(ADest[AIdx[P]], ADest[AIdx[Q]], ADescending);
+      if Cmp <= 0 then      { <= keeps the LEFT on a tie: stable }
+      begin
+        Tmp[Out_] := AIdx[P];
+        Inc(P);
+      end
+      else
+      begin
+        Tmp[Out_] := AIdx[Q];
+        Inc(Q);
+      end;
+      Inc(Out_);
+    end;
+    while P <= AMid do
+    begin
+      Tmp[Out_] := AIdx[P];
+      Inc(P);
+      Inc(Out_);
+    end;
+    while Q <= AHi do
+    begin
+      Tmp[Out_] := AIdx[Q];
+      Inc(Q);
+      Inc(Out_);
+    end;
+    for Out_ := ALo to AHi do
+      AIdx[Out_] := Tmp[Out_];
+  end;
+
+begin
+  N := Length(AIdx);
+  if N < 2 then
+    Exit;
+  SetLength(Tmp, N);
+  Width := 1;
+  while Width < N do
+  begin
+    L := 0;
+    while L < N do
+    begin
+      Mid := L + Width - 1;
+      R := L + 2 * Width - 1;
+      if Mid >= N then
+        Mid := N - 1;
+      if R >= N then
+        R := N - 1;
+      if Mid < R then
+        Merge(L, Mid, R);
+      Inc(L, 2 * Width);
+    end;
+    Width := Width * 2;
+  end;
+  if AC < 0 then ;   { AC is the column ordinal, kept for the doc comment only }
+end;
+
+procedure PermuteColumn(var ACells: array of TSerializable;
+  const AIdx: array of Integer);
+var
+  Tmp: array of TSerializable;
+  I: Integer;
+begin
+  SetLength(Tmp, Length(AIdx));
+  for I := 0 to High(AIdx) do
+    Tmp[I] := ACells[AIdx[I]];
+  for I := 0 to High(AIdx) do
+    ACells[I] := Tmp[I];
+end;
+
+function TDataFrame.Sort(const ACol: string; ADescending: Boolean): TDataFrame;
+var
+  C, I, N: Integer;
+  Idx: array of Integer;
+  Col: array of TSerializable;
+begin
+  C := ColIndex(ACol);
+  if C < 0 then
+    Fail('DataFrame.Sort: no column named "' + ACol + '"');
+  N := FRows;
+  if N < 2 then
+    Exit(Self);
+
+  { ONE index array, then every column is permuted by it. The cells themselves
+    are 24-byte records - moving them is the cost, and a copy would double it. }
+  SetLength(Idx, N);
+  for I := 0 to N - 1 do
+    Idx[I] := I;
+  { Copy the sort key into a local array so the comparator reads it directly. }
+  SetLength(Col, N);
+  for I := 0 to N - 1 do
+    Col[I] := FCells[C][I];
+  SortIndices(Idx, C, Col, ADescending);
+
+  { Every column is permuted by the SAME index array. }
+  for C := 0 to ColumnCount - 1 do
+    PermuteColumn(FCells[C], Idx);
+
+  MaybeCompact;
+  Result := Self;
+end;
+
+function TDataFrame.Distinct(const ACol: string): TDataFrame;
+var
+  C, I, Keep, N: Integer;
+  Idx: array of Integer;
+  Col: array of TSerializable;
+  Kids: array of Integer;
+begin
+  C := ColIndex(ACol);
+  if C < 0 then
+    Fail('DataFrame.Distinct: no column named "' + ACol + '"');
+  N := FRows;
+  if N < 2 then
+    Exit(Self);
+
+  { Sort by the column, then keep the FIRST of each run - in place, one pass.
+    Sorting is the cheap path to distinct without a hash table. }
+  SetLength(Idx, N);
+  for I := 0 to N - 1 do
+    Idx[I] := I;
+  SetLength(Col, N);
+  for I := 0 to N - 1 do
+    Col[I] := FCells[C][I];
+  SortIndices(Idx, C, Col, False);
+
+  SetLength(Kids, N);
+  Keep := 0;
+  for I := 0 to N - 1 do
+  begin
+    if (Keep = 0) or
+       (CmpCells(FCells[C][Idx[I]], FCells[C][Kids[Keep - 1]], False) <> 0) then
+    begin
+      Kids[Keep] := Idx[I];
+      Inc(Keep);
+    end;
+  end;
+
+  { Compact the columns by the kept indices. }
+  SetLength(Idx, Keep);
+  for I := 0 to Keep - 1 do
+    Idx[I] := Kids[I];
+  for C := 0 to ColumnCount - 1 do
+    PermuteColumn(FCells[C], Idx);
+  FRows := Keep;
+  MaybeCompact;
   Result := Self;
 end;
 
