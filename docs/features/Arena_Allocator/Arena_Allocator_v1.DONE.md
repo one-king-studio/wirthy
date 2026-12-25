@@ -35,6 +35,11 @@ first.
 - [x] **Test**: `GrowableDoublesInsteadOfFailing`
 - [x] **Test**: `GrowPreservesLiveData`
 - [x] **Implement**: growable growth (new block, copy used prefix, free old)
+      — **CHANGED**: growth now ADDS a block to a chain and never relocates, so
+      a pointer already handed out stays valid. The copy-and-free form dangled
+      every live pointer; a result set that outgrew its arena lost every row it
+      had (an access violation in `ValueNext`, reproduced by
+      `Wirthy.PgQuery.Test.ARowSurvivesTheArenaGrowing`).
 - [x] **Test**: `RejectsNonPositiveCapacity`
 - [x] **Test**: `RejectsCapacityAboveCeiling`
 - [x] **Test**: `RejectsZeroSizeAllocation`

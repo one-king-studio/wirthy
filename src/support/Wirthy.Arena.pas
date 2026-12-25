@@ -43,12 +43,41 @@ type
     numbers needed to fix it. }
   EArenaExhausted = class(Exception);
 
-  { A bump allocator over one contiguous block. }
+  { One block of a growable arena's chain.
+
+    THE HEADER LIVES IN THE ALLOCATION, so the data that follows is aligned as a
+    bare GetMem block would be: ArenaAlignment is 16 and SizeOf(TArenaBlock) is
+    32 on a 64-bit target, so the data start stays 16-aligned. }
+  PArenaBlock = ^TArenaBlock;
+  TArenaBlock = record
+    Next: PArenaBlock;   { the next block in the chain, nil on the last }
+    Data: PtrUInt;       { the first usable byte }
+    Cur: PtrUInt;        { the bump pointer within this block }
+    Limit: PtrUInt;      { one past the last usable byte }
+  end;
+
+  { A bump allocator: one block until it fills, then (if GROWABLE) a chain.
+
+    GROWTH NEVER MOVES WHAT IT HAS ALREADY HANDED OUT. It used to: a growable
+    arena allocated a bigger block, copied the live prefix and FREED the old
+    one, so every pointer a caller held into it dangled - the unit's own `Base`
+    note said so. That is not a theoretical hazard. A `TSerializable` aggregate
+    is a chain of arena-allocated chunks, and a result set that outgrew its
+    arena therefore lost every row it had collected before the growth (an access
+    violation in `ValueNext`, reproduced in Wirthy.PgQuery.Test). Chaining
+    blocks makes growth ADDITIVE - nothing moves - which is the same rule
+    `TSerializable` already applies to its own chunks.
+
+    The chain is KEPT across Reset (each block's cursor restarts at its data),
+    so a query that grew once does not grow again on the next statement. }
   TArena = record
   private
     FBase: PtrUInt;
     FCur: PtrUInt;
+    FBlock: PArenaBlock;
+    FFirst: PArenaBlock;
     FCapacity: PtrUInt;
+    FUsed: PtrUInt;
     FHighWater: PtrUInt;
     FGrowable: Boolean;
     { False after Init fails or Done runs, so a double-Done is harmless. }
@@ -57,14 +86,18 @@ type
     function AlignUp(ASize: PtrUInt): PtrUInt;
     { Make room for ANeed more bytes, growing if allowed. Raises otherwise. }
     procedure Ensure(ANeed: PtrUInt);
-    { Double the block, copy the used prefix, free the old one. }
+    { Advance to a block that fits ANeed, adding one (doubled) when the chain
+      has none. Never relocates an existing block. }
     procedure Grow(AMinFree: PtrUInt);
+    { One block of ADataBytes usable bytes, header included in the allocation. }
+    function MakeBlock(ADataBytes: PtrUInt): PArenaBlock;
     { Shared precondition for Alloc and AllocZeroed. }
     procedure CheckReady(const AWho: string; ASize: PtrUInt);
   public
-    { Reserve ACapacity bytes. AGrowable doubles instead of raising. }
+    { Reserve ACapacity bytes of usable space. AGrowable ADDS blocks instead of
+      raising, and never relocates what it has handed out. }
     procedure Init(ACapacity: Int64; AGrowable: Boolean = False);
-    { Release the block. Safe to call twice. }
+    { Release every block. Safe to call twice. }
     procedure Done;
 
     { A naturally-aligned block of at least ASize bytes, or raise. }
@@ -72,19 +105,19 @@ type
     { The same, zero-initialised. Use for a POD record with padding. }
     function AllocZeroed(ASize: PtrUInt): Pointer;
 
-    { Reclaim everything in O(1). Does NOT free the block. Keeps HighWater. }
+    { Reclaim everything in O(1). Does NOT free the blocks. Keeps HighWater. }
     procedure Reset;
 
-    { The start of the block. Growth RELOCATES the block, so any pointer taken
-      from Alloc dangles afterwards: a growable arena's caller must record an
-      OFFSET (PtrUInt(P) - PtrUInt(Base)) and re-derive as Base + offset after
-      any allocation that could grow. Exposing Base is what makes that rule
-      followable instead of merely stated. }
+    { The start of the FIRST block. Growth no longer moves it - it adds a
+      block - so a pointer taken from Alloc stays valid for the arena's life
+      (and across Reset, until the memory is handed out again). The accessor
+      remains because callers that record an OFFSET are still the portable
+      habit, and because a walk of the chain starts here. }
     function Base: Pointer;
 
     { Bytes handed out since the last Reset. }
     function Used: PtrUInt;
-    { The block's current size. }
+    { Total usable bytes across every block. }
     function Capacity: PtrUInt;
     { The largest Used since Init - size a fixed arena by this. }
     function HighWater: PtrUInt;
@@ -105,7 +138,7 @@ end;
 
 procedure TArena.Init(ACapacity: Int64; AGrowable: Boolean);
 var
-  Base: Pointer;
+  Fresh: PArenaBlock;
 begin
   if ACapacity <= 0 then
     raise EArgumentException.CreateFmt(
@@ -115,74 +148,109 @@ begin
       'TArena.Init: capacity %d exceeds the %d ceiling',
       [ACapacity, MaxArenaCapacity]);
 
-  Base := GetMem(PtrUInt(ACapacity));
-  if Base = nil then
-    raise EArenaExhausted.CreateFmt(
-      'TArena.Init: the system allocator could not supply %d bytes', [ACapacity]);
-
-  FBase := PtrUInt(Base);
-  FCur := FBase;
+  Fresh := MakeBlock(PtrUInt(ACapacity));
+  FFirst := Fresh;
+  FBlock := Fresh;
   FCapacity := PtrUInt(ACapacity);
+  FUsed := 0;
   FHighWater := 0;
   FGrowable := AGrowable;
   FOwned := True;
 end;
 
+function TArena.MakeBlock(ADataBytes: PtrUInt): PArenaBlock;
+var
+  Total: PtrUInt;
+begin
+  if ADataBytes = 0 then
+    ADataBytes := ArenaAlignment;
+  { The header is INSIDE the allocation, so the usable area starts at a
+    16-byte boundary as it did when Init handed a bare block to the bump
+    pointer. SizeOf(TArenaBlock) is 32 on a 64-bit target. }
+  if ADataBytes > PtrUInt(MaxArenaCapacity) then
+    raise EArenaExhausted.CreateFmt(
+      'TArena: a %d-byte block exceeds the %d ceiling',
+      [ADataBytes, MaxArenaCapacity]);
+  Total := SizeOf(TArenaBlock) + ADataBytes;
+  Result := PArenaBlock(GetMem(Total));
+  if Result = nil then
+    raise EArenaExhausted.CreateFmt(
+      'TArena: the system allocator could not supply %d bytes', [Total]);
+  Result^.Next := nil;
+  Result^.Data := PtrUInt(Result) + SizeOf(TArenaBlock);
+  Result^.Cur := Result^.Data;
+  Result^.Limit := Result^.Data + ADataBytes;
+end;
+
 procedure TArena.Done;
+var
+  B, Next: PArenaBlock;
 begin
   if FOwned then
-    FreeMem(Pointer(FBase));
-  FBase := 0;
-  FCur := 0;
+  begin
+    B := FFirst;
+    while B <> nil do
+    begin
+      Next := B^.Next;
+      FreeMem(B);
+      B := Next;
+    end;
+  end;
+  FFirst := nil;
+  FBlock := nil;
   FCapacity := 0;
+  FUsed := 0;
   FHighWater := 0;
   FGrowable := False;
   FOwned := False;
 end;
 
+{ Find room without moving anything. Growth ADDS a block; the blocks already
+  handed out are never freed or copied. }
 procedure TArena.Grow(AMinFree: PtrUInt);
 var
-  NewCap, Needed, UsedNow: PtrUInt;
-  NewBase: Pointer;
+  B, Tail: PArenaBlock;
+  TailBytes, NewBytes: PtrUInt;
 begin
-  UsedNow := FCur - FBase;
-  Needed := UsedNow + AMinFree;
-
-  NewCap := FCapacity;
-  { Double until it fits. A loop, not a shift-and-compare: it also handles an
-    arena initialised to an awkward size. }
-  while NewCap < Needed do
+  { An earlier block may still have room - a Reset makes ALL of them empty
+    again, and a small allocation can land in a gap a larger one skipped. }
+  B := FFirst;
+  while B <> nil do
   begin
-    if NewCap > PtrUInt(MaxArenaCapacity) div 2 then
+    if B^.Limit - B^.Cur >= AMinFree then
     begin
-      NewCap := PtrUInt(MaxArenaCapacity);
-      Break;
+      FBlock := B;
+      Exit;
     end;
-    NewCap := NewCap * 2;
+    B := B^.Next;
   end;
-  if NewCap < Needed then
+
+  { No block fits: append one, doubled from the tail. }
+  Tail := FFirst;
+  while Tail^.Next <> nil do
+    Tail := Tail^.Next;
+  TailBytes := Tail^.Limit - Tail^.Data;
+  if TailBytes > PtrUInt(MaxArenaCapacity) div 2 then
+    NewBytes := PtrUInt(MaxArenaCapacity)
+  else
+    NewBytes := TailBytes * 2;
+  if NewBytes < AMinFree then
+    NewBytes := AMinFree;
+  if NewBytes > PtrUInt(MaxArenaCapacity) then
+    NewBytes := PtrUInt(MaxArenaCapacity);
+  if NewBytes < AMinFree then
     raise EArenaExhausted.CreateFmt(
       'TArena.Grow: need %d bytes but the %d ceiling cannot hold it',
-      [Needed, MaxArenaCapacity]);
+      [AMinFree, MaxArenaCapacity]);
 
-  NewBase := GetMem(NewCap);
-  if NewBase = nil then
-    raise EArenaExhausted.CreateFmt(
-      'TArena.Grow: the system allocator could not supply %d bytes', [NewCap]);
-
-  { Copy the live prefix, then release the old block. }
-  if UsedNow > 0 then
-    Move(PByte(FBase)^, PByte(NewBase)^, UsedNow);
-  FreeMem(Pointer(FBase));
-
-  FBase := PtrUInt(NewBase);
-  FCur := FBase + UsedNow;
-  FCapacity := NewCap;
+  Tail^.Next := MakeBlock(NewBytes);
+  Inc(FCapacity, NewBytes);
+  FBlock := Tail^.Next;
 end;
 
 procedure TArena.Ensure(ANeed: PtrUInt);
 begin
-  if FCur + ANeed <= FBase + FCapacity then
+  if FBlock^.Limit - FBlock^.Cur >= ANeed then
     Exit;
   if FGrowable then
   begin
@@ -192,7 +260,7 @@ begin
   raise EArenaExhausted.CreateFmt(
     'TArena: exhausted - requested %d bytes, used %d, capacity %d. ' +
     'Size the arena by HighWater, or Init it growable.',
-    [ANeed, FCur - FBase, FCapacity]);
+    [ANeed, FUsed, FCapacity]);
 end;
 
 procedure TArena.CheckReady(const AWho: string; ASize: PtrUInt);
@@ -215,10 +283,11 @@ begin
   Rounded := AlignUp(ASize);
   Ensure(Rounded);
 
-  ResultPtr := FCur;
-  Inc(FCur, Rounded);
-  if FCur - FBase > FHighWater then
-    FHighWater := FCur - FBase;
+  ResultPtr := FBlock^.Cur;
+  Inc(FBlock^.Cur, Rounded);
+  Inc(FUsed, Rounded);
+  if FUsed > FHighWater then
+    FHighWater := FUsed;
   Result := Pointer(ResultPtr);
 end;
 
@@ -236,18 +305,31 @@ begin
 end;
 
 procedure TArena.Reset;
+var
+  B: PArenaBlock;
 begin
-  FCur := FBase;
+  { Every block starts empty again - the chain is KEPT, so an arena that grew
+    once does not grow again on the next use. }
+  B := FFirst;
+  while B <> nil do
+  begin
+    B^.Cur := B^.Data;
+    B := B^.Next;
+  end;
+  FBlock := FFirst;
+  FUsed := 0;
 end;
 
 function TArena.Base: Pointer;
 begin
-  Result := Pointer(FBase);
+  { The first block's data. Growth no longer moves it, so a pointer derived
+    from Base stays valid - but offsets are still the portable habit. }
+  Result := Pointer(FFirst^.Data);
 end;
 
 function TArena.Used: PtrUInt;
 begin
-  Result := FCur - FBase;
+  Result := FUsed;
 end;
 
 function TArena.Capacity: PtrUInt;

@@ -225,24 +225,32 @@ var
 begin
   A.Init(64, True);
   try
-    { Record an OFFSET, never the pointer: growth moves the block and a held
-      pointer would dangle. This is the rule the Base accessor exists for. }
+    { Record an OFFSET as well as the pointer: the offset is the portable habit
+      and it is what proves the data itself moved or did not. }
     P := A.Alloc(32);
     Off := PtrUInt(P) - PtrUInt(A.Base);
     for I := 0 to 31 do
       P[I] := Byte(I + 1);
 
-    { Force several growths; each must carry the live prefix across. }
+    { Force several growths. }
     for I := 0 to 15 do
       A.Alloc(BlockSize);
 
-    { Re-derive from the (possibly moved) base. }
-    P := PByte(PtrUInt(A.Base) + Off);
+    { THE POINTER ITSELF IS STILL VALID. Growth adds a block and never relocates
+      - the old form copied the prefix and freed the block, which dangled every
+      pointer already handed out (a result set lost every row it had). }
     Intact := True;
     for I := 0 to 31 do
       if P[I] <> Byte(I + 1) then
         Intact := False;
-    AssertTrue('the first allocation survived growth', Intact);
+    AssertTrue('the original POINTER still reads its data after growth', Intact);
+
+    { And the offset still resolves to the same bytes. }
+    Intact := True;
+    for I := 0 to 31 do
+      if PByte(PtrUInt(A.Base) + Off)[I] <> Byte(I + 1) then
+        Intact := False;
+    AssertTrue('the offset resolves to the same data', Intact);
   finally
     A.Done;
   end;

@@ -72,6 +72,14 @@ type
     procedure SimpleQueryRoundTripProducesRowsAndReady;
     procedure ExtendedQuerySendsParseBindExecuteSync;
     procedure ATagWithNoRowsCompletesWithZeroRows;
+
+    { ---- the row arena must survive growth ---- }
+    { A result big enough to force the row arena to GROW, then a read of an
+      EARLIER row. `TArena.Grow` relocates the block and frees the old one, so
+      a row's `Head` pointer - stored by value in FRows - dangles the moment
+      the arena grows. A query result over ~64 KiB is not exotic: it is a few
+      hundred rows of text. }
+    procedure ARowSurvivesTheArenaGrowing;
   end;
 
 implementation
@@ -582,6 +590,49 @@ begin
     AssertEquals('ready', Ord(peReady), Ord(R));
     AssertEquals('no rows', 0, Q.RowCount);
     AssertEquals('the tag', 'DELETE 0', Q.CommandTag);
+  finally
+    Q.Free;
+  end;
+end;
+
+procedure TPgQueryTest.ARowSurvivesTheArenaGrowing;
+const
+  { Each row carries one ~200-byte text column. The row arena starts at 64 KiB
+    (1 shl 16, growable) - about 300 of these fit before it must grow. 1000
+    rows is comfortably past that. }
+  Rows = 1000;
+  Chunk = 200;
+var
+  Q: TPgQuery;
+  Filler: AnsiString;
+  I: Integer;
+  Early: TSerializable;
+begin
+  Filler := StringOfChar('x', Chunk);
+  Q := TPgQuery.Create;
+  try
+    Q.StartSimple('SELECT t');
+    Q.Feed(Msg('T', RowDesc(['t', '25', '-1'])));
+
+    { Keep the FIRST row's map by value - this is what FRows does. Its Head
+      points into the arena the query owns. }
+    Q.Feed(Msg('D', DataRow([Filler], [False])));
+    Early := Q.Row(0);
+
+    { Now feed enough rows to force the arena to GROW at least once. }
+    for I := 2 to Rows do
+      Q.Feed(Msg('D', DataRow([Filler], [False])));
+    Q.Feed(Msg('Z', 'I'));
+
+    AssertEquals('all rows arrived', Rows, Q.RowCount);
+    { THE ASSERTION: the first row must still be readable. Before the fix its
+      Head pointed into the block the arena freed when it grew, so this is a
+      dangling read - an access violation, not a wrong value. }
+    AssertEquals('a map of 1 key + 1 value is 2 items', 2, Early.Total);
+    AssertEquals('and its value is intact', Chunk,
+      Integer(Column(Q.Row(0), 't').DataLen));
+    AssertEquals('and the first row still reads back', Chunk,
+      Integer(Column(Early, 't').DataLen));
   finally
     Q.Free;
   end;
