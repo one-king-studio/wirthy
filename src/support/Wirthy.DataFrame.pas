@@ -41,6 +41,20 @@ type
     named error rather than a silent `nil`. }
   EDataFrame = class(Exception);
 
+  { Raised when a BLOCKING operator is asked for on a frame that cannot do it -
+    Sort/GroupBy/Distinct on a STREAM frame (they need the whole set in memory).
+    A named error, never an unbounded accumulator. }
+  EBlockingOperator = class(Exception);
+
+  { THE SOURCE of a stream frame: yields rows in BATCHES. ARows is a vkArray of
+    vkMap rows, allocated from the SOURCE's arena, which is reset on the next
+    call. The frame copies the batch into its own columns before asking for
+    another. }
+  TRowSource = interface
+    function NextBatch(out ARows: TSerializable): Boolean;
+    function AtEnd: Boolean;
+  end;
+
   { The runtime type of a column. ckAny means "not declared"; a producer with a
     field type sets the exact one. }
   TColumnKind = (ckAny, ckInt64, ckDouble, ckText, ckBool);
@@ -173,14 +187,14 @@ type
     { Sort by one column, in place. STABLE (equal keys keep their order), and
       NULLS LAST regardless of direction. Kind-aware: int64/double compare
       numerically, text bytewise, bool false-before-true. }
-    function Sort(const ACol: string; ADescending: Boolean = False): TDataFrame;
+    function Sort(const ACol: string; ADescending: Boolean = False): TDataFrame; virtual;
 
     { Distinct by one column, in place: the FIRST occurrence of each value in
       the column's current order is kept, the rest dropped. }
-    function Distinct(const ACol: string): TDataFrame;
+    function Distinct(const ACol: string): TDataFrame; virtual;
 
     { THE GROUPBY ITERATOR (decision 18): does NOT mutate. Caller frees it. }
-    function GroupBy(const ACol: string): TGroupBy;
+    function GroupBy(const ACol: string): TGroupBy; virtual;
 
     { A read-only VIEW over this frame's rows AMap (decision 19). The view
       shares the parent's columns and has no arena; its mutators raise. Used by
@@ -205,6 +219,34 @@ type
     { A vkArray of vkMap rows in AArena - the argument JsonEncode takes. The
       caller owns AArena; the frame's own storage is not disturbed. }
     function ToSerializable(AArena: PArena): TSerializable;
+  end;
+
+  { A LAZY STREAM FRAME (decision 21): a TDataFrame whose rows are the CURRENT
+    BATCH of a TRowSource. One batch in memory at a time - never the whole set -
+    so it is the constant-memory sibling of a materialised frame.
+
+    Every inherited transform (Filter/Select/Derive/...) applies to the current
+    batch, in place. `NextBatch` pulls the next batch: the frame is cleared and
+    loaded from the source, so the caller reads a batch at a time:
+
+      while S.NextBatch do
+        ... read S.RowCount rows, S.Filter(p), S.Sum('x'), S.ToSerializable ...
+
+    THE ORDERING CLASS IS REFUSED - Sort, Distinct and GroupBy need the whole
+    set, which a stream frame does not have - they raise EBlockingOperator. }
+  TStreamFrame = class(TDataFrame)
+  private
+    FSource: TRowSource;
+    FLoadedOnce: Boolean;
+  public
+    constructor Create(const ASource: TRowSource);
+    { Pull the next batch into the frame (clearing the previous one). False when
+      the source is exhausted. }
+    function NextBatch: Boolean;
+    { OVERRIDES: the ordering class needs the whole set. }
+    function Sort(const ACol: string; ADescending: Boolean = False): TDataFrame; override;
+    function Distinct(const ACol: string): TDataFrame; override;
+    function GroupBy(const ACol: string): TGroupBy; override;
   end;
 
 implementation
@@ -1297,5 +1339,115 @@ begin
     ValueAppend(AArena, Result, Row);
   end;
 end;
+
+{ ---- TStreamFrame: a LAZY frame over the current batch of a TRowSource ---- }
+
+constructor TStreamFrame.Create(const ASource: TRowSource);
+begin
+  inherited Create;
+  FSource := ASource;
+  FLoadedOnce := False;
+end;
+
+{ Pull the next batch and load it as this frame's rows.
+
+  THE FRAME OWNS THE BATCH: each row is copied into the frame's own arena via
+  AddRow, so the source's arena may be reset on its next call. One batch is in
+  memory at a time - the constant-memory property. Columns are taken from the
+  FIRST row's keys (a stream source does not declare a schema); a later batch
+  with a different shape raises. }
+function TStreamFrame.NextBatch: Boolean;
+var
+  Batch, Row: TSerializable;
+  BSt, RSt: PSerializableChunk;
+  BIdx, RIdx, C, N: Integer;
+  Key, Val: TSerializable;
+  RowBuf: array of TSerializable;
+  Names: array of string;
+  RowCounted: Boolean;
+begin
+  Result := False;
+  if FSource = nil then
+    Exit;
+  if not FSource.NextBatch(Batch) then
+    Exit;
+
+  { Clear the previous batch's ROWS; the columns (and their kinds) survive. }
+  Clear;
+
+  { TWO INDEPENDENT ITERATORS: BSt/BIdx walk the BATCH (the vkArray of rows),
+    RSt/RIdx walk ONE ROW's pairs. They must not share state. }
+
+  { THE COLUMNS COME FROM THE FIRST ROW'S KEYS - a stream source declares no
+    schema. Declared once (ColumnCount = 0), then reused for every batch. }
+  if ColumnCount = 0 then
+  begin
+    BSt := nil; BIdx := 0;
+    if ValueNext(Batch, BSt, BIdx, Row) and (Row.Kind = vkMap) then
+    begin
+      N := 0;
+      RSt := nil; RIdx := 0;
+      while ValueNext(Row, RSt, RIdx, Key) do
+      begin
+        if not ValueNext(Row, RSt, RIdx, Val) then
+          Break;
+        SetLength(Names, N + 1);
+        Names[N] := SliceText(SliceOf(Key.Data, Key.DataLen));
+        Inc(N);
+      end;
+      for C := 0 to N - 1 do
+        AddColumn(Names[C], ckAny);
+    end;
+  end;
+
+  { LOAD EVERY ROW: read the pairs by name into column order. AddRow COPIES
+    into the frame's own arena, so the source may reset its arena next call. }
+  RowCounted := ColumnCount > 0;
+  if RowCounted then
+  begin
+    SetLength(RowBuf, ColumnCount);
+    BSt := nil; BIdx := 0;
+    while ValueNext(Batch, BSt, BIdx, Row) do
+    begin
+      if Row.Kind <> vkMap then
+        Fail('StreamFrame: a batch row is not a vkMap');
+      for C := 0 to ColumnCount - 1 do
+        RowBuf[C] := ValueNull;
+      RSt := nil; RIdx := 0;
+      while ValueNext(Row, RSt, RIdx, Key) do
+      begin
+        if not ValueNext(Row, RSt, RIdx, Val) then
+          Break;
+        C := ColIndex(SliceText(SliceOf(Key.Data, Key.DataLen)));
+        if C >= 0 then
+          RowBuf[C] := Val;
+      end;
+      AddRow(RowBuf);
+    end;
+  end;
+  Result := True;
+end;
+
+function TStreamFrame.Sort(const ACol: string; ADescending: Boolean): TDataFrame;
+begin
+  raise EBlockingOperator.Create('StreamFrame.Sort: sorting needs the whole ' +
+    'set; a stream frame holds one batch. Use TDataFrame.');
+  Result := nil;
+end;
+
+function TStreamFrame.Distinct(const ACol: string): TDataFrame;
+begin
+  raise EBlockingOperator.Create('StreamFrame.Distinct: distinct needs the ' +
+    'whole set; a stream frame holds one batch. Use TDataFrame.');
+  Result := nil;
+end;
+
+function TStreamFrame.GroupBy(const ACol: string): TGroupBy;
+begin
+  raise EBlockingOperator.Create('StreamFrame.GroupBy: grouping needs the ' +
+    'whole set; a stream frame holds one batch. Use TDataFrame.');
+  Result := nil;
+end;
+
 
 end.

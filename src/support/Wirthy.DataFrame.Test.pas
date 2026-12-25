@@ -82,6 +82,11 @@ type
     procedure AGroupIsAReadOnlyFrameAndNests;
     procedure AViewRefusesMutation;
 
+    { ---- TStreamFrame: lazy, one batch at a time; the ordering class refused ---- }
+    procedure AStreamFramePullsOneBatchAtATime;
+    procedure AStreamFrameTransformsTheCurrentBatch;
+    procedure AStreamFrameRefusesTheOrderingClass;
+
     { ---- the accumulators: one TSerializable scalar each ---- }
     procedure CountIsTheRowCount;
     procedure SumAddsAnIntegerColumn;
@@ -1137,6 +1142,165 @@ begin
     end;
   finally
     F.Free;
+  end;
+end;
+
+
+{ ---- TStreamFrame: lazy over batches ---- }
+
+type
+  { A source of N rows in batches, the fixture for TStreamFrame. Its arena is
+    reset per batch (the retention rule's premise). }
+  TBatchSource = class(TInterfacedObject, TRowSource)
+  private
+    FArena: TArena;
+    FIds: array of Int64;
+    FNext: Integer;
+    FBatchSize: Integer;
+  public
+    constructor Create(const AIds: array of Int64; ABatchSize: Integer);
+    destructor Destroy; override;
+    function NextBatch(out ARows: TSerializable): Boolean;
+    function AtEnd: Boolean;
+  end;
+
+constructor TBatchSource.Create(const AIds: array of Int64; ABatchSize: Integer);
+var
+  I: Integer;
+begin
+  inherited Create;
+  FArena.Init(1 shl 16, False);
+  SetLength(FIds, Length(AIds));
+  for I := 0 to High(AIds) do
+    FIds[I] := AIds[I];
+  FNext := 0;
+  FBatchSize := ABatchSize;
+end;
+
+destructor TBatchSource.Destroy;
+begin
+  FArena.Done;
+  inherited Destroy;
+end;
+
+function TBatchSource.NextBatch(out ARows: TSerializable): Boolean;
+var
+  N: Integer;
+  Row: TSerializable;
+begin
+  ARows := ValueAggregate(vkArray);
+  if FNext >= Length(FIds) then
+    Exit(False);
+  N := 0;
+  while (N < FBatchSize) and (FNext < Length(FIds)) do
+  begin
+    Row := ValueAggregate(vkMap);
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'id'));
+    ValueAppend(@FArena, Row, ValueInt64(FIds[FNext]));
+    ValueAppend(@FArena, ARows, Row);
+    Inc(FNext);
+    Inc(N);
+  end;
+  Result := True;
+end;
+
+function TBatchSource.AtEnd: Boolean;
+begin
+  Result := FNext >= Length(FIds);
+end;
+
+procedure TDataFrameTest.AStreamFramePullsOneBatchAtATime;
+var
+  Src: TRowSource;
+  S: TStreamFrame;
+  Batches, Total: Integer;
+begin
+  { Five rows in batches of 2: 2, 2, 1 - one batch in the frame at a time. }
+  Src := TBatchSource.Create([1, 2, 3, 4, 5], 2);
+  S := TStreamFrame.Create(Src);
+  try
+    Batches := 0;
+    Total := 0;
+    while S.NextBatch do
+    begin
+      Inc(Batches);
+      AssertTrue('a batch has rows', S.RowCount > 0);
+      AssertTrue('never more than one batch', S.RowCount <= 2);
+      AssertEquals('the columns come from the first row', 1, S.ColumnCount);
+      AssertEquals('named id', 'id', S.ColumnName(0));
+      Total := Total + S.RowCount;
+    end;
+    AssertEquals('three batches', 3, Batches);
+    AssertEquals('five rows in all', 5, Total);
+  finally
+    S.Free;
+  end;
+end;
+
+procedure TDataFrameTest.AStreamFrameTransformsTheCurrentBatch;
+var
+  Src: TRowSource;
+  S: TStreamFrame;
+  Sum: Int64;
+  Batches: Integer;
+begin
+  { The inherited transforms apply to the CURRENT batch: sum each batch. }
+  Src := TBatchSource.Create([1, 2, 3, 4], 2);
+  S := TStreamFrame.Create(Src);
+  try
+    Sum := 0;
+    Batches := 0;
+    while S.NextBatch do
+    begin
+      Inc(Batches);
+      Sum := Sum + S.Sum('id').Int64Val;
+      S.ToSerializable(@FArena);   { a frame operation works on the batch }
+    end;
+    AssertEquals('two batches', 2, Batches);
+    AssertEquals('the total is preserved', 10, Sum);
+  finally
+    S.Free;
+  end;
+end;
+
+procedure TDataFrameTest.AStreamFrameRefusesTheOrderingClass;
+var
+  Src: TRowSource;
+  S: TStreamFrame;
+  Raised: Boolean;
+begin
+  Src := TBatchSource.Create([1, 2], 2);
+  S := TStreamFrame.Create(Src);
+  try
+    S.NextBatch;
+    Raised := False;
+    try
+      S.Sort('id');
+    except
+      on E: EBlockingOperator do
+        Raised := True;
+    end;
+    AssertTrue('Sort is refused', Raised);
+
+    Raised := False;
+    try
+      S.Distinct('id');
+    except
+      on E: EBlockingOperator do
+        Raised := True;
+    end;
+    AssertTrue('Distinct is refused', Raised);
+
+    Raised := False;
+    try
+      S.GroupBy('id');
+    except
+      on E: EBlockingOperator do
+        Raised := True;
+    end;
+    AssertTrue('GroupBy is refused', Raised);
+  finally
+    S.Free;
   end;
 end;
 
