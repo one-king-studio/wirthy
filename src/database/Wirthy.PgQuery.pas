@@ -36,7 +36,8 @@ unit Wirthy.PgQuery;
 interface
 
 uses
-  SysUtils, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.PgProtocol;
+  SysUtils, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.PgProtocol,
+  Wirthy.DataFrame;
 
 type
   { One column of a RowDescription. }
@@ -159,6 +160,15 @@ type
       own arena and is valid until the query is freed or restarted. }
     function RowCount: Integer;
     function Row(AIndex: Integer): TSerializable;
+
+    { THE COLUMN LIST, reachable at last - the type OIDs are what a
+      TDataFrame's column kinds come from. }
+    property Columns: TPgColumns read FColumns;
+
+    { THE FRAME PRODUCER (docs/features/Data_Frame/). A TDataFrame whose rows
+      are the rows this query collected and whose column kinds come from the
+      type OIDs. The caller owns the frame. }
+    function ToDataFrame: TDataFrame;
 
     { True once an ErrorResponse arrived; the engine's own message and code
       are in Error. }
@@ -703,6 +713,65 @@ begin
   if (AIndex < 0) or (AIndex >= Length(FRows)) then
     Exit(ValueNull);
   Result := FRows[AIndex];
+end;
+
+{ The TDataFrame column kind for a type OID. The SAME OIDs the row decoder
+  switches on (see PgParseDataRow), so the frame's kinds and the cells' kinds
+  cannot disagree. An unknown OID stays ckAny - the row decoder leaves it as
+  bytes, and the frame's kind inference will pick ckText for the first value. }
+function KindOfOid(AOid: LongWord): TColumnKind;
+begin
+  case AOid of
+    OidBool: Result := ckBool;
+    OidInt2, OidInt4, OidInt8: Result := ckInt64;
+    OidFloat4, OidFloat8: Result := ckDouble;
+  else
+    Result := ckAny;
+  end;
+end;
+
+function TPgQuery.ToDataFrame: TDataFrame;
+var
+  I, C: Integer;
+  Row: array of TSerializable;
+  State: PSerializableChunk;
+  Idx: Integer;
+  Key, Val: TSerializable;
+  Col: Integer;
+begin
+  Result := TDataFrame.Create;
+  try
+    for C := 0 to High(FColumns) do
+      Result.AddColumn(FColumns[C].Name, KindOfOid(FColumns[C].TypeOID));
+    SetLength(Row, Length(FColumns));
+    for I := 0 to Length(FRows) - 1 do
+    begin
+      { A row is a vkMap of (name, value) pairs; the frame is positional, so
+        the pairs are walked back into column order. The map's order IS the
+        RowDescription order the driver built it in, so a simple walk works and
+        the name lookup is only a guard. }
+      State := nil;
+      Idx := 0;
+      for Col := 0 to High(Row) do
+        Row[Col] := ValueNull;
+      while ValueNext(FRows[I], State, Idx, Key) do
+      begin
+        ValueNext(FRows[I], State, Idx, Val);
+        for C := 0 to High(FColumns) do
+          if (Key.Kind in [vkBytes, vkSimpleString]) and
+             (SliceText(SliceOf(Key.Data, Key.DataLen)) = FColumns[C].Name) then
+          begin
+            Row[C] := Val;
+            Break;
+          end;
+      end;
+      { AddRow COPIES each cell into the frame's own arena. }
+      Result.AddRow(Row);
+    end;
+  except
+    Result.Free;
+    raise;
+  end;
 end;
 
 end.

@@ -18,7 +18,7 @@ interface
 uses
   SysUtils, fpcunit, testregistry,
   Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.PgProtocol,
-  Wirthy.PgQuery;
+  Wirthy.PgQuery, Wirthy.DataFrame;
 
 type
   TPgQueryTest = class(TTestCase)
@@ -80,6 +80,12 @@ type
       the arena grows. A query result over ~64 KiB is not exotic: it is a few
       hundred rows of text. }
     procedure ARowSurvivesTheArenaGrowing;
+
+    { ---- the frame producer (Data_Frame Phase 6) ---- }
+    { A TDataFrame built from the query's rows must match the rows the query
+      kept, with the column kinds taken from the type OIDs. }
+    procedure ToDataFrameMatchesTheQuerysRows;
+    procedure ToDataFrameCarriesColumnKindsFromTheOids;
   end;
 
 implementation
@@ -633,6 +639,66 @@ begin
       Integer(Column(Q.Row(0), 't').DataLen));
     AssertEquals('and the first row still reads back', Chunk,
       Integer(Column(Early, 't').DataLen));
+  finally
+    Q.Free;
+  end;
+end;
+
+procedure TPgQueryTest.ToDataFrameMatchesTheQuerysRows;
+var
+  Q: TPgQuery;
+  F: TDataFrame;
+begin
+  Q := TPgQuery.Create;
+  try
+    Q.StartSimple('SELECT id, name');
+    Q.Feed(Msg('T', RowDesc(['id', '23', '4', 'name', '25', '-1'])));
+    Q.Feed(Msg('D', DataRow(['1', 'ada'], [False, False])));
+    Q.Feed(Msg('D', DataRow(['2', 'grace'], [False, False])));
+    Q.Feed(Msg('Z', 'I'));
+
+    F := Q.ToDataFrame;
+    try
+      AssertEquals('two rows', Q.RowCount, F.RowCount);
+      AssertEquals('two columns', 2, F.ColumnCount);
+      AssertEquals('the first column name', 'id', F.ColumnName(0));
+      AssertEquals('the second column name', 'name', F.ColumnName(1));
+      AssertEquals('the first id', Int64(1), F.Cell(0, 0).Int64Val);
+      AssertEquals('the second id', Int64(2), F.Cell(0, 1).Int64Val);
+      AssertTrue('the first name',
+        SliceText(SliceOf(F.Cell(1, 0).Data, F.Cell(1, 0).DataLen)) = 'ada');
+      AssertTrue('the second name',
+        SliceText(SliceOf(F.Cell(1, 1).Data, F.Cell(1, 1).DataLen)) = 'grace');
+    finally
+      F.Free;
+    end;
+  finally
+    Q.Free;
+  end;
+end;
+
+procedure TPgQueryTest.ToDataFrameCarriesColumnKindsFromTheOids;
+var
+  Q: TPgQuery;
+  F: TDataFrame;
+begin
+  { The column KIND comes from the type OID the driver already decodes by. }
+  Q := TPgQuery.Create;
+  try
+    Q.StartSimple('SELECT a, b, c');
+    Q.Feed(Msg('T', RowDesc(
+      ['a', '23', '4', 'b', '701', '8', 'c', '25', '-1'])));
+    Q.Feed(Msg('D', DataRow(['1', '1.5', 'x'], [False, False, False])));
+    Q.Feed(Msg('Z', 'I'));
+
+    F := Q.ToDataFrame;
+    try
+      AssertEquals('int4 is ckInt64', Ord(ckInt64), Ord(F.ColumnKind(0)));
+      AssertEquals('float8 is ckDouble', Ord(ckDouble), Ord(F.ColumnKind(1)));
+      AssertEquals('text is ckText', Ord(ckText), Ord(F.ColumnKind(2)));
+    finally
+      F.Free;
+    end;
   finally
     Q.Free;
   end;
