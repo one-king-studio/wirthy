@@ -267,6 +267,35 @@ else
     "$FILLBENCH is missing - run 'make cache-fill-bench' first"
 fi
 
+# --- 9. what the data frame costs --------------------------------------------
+# Two in-process benches, no socket and no reactor: `transform-bench` settles the
+# LAYOUT (rowmap vs boxed columns vs typed columns), and `dataframe-bench` prices
+# the SHIPPED type at scale (64 columns, one batch of rows) in rows/s and
+# bytes/row. Both were ONLY ever run by hand, so a regression in the frame was
+# invisible to this suite - the RowAt call-per-row that halved the scan rate sat
+# here unnoticed for a day. That is why they are a phase now.
+#
+# NOT a pass/fail gate on a number: machine speed moves rows/s by tens of
+# percent, so asserting a rate would fail a slow box rather than a regression.
+# It fails on a MISSING or CRASHING bench, and the table is the record.
+DATAFRAMEBENCH=$BIN/dataframe-bench
+TRANSFORMBENCH=$BIN/transform-bench
+if [ -x "$DATAFRAMEBENCH" ] && [ -x "$TRANSFORMBENCH" ]; then
+  dataframe_phase() {
+    REPT=$(scaled 3)
+    echo '--- transform-bench: the three layouts, 200k rows x 5 cols ---'
+    "$TRANSFORMBENCH" 200000 || return 1
+    echo
+    echo "--- dataframe-bench: the real TDataFrame, 200k x 64, best of $REPT ---"
+    "$DATAFRAMEBENCH" 200000 64 "$REPT" || return 1
+    return 0
+  }
+  phase "what the data frame costs (transform-bench, dataframe-bench)" dataframe_phase
+else
+  skip "what the data frame costs" \
+    "$DATAFRAMEBENCH / $TRANSFORMBENCH is missing - run 'make dataframe-bench' first"
+fi
+
 # --- summary ----------------------------------------------------------------
 echo
 echo "=== summary"
