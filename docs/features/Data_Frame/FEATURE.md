@@ -1,10 +1,10 @@
 # Feature: Data Frame (a columnar in-memory row set)
 
-**Status:** done — `TDataFrame` in `src/support/Wirthy.DataFrame.pas` (41 tests), both database producers, `examples/dataframe_bench.pas`. See `DataFrame_v1.DONE.md`.
+**Status:** done — `TDataFrame` and `TStreamFrame` in `src/support/Wirthy.DataFrame.pas` (55 tests), both database clients return a frame as their `Rows`, `examples/dataframe_bench.pas`. See `DataFrame_v1.DONE.md`.
 **Supersedes the non-goal in** `docs/features/Streaming_Transforms/FEATURE.md`
-("No dataframe"), decided 2026-12-25. That feature's streaming stages stay valid
-as a later path for sources too big to materialise; this one is what a database
-result flows into.
+("No dataframe"), decided 2026-12-25. That feature was built and then **retired**:
+its streaming path is now `TStreamFrame`, the lazy `TDataFrame` subclass over a
+`TRowSource` (decisions 21–22), and `src/support/Wirthy.Transform.pas` is gone.
 
 ## Overview
 
@@ -37,7 +37,7 @@ Two databases produce two near-duplicate result objects:
 | --- | --- | --- |
 | rows | `FRows: array of TSerializable` | `FRows: array of TSerializable` |
 | arena | `FArena: TArena` | `FArena: TArena` |
-| columns | `FColumns: TPgColumns` — **not exposed** | `property Columns: TMyColumns` |
+| columns | `FColumns: TPgColumns` — **not exposed** (now `property Columns`, shipped) | `property Columns: TMyColumns` |
 
 Neither can be handed to a transform pipeline. There is no way to filter,
 project, derive or aggregate a query result except by writing a loop per call
@@ -75,8 +75,10 @@ would otherwise each have to grow into.
 - **No expression DSL** — stages and transforms take callbacks.
 - **No join.**
 - **Not `Transcode`** — that is the lexical codec pass; this reads values.
-- **Not a streaming source.** `Streaming_Transforms` is the path for a source
-  too large to materialise; a `TDataFrame` can be *handed to* it as a `TRowSource`.
+- **No separate streaming library.** Streaming is a **subclass** of the frame
+  (decision 21): `TStreamFrame` is a `TDataFrame` over a `TRowSource`, so the
+  streaming path is the same type — no `Wirthy.Transform`, no second pipeline
+  object.
 
 ## User Stories
 
@@ -86,8 +88,9 @@ would otherwise each have to grow into.
   an array of objects, so that an API can return rows with no glue code.
 - As an operator, I want column names stored once, not once per row, so that a
   wide result set is memory I can afford.
-- As a test author, I want every transform to be a pure function over a frame, so
-  that it is a unit test with no socket and no database.
+- As a test author, I want every transform to be a method over a frame with no
+  dependency beyond the value model, so that it is a unit test with no socket and
+  no database.
 
 ## Acceptance Criteria
 
@@ -101,15 +104,23 @@ would otherwise each have to grow into.
       on demand — a row is never stored as a map.
 - [ ] **A kind per column**: `ckAny`, `ckInt64`, `ckDouble`, `ckText`, `ckBool` —
       set from a driver's OID / field type, or inferred on first append.
-- [ ] **Transforms return a new frame** (eager, columnar): `Filter`, `Select`,
-      `Drop`, `Rename`, `Derive`, `Cast`, `FillNull`, `Limit`.
+- [ ] **Transforms MUTATE IN PLACE and return `Self`** (decision 6):
+      `Filter`, `Select`, `Drop`, `Rename`, `Derive`, `Cast`, `FillNull`,
+      `Limit`. `Clone` is the only copy (decision 14).
+- [ ] **The ordering class is on the frame** (decisions 17–18): `Sort` (stable,
+      nulls last), `Distinct`, `GroupBy` as a non-mutating iterator returning a
+      read-only frame view.
+- [ ] **A lazy stream frame** (decisions 21–22): `TStreamFrame = class(TDataFrame)`
+      over a `TRowSource` — one batch at a time, ordering class refused with
+      `EBlockingOperator`.
 - [ ] **Accumulators** answer one `TSerializable` scalar: `Count`, `Sum`, `Min`,
       `Max`, `Mean`, `Any`, `All`.
 - [ ] **`ToSerializable`** yields a `vkArray` of `vkMap`s for `JsonEncode`.
-- [ ] **Both drivers produce one**: `TPgQuery` and `TMyQueryResult` expose a frame
-      (and the Postgres column list becomes reachable).
-- [ ] **A `ValueCopy`** in `Wirthy.Serializable` — the frame owns its values, and
-      there is no deep copy today.
+- [ ] **Both clients return one**: `TDbResult.Rows` and `TMyResult.Rows` ARE a
+      `TDataFrame` (decision 20), built from the query rows by `ToDataFrame`;
+      the Postgres column list is reachable (`TPgQuery.Columns`).
+- [ ] **A `ValueCopy`** in `Wirthy.Serializable` — the frame owns its values;
+      landed (decision 5).
 
 ### Non-Functional Requirements
 
@@ -138,10 +149,11 @@ would otherwise each have to grow into.
 
 ### Internal
 
-- `src/support` — `TSerializable`, `ValueNext`, `TArena`, `ValueCopy` (new).
-- `src/database` — the first producers (`Wirthy.PgQuery`, `Wirthy.MyQuery`).
-- `docs/features/Streaming_Transforms/` — the streaming stages, which a frame can
-  feed as a `TRowSource`.
+- `src/support` — `TSerializable`, `ValueNext`, `TArena`, `ValueCopy`.
+- `src/database` — the producers (`Wirthy.PgQuery`, `Wirthy.MyQuery`), and the
+  clients whose `Rows` is the frame (decision 20).
+- `docs/features/Streaming_Transforms/` — RETIRED; its design is the record for
+  `TStreamFrame`, the successor of its stages.
 
 ### External
 
@@ -154,22 +166,25 @@ would otherwise each have to grow into.
   system, and there is no index or planner.
 - **Risk: the boxed v1 layout is 2.2× the memory of the typed one.** Mitigation:
   the API hides the layout, and `transform_bench` is the number to beat.
-- **Risk: a transform copies rows and doubles transient memory.** Mitigation: a
-  stage appends into the destination frame sequentially; a selection vector is
-  the named follow-up if a profile says the copy matters.
+- **Risk: a transform copies rows and doubles transient memory.** Resolved by the
+  mutable design (decision 6) — `Filter` moves the surviving cell records and
+  `Select`/`Drop` move whole column arrays by pointer. A selection vector
+  remains the named follow-up for a chain of filters.
 
 ## Out of Scope
 
-Sort / GroupBy / Distinct (now affordable because the set is materialised, but
-they need collation and null-ordering decisions — a separate step), join,
-parallel transforms, NDJSON, an expression language, a column store format.
+Join, parallel transforms, NDJSON, an expression language, a column store
+format, a schema object, an index. **Sort / GroupBy / Distinct were out of scope
+for v1 and shipped later** (decisions 17–18) — they are part of the frame now.
+A **real `TRowSource`** (a queue stream, a paged query) is still open: the only
+implementer today is the `TBatchSource` test fixture.
 
 ## Future Considerations
 
 - **Typed dense columns** (`array of Int64`, validity bitmap) behind the same API.
 - **A selection vector** so a chain of filters is O(rows) total.
-- **Sort / GroupBy / Distinct** — the frame makes them affordable.
-- **A frame as a `TRowSource`** for the streaming pipeline.
+- **A real `TRowSource`** over a queue job stream or a paged query, so
+  `TStreamFrame` is exercised beyond the fixture.
 - **Dictionary-encoded text columns** for low-cardinality fields.
 
 ## Notes

@@ -22,7 +22,7 @@ one call to a JSON-encodable value. Pure over `TSerializable` and `TArena`.
 | 7 | Authoring surface | **Callbacks over a row view.** No expression DSL. |
 | 8 | Accumulators | **`Count`, `Sum`, `Min`, `Max`, `Mean`, `Any`, `All`** — each answers a `TSerializable` scalar. |
 | 9 | Encoding | **`ToSerializable(AArena): TSerializable`** → a `vkArray` of `vkMap`s → `JsonEncode` with no new codec. |
-| 10 | Blocking operators | **Out of scope for v1**: `Sort`, `GroupBy`, `Distinct`. Now affordable (the set is materialised) but need collation and null-ordering decisions. |
+| 10 | Blocking operators | **Out of scope for v1, then SHIPPED** (decisions 17–18): `Sort`, `GroupBy`, `Distinct` are on the frame; the materialised set is what makes them affordable. A stream frame refuses them by name (`EBlockingOperator`). |
 | 11 | Placement | **`src/support`** (index 1) beside `TSerializable` — the value model it is built on. `database` (13) may produce it. |
 | 12 | Not `Transcode` | Different concern: `Transcode` is the lexical codec pass (5.40×, no graph); this reads values. |
 | 13 | No schema, no index | A column kind is a label; there is no schema object, no index, no planner. |
@@ -34,6 +34,7 @@ one call to a JSON-encodable value. Pure over `TSerializable` and `TArena`.
 | 19 | A view is a row map | `TDataFrame` gains `FParent` + `FRowMap: array of Integer` (nil on a root = identity). **All READS route through one accessor** (`RowAt`), so a view reads the parent's cells without copying. The prerequisite for `GroupBy` and for a stream frame's window. |
 | 20 | The clients' `Rows` IS a `TDataFrame` | `TDbResult.Rows` / `TMyResult.Rows` become the frame itself (built from the query rows by the existing `ToDataFrame`); callers stop calling `ToDataFrame`. **The client OWNS it** — rebuilt on the next `Query`, freed on destroy (borrowed, as today's pointer is). |
 | 21 | Streaming is a SUBCLASS, and it is **LAZY** | `TStreamFrame = class(TDataFrame)` fed from a `TRowSource`, **overriding the ordering class to refuse** (`Sort`, `Distinct`, `GroupBy` raise `EBlockingOperator` — the refusal list `Wirthy.Transform` owned). **LAZY: it pulls a batch, runs the stages, hands rows back — constant memory, never materialised** (decided 2026-12-25). `Wirthy.Transform` is RETIRED in its favour: the stream frame owns the stages and the accumulators, and its `EBlockingOperator` replaces Transform's refusal list. |
+| 22 | What a LAZY frame's reads mean | A `TStreamFrame` is a frame **of the current batch**, never of the set. `NextBatch` pulls one batch, clears the previous rows (columns and kinds survive) and loads it, so **`RowCount`, `Cell`, `Row`, the accumulators and `ToSerializable` all describe the batch in hand** — there is no total row count up front and none is claimed. The columns come from the **first row's keys** (a source declares no schema); on a later batch a key the columns do not know is ignored and a column the row omits reads `vkNull`, which is the same "absent is null" rule `TRowView.Value` uses. A row that is not a `vkMap` raises `EDataFrame`. The inherited transforms act on the current batch in place; the ordering class (`Sort`, `Distinct`, `GroupBy`) is OVERRIDDEN to raise `EBlockingOperator`. |
 
 ## Contracts
 
@@ -110,10 +111,22 @@ type
     function FillNull(const ACol: string; const AFill: TSerializable): TDataFrame;
     function Limit(AMax: Integer): TDataFrame;
 
+    { ---- the ORDERING class (decisions 17-18): the whole set in hand, which
+      is what a materialised frame has. A stream frame refuses them. ---- }
+    { Sort by one column, in place: STABLE, nulls last, kind-aware. }
+    function Sort(const ACol: string; ADescending: Boolean = False): TDataFrame; virtual;
+    { Distinct by one column, in place: the FIRST of each run is kept. }
+    function Distinct(const ACol: string): TDataFrame; virtual;
+    { The GROUPBY ITERATOR (decision 18): does NOT mutate. Caller frees it. }
+    function GroupBy(const ACol: string): TGroupBy; virtual;
+
     { ---- branching: the ONLY copy of a frame ---- }
     { A deep, independent copy - the one frame a caller frees besides the
       original. For parallel work: clone, then mutate each separately. }
     function Clone: TDataFrame;
+    { A read-only VIEW over this frame's rows AMap (decision 19). Shares the
+      parent's columns and has no arena; mutators raise EDataFrame. }
+    function ViewOf(const AMap: array of Integer): TDataFrame;
     { Rebuild the arena in place, reclaiming the string payloads of dropped
       cells. Mutators call it when waste exceeds about half; a caller who knows
       better may call it directly. }
@@ -298,12 +311,50 @@ column's own kind for `Sum`/`Min`/`Max` — so a result encodes with the same co
 ## Producers
 
 - **`Wirthy.PgQuery`** and **`Wirthy.MyQuery`** hand their rows to a `TDataFrame`
-  instead of (or as well as) keeping `FRows`. The Postgres column list becomes
-  reachable — `TPgColumns` exists and is not exposed today.
+  instead of (or as well as) keeping `FRows`. **The Postgres column list is
+  exposed**: `TPgQuery.Columns: TPgColumns` — landed, and it is where the frame's
+  column kinds come from.
 - **`TDataFrame.ToSerializable`** is the bridge to `JsonEncode`:
   `JsonEncode(TJsonValue(DF.ToSerializable(@Arena)), …)`.
-- A **`TDataFrame` can be a `TRowSource`** for the streaming pipeline
-  (`Streaming_Transforms`) — the whole set is one batch.
+- A **stream frame** (`TStreamFrame`, decisions 21–22) pulls batches from a
+  `TRowSource`; `Wirthy.Transform` is retired.
+- The **clients' `Rows` IS the frame** (decision 20): `TDbResult.Rows` and
+  `TMyResult.Rows` are `TDataFrame`, built by the existing `ToDataFrame`.
+
+## The stream frame (decisions 21, 22)
+
+```pascal
+{ Raised when a BLOCKING operator is asked for on a frame that cannot do it. }
+EBlockingOperator = class(Exception);
+
+{ THE SOURCE: rows in BATCHES, from the source's own arena. }
+TRowSource = interface
+  function NextBatch(out ARows: TSerializable): Boolean;
+  function AtEnd: Boolean;
+end;
+
+TStreamFrame = class(TDataFrame)
+  constructor Create(const ASource: TRowSource);
+  function NextBatch: Boolean;
+  function Sort(const ACol: string; ADescending: Boolean = False): TDataFrame; override;
+  function Distinct(const ACol: string): TDataFrame; override;
+  function GroupBy(const ACol: string): TGroupBy; override;
+end;
+```
+
+`TRowSource` and `EBlockingOperator` live in `Wirthy.DataFrame`; `Wirthy.Transform`
+is retired. **The frame IS the batch**: `while S.NextBatch do …` reads, filters,
+sums and encodes one batch at a time — constant memory, never the set. The read
+surface is the parent's, so `S.Row(0).Value('id')` and `S.Sum('id')` work
+unchanged; only the ordering class refuses, by name.
+
+**A caveat that WAS, now fixed:** a row that is not a `vkMap` used to raise
+`EDataFrame` only once columns existed — on the **first** batch the
+column-declaring block skipped a non-map first row, so `NextBatch` returned
+`True` with `ColumnCount = 0` and no exception. `NextBatch` now checks the kind
+before declaring columns (`AStreamFrameRaisesOnANonMapRow`), and the other two
+decision-22 edges — an unknown key ignored, an omitted column read as `vkNull` —
+are covered by `AStreamFrameIgnoresAnUnknownKeyAndNullsAnOmittedColumn`.
 
 ## Testing requirements
 
@@ -332,6 +383,25 @@ column's own kind for `Sum`/`Min`/`Max` — so a result encodes with the same co
 - **Errors**: a missing column, a rename collision, a `Sum` on a text column.
 - **`ValueCopy`**: copies a scalar, a string, and a nested aggregate; the copy
   survives the source arena being reset.
+- **The ordering class** (decisions 17–18): `Sort` is stable, puts nulls last in
+  both directions, compares int64/double numerically and text bytewise;
+  `Distinct` keeps the first of each run; `GroupBy` sorts an index array without
+  mutating the frame, and its `Group` is a read-only view that nests and refuses
+  mutation. **`Sort`/`Distinct` are covered by five tests** added after a review
+  found `6389e58` shipped them untested (`SortOrdersByValueAndPutsNullsLast`,
+  `SortIsStableAndReturnsSelf`, `SortComparesAcrossKinds`,
+  `DistinctKeepsTheFirstOfEachRun`, `SortAndDistinctOnAMissingColumnRaise`);
+  `GroupBy` has three (`GroupByIteratesContiguousRuns`,
+  `GroupByDoesNotMutateTheFrame`, `AGroupIsAReadOnlyFrameAndNests`) plus
+  `AViewRefusesMutation`.
+- **The stream frame** (decisions 21–22): one batch at a time (never more rows
+  than the batch), the columns taken from the first row's keys, the previous
+  batch's rows cleared while the columns survive, the inherited transforms
+  acting on the current batch, `Sort`/`Distinct`/`GroupBy` raising
+  `EBlockingOperator`, and the decision-22 edges — an unknown key ignored, an
+  omitted column read as `vkNull`, a non-map row raising `EDataFrame`
+  (`AStreamFrameIgnoresAnUnknownKeyAndNullsAnOmittedColumn`,
+  `AStreamFrameRaisesOnANonMapRow`).
 - **Measurement** (not a unit test): `examples/transform_bench.pas` already
   proves the layout claim; re-run when typed columns land.
 
@@ -348,6 +418,8 @@ column's own kind for `Sum`/`Min`/`Max` — so a result encodes with the same co
 
 ## Out of scope for v1
 
-Sort, group-by, distinct, join, a schema object, an index, an expression
-language, typed dense columns, a selection vector, dictionary encoding, and
-NDJSON.
+Join, a schema object, an index, an expression language, typed dense columns, a
+selection vector, dictionary encoding, and NDJSON. **Sort, group-by and distinct
+were out of scope for v1 and shipped in it** (decisions 17–18); a real
+`TRowSource` (a queue stream, a paged query) is still open — the only
+implementer today is the `TBatchSource` test fixture.
