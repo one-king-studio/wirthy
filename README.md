@@ -117,7 +117,7 @@ binary.
 | **Validation, storage, session, auth, views** | next — see [`ROADMAP.md`](ROADMAP.md) |
 | **The harness** | next — see below |
 
-**1,478 tests**, plus a leak gate, three isolation gates (the async core, the
+**1,492 tests**, plus a leak gate, three isolation gates (the async core, the
 cache and the queue each compile with only their own dependencies) and a boot
 smoke that starts the real binary — all under one command: `make check`.
 

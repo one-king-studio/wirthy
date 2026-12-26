@@ -160,13 +160,15 @@ function ValueCopy(AArena: PArena; const AValue: TSerializable): TSerializable;
 
 ## The layout, and why it is this one
 
-`examples/transform_bench.pas`, 5 columns × 200,000 rows, same data in all three:
+`examples/transform_bench.pas`, 5 columns × 200,000 rows, same data in all three
+(re-measured 2026-12-26 — within noise of the original; the record is
+`docs/research/benchmarks.md` § *The data frame*):
 
 | layout | bytes/row | build ns | sum ns | filter ns | random row ns |
 | --- | --- | --- | --- | --- | --- |
-| `rowmap` — `array of vkMap` (today) | 472.0 | 614.2 | 48.1 | 32.1 | 246.1 |
-| `colmap` — column-major, boxed | 144.0 | 113.1 | 3.8 | 1.2 | 6.1 |
-| `coltyped` — column-major, typed | 64.6 | 27.4 | 3.7 | 1.4 | 3.7 |
+| `rowmap` — `array of vkMap` (today) | 472.0 | 615.0 | 45.9 | 32.9 | 242.6 |
+| `colmap` — column-major, boxed | 144.0 | 112.6 | 3.8 | 1.2 | 6.0 |
+| `coltyped` — column-major, typed | 64.6 | 28.6 | 3.7 | 1.4 | 3.5 |
 
 - **Columns win on every axis measured**: memory (0.31×), a column scan (~13×),
   a random row (~40×), and build (5×) — the last because the row map copies every
@@ -182,38 +184,44 @@ by design — that is why the random-row arm is 40× apart.
 
 ### At scale: 64 columns × 1,000,000 rows
 
-`examples/dataframe_bench.pas` prices the CHOSEN layout (boxed columns) on the
-shape a reporting query returns — 64 columns, a million rows, 64M cells:
+`examples/dataframe_bench.pas` drives the **real `TDataFrame`** on the shape a
+reporting query returns — 64 columns, a million rows, 64M cells. Re-measured
+2026-12-26 (after the mutable rewrite and the `RowAt` inline, `5dfe9a3`); the
+full record is `docs/research/benchmarks.md` § *The data frame*:
 
 ```
-BUILD     741,077 rows/s      47,428,926 cells/s  (1.349 s)
-        memory 1856.5 B/row    29.0 B/cell   arena=250000 KiB  RSS +1,812,996 KiB
+BUILD     313,510 rows/s      20,064,656 cells/s
+        memory 1796.1 B/row    28.1 B/cell   RSS +1,753,996 KiB
 
-SCAN     539,089,370 rows/s   (sum one int column)
-MEAN     260,591,548 rows/s   (mean one double column)
-FILTER   551,967,765 rows/s   (keep where col0 > 50000)
-DERIVE   130,374,408 rows/s   (new column from two others)
-SELECT     8,946,627 rows/s   (project 8 of 64 columns)
-ROW        2,296,280 rows/s   (read ALL 64 columns of a row)
-
-select frame: RSS +210,996 KiB  (216.1 B/row for 8 columns)
+SCAN      588,141,192 rows/s   (F.Sum on one int64 column)
+MEAN      264,164,501 rows/s   (F.Mean on one double column)
+ROW           888,772 rows/s   (16 int columns of a random row)
+CLONE         310,025 rows/s   (F.Clone — the only deep copy)
+FILTER      4,039,517 rows/s   in place
+SELECT      7,517,421 rows/s   in place
+DERIVE      8,978,354 rows/s   in place
 ```
+
+At 200,000 × 64 (12.8M cells) the same arms read BUILD 260,401, 1805.5 B/row,
+SCAN 808,430,311, MEAN 274,480,580, ROW 923,153, CLONE 278,546, FILTER 4,539,958,
+SELECT 7,650,929, DERIVE 9,127,344 — memory is flat in row count.
 
 **What the numbers say:**
 
-- **29 bytes a cell, 1.86 KB a row** at 64 columns — the boxed cell is 24 bytes
-  plus the arena padding, and that is the honest cost of the v1 layout.
-- **A column scan is half a BILLION rows a second** — 5.4e8 rows/s is ~1.9 ns
-  a row, because the cells are contiguous and the kind check is the only branch.
-- **A random row over 64 columns is 2.3M rows/s** — 0.44 µs to gather 64 cells,
-  ~7 ns a field. That is the "row is a view" cost: one subscript per column.
-- **SELECT is ~100× slower than a scan** (8.9M vs 540M rows/s) — it copies 8
-  columns into a fresh frame, and the copy is the cost. A `vmov`-style memcpy of
-  the contiguous column arrays would close most of that, which is the argument for
-  a typed dense column rather than a copy per cell.
-- **Building is the slowest operation** (1.3 s for 64M cells) — it allocates the
-  text cells into the arena one at a time. That is the `ValueCopy` cost the frame
-  will pay on every `AddRow` from a driver.
+- **28 bytes a cell, 1.8 KB a row** at 64 columns — the boxed cell is 24 bytes
+  plus arena slack, and that is the honest cost of the v1 layout.
+- **A column scan is ~0.6–0.8 BILLION rows a second** — ~1.7 ns a row, because
+  the cells are contiguous and the kind check is the only branch. (It read 334M
+  until `5dfe9a3`: decision 19 routes every read through `RowAt`, which was not
+  `inline`, so the scan paid a call per row.)
+- **Why the mutable design:** FILTER/SELECT/DERIVE run at **4–9M rows/s against
+  CLONE's 310k — 13–29× cheaper** — because they move the 24-byte cell records
+  and the column arrays by pointer, where a copy-per-stage transform paid `Clone`.
+- **A random row costs ~1 µs** for 16 columns (one subscript per field). That is
+  the "row is a view" cost.
+- **Building is the slowest pass** — it allocates the text cells into the arena
+  one at a time. That is the `ValueCopy` cost the frame pays on every `AddRow`
+  from a driver.
 
 **v1 is `colmap`**: no new value types, `vkNull` is a valid cell, and a cast is
 a cell rewrite. `coltyped` is the measured follow-up — 2.2× the memory and

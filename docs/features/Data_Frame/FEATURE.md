@@ -15,13 +15,13 @@ methods on it, and `ToSerializable` turns it into a `vkArray` of `vkMap`s for
 `JsonEncode` with no new codec.
 
 The layout is not a guess. `examples/transform_bench.pas` measured three layouts
-over the same 5-column rows at 200,000 rows:
+over the same 5-column rows at 200,000 rows (re-measured 2026-12-26):
 
 | layout | bytes/row | build ns | sum ns | filter ns | random row ns |
 | --- | --- | --- | --- | --- | --- |
-| `rowmap` (what the drivers build today) | 472.0 | 614.2 | 48.1 | 32.1 | 246.1 |
-| `colmap` (column-major, boxed cells) | 144.0 | 113.1 | 3.8 | 1.2 | 6.1 |
-| `coltyped` (column-major, typed arrays) | 64.6 | 27.4 | 3.7 | 1.4 | 3.7 |
+| `rowmap` (what the drivers build today) | 472.0 | 615.0 | 45.9 | 32.9 | 242.6 |
+| `colmap` (column-major, boxed cells) | 144.0 | 112.6 | 3.8 | 1.2 | 6.0 |
+| `coltyped` (column-major, typed arrays) | 64.6 | 28.6 | 3.7 | 1.4 | 3.5 |
 
 - column storage is **0.31× / 0.14× the memory** of the row map
 - a column operation is **~13× cheaper**

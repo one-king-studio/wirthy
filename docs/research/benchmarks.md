@@ -84,8 +84,12 @@ per-connection arena shrinks back after a big command (`dd939f6`), `SetBodyView`
 row outside `/cache` beyond the spread above.
 
 **Last full re-measure: 2026-12-23**, `make bench` at **SCALE=1** (5 s per
-measurement), **ten phases**, all PASS, at `08e244b` — after the cache-fill gate
-(`TCacheFill`), its `/cached-slow` route and the park-await seam. The tables
+measurement), **nine phases**, all PASS, at `08e244b` — after the cache-fill gate
+(`TCacheFill`), its `/cached-slow` route and the park-await seam. (This note
+read "ten phases" until 2026-12-26: `08e244b`'s script had nine invocations —
+eight callsites plus the 2/4-worker loop — and `build/bench/full-run.log` shows
+nine PASS lines. The **tenth** phase, `cache-fill-bench`, landed 42 minutes
+later in `dbae72a`; the **eleventh**, the data frame, is `7ce6e6b`.) The tables
 below are **not rewritten** (a snapshot, per the convention above); this is what
 the pass read and what changed:
 
@@ -123,7 +127,7 @@ make bench              # everything, ~3 minutes
 make bench SCALE=0.2   # quick pass: 1 s per measurement
 ```
 
-`scripts/bench_all.sh` runs ten phases in a fixed order and prints a summary of
+`scripts/bench_all.sh` runs eleven phases in a fixed order and prints a summary of
 PASS / SKIP-with-reason per phase. **A skipped phase must not read as a passed
 one**, so a missing tool is named rather than silently omitted.
 
@@ -138,7 +142,8 @@ one**, so a missing tool is named rather than silently omitted.
 | 6 | `logcost.sh` | what a per-request log line costs the request path |
 | 7 | `queue-bench` | what the queue costs (its own worker, a temp SQLite file) |
 | 8 | `cache-fill-bench` | what the cache-fill gate buys (in-process, no socket) |
-| — | `pg-bench` | what the Postgres driver costs, and whether N connections scale on one thread |
+| 9 | `transform-bench`, `dataframe-bench` | what the data frame costs (in-process, no socket) |
+| — | `pg-bench`, `my-bench` | what each database driver costs, and whether N connections scale on one thread |
 
 Phase 8 is the stampede gate priced in the process: it asserts the **count**
 (`producer_runs` per burst, 1.00 with the gate and 64.00 without), so a defect
@@ -183,6 +188,10 @@ cluster. `make pg-bench-parse` is the parse arm alone and needs no server.
 | Queue `BPOP` wakeup, push → parked consumer | **p50 237–321 µs** | `make queue-bench` |
 | Cache-fill gate: producer runs per burst (64 callers) | **1.00 with the gate, 64.00 without** | `make cache-fill-bench` (phase 8) |
 | Cache-fill gate over HTTP (`/cached-slow`, 50 ms TTL) | **87 vs 1,550 producer runs; p95 10.7 vs 95.9 ms** (1 worker) | `bench.sh` rows |
+| Columnar vs a row map (`TDataFrame`'s layout) | **0.31× the memory, ~13× a column scan, ~40× a random row** | `make transform-bench` (phase 9) |
+| A frame's column scan | **808M rows/s** (one int column, 200k × 64; 588M at 1M rows) | `make dataframe-bench` (phase 9) |
+| A frame in memory | **28.2 B/cell, 1805.5 B/row** at 64 columns (boxed `colmap`) | `make dataframe-bench` (phase 9) |
+| A fused JSON pass vs the value model | **5.48× faster** (40.6 KB document) | `make transcode-bench` |
 | Binary size, release | **1.62 MB** (demo app) | `docs/research/binary-size.md` |
 
 ## The endpoint table (1 worker, `SCALE=0.2` pass)
@@ -873,6 +882,96 @@ flight, one thread, zero failed.
 
 **Reproduce:** `make my-bench` (needs MySQL on 127.0.0.1:3306, root, no
 password), `make my-bench-parse` (no server).
+
+## The data frame (`make transform-bench`, `make dataframe-bench`, 2026-12-26)
+
+Two in-process benches, no socket and no reactor: one settles the LAYOUT, the
+other prices the SHIPPED type. They are **phase 9** of the suite since
+`7ce6e6b` — before that they had make targets and no phase, which is why the
+`RowAt` regression below sat unnoticed.
+
+### Arm 1 — does columnar storage pay? (`make transform-bench`)
+
+`examples/transform_bench.pas`, 5 columns × 200,000 rows, the same values in
+three layouts: a row map (what the database drivers build), column-major with
+boxed cells, column-major with typed arrays.
+
+| layout | bytes/row | build ns | sum ns | filter ns | random row ns |
+| --- | --- | --- | --- | --- | --- |
+| `rowmap` — `array of vkMap` | 472.0 | 615.0 | 45.9 | 32.9 | 242.6 |
+| `colmap` — column-major, boxed | 144.0 | 112.6 | 3.8 | 1.2 | 6.0 |
+| `coltyped` — column-major, typed | 64.6 | 28.6 | 3.7 | 1.4 | 3.5 |
+
+**`colmap` is 0.31× the memory, ~13× a column scan, ~40× a random row, ~5× the
+build**; `coltyped` is 0.14×. **v1 ships `colmap`** (no new value types, `vkNull`
+is a valid cell); `coltyped` is the measured follow-up behind the same API.
+Decision table: `docs/features/Data_Frame/DataFrame_v1.SPEC.md`.
+
+### Arm 2 — what the shipped `TDataFrame` costs at scale (`make dataframe-bench`)
+
+`examples/dataframe_bench.pas` drives the **real class**, not a model, on 64
+columns × 200,000 rows = 12.8M cells. Best of 5 (the bench re-runs each arm —
+a single pass is milliseconds and noise-dominated).
+
+```
+BUILD     260,401 rows/s      16,665,660 cells/s
+        memory 1805.5 B/row    28.2 B/cell   RSS +352,632 KiB
+
+SCAN      808,430,311 rows/s   (F.Sum on an int64 column)
+MEAN      274,480,580 rows/s   (F.Mean on a double column)
+ROW           923,153 rows/s   (16 int columns of a random row)
+CLONE         278,546 rows/s   (F.Clone — the only deep copy)
+FILTER      4,539,958 rows/s   in place
+SELECT      7,650,929 rows/s   in place
+DERIVE      9,127,344 rows/s   in place
+```
+
+At **1M rows × 64** (64M cells): BUILD 313,510 rows/s, 1796.1 B/row, SCAN
+588,141,192, MEAN 264,164,501, ROW 888,772, CLONE 310,025, FILTER 4,039,517,
+SELECT 7,517,421, DERIVE 8,978,354. Memory is flat in row count (~1800 B/row at
+both sizes) — the arena is allocated per frame, not per batch.
+
+**One row.** 28.2 B a cell is the honest boxed cost (24-byte `TSerializable` plus
+arena slack). A **column scan is 0.8 billion rows/s** — cells are contiguous and
+the kind check is the only branch. A **random row costs ~1 µs** for 16 columns
+(one subscript per field) — the "row is a view" cost. The in-place transforms run
+at 4–9M rows/s against `CLONE`'s 279k: **16–33× cheaper**, because `Filter`
+moves the 24-byte cell records and `Select`/`Derive` move column arrays by
+pointer, where the pre-mutable transforms deep-copied every cell.
+
+**The `RowAt` finding (2026-12-26, `5dfe9a3`).** These numbers read **2.4× lower
+for SCAN** until that commit: SCAN was 333,835,199 rows/s, and the 200k arm
+recorded here was 723,157,305 at `9789a8d`. The cause was decision 19's view
+indirection — every cell read routes through `RowAt(I)`, and `RowAt` was **not
+`inline`**, so a column scan paid a method call per row. 9789a8d's measurement
+predates `689a8ce`, which introduced `RowAt`, so the regression was invisible to
+the record. Adding `inline` to `RowAt`'s declaration restored it:
+**333,835,199 → 808,430,311** rows/s at 200k × 64 and **321,183,910 → 588,141,192**
+at 1M × 64 (DERIVE also rose, 8.22M → 9.13M).
+
+**Why this is not a pass/fail gate:** rows/s moves by tens of percent with the
+machine. The phase fails on a **missing or crashing** bench binary, and its table
+is the record — asserting a rate would fail a slow box rather than a regression.
+
+**Reproduce:** `make transform-bench`, `make dataframe-bench` (rows/cols/reps
+overridable), or `scripts/bench_all.sh 0.2` (phase 9, reps=1).
+
+## A fused pass vs the value model (`make transcode-bench`)
+
+`examples/transcode_bench.pas`: one JSON document, three arms — decode+encode
+through `TSerializable`, a fused text-to-text span copier (no arena, no graph),
+and the `memcpy` floor. On a 40,587-byte mixed document, 20,000 iterations:
+
+| arm | per pass | output |
+| --- | ---: | --- |
+| decode + encode (the value model) | **735.7 µs** | 39,787 B |
+| fused span copier | **134.3 µs** | 40,587 B (compact) |
+| `memcpy` floor | 0.71 µs | — |
+
+**Fused is 5.48× faster** (the research baseline read 5.40×; re-runs 5.43–5.48×,
+stable). It is **190× the memcpy floor**, so 133.6 µs of real work remains — the
+candidate is for a payload only passing through, not a replacement for the model.
+Full analysis: `docs/research/transcoding.md`.
 
 ## Binary size
 
