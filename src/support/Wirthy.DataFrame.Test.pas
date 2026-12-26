@@ -82,10 +82,21 @@ type
     procedure AGroupIsAReadOnlyFrameAndNests;
     procedure AViewRefusesMutation;
 
+    { ---- the ordering class: Sort and Distinct (decision 17) ---- }
+    procedure SortOrdersByValueAndPutsNullsLast;
+    procedure SortIsStableAndReturnsSelf;
+    procedure SortComparesAcrossKinds;
+    procedure DistinctKeepsTheFirstOfEachRun;
+    procedure SortAndDistinctOnAMissingColumnRaise;
+
     { ---- TStreamFrame: lazy, one batch at a time; the ordering class refused ---- }
     procedure AStreamFramePullsOneBatchAtATime;
     procedure AStreamFrameTransformsTheCurrentBatch;
     procedure AStreamFrameRefusesTheOrderingClass;
+
+    { ---- the stream frame's shape rules (decision 22) ---- }
+    procedure AStreamFrameIgnoresAnUnknownKeyAndNullsAnOmittedColumn;
+    procedure AStreamFrameRaisesOnANonMapRow;
 
     { ---- the accumulators: one TSerializable scalar each ---- }
     procedure CountIsTheRowCount;
@@ -1146,6 +1157,162 @@ begin
 end;
 
 
+procedure TDataFrameTest.SortOrdersByValueAndPutsNullsLast;
+var
+  F: TDataFrame;
+begin
+  { Out of order, with a NULL in the middle: ascending puts 1, 2, 3, null. }
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('id', ckInt64);
+    F.AddColumn('name', ckText);
+    F.AddRow([ValueInt64(3), AText('c')]);
+    F.AddRow([ValueNull, AText('n')]);
+    F.AddRow([ValueInt64(1), AText('a')]);
+    F.AddRow([ValueInt64(2), AText('b')]);
+
+    F.Sort('id');
+    AssertEquals('rows kept', 4, F.RowCount);
+    AssertEquals('first is 1', Int64(1), F.Cell(0, 0).Int64Val);
+    AssertEquals('its name moved with it', 'a',
+      SliceText(SliceOf(F.Cell(1, 0).Data, F.Cell(1, 0).DataLen)));
+    AssertEquals('second is 2', Int64(2), F.Cell(0, 1).Int64Val);
+    AssertEquals('third is 3', Int64(3), F.Cell(0, 2).Int64Val);
+    AssertEquals('the null is LAST ascending', Ord(vkNull), Ord(F.Cell(0, 3).Kind));
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.SortIsStableAndReturnsSelf;
+var
+  F, G: TDataFrame;
+begin
+  { STABLE: equal keys keep their original order. Two rows share the key 5;
+    the one appended first must still come first. }
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('k', ckInt64);
+    F.AddColumn('seq', ckInt64);
+    F.AddRow([ValueInt64(5), ValueInt64(1)]);
+    F.AddRow([ValueInt64(5), ValueInt64(2)]);
+    F.AddRow([ValueInt64(1), ValueInt64(3)]);
+
+    G := F.Sort('k');
+    AssertTrue('Sort returns Self (a chain is one object)', G = F);
+    AssertEquals('the 1 comes first', Int64(1), F.Cell(0, 0).Int64Val);
+    AssertEquals('then the first 5', Int64(1), F.Cell(1, 1).Int64Val);
+    AssertEquals('then the second 5, in its ORIGINAL order', Int64(2),
+      F.Cell(1, 2).Int64Val);
+
+    { Descending: nulls still last, and the numeric order reverses. }
+    F.Distinct('k');           { 1 and 5 remain }
+    F.AddRow([ValueInt64(9), ValueInt64(4)]);
+    F.AddRow([ValueNull, ValueInt64(5)]);
+    F.Sort('k', True);
+    AssertEquals('descending starts at 9', Int64(9), F.Cell(0, 0).Int64Val);
+    AssertEquals('nulls stay last descending too',
+      Ord(vkNull), Ord(F.Cell(0, F.RowCount - 1).Kind));
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.SortComparesAcrossKinds;
+var
+  F: TDataFrame;
+begin
+  { A ckAny column can hold mixed kinds: an int64 and a double compare as
+    numbers, not as bytes; a bool sorts false before true. }
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('v', ckAny);
+    F.AddRow([ValueInt64(10)]);
+    F.AddRow([ValueDouble(2.5)]);
+    F.AddRow([ValueInt64(3)]);
+
+    F.Sort('v');
+    AssertEquals('2.5 < 3 < 10 across int64/double', 2.5, F.Cell(0, 0).DoubleVal);
+    AssertEquals('then 3', Int64(3), F.Cell(0, 1).Int64Val);
+    AssertEquals('then 10', Int64(10), F.Cell(0, 2).Int64Val);
+  finally
+    F.Free;
+  end;
+
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('b', ckBool);
+    F.AddRow([ValueBool(True)]);
+    F.AddRow([ValueBool(False)]);
+    F.Sort('b');
+    AssertFalse('false sorts before true', F.Cell(0, 0).BoolVal);
+    AssertTrue('the true is second', F.Cell(0, 1).BoolVal);
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.DistinctKeepsTheFirstOfEachRun;
+var
+  F: TDataFrame;
+begin
+  { 3, 1, 3, 2, 1: distinct keeps the FIRST occurrence of each value in the
+    column's current order (sorted), so three rows remain: 1, 2, 3. }
+  F := TDataFrame.Create;
+  try
+    F.AddColumn('k', ckInt64);
+    F.AddColumn('tag', ckText);
+    F.AddRow([ValueInt64(3), AText('first3')]);
+    F.AddRow([ValueInt64(1), AText('first1')]);
+    F.AddRow([ValueInt64(3), AText('second3')]);
+    F.AddRow([ValueInt64(2), AText('first2')]);
+    F.AddRow([ValueInt64(1), AText('second1')]);
+
+    F.Distinct('k');
+    AssertEquals('three distinct values', 3, F.RowCount);
+    AssertEquals('1 first', Int64(1), F.Cell(0, 0).Int64Val);
+    AssertEquals('2 second', Int64(2), F.Cell(0, 1).Int64Val);
+    AssertEquals('3 third', Int64(3), F.Cell(0, 2).Int64Val);
+    { The kept row for 3 is the one that came FIRST in the original order. }
+    AssertEquals('the first 3 was kept, not the second', 'first3',
+      SliceText(SliceOf(F.Cell(1, 2).Data, F.Cell(1, 2).DataLen)));
+  finally
+    F.Free;
+  end;
+end;
+
+procedure TDataFrameTest.SortAndDistinctOnAMissingColumnRaise;
+var
+  F: TDataFrame;
+  Raised: Boolean;
+begin
+  F := ThreeRows;
+  try
+    Raised := False;
+    try
+      F.Sort('nope');
+    except
+      on E: EDataFrame do
+        Raised := True;
+    end;
+    AssertTrue('Sort on a missing column raises', Raised);
+    AssertEquals('and the frame is untouched', 3, F.RowCount);
+
+    Raised := False;
+    try
+      F.Distinct('nope');
+    except
+      on E: EDataFrame do
+        Raised := True;
+    end;
+    AssertTrue('Distinct on a missing column raises', Raised);
+    AssertEquals('and the frame is untouched', 3, F.RowCount);
+  finally
+    F.Free;
+  end;
+end;
+
+
 { ---- TStreamFrame: lazy over batches ---- }
 
 type
@@ -1299,6 +1466,184 @@ begin
         Raised := True;
     end;
     AssertTrue('GroupBy is refused', Raised);
+  finally
+    S.Free;
+  end;
+end;
+
+{ ---- the stream frame's shape rules (decision 22) ---- }
+
+type
+  { A source whose SECOND batch changes shape: one row carries a key the
+    columns do not know, and one row omits a column. Both are decision 22's
+    rules: an unknown key is IGNORED, an omitted column reads vkNull. }
+  TShapeSource = class(TInterfacedObject, TRowSource)
+  private
+    FArena: TArena;
+    FNext: Integer;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function NextBatch(out ARows: TSerializable): Boolean;
+    function AtEnd: Boolean;
+  end;
+
+  { A source whose FIRST batch holds a row that is not a vkMap - decision 22
+    says that raises EDataFrame, columns or no columns. }
+  TNonMapSource = class(TInterfacedObject, TRowSource)
+  private
+    FArena: TArena;
+    FNext: Integer;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function NextBatch(out ARows: TSerializable): Boolean;
+    function AtEnd: Boolean;
+  end;
+
+constructor TShapeSource.Create;
+begin
+  inherited Create;
+  FArena.Init(1 shl 16, False);
+  FNext := 0;
+end;
+
+destructor TShapeSource.Destroy;
+begin
+  FArena.Done;
+  inherited Destroy;
+end;
+
+function TShapeSource.NextBatch(out ARows: TSerializable): Boolean;
+var
+  Row: TSerializable;
+begin
+  ARows := ValueAggregate(vkArray);
+  if FNext > 1 then
+    Exit(False);
+
+  if FNext = 0 then
+  begin
+    { FIRST BATCH: one well-formed row - it declares id, name. }
+    Row := ValueAggregate(vkMap);
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'id'));
+    ValueAppend(@FArena, Row, ValueInt64(1));
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'name'));
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'a'));
+    ValueAppend(@FArena, ARows, Row);
+  end
+  else
+  begin
+    { SECOND BATCH: one row with an unknown key ('extra') and one that omits
+      'name'. Both are decision 22's rules, and neither raises. }
+    Row := ValueAggregate(vkMap);
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'id'));
+    ValueAppend(@FArena, Row, ValueInt64(3));
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'name'));
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'c'));
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'extra'));
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'ignored'));
+    ValueAppend(@FArena, ARows, Row);
+
+    Row := ValueAggregate(vkMap);
+    ValueAppend(@FArena, Row, ValueString(@FArena, 'id'));
+    ValueAppend(@FArena, Row, ValueInt64(4));
+    ValueAppend(@FArena, ARows, Row);
+  end;
+
+  Inc(FNext);
+  Result := True;
+end;
+
+function TShapeSource.AtEnd: Boolean;
+begin
+  Result := FNext > 1;
+end;
+
+constructor TNonMapSource.Create;
+begin
+  inherited Create;
+  FArena.Init(1 shl 16, False);
+  FNext := 0;
+end;
+
+destructor TNonMapSource.Destroy;
+begin
+  FArena.Done;
+  inherited Destroy;
+end;
+
+function TNonMapSource.NextBatch(out ARows: TSerializable): Boolean;
+begin
+  ARows := ValueAggregate(vkArray);
+  if FNext > 0 then
+    Exit(False);
+  { A row that is an int64, not a map - on the FIRST batch, before any column
+    has been declared. }
+  ValueAppend(@FArena, ARows, ValueInt64(42));
+  Inc(FNext);
+  Result := True;
+end;
+
+function TNonMapSource.AtEnd: Boolean;
+begin
+  Result := FNext > 0;
+end;
+
+procedure TDataFrameTest.AStreamFrameIgnoresAnUnknownKeyAndNullsAnOmittedColumn;
+var
+  Src: TRowSource;
+  S: TStreamFrame;
+begin
+  Src := TShapeSource.Create;
+  S := TStreamFrame.Create(Src);
+  try
+    AssertTrue('the first batch loads', S.NextBatch);
+    AssertEquals('the columns come from the first row', 2, S.ColumnCount);
+    AssertEquals('id', 'id', S.ColumnName(0));
+    AssertEquals('name', 'name', S.ColumnName(1));
+
+    AssertTrue('the second batch loads', S.NextBatch);
+    AssertEquals('the columns SURVIVE the clear', 2, S.ColumnCount);
+    AssertEquals('and are unchanged', 'name', S.ColumnName(1));
+    AssertEquals('two rows in the batch', 2, S.RowCount);
+
+    AssertEquals('the known keys read through', Int64(3), S.Cell(0, 0).Int64Val);
+    AssertEquals('with their name', 'c',
+      SliceText(SliceOf(S.Cell(1, 0).Data, S.Cell(1, 0).DataLen)));
+
+    { The unknown key is IGNORED: no third column, and it did not raise. }
+    AssertEquals('the unknown key added no column', 2, S.ColumnCount);
+
+    { The row that omits 'name' reads vkNull there - absent is null. }
+    AssertEquals('the omitted column reads vkNull',
+      Ord(vkNull), Ord(S.Cell(1, 1).Kind));
+    AssertEquals('but its id is there', Int64(4), S.Cell(0, 1).Int64Val);
+  finally
+    S.Free;
+  end;
+end;
+
+procedure TDataFrameTest.AStreamFrameRaisesOnANonMapRow;
+var
+  Src: TRowSource;
+  S: TStreamFrame;
+  Raised: Boolean;
+begin
+  { The non-map row is in the FIRST batch, when no column exists yet - the
+    case that used to return True with ColumnCount = 0 instead of raising. }
+  Src := TNonMapSource.Create;
+  S := TStreamFrame.Create(Src);
+  try
+    Raised := False;
+    try
+      S.NextBatch;
+    except
+      on E: EDataFrame do
+        Raised := True;
+    end;
+    AssertTrue('a non-map row raises EDataFrame', Raised);
+    AssertEquals('and no column was invented', 0, S.ColumnCount);
   finally
     S.Free;
   end;

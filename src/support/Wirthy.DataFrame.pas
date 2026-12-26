@@ -1354,8 +1354,10 @@ end;
   THE FRAME OWNS THE BATCH: each row is copied into the frame's own arena via
   AddRow, so the source's arena may be reset on its next call. One batch is in
   memory at a time - the constant-memory property. Columns are taken from the
-  FIRST row's keys (a stream source does not declare a schema); a later batch
-  with a different shape raises. }
+  FIRST batch's first row's keys (a stream source does not declare a schema);
+  a later batch may differ: a key the columns do not know is IGNORED and a
+  column the row omits reads vkNull (decision 22's "absent is null" rule).
+  A row that is not a vkMap raises EDataFrame. }
 function TStreamFrame.NextBatch: Boolean;
 var
   Batch, Row: TSerializable;
@@ -1379,12 +1381,16 @@ begin
     RSt/RIdx walk ONE ROW's pairs. They must not share state. }
 
   { THE COLUMNS COME FROM THE FIRST ROW'S KEYS - a stream source declares no
-    schema. Declared once (ColumnCount = 0), then reused for every batch. }
+    schema. Declared once (ColumnCount = 0), then reused for every batch.
+    THE KIND IS CHECKED FIRST: a non-map first row used to skip the declaration
+    entirely and return True with no columns (decision 22 promises a raise). }
   if ColumnCount = 0 then
   begin
     BSt := nil; BIdx := 0;
-    if ValueNext(Batch, BSt, BIdx, Row) and (Row.Kind = vkMap) then
+    if ValueNext(Batch, BSt, BIdx, Row) then
     begin
+      if Row.Kind <> vkMap then
+        Fail('StreamFrame: a batch row is not a vkMap');
       N := 0;
       RSt := nil; RIdx := 0;
       while ValueNext(Row, RSt, RIdx, Key) do
