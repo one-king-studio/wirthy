@@ -120,7 +120,8 @@ type
     { ---- containers ---- }
     function ArrayOf(const AItem: TContract): TContract;
     function Tuple(const AItems: array of TContract): TContract;
-    function Record(const AFields: array of TContractField): TContract;
+    { RecordC, not Record: `record` is a reserved word in Pascal. }
+    function RecordC(const AFields: array of TContractField): TContract;
     function MapOf(const AKey, AValue: TContract): TContract;
 
     { ---- the algebra (decision 5) ---- }

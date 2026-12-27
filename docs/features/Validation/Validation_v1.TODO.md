@@ -79,82 +79,82 @@ Each phase ends green on `make check`.
 - [x] **Test** / **Implement**: `Intersect`, `Complement`
 - [x] **Test** / **Implement**: `Exclude`, `Extract` (sugar — build the
       composition; assert the resulting contract is the composition)
-- [x] **Test** / **Implement**: `Discriminated(tag, branches)` — a branch
+- [ ] **Test** / **Implement**: `Discriminated(tag, branches)` — a branch
       selected by the tag field; a missing tag fails naming the tag
-- [x] **Test**: `Union(A, A)` stays a two-branch union (no normaliser — SPEC
+- [ ] **Test**: `Union(A, A)` stays a two-branch union (no normaliser — SPEC
       decision 5)
 
 ### Phase 5 — refinements and recursion
 
 - [x] **Test** / **Implement**: `Min`, `Max`, `MinLength`, `MaxLength`
-- [x] **Test** / **Implement**: `Optional`, `Nullable`, `Default`
-- [x] **Test** / **Implement**: `Define`, `Ref`, `Lookup`; a recursive type of
+- [ ] **Test** / **Implement**: `Optional`, `Nullable`, `Default` (implemented, untested)
+- [ ] **Test** / **Implement**: `Define`, `Ref`, `Lookup`; a recursive type of
       depth 3 checks; an undefined `Ref` fails with `unknown contract '<name>'`
       (it is `ctNever`, not a crash)
 
 ### Phase 6 — formats (checks)
 
-- [x] **Test** / **Implement**: `Format` + the seven names — `Json`, `Decimal`,
+- [ ] **Test** / **Implement**: `Format` + the seven names — `Json`, `Decimal`,
       `Uuid`, `Date`, `DateTime`, `Time`, `Email` — each accepting a good string
       and refusing a bad one
-- [x] **Test**: an unknown format name fails with `unknown format '<name>'`
-- [x] **Test**: `Json` with a sub-contract — the text parses AND the parsed
+- [ ] **Test**: an unknown format name fails with `unknown format '<name>'`
+- [ ] **Test**: `Json` with a sub-contract — the text parses AND the parsed
       value matches the sub-contract
 
 ### Phase 7 — regex (`Pattern`)
 
-- [x] **Test**: FPC's `regexpr` is on the unit path and links in this project's
+- [ ] **Test**: FPC's `regexpr` is on the unit path and links in this project's
       build (a probe in the unit's test: `TRegExpr.Create` + `Exec`)
-- [x] **Test** / **Implement**: `Pattern(contract, regex)` — a good text matches,
+- [ ] **Test** / **Implement**: `Pattern(contract, regex)` — a good text matches,
       a bad one fails with rule `pattern`, and the match is a **full** match
       (`^`/`$` implied)
-- [x] **Test**: an invalid regex raises `EContract` at BUILD time, not on the
+- [ ] **Test**: an invalid regex raises `EContract` at BUILD time, not on the
       check
-- [x] **Test**: text longer than `MaxPatternInput` fails with rule `pattern`
+- [ ] **Test**: text longer than `MaxPatternInput` fails with rule `pattern`
       instead of running the pattern; a compiled pattern is cached on the node
       (assert the count of compiles, not a timing)
 
 ### Phase 8 — coercion
 
-- [x] **Test** / **Implement**: `Coerce` — text `"42"` → `vkInt64(42)` for
+- [ ] **Test** / **Implement**: `Coerce` — text `"42"` → `vkInt64(42)` for
       `Int64`; `"3.5"` → `vkDouble`; the postcondition: a successful `Coerce`
       passes `Check`
-- [x] **Test**: a failed coercion leaves `AOut` untouched and reports
-- [x] **Test** / **Implement**: `ctFormat(Json)` coerces to the parsed value the
+- [ ] **Test**: a failed coercion leaves `AOut` untouched and reports
+- [ ] **Test** / **Implement**: `ctFormat(Json)` coerces to the parsed value the
       sub-contract describes (the one kind-changing coercion)
-- [x] **Test** / **Implement**: `Record` coercion + `Default` for an absent
+- [ ] **Test** / **Implement**: `Record` coercion + `Default` for an absent
       field (and `Default` never fires on `Check`); `Array`/`Tuple`/`Map` recurse
-- [x] **Test** / **Implement**: `Union` coercion tries branches in order, first
+- [ ] **Test** / **Implement**: `Union` coercion tries branches in order, first
       that coerces wins; `Discriminated` picks by tag
-- [x] **Test**: a refinement coerces the operand then checks it — a coercion
+- [ ] **Test**: a refinement coerces the operand then checks it — a coercion
       that would violate the constraint fails; `Complement`/`Intersect` are pure
       gates
 
 ### Phase 9 — the contract as data (its TEXT form)
 
-- [x] **Test** / **Implement**: `ContractToSerializable` — every kind round-trips
+- [ ] **Test** / **Implement**: `ContractToSerializable` — every kind round-trips
       through `ContractFromSerializable`; assert the JSON text
-- [x] **Test**: a nested record-with-union-with-pattern round-trips
-- [x] **Test**: a `Ref` stays a NAME and resolves once its target is `Define`d
-- [x] **Test**: an unknown kind / a missing `of` / an invalid regex fails the
+- [ ] **Test**: a nested record-with-union-with-pattern round-trips
+- [ ] **Test**: a `Ref` stays a NAME and resolves once its target is `Define`d
+- [ ] **Test**: an unknown kind / a missing `of` / an invalid regex fails the
       parse with an error (not an exception)
-- [x] **Test**: a document declaring the same contract twice is the same
+- [ ] **Test**: a document declaring the same contract twice is the same
       contract (`Define` re-bind); the parse is bounded by `TContractLimits`
 
 ### Phase 10 — the dataframe bridge (the frame is NOT edited)
 
-- [x] **Test** / **Implement**: `ColumnKindOf` — a scalar contract maps to the
+- [ ] **Test** / **Implement**: `ColumnKindOf` — a scalar contract maps to the
       frame's `TColumnKind`, an unsupported contract to `ckAny`
-- [x] **Test** / **Implement**: `RowPredicateFor` returns a `TRowPredicate` that
+- [ ] **Test** / **Implement**: `RowPredicateFor` returns a `TRowPredicate` that
       `TDataFrame.Filter` and a `TStreamFrame`'s batch consume as-is
-- [x] **Test** / **Implement**: `CheckRow` on a row (`vkMap`) — the shape of a
+- [ ] **Test** / **Implement**: `CheckRow` on a row (`vkMap`) — the shape of a
       result set
-- [x] **Test**: the whole bridge in one test — a frame built from a query's rows,
+- [ ] **Test**: the whole bridge in one test — a frame built from a query's rows,
       a `TFrameContract`, a row that conforms and a row that does not
 
 ### Phase 11 — gate and close-out
 
-- [x] **Mutation checks** (each MUST fail a named test): a `MaxLength` off by
+- [ ] **Mutation checks** (each MUST fail a named test): a `MaxLength` off by
       one; a `Union` reporting only one branch; a path that drops the index; a
       `Record` accepting a missing required field; a `Pattern` that matches a
       substring instead of the whole text
@@ -164,6 +164,7 @@ Each phase ends green on `make check`.
 - [x] **Leak gate**: `make test-leak` green (no allocation on a passing check)
 - [x] **Run**: `make check` (all gates)
 - [x] **Docs**: mark the SPEC diverged where the implementation differed
+      (`RecordC`, not `Record` — `record` is a reserved word)
 
 ## Dependencies & Ordering
 
