@@ -31,10 +31,10 @@ been read as a build order and it is not one:
   everything else is a driver. **`log` and `events` are done** and `cache` and
   `queue` are done, so the live order is `cache → queue → cluster →
   database wire protocols (Postgres, then MySQL) → validation → storage →
-  session → auth`. **Validation is deferred** (decided 2026-12-23): the wire
-  protocols demonstrate the reactor's outbound capability — a thing packaged
-  client libraries cannot show — and they are the driver `src/database` has been
-  waiting for.
+  session → auth`. **Validation is the live item now** (it was deferred
+  2026-12-23 so the wire protocols could land first — they have). It is a
+  **library of its own** — contracts, the runtime schema of a `TSerializable`
+  value — and it *is* the runtime typing (decision 23, 2026-12-26).
 - **The battery list is not a wish to be Laravel.** It exists because Wirthy
   ships no package manager, so the framework must supply what npm would.
 
@@ -106,7 +106,7 @@ core first: the framework *is* those libraries running in our reactor.
 | `Caching` | **done** | the RESP server on `TReactorCore` — `src/cache`, plus the **cache fill gate** (`TCacheFill`, stampede coalescing) |
 | `Queues` | **done** | `src/queue` — durable, leased, retrying, dead-lettering, a blocking pop that parks the connection |
 | `Cluster` | **done** | `src/cluster` — the supervisor lifted out of `src/server`; protocol-agnostic |
-| `Validation` | planned | pure, over `TSerializable`; `support` is its only dependency. **Deferred (2026-12-23)** — the database wire protocols are taken first |
+| `Validation` | **next** | **contracts — the runtime schema of a `TSerializable` value**: composable, named, checkable data; no code generation, no static types. **It IS the runtime typing** (decision 23 in `docs/features/Data_Frame/DataFrame_v1.SPEC.md`) and **not a feature of the dataframe** — the frame carries a contract as metadata and validation maps it to a `TColumnKind` + a `TRowPredicate`. Formats (JSON, decimal, date, uuid) are checks, not new value kinds. `src/validation` (index 11), `support` its only dependency. **FEATURE + SPEC + TODO written** (`docs/features/Validation/`) — **building**; regex and coercion are in scope, callbacks are not (a contract is pure data, with a text form). Was deferred 2026-12-23 behind the wire protocols, which have landed |
 | `Events` | **done** | the event bus, `src/events` — supervisor-routed, drop-and-count |
 | `Logging` | **done** | `src/log` — structured, fire-and-forget, drained per reactor turn |
 
@@ -120,10 +120,12 @@ core first: the framework *is* those libraries running in our reactor.
 | `Auth` | planned | guards, providers, password hashing |
 | `Views` | planned | template rendering, layouts, escaping |
 
-**Everything above is done and gated except `Validation` (deferred) and the
-`Database` wire protocols (building).** The wire protocols are the live item: the
-reactor already drives outbound sockets (`IOutboundCall`), so speaking Postgres
-and MySQL directly is what demonstrates it — and it is the driver `src/database`
+**Everything above is done and gated except `Validation` (next — contracts, the
+runtime typing, decision 23) and the `Database` wire protocols (building).** The
+wire protocols have landed; what remains on that row is a reactor-side consumer
+and migrations. `Validation` is the live item: the reactor already drives
+outbound sockets (`IOutboundCall`), so speaking Postgres and MySQL directly is what
+demonstrates it — and it is the driver `src/database`
 has been waiting for. A packaged client would hide exactly the capability the
 runtime is for.
 
@@ -221,7 +223,8 @@ when a decision is actually made.
   protocols, TLS, the RSA exchange, the pool and the outbound call) — see
   `docs/features/Database_Wire_Protocols/`. Open on that row: a reactor-side
   consumer that drives the pool, and migrations (deferred to the framework side).
-  `Validation` stays deferred behind them.
+  **`Validation` is no longer deferred** — it is the next feature: contracts, a
+  library of its own, and per decision 23 it *is* the runtime typing.
 
 ## Conventions for this document
 
