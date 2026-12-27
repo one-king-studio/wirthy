@@ -62,7 +62,10 @@ would otherwise each have to grow into.
 - **Column storage with a row view**, so a column operation is a linear walk of
   contiguous memory and a random row is O(1) per field.
 - **A kind per column** — the runtime typing that avoids defining a statically
-  typed record per row shape.
+  typed record per row shape. **Decision 23: the kind is not a label — the
+  contract is the type, and validation is the runtime typing.** The contract
+  library is its own (`docs/features/Validation/`); the frame *leverages* it —
+  a column may carry a contract as **metadata**, checked only when asked.
 - **The map/reduce subset as methods**: filter, select, drop, rename, derive,
   cast, fill-null, limit, and the O(1) accumulators.
 - **JSON in one call** — `ToSerializable` then `JsonEncode`.
@@ -70,8 +73,10 @@ would otherwise each have to grow into.
 
 ## Non-Goals
 
-- **No schema object, no index, no query planner.** A column *kind* is a label,
-  not a type system.
+- **No schema object, no index, no query planner.** The schema-like thing — a
+  contract (a typed rule set) — lives in `src/validation`, its own library
+  (`docs/features/Validation/`); a frame column may carry one as **metadata** and
+  nothing is checked until asked. There is no planner and no index.
 - **No expression DSL** — stages and transforms take callbacks.
 - **No join.**
 - **Not `Transcode`** — that is the lexical codec pass; this reads values.
