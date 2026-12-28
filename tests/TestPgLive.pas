@@ -40,6 +40,7 @@ uses
   Wirthy.Slice, Wirthy.Serializable, Wirthy.PgQuery, Wirthy.PgConn,
   Wirthy.NetTlsClient, Wirthy.NetOutbound, Wirthy.NetMultiplexer,
   Wirthy.Arena, Wirthy.Json, Wirthy.DataFrame,
+  Wirthy.Contract, Wirthy.Contract.Frame,
   Wirthy.DbClient, Wirthy.DbOutbound;
 
 { system(3). FPC's BaseUnix does not export the C entry point; Postgres is a
@@ -103,6 +104,13 @@ type
       dataframe: a query result flows into an API consumer's JSON with no
       intermediate copy and no new codec. }
     procedure AQueryFlowsThroughTheFrameIntoJSON;
+
+    { THE FRAME CONTRACT, against the real cluster: a query -> a frame -> a
+      TFrameContract describing its shape -> a row that conforms and a row that
+      does not. This is the "gate" half of docs/features/Validation decision 2:
+      the contract is METADATA the frame never knows about, and nothing is
+      checked until asked. }
+    procedure AQueryResultIsCheckedAgainstAFrameContract;
   end;
 
 implementation
@@ -683,6 +691,100 @@ begin
       if F = nil then ;
     end;
   finally
+    C.Free;
+  end;
+end;
+
+{ One row of a frame as a vkMap - what CheckRow takes (the shape a query result
+  has when it comes back from a database). Built from the frame's own columns. }
+function FrameRowAsMap(F: TDataFrame; AIndex: Integer; AArena: PArena): TSerializable;
+var
+  C: Integer;
+begin
+  Result := ValueAggregate(vkMap);
+  for C := 0 to F.ColumnCount - 1 do
+  begin
+    ValueAppend(AArena, Result, ValueString(AArena, F.ColumnName(C)));
+    ValueAppend(AArena, Result, ValueCopy(AArena, F.Cell(C, AIndex)));
+  end;
+end;
+
+procedure TPgLiveTest.AQueryResultIsCheckedAgainstAFrameContract;
+var
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+  F: TDataFrame;
+  Reg: TContractRegistry;
+  FC: TFrameContract;
+  Lim: TContractLimits;
+  E: TContractErrors;
+  Row: TSerializable;
+  A: TArena;
+  Gate: TFrameGate;
+  Kept: Integer;
+begin
+  Err := '';
+  EnsureCluster;
+  if not FAvailable then begin Ignore('Postgres 19 not available: ' + FSkipReason); Exit; end;
+
+  C := NewClient;
+  try
+    AssertTrue('Open: ' + Err, C.Open(Err));
+    AssertTrue('Query: ' + Err, C.Query(
+      'SELECT * FROM (VALUES (1, ''ada''), (2, ''grace'')) AS t(id, name)',
+      [], R, Err));
+    F := R.Rows;   { already a TDataFrame (decision 20) }
+    Lim := DefaultContractLimits;
+
+    Reg := TContractRegistry.Create;
+    A.Init(1 shl 16, False);
+    try
+      { THE CONTRACT IS METADATA: the frame has never heard of it. The shape a
+        query result has - id is an int64 (from the type OID), name is text. }
+      FC := FrameContractOf(Reg, ['id', 'name'], [Reg.Int64, Reg.Text]);
+
+      { the frame's own producer decided the column kinds, and the contract maps
+        to the same kinds - which is what ColumnKindOf is for }
+      AssertEquals('the frame says ckInt64 for id', Ord(ckInt64),
+        Ord(F.ColumnKind(0)));
+      AssertEquals('the contract maps to that same kind', Ord(ckInt64),
+        Ord(ColumnKindOf(FC.Columns[0].Contract)));
+      AssertEquals('and ckText for name', Ord(ckText),
+        Ord(ColumnKindOf(FC.Columns[1].Contract)));
+
+      { THE EXTRACT DIRECTION: a row of the real result, as a vkMap, checked }
+      Row := FrameRowAsMap(F, 0, @A);
+      AssertTrue('the first row of the query conforms to the contract',
+        CheckRow(FC, Row, Lim, E));
+
+      { A ROW THAT DOES NOT CONFORM: the name is not text in this contract -
+        a contract that says id is text must refuse an int64 column }
+      FC := FrameContractOf(Reg, ['id'], [Reg.Text]);
+      Row := FrameRowAsMap(F, 0, @A);
+      AssertFalse('a contract that expects text refuses the int64 column',
+        CheckRow(FC, Row, Lim, E));
+      AssertTrue('and the path names the column',
+        (Length(E) > 0) and (E[0].Path[0] = 'id'));
+
+      { THE GATE: Filter with a TFrameGate, the frame unedited. A contract of
+        id > 1 keeps the second row and drops the first. }
+      FC := FrameContractOf(Reg, ['id'], [Reg.Min(Reg.Int64, 2)]);
+      Gate := TFrameGate.Create(FC, nil);
+      try
+        F.Filter(Gate.Match);
+      finally
+        Gate.Free;
+      end;
+      Kept := F.RowCount;
+      AssertEquals('one of the two rows survived the gate', 1, Kept);
+      AssertEquals('and it is the one with id 2', Int64(2), F.Cell(0, 0).Int64Val);
+    finally
+      A.Done;
+      Reg.Free;
+    end;
+  finally
+    { F is the CLIENT's frame (decision 20) - the client frees it, not us. }
     C.Free;
   end;
 end;
