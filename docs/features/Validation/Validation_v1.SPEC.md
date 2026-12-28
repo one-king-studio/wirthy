@@ -601,22 +601,26 @@ error.
 ## Performance Targets
 
 **Measured — `make contract-bench`, release, 200k iterations, best of 5**
-(`docs/research/benchmarks.md` § Contracts): SCALAR **70 ns**, COERCE **130 ns**,
-PATTERN **297 ns**, UNION **538 ns**, GATE **1,887 ns**, RECORD **2,638 ns**,
-FAIL **2,839 ns**, DEPTH **3,448 ns**, TEXTFORM **10,308 ns**, ARRAY (100
-int64) **21,977 ns**; **0 bytes** left allocated across 200k passing checks.
+(`docs/research/benchmarks.md` § Contracts), after the two fixes of 2026-12-28:
+SCALAR **67 ns**, COERCE **124 ns**, PATTERN **266 ns**, UNION **564 ns**,
+GATE **1,671 ns**, RECORD **1,035 ns**, DEPTH **1,214 ns**, FAIL **1,282 ns**,
+TEXTFORM **10,098 ns**, ARRAY (100 int64) **6,210 ns**; **0 bytes** left
+allocated across 200k passing checks.
 
 - **A passing check allocates nothing.** No temporary text, no error record.
   *(Measured as 0 B of net heap growth — `GetHeapStatus.TotalAllocated` is net
   growth, so this is weaker evidence than it reads: it shows nothing STAYED
   allocated. The honest measure is `-gh` per call; not done.)*
-- **Depth-3 record with 10 scalar fields: under 1 µs** — **NOT MET.** Measured
-  **3.4 µs** (a 10-field RECORD alone is 2.6 µs). The cause is `MapField`
-  walking the whole `vkMap` for EVERY field, so a record is **O(fields²)**.
-  Named as the defect to fix, not silently accepted.
-- **No path strings built on success** — **NOT MET for ARRAY/TUPLE/RECORD**:
-  `'[' + IntToStr(Count) + ']'` is built per item even when the check passes
-  (~150 of the 220 ns an item costs). Scalar and union paths build nothing.
+- **Depth-3 record with 10 scalar fields: under 1 µs** — **MET** after the fix
+  (DEPTH **1,214 ns**; a 10-field RECORD alone is **1,035 ns**). It first
+  measured 3.4 µs because the record arm called `MapField` per FIELD — a walk
+  of the whole `vkMap` each time, O(fields × pairs). Now one pass over the map
+  plus a field-name scan, and a `QWord` bitset for the seen fields (≤64 fields;
+  a dynamic array past that), so no allocation either.
+- **No path strings built on success** — **MET** after the fix: a step is
+  pushed onto the registry's stack (name bytes, or an index), popped after the
+  nested check, and the path TEXT is formatted only inside `Fail`. The array
+  arm went from 220 ns an item to **62 ns**.
 - **The gate is a boundary** (decision 11): checked on ingest/extract, never in a
   `Cell`/`Sum` read — 12.8M cells would dwarf the 808M rows/s scan.
 
