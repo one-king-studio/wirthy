@@ -1019,6 +1019,54 @@ growth** (a probe of 1,000,000 string concats reported 64 bytes), so "0 bytes"
 is evidence that nothing *stayed* allocated, not that nothing was allocated.
 The honest measure would be `-gh` (heaptrc) per call.
 
+## The pipeline, end to end (`make pipeline-bench`, 2026-12-28)
+
+`examples/pipeline_bench.pas` prices the pieces TOGETHER on rows that came from
+a real Postgres: a query → contract gate → the frame's in-place transform →
+a second contract gate → JSON. 50,000 rows of (id int8, name text, amount
+float8, active bool) via `generate_series`, release, best of 5, ns per row:
+
+| stage | ns/row | what |
+| --- | ---: | --- |
+| FETCH | 1,933 | the query itself (cold, for context) |
+| GATE-IN | 1,256 | `CheckRow` every row's vkMap against a `TFrameContract` |
+| TRANSFORM | 141 | `Filter(id even)` + `Derive(label)`, in place, on a clone |
+| GATE-OUT | 812 | `CheckRow` the TRANSFORMED rows against a second contract |
+| JSON | 653 | `ToSerializable` + `JsonEncode` (1,830,598 bytes out) |
+| **TOTAL** | **2,862** | the four in-process stages |
+
+**Reading it.** Validating a row against a contract costs about what decoding
+it from the wire does (1.26 µs a row against the 2.17 µs parse floor): **the
+gate is not free — it roughly doubles the per-row cost** — but it is the same
+order as the work the driver already does. The transform is 141 ns/row (the
+frame's mutable design), and the whole four-stage path is 2.9 µs/row.
+
+## `/pg` over HTTP — the cache ON and OFF (`scripts/bench.sh`, 2026-12-28)
+
+The demo server's `/pg` route runs the same path inside a request: a real
+query → contract gates → the frame transform → JSON, off the reactor on the
+work pool, and answered from `TCacheStore` when warm. Two arms, one flag apart:
+
+```
+  /pg CACHE ON     --pg-ttl 200                   one query per expiry
+  /pg CACHE OFF    --pg-ttl 200 --no-fill-gate    every caller runs its own query
+```
+
+`wrk -t2 -c50 -d4s`, 5000 rows, TTL 200 ms, one arm at a time:
+
+| arm | req/s | p50 | p99 | `producer_runs` |
+| --- | ---: | ---: | ---: | ---: |
+| CACHE ON | **15,677** | 2.55 ms | **49.6 ms** | **18** |
+| CACHE OFF | 12,821 | 3.26 ms | 280.5 ms | 388 |
+
+**18 queries against 388 for the same four seconds** — the gate coalesces the
+misses, and p99 is 5.6× better with it. The hit path is the cache lookup:
+0.32 ms for a 175 KB body against 45 ms cold.
+
+**The arms are SKIPPED WITH A REASON** when no Postgres is up (they reuse the
+private cluster `make pg-bench` starts; `BENCH_PG_PORT`/`BENCH_PG_ROWS`/
+`BENCH_PG_TTL_MS` override).
+
 ## Binary size
 
 Release, `-O2 -CX -XX -Xs`: baseline 129 KB, + mbedTLS 299 KB, minimal reactor
