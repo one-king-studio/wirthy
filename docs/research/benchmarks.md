@@ -192,6 +192,7 @@ cluster. `make pg-bench-parse` is the parse arm alone and needs no server.
 | A frame's column scan | **808M rows/s** (one int column, 200k × 64; 588M at 1M rows) | `make dataframe-bench` (phase 9) |
 | A frame in memory | **28.2 B/cell, 1805.5 B/row** at 64 columns (boxed `colmap`) | `make dataframe-bench` (phase 9) |
 | A fused JSON pass vs the value model | **5.48× faster** (40.6 KB document) | `make transcode-bench` |
+| A contract check (the runtime schema) | **70 ns scalar, 2.6 µs a 10-field record, 0 B left allocated** | `make contract-bench` |
 | Binary size, release | **1.62 MB** (demo app) | `docs/research/binary-size.md` |
 
 ## The endpoint table (1 worker, `SCALE=0.2` pass)
@@ -972,6 +973,46 @@ and the `memcpy` floor. On a 40,587-byte mixed document, 20,000 iterations:
 stable). It is **190× the memcpy floor**, so 133.6 µs of real work remains — the
 candidate is for a payload only passing through, not a replacement for the model.
 Full analysis: `docs/research/transcoding.md`.
+
+## Contracts — the runtime schema (`make contract-bench`, 2026-12-28)
+
+`examples/contract_bench.pas`: what a `TContract` check costs. A contract is
+**data** — a kind tag plus an arena-owned node, walked to check a value — so the
+number that matters is ns per check for the shapes a caller actually checks.
+Release, 200,000 iterations, best of 5:
+
+| arm | ns/check | what it checks |
+| --- | ---: | --- |
+| SCALAR | **70** | `Check(Int64, 42)` — the floor |
+| RECORD | **2,638** | a 10-field `int64` record |
+| DEPTH | **3,448** | record > record > 10 fields |
+| ARRAY | **21,977** | array of 100 int64 (220 ns/item) |
+| UNION | **538** | 4 branches, the last matching |
+| PATTERN | **297** | `Pattern(Text, '[a-z]+@[a-z]+')` |
+| COERCE | **130** | `Coerce(Int64, "42")` |
+| GATE | **1,887** | `CheckRow` on a 10-column row |
+| TEXTFORM | **10,308** | contract → `vkMap` → contract |
+| FAIL | **2,839** | a 10-field record, one field wrong (the error path) |
+| ALLOCS | **0 B** | across 200k passing checks (RECORD and ARRAY) |
+
+**Two findings the bench exposed, neither fixed at the time of writing:**
+
+1. **RECORD is O(fields²).** 10 fields cost 2.6 µs where a scalar is 70 ns —
+   ~10 fields × ~10 pairs = 100 key comparisons, because `MapField` walks the
+   whole `vkMap` for **every** field. It also **misses the SPEC's "<1 µs for a
+   depth-3 record"** target by ~2.6×.
+2. **ARRAY builds a path string per item on success** — `'[' + IntToStr(Count) +
+   ']'` per element, ~150 ns of the 220 ns an item costs — against the SPEC's
+   "no path strings built on success".
+
+**A caveat on the ALLOCS row:** `GetHeapStatus.TotalAllocated` is **net heap
+growth** (a probe of 1,000,000 string concats reported 64 bytes), so "0 bytes"
+is not proof that a passing check allocates nothing — it is proof that nothing
+*stayed* allocated. The honest measure would be `-gh` (heaptrc) per call.
+
+**The numbers say the walk is cheap where it is flat and the two shapes to fix
+are the nested ones.** `SCALAR` at 70 ns and `COERCE` at 130 ns are the
+per-call overhead of the design; `PATTERN` at 297 ns is a whole regex.
 
 ## Binary size
 
