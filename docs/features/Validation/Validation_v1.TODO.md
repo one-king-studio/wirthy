@@ -81,7 +81,7 @@ Each phase ends green on `make check`.
       composition; assert the resulting contract is the composition)
 - [x] **Test** / **Implement**: `Discriminated(tag, branches)` — a branch
       selected by the tag field; a missing tag fails naming the tag
-- [ ] **Test**: `Union(A, A)` stays a two-branch union (no normaliser — SPEC
+- [x] **Test**: `Union(A, A)` stays a two-branch union (no normaliser — SPEC
       decision 5)
 
 ### Phase 5 — refinements and recursion
@@ -138,7 +138,7 @@ Each phase ends green on `make check`.
 - [x] **Test**: a `Ref` stays a NAME and resolves once its target is `Define`d
 - [x] **Test**: an unknown kind / a missing `of` / an invalid regex fails the
       parse with an error (not an exception)
-- [ ] **Test**: a document declaring the same contract twice is the same
+- [x] **Test**: a document declaring the same contract twice is the same
       contract (`Define` re-bind); the parse is bounded by `TContractLimits`
 
 ### Phase 10 — the dataframe bridge (the frame is NOT edited)
@@ -156,10 +156,18 @@ Each phase ends green on `make check`.
 
 ### Phase 11 — gate and close-out
 
-- [ ] **Mutation checks** (each MUST fail a named test): a `MaxLength` off by
-      one; a `Union` reporting only one branch; a path that drops the index; a
-      `Record` accepting a missing required field; a `Pattern` that matches a
-      substring instead of the whole text
+- [x] **Mutation checks** (each MUST fail a named test) — all five run by hand
+      and all five caught:
+      `MaxLength` off by one -> `MinLengthAndMaxLengthBoundALength`;
+      a `Union` reporting only one branch -> `UnionReportsOneErrorPerBranch` +
+      `UnionOfAWithItselfStaysTwoBranches`;
+      a path that drops the index -> `ArrayChecksEveryItem` +
+      `ANestedFailurePathNamesTheFieldAndIndex`;
+      a `Record` accepting a missing required field ->
+      `RecordRequiresItsFieldsAndIgnoresExtraKeys` +
+      `DefaultFiresOnlyOnCoerceNotOnCheck`;
+      a `Pattern` matching a substring (the `^(?:...)$` anchors dropped) ->
+      `PatternMatchesTheWholeText`
 - [x] **Architecture**: `src/validation` uses `support` (index 1) only —
       `make check`'s architecture gate stays green (and `TestArchitecture` proves
       the edge is legal)
