@@ -672,7 +672,12 @@ begin
   if PtrUInt(Want) > FCache.MaxValueBytes then
     Want := Integer(FCache.MaxValueBytes);
 
-  Key := 'body:' + IntToStr(Want);
+  { NAMESPACED PER ROUTE. The demo server shares ONE TCacheStore across every
+    route, and the hit path answers from it WITHOUT validating (see ActPg).
+    Without a prefix a key written by one route is servable by another: warming
+    /cache?n=1024 and asking /pg?k=body:1024 returned 1024 bytes of 'x' as
+    application/json. The prefix makes each route's keys its own. }
+  Key := 'cache:body:' + IntToStr(Want);
   K := SliceOf(PAnsiChar(Key), PtrUInt(Length(Key)));
   if not FCache.Get(K, V) then
   begin
@@ -1026,6 +1031,12 @@ begin
     if P > 0 then
       Key := Copy(Query, P + 2, Length(Query));
   end;
+  { NAMESPACED. The store is shared by every route and THIS route's hit path
+    validates nothing - the contract gates ran when the producer built the
+    value (TPgJob.Produce), not here. Without a prefix, a key another route
+    wrote is served as JSON: /cache?n=1024 then /pg?k=body:1024 answered 200
+    with 1024 bytes of 'x'. With it, /pg can only ever read its own keys. }
+  Key := 'pg:' + Key;
   K := Sl(Key);
 
   if (not NoCache) and FCache.Get(K, V) then
@@ -1105,6 +1116,9 @@ begin
     if P > 0 then
       Key := Copy(Query, P + 2, Length(Query));
   end;
+  { NAMESPACED, like /cache and /pg: one shared store, so a route's key must
+    not be readable by another route's handler. }
+  Key := 'slow:' + Key;
   K := Sl(Key);
 
   { A HIT IS ANSWERED HERE, and the gate is not consulted: the hit path costs

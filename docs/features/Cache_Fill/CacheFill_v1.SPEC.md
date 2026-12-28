@@ -395,6 +395,31 @@ Each item is one named `TTestCase` method:
 - The bound exists so mountains of concurrent misses cannot make the gate itself
   the allocation the attacker is asking for.
 
+### Validation happens at WRITE time, not at READ time
+
+Stated here because it is a property of the hit path this gate exists to keep
+free, and it has been misread once:
+
+- **A cache HIT is served with NO validation.** The consumer answers from the
+  store directly (`store.Get` → `SetBodyView` → the response). There is no
+  contract check, no JSON decode, no digest on the way out. The gates ran when
+  the **producer built the value** (e.g. `TPgJob.Produce`: query → gate IN →
+  transform → gate OUT → encode), and what was cached is that post-gate bytes.
+- **This is deliberate and priced.** A `CheckRow` on a 10-column row is 1,671 ns
+  (`contract-bench`); the `/pg` body is ~2,500 rows of a 175 KB JSON, so
+  re-validating per hit would be ~4.2 ms against a ~66 µs hit (~60× slower).
+  Validation is therefore a **write-time contract**: whoever writes a key is
+  responsible for what it means; a reader trusts the store.
+- **The corollary, and why keys are namespaced per route.** Because the hit
+  path validates nothing and one `TCacheStore` is shared by every route, a key
+  written by one route must not be readable by another. Before namespacing,
+  warming `/cache?n=1024` (stores 1024 `'x'` under `body:1024`) and asking
+  `/pg?k=body:1024` answered **200 with `Content-Type: application/json`** and
+  1024 bytes of `x`. Each route now prefixes its own keys (`cache:`, `pg:`,
+  `slow:`), so a route can only ever read its own. The check is
+  `scripts/boot_smoke.sh`, which warms `/cache` and asserts `/pg` for the same
+  key is NOT a 200.
+
 ## Success criteria
 
 ### Functional

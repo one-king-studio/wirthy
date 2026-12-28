@@ -122,6 +122,24 @@ if [ "$JSON_BAD" != "400" ]; then
   exit 1
 fi
 
+# THE CACHE STORE IS SHARED BY EVERY ROUTE AND THE HIT PATH VALIDATES NOTHING.
+# The contract gates run when the producer BUILDS the value (TPgJob.Produce),
+# not when a reader serves it - so a cache HIT is answered straight from the
+# store, and a key another route wrote would be served as this route's body.
+# Warmed /cache?n=1024 and asked /pg?k=body:1024 returned 200 with 1024 'x'
+# bytes labelled application/json. Each route now namespaces its own keys, so
+# the same request must NOT be a hit (it goes to the miss path: 503 here,
+# because this server has no --pg host).
+curl -s -m 5 -o /dev/null "http://127.0.0.1:$PORT/cache?n=1024" || true
+PG_SHARED=$(curl -s -m 5 -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$PORT/pg?k=body:1024" || echo 000)
+if [ "$PG_SHARED" = "200" ]; then
+  echo "boot-smoke: /pg served a key /cache wrote (a shared-store leak — the" \
+       "routes' keys are not namespaced)" >&2
+  cat "$OUT" "$LOG" >&2
+  exit 1
+fi
+
 # /config.toml is the SECOND format over the same value model (TTomlValue). It
 # reads the settings this process actually resolved, so the port in the body is
 # the port we launched on - a real assertion, not a fixed string.
