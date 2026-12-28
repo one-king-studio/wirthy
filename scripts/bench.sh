@@ -419,6 +419,69 @@ for SZ in $SIZES; do
   run_one "/static ${SZ}B file" "$SCHEME://127.0.0.1:$PORT/static" 50
 done
 
+# ---- /pg: a REAL Postgres query, contract-gated, transformed, cached --------
+#
+# THE INTEGRATED PATH over HTTP: the route runs a real query, gates the rows
+# against a contract, transforms them in place, gates the transformed rows
+# again, encodes to JSON - and answers from the cache when warm. Same two arms
+# as /cached-slow, same flag: --pg-ttl makes the key RE-EXPIRE UNDER LOAD (so a
+# wrk run prices the miss and the gate, not only the hit path), and
+# --no-fill-gate is the contrast (every caller runs its own query).
+#
+# NEEDS A POSTGRES. It reuses the private cluster `make pg-bench` starts (the
+# pgbench data dir under build/, port PG_BENCH_PORT); if that is not running the
+# arms are SKIPPED WITH A REASON rather than silently reading as zeros.
+PG_BIN=${PG_BIN:-/usr/pgsql-19/bin}
+PG_PORT=${BENCH_PG_PORT:-54400}
+PG_ROWS=${BENCH_PG_ROWS:-5000}
+PG_TTL=${BENCH_PG_TTL_MS:-200}
+PG_PASS=${BENCH_PG_PASS:-pencil}
+pg_up() {
+  "$PG_BIN/pg_isready" -h 127.0.0.1 -p "$PG_PORT" >/dev/null 2>&1
+}
+echo
+if pg_up; then
+  echo "--- /pg (a real query + contract gates + transform + JSON), rows=$PG_ROWS ---"
+  start_pg_server() {
+    for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done
+    sleep 0.5
+    setsid nohup "$SERVER" --port "$PORT" \
+      --pg-host 127.0.0.1 --pg-port "$PG_PORT" --pg-user postgres \
+      --pg-pass "$PG_PASS" --pg-db postgres --pg-rows "$PG_ROWS" \
+      --pg-ttl "$PG_TTL" $1 $TLSFLAG $WORKERSFLAG \
+      >/tmp/wirthy-bench-pg.log 2>&1 </dev/null &
+    READY=0
+    for _ in $(seq 1 60); do
+      if curl $CURLFLAGS -m 1 -o /dev/null "$SCHEME://127.0.0.1:$PORT/health" 2>/dev/null; then
+        READY=1
+        break
+      fi
+      sleep 0.1
+    done
+    [ "$READY" = 1 ]
+  }
+  run_pg_arm() {
+    LABEL=$1
+    EXTRA=$2
+    if ! start_pg_server "$EXTRA"; then
+      echo "$LABEL: server never became ready" >&2
+      return
+    fi
+    BEFORE=$(stat_of producer_runs)
+    BEFORE=${BEFORE:-0}
+    run_one "$LABEL" "$SCHEME://127.0.0.1:$PORT/pg?k=bench" 50
+    AFTER=$(stat_of producer_runs)
+    AFTER=${AFTER:-0}
+    echo "    -> $LABEL: producer_runs $BEFORE -> $AFTER  (one query per expiry \
+with the gate on; one per CALLER with it off)"
+  }
+  run_pg_arm "/pg CACHE ON" ""
+  run_pg_arm "/pg CACHE OFF" "--no-fill-gate"
+else
+  echo "--- /pg: SKIPPED - no Postgres on 127.0.0.1:$PG_PORT" \
+       "(run 'make pg-bench' once to start the private cluster); nothing measured ---"
+fi
+
 echo
 echo "Read it like this:"
 echo "  - REQ/s is the reactor. /health vs /probe shows what parsing costs."
