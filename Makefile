@@ -379,6 +379,29 @@ pg-bench: $(RELEASE_BIN)/pg-bench
 > @$(PG_BIN)/pg_ctl -D $(CURDIR)/build/pgbench/data stop -m immediate \
 >     > build/pgbench/stop.log 2>&1 || true
 
+# THE /pg ROUTE AS AN INTEGRATED TEST AND BENCHMARK.
+#
+# THE CLAIM: a web server serves a route tied to a real Postgres query; the rows
+# are transformed and validated against contracts before the response is JSON;
+# and the SAME route can be cache-backed so the difference is measurable. TLS
+# piggybacks (same assertions and same measurement over https://, one flag
+# apart) rather than living in a script of its own.
+#
+# IT ASSERTS BEFORE IT MEASURES: a 200 with the right JSON cannot happen unless
+# the query ran, the filter/derive happened, both contract gates passed and the
+# encoder framed it. Then cache HIT (bytes identical, fill_hits up, producer_runs
+# unchanged), then --no-cache (a producer per request), then TLS, then wrk req/s
+# for the cache on/off arms plain and TLS.
+#
+# REUSES the private cluster `make pg-bench` starts (build/pgbench, port 54400):
+# run that once to start it. No Postgres means SKIPPED WITH A REASON (exit 0),
+# never a red gate for a missing tool.
+#
+# USAGE: make pg-integrated        PG_DUR=3 PG_ROWS=200 ... for the knobs
+pg-integrated: release
+> @chmod +x scripts/pg_integrated.sh
+> @scripts/pg_integrated.sh
+
 # WHAT THE MYSQL DRIVER COSTS. Two arms, the same two the Postgres bench asks:
 # `parse` is the in-process floor (a 16-column result set fed to
 # TMyQueryResult - no server), and `seq` is the blocking client against the
@@ -593,5 +616,6 @@ help:
 > @echo "  make poc [PORT=..]    concurrency sweep: 1k/5k/10k connections, RSS, rps"
 > @echo "  make bench [DUR=..]   request rate + buffered vs sendfile static files"
 > @echo "  make compare-bench    the cross-runtime comparable: ours vs Go+Redis vs Node+Redis"
+> @echo "  make pg-integrated    the /pg route end to end: query->contracts->JSON, cache ON/OFF, TLS"
 > @echo "  make mem-probe        per-connection memory: arena vs slab vs buffers"
 > @echo "  make buf-probe        read-buffer strategy comparison"
