@@ -116,17 +116,17 @@ Each phase ends green on `make check`.
 
 ### Phase 8 — coercion
 
-- [ ] **Test** / **Implement**: `Coerce` — text `"42"` → `vkInt64(42)` for
+- [x] **Test** / **Implement**: `Coerce` — text `"42"` → `vkInt64(42)` for
       `Int64`; `"3.5"` → `vkDouble`; the postcondition: a successful `Coerce`
       passes `Check`
-- [ ] **Test**: a failed coercion leaves `AOut` untouched and reports
-- [ ] **Test** / **Implement**: `ctFormat(Json)` coerces to the parsed value the
+- [x] **Test**: a failed coercion leaves `AOut` untouched and reports
+- [x] **Test** / **Implement**: `ctFormat(Json)` coerces to the parsed value the
       sub-contract describes (the one kind-changing coercion)
-- [ ] **Test** / **Implement**: `Record` coercion + `Default` for an absent
+- [x] **Test** / **Implement**: `Record` coercion + `Default` for an absent
       field (and `Default` never fires on `Check`); `Array`/`Tuple`/`Map` recurse
-- [ ] **Test** / **Implement**: `Union` coercion tries branches in order, first
+- [x] **Test** / **Implement**: `Union` coercion tries branches in order, first
       that coerces wins; `Discriminated` picks by tag
-- [ ] **Test**: a refinement coerces the operand then checks it — a coercion
+- [x] **Test**: a refinement coerces the operand then checks it — a coercion
       that would violate the constraint fails; `Complement`/`Intersect` are pure
       gates
 
