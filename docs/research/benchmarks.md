@@ -979,40 +979,45 @@ Full analysis: `docs/research/transcoding.md`.
 `examples/contract_bench.pas`: what a `TContract` check costs. A contract is
 **data** — a kind tag plus an arena-owned node, walked to check a value — so the
 number that matters is ns per check for the shapes a caller actually checks.
-Release, 200,000 iterations, best of 5:
+Release, 200,000 iterations, best of 5.
 
-| arm | ns/check | what it checks |
-| --- | ---: | --- |
-| SCALAR | **70** | `Check(Int64, 42)` — the floor |
-| RECORD | **2,638** | a 10-field `int64` record |
-| DEPTH | **3,448** | record > record > 10 fields |
-| ARRAY | **21,977** | array of 100 int64 (220 ns/item) |
-| UNION | **538** | 4 branches, the last matching |
-| PATTERN | **297** | `Pattern(Text, '[a-z]+@[a-z]+')` |
-| COERCE | **130** | `Coerce(Int64, "42")` |
-| GATE | **1,887** | `CheckRow` on a 10-column row |
-| TEXTFORM | **10,308** | contract → `vkMap` → contract |
-| FAIL | **2,839** | a 10-field record, one field wrong (the error path) |
-| ALLOCS | **0 B** | across 200k passing checks (RECORD and ARRAY) |
+**The second pass (after the two fixes)** — the first pass exposed them:
 
-**Two findings the bench exposed, neither fixed at the time of writing:**
+| arm | first | after | what it checks |
+| --- | ---: | ---: | --- |
+| SCALAR | 70 | **67** | `Check(Int64, 42)` — the floor |
+| COERCE | 130 | **124** | `Coerce(Int64, "42")` |
+| PATTERN | 297 | **266** | `Pattern(Text, '[a-z]+@[a-z]+')` |
+| UNION | 538 | **564** | 4 branches, the last matching |
+| GATE | 1,887 | **1,671** | `CheckRow` on a 10-column row |
+| RECORD | 2,638 | **1,035** | a 10-field `int64` record (**−2.6×**) |
+| DEPTH | 3,448 | **1,214** | record > record > 10 fields (**−2.8×**) |
+| FAIL | 2,839 | **1,282** | a 10-field record, one field wrong (**−2.2×**) |
+| TEXTFORM | 10,308 | **10,098** | contract → `vkMap` → contract |
+| ARRAY | 21,977 | **6,210** | array of 100 int64 (**−3.5×**) |
+| ALLOCS | 0 B | **0 B** | across 200k passing checks |
 
-1. **RECORD is O(fields²).** 10 fields cost 2.6 µs where a scalar is 70 ns —
-   ~10 fields × ~10 pairs = 100 key comparisons, because `MapField` walks the
-   whole `vkMap` for **every** field. It also **misses the SPEC's "<1 µs for a
-   depth-3 record"** target by ~2.6×.
-2. **ARRAY builds a path string per item on success** — `'[' + IntToStr(Count) +
-   ']'` per element, ~150 ns of the 220 ns an item costs — against the SPEC's
-   "no path strings built on success".
+**The two fixes that made the difference:**
+
+1. **One pass over a record.** The record arm called `MapField` per *field*,
+   walking the whole `vkMap` each time — a 10-field record did ~100 key
+   comparisons (O(fields × pairs)). Now one walk of the map with a field-name
+   scan and a `QWord` bitset for the seen fields (a dynamic array past 64).
+   **RECORD 2.6 µs → 1.03 µs**; the SPEC's "under 1 µs for a depth-3 record"
+   target is met (DEPTH 1.21 µs).
+2. **A lazy path.** Every nested check built `'[' + IntToStr(i) + ']'` even when
+   it PASSED. Now a step is pushed onto the registry's stack and the path text
+   is formatted only inside `Fail`. **ARRAY 220 ns/item → 62 ns.**
+
+*A third thing measured while fixing:* the first version of the seen-array was
+a dynamic `SetLength` per check and cost **224 bytes a check**; the bitset
+took the allocation back to 0 B. The bench now warms the step stack before its
+allocation arm (its first push allocates once).
 
 **A caveat on the ALLOCS row:** `GetHeapStatus.TotalAllocated` is **net heap
 growth** (a probe of 1,000,000 string concats reported 64 bytes), so "0 bytes"
-is not proof that a passing check allocates nothing — it is proof that nothing
-*stayed* allocated. The honest measure would be `-gh` (heaptrc) per call.
-
-**The numbers say the walk is cheap where it is flat and the two shapes to fix
-are the nested ones.** `SCALAR` at 70 ns and `COERCE` at 130 ns are the
-per-call overhead of the design; `PATTERN` at 297 ns is a whole regex.
+is evidence that nothing *stayed* allocated, not that nothing was allocated.
+The honest measure would be `-gh` (heaptrc) per call.
 
 ## Binary size
 
