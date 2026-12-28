@@ -320,6 +320,37 @@ $(RELEASE_BIN)/pg-bench: $(EXAMPLES)/pg_bench.pas $(LIB_SRCS)
 pg-bench-parse: $(RELEASE_BIN)/pg-bench
 > @$(RELEASE_BIN)/pg-bench parse 16 20000
 
+# THE PIPELINE, END TO END, on rows from a real Postgres:
+#   query -> contract gate IN -> the frame's in-place transform -> gate OUT -> JSON
+# Priced in ns per row (best of REPS). Uses the SAME private cluster as pg-bench.
+PIPELINE_BENCH_ROWS ?= 50000
+PIPELINE_BENCH_REPS ?= 5
+$(RELEASE_BIN)/pipeline-bench: $(EXAMPLES)/pipeline_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/work -Fu$(SRC)/config \
+>     -Fu$(SRC)/log -Fu$(SRC)/events -Fu$(SRC)/cluster -Fu$(SRC)/cache \
+>     -Fu$(SRC)/queue -Fu$(SRC)/validation -Fu$(SRC)/storage \
+>     -Fu$(SRC)/database $(TLS_LDFLAGS) -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/pipeline_bench.pas
+
+pipeline-bench: $(RELEASE_BIN)/pipeline-bench
+> @mkdir -p build/pgbench
+> @[ -f build/pgbench/pw ] || printf 'pencil\n' > build/pgbench/pw
+> @[ -d build/pgbench/data ] || $(PG_BIN)/initdb -D $(CURDIR)/build/pgbench/data \
+>     -U postgres --auth=scram-sha-256 --pwfile=build/pgbench/pw --no-sync \
+>     > build/pgbench/initdb.log 2>&1
+> @$(PG_BIN)/pg_ctl -D $(CURDIR)/build/pgbench/data stop -m immediate \
+>     > build/pgbench/stale.log 2>&1 || true
+> @$(PG_BIN)/pg_ctl -D $(CURDIR)/build/pgbench/data -l $(CURDIR)/build/pgbench/pg.log \
+>     -o "-p $(PG_BENCH_PORT) -k $(CURDIR)/build/pgbench -c listen_addresses=127.0.0.1 -c max_connections=200" \
+>     start > build/pgbench/ctl.log 2>&1
+> @$(PG_BIN)/pg_isready -h 127.0.0.1 -p $(PG_BENCH_PORT) > /dev/null
+> @$(RELEASE_BIN)/pipeline-bench 127.0.0.1 $(PG_BENCH_PORT) postgres pencil postgres \
+>     $(PIPELINE_BENCH_ROWS) $(PIPELINE_BENCH_REPS)
+> @$(PG_BIN)/pg_ctl -D $(CURDIR)/build/pgbench/data stop -m immediate \
+>     > build/pgbench/stop.log 2>&1 || true
+
 pg-bench: $(RELEASE_BIN)/pg-bench
 > @mkdir -p build/pgbench
 > @[ -f build/pgbench/pw ] || printf 'pencil\n' > build/pgbench/pw
