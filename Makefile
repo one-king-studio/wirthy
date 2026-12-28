@@ -474,6 +474,23 @@ bench: release
 >     scripts/scale_workers.sh scripts/logcost.sh
 > @scripts/bench_all.sh $(SCALE)
 
+# THE CROSS-RUNTIME COMPARABLE — ours against Go+Redis and Node+Redis on the
+# same two routes, on this machine, through the same client. Every other bench
+# here compares wirthy against itself, which answers "did we regress?" and not
+# "is this fast?". Run it when a figure needs an outside reference, not on
+# every pass.
+#
+# It starts its own Redis on 6399 and seeds the 1 KiB value Go and Node GET, so
+# it needs redis-server/redis-cli, wrk, and whichever of go/node you want to
+# compare against — a missing runtime is SKIPPED WITH A REASON.
+#
+# ONE ASYMMETRY, stated in the script and in docs/research/benchmarks.md: ours
+# reads an IN-PROCESS store, Go and Node cross loopback to Redis. That is the
+# deployment difference being priced, not a like-for-like speedup.
+compare-bench: release
+> @chmod +x scripts/compare/compare.sh
+> @scripts/compare/compare.sh
+
 
 $(DEBUG_BIN)/wirthy-server: $(APPS)/server/WirthyServer.lpr $(LIB_SRCS)
 > @mkdir -p $(DEBUG_BIN) $(DBGUNITS)
@@ -575,5 +592,6 @@ help:
 > @echo "Benchmarks (print numbers; they do not assert):"
 > @echo "  make poc [PORT=..]    concurrency sweep: 1k/5k/10k connections, RSS, rps"
 > @echo "  make bench [DUR=..]   request rate + buffered vs sendfile static files"
+> @echo "  make compare-bench    the cross-runtime comparable: ours vs Go+Redis vs Node+Redis"
 > @echo "  make mem-probe        per-connection memory: arena vs slab vs buffers"
 > @echo "  make buf-probe        read-buffer strategy comparison"

@@ -458,6 +458,27 @@ in-process store while Go/Node hit a separate Redis (the deployment difference
 being priced); Go used all 12 cores unless `GOMAXPROCS=1` is noted; RSS sampled
 every 50 ms (no kernel HWM column collected).
 
+**Reproduce:** `make compare-bench` — `scripts/compare/compare.sh` plus the two
+handlers in `scripts/compare/go-redis/` and `scripts/compare/node-redis/`. The
+script starts its own Redis on **6399**, seeds the 1 KiB `body:1024` value both
+handlers GET, runs all three stacks through `wrk -t2 -c50`, and samples RSS
+during each arm. `COMPARE_DUR=5` sets the per-arm duration; a stack whose
+runtime is absent is **SKIPPED WITH A REASON**, never reported as a zero.
+
+The handlers were moved here from `build/compare/` (where they were created on
+2026-12-19 and left untracked until 2026-12-28 — a `make clean` would have
+deleted the only cross-runtime comparable in the project). The Go one is run
+twice: `GOMAXPROCS=1` and the default (one OS thread per CPU — the arm that
+misled once into reading Go as 1.8× faster), so 12 threads are not compared
+against our 1.
+
+**Re-run 2026-12-28** (2 s arms, same machine, same shape): ours 1 worker
+91,956 `/health` / 76,850 `/cache`; ours 4 workers 207,390 / 205,980; Go
+`GOMAXPROCS=1` 66,566 / 32,938; Go default 154,683 / 77,031; Node 49,567 /
+43,457. The same ordering as the 2026-12-19 table. The script's `SETTLED_KB`
+column measures only the server it names, so the doc's Go+Redis / Node+Redis
+totals add the Redis process's 10.2 MB by hand.
+
 ## The queue (`make queue-bench`, 2026-12-22)
 
 `examples/queue_bench.pas` — loopback, ONE worker, one blocking socket client,
