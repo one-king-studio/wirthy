@@ -836,6 +836,19 @@ begin
   Result := ValueString(@Arena, string(Buf));
 end;
 
+{ One row of a frame as a vkMap - the shape CheckRow takes. }
+function FrameRowMap(F: TDataFrame; AIndex: Integer; AArena: PArena): TSerializable;
+var
+  C: Integer;
+begin
+  Result := ValueAggregate(vkMap);
+  for C := 0 to F.ColumnCount - 1 do
+  begin
+    ValueAppend(AArena, Result, ValueString(AArena, F.ColumnName(C)));
+    ValueAppend(AArena, Result, ValueCopy(AArena, F.Cell(C, AIndex)));
+  end;
+end;
+
 { THE PRODUCER, on the work pool: connect, query, gate the rows, transform,
   gate the transformed rows, encode to JSON. Everything but the socket round
   trip is ns-per-row work the contracts and the frame were priced for. }
@@ -903,19 +916,35 @@ begin
       FOut := FrameContractOf(Reg, ['id', 'name', 'amount', 'active', 'label'],
         [Reg.Int64, Reg.Text, Reg.Double, Reg.Bool, Reg.Text]);
 
-      { THE GATE, IN: every row's vkMap against the contract. A row that does
+      { THE GATE, IN: EVERY row's vkMap against the contract. A row that does
         not conform fails the request - the contract is the gate. }
       Cnt := 0;
       for I := 0 to F.RowCount - 1 do
       begin
-        Row := F.Row(I).Value('id');
-        if Row.Kind = vkNull then Continue;
+        Row := FrameRowMap(F, I, @A);
+        if not CheckRow(FIn, Row, Lim, ErrL) then
+        begin
+          Body := 'gate-in: a row does not conform to the contract';
+          App.FReactor.Post(Report);
+          Exit;
+        end;
         Inc(Cnt);
       end;
 
       W := F.Clone;
       try
         W.Filter(Keep.Keep).Derive('label', Lbl.LabelOf, ckText);
+        { THE GATE, OUT: the TRANSFORMED rows, against the SECOND contract. }
+        for I := 0 to W.RowCount - 1 do
+        begin
+          Row := FrameRowMap(W, I, @A);
+          if not CheckRow(FOut, Row, Lim, ErrL) then
+          begin
+            Body := 'gate-out: a transformed row does not conform';
+            App.FReactor.Post(Report);
+            Exit;
+          end;
+        end;
         Doc := W.ToSerializable(@A);
         SetLength(Buf, 1 shl 20);
         if JsonEncode(TJsonValue(Doc), @Buf[0], Length(Buf), N, JE) then
