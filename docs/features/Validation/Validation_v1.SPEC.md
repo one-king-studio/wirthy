@@ -1,7 +1,8 @@
 # Component Specification: Validation (contracts) v1
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
-**Status:** specced — no code.
+**Status:** done — implemented in `src/validation/Wirthy.Contract.pas` and
+`src/validation/Wirthy.Contract.Frame.pas`.
 **Unit:** `src/validation/Wirthy.Contract.pas` (index 11), beside no other wirthy
 library but `support`.
 
@@ -279,12 +280,19 @@ a contract stored beside a table — all the same value through
 
 ### The dataframe bridge (decision 2)
 
+**In its own unit**: `src/validation/Wirthy.Contract.Frame.pas` — the contract
+core passed decision 12's split threshold (2,542 lines).
+
 ```pascal
   { A FRAME CONTRACT: validation's own type, never a field of a TDataFrame.
     It is the shape of a result set - one contract per named column - and it
     answers the two things a frame needs: a kind for storage, a predicate for a
-    gate. }
+    gate.
+
+    IT CARRIES THE REGISTRY its contracts were built in: a compiled Pattern
+    lives in that registry's own list, so a check must run on the SAME one. }
   TFrameContract = record
+    Registry: TContractRegistry;
     Columns: array of TFrameColumn;
   end;
 
@@ -293,23 +301,44 @@ a contract stored beside a table — all the same value through
     Contract: TContract;
   end;
 
+  { Build a frame contract from parallel arrays - what a producer fills in. }
+  function FrameContractOf(AReg: TContractRegistry; const ANames: array of string;
+    const AContracts: array of TContract): TFrameContract;
+  function FrameColumnContract(const AFrame: TFrameContract;
+    const AName: string): TContract;
+
   { The storage label a frame's column would have. The contract does NOT own
-    the resulting TColumnKind; it maps to it (decision 2). }
+    the resulting TColumnKind; it maps to it (decision 2). Walks through a
+    refinement to its operand; an aggregate is ckAny. }
   function ColumnKindOf(const AC: TContract): TColumnKind;
 
-  { A predicate a TDataFrame can consume: SAME signature as TRowPredicate, so
-    the frame needs no change at all. One row matches when every column's
-    contract holds; failures go to the callback. }
+  { THE GATE: a frame contract turned into the frame's own TRowPredicate.
+    It is an OBJECT, not a bare function: TRowPredicate is `of object`, so a
+    function returning one would return a dangling Self. }
   type
     TRowContractReport = procedure(const AError: TContractError) of object;
-  function RowPredicateFor(const AFrame: TFrameContract;
-    const AReport: TRowContractReport): TRowPredicate;
+  TFrameGate = class
+    constructor Create(const AFrame: TFrameContract; const AReport: TRowContractReport);
+    function Match(const ARow: TRowView): Boolean;   { the TRowPredicate }
+  end;
 
   { A check of a whole value against a frame contract: an insert (before rows
-    are built) or an extract (after a value is read out). }
+    are built) or an extract (after a value is read out). A column the row
+    omits is a failure. }
   function CheckRow(const AFrame: TFrameContract; const ARow: TSerializable;
     const ALimits: TContractLimits; out AErrors: TContractErrors): Boolean;
 ```
+
+**Two implementations corrections to this section, made while building it:**
+
+1. **`RowPredicateFor(...): TRowPredicate` cannot be a bare function** —
+   `TRowPredicate` is `function(const ARow: TRowView): Boolean of object`, a
+   method pointer: it needs an object to point at. `TFrameGate` is that object
+   (`Gate := TFrameGate.Create(FC, report); F.Filter(Gate.Match); Gate.Free;`).
+2. **`TFrameContract` carries its `Registry`** — a compiled `Pattern` index is
+   per-registry (`FPatterns`), so a check on a fresh registry indexed into an
+   empty array (`ERangeError`). `CheckRow` and the gate check on
+   `AFrame.Registry`.
 
 ### What the operators mean (decision 5)
 
@@ -415,7 +444,7 @@ branch — a failure names the tag and the branch.
   `TJsonValue.IsRepresentable` is already the "what JSON can hold" predicate.
 - **`TJsonLimits`** — the shape of a bounded checker (decision 8 is its mirror).
 - **`TColumnKind`** — the frame's label; `ColumnKindOf` maps to it.
-- **`TRowPredicate`** — the frame's existing seam; `RowPredicateFor` returns one,
+- **`TRowPredicate`** — the frame's existing seam; `TFrameGate.Match` IS one,
   so **the frame is not edited at all** (decision 2).
 
 The genuinely new code is: the node arena, the constructors, the check, the
@@ -461,7 +490,7 @@ coercion is the library's own function per format.
 4. **Encode** — `CheckToSerializable` writes the errors into a `PArena` as
    `vkArray` of `vkMap` (`path`, `contract`, `rule`, `detail`) for `JsonEncode`.
 5. **Bridge** — `ColumnKindOf(C)` maps a contract to the frame's storage label;
-   `RowPredicateFor` produces a `TRowPredicate` that checks one row and reports
+   `TFrameGate.Match` is a `TRowPredicate` that checks one row and reports
    failures.
 6. **Coerce** — `Coerce(C, V, Arena, Limits, out AOut, out AErrors)` is a
    SECOND walk of the same tree that builds a value matching the contract
@@ -560,8 +589,8 @@ error.
 
 - [ ] **`ColumnKindOf`** maps a scalar contract to the frame's kind and an
       unsupported contract to `ckAny`.
-- [ ] **`RowPredicateFor`** feeds a `TDataFrame.Filter` and a `TStreamFrame`'s
-      batch: a matching row survives, a failing row is dropped and reported.
+- [ ] **`TFrameGate.Match`** feeds a `TDataFrame.Filter`: a matching row
+      survives, a failing row is dropped and reported.
 - [ ] **The database result**: a frame from the live Postgres cluster checked
       against a `TFrameContract` — a conforming result passes, a deliberately
       wrong contract fails with a path naming the column.

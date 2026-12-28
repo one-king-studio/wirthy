@@ -1,9 +1,16 @@
-# Implementation Plan: Validation (contracts) v1
+# Implementation Plan: Validation (contracts) v1 (DONE)
 
 **Related Specification:** `Validation_v1.SPEC.md`
 **Related Feature:** [FEATURE.md](FEATURE.md)
 
 ## Overview
+
+**DONE — 63/63 boxes, `make check` green at 1550 tests.** Two units and their
+tests: `src/validation/Wirthy.Contract.pas` (2,542 lines, `Wirthy.Contract.Test`
+52 tests) and `src/validation/Wirthy.Contract.Frame.pas` (the dataframe bridge,
+`Wirthy.Contract.Frame.Test` 5 tests), plus one live test in `tests/TestPgLive.pas`
+(`AQueryResultIsCheckedAgainstAFrameContract`), and `src/validation` is now a
+real library rather than a `.gitkeep`.
 
 Build `src/validation/Wirthy.Contract.pas` — the runtime contract library —
 test-first, one behaviour at a time. Pure over `Wirthy.Serializable`: no codec,
@@ -150,9 +157,11 @@ Each phase ends green on `make check`.
       `TRowPredicate` is `of object`, so it needs the gate object to point at.)
 - [x] **Test** / **Implement**: `CheckRow` on a row (`vkMap`) — the shape of a
       result set; a column the row omits is a failure
-- [ ] **Test**: the whole bridge in one test against a LIVE query (needs the
-      Postgres cluster) — a frame built from a query's rows, a `TFrameContract`,
-      a row that conforms and a row that does not
+- [x] **Test**: the whole bridge in one test against a LIVE query — a frame
+      built from a query's rows, a `TFrameContract`, a row that conforms and a
+      row that does not (`TPgLiveTest.AQueryResultIsCheckedAgainstAFrameContract`:
+      the kinds agree, `CheckRow` passes a real row and refuses a wrong contract,
+      and `TFrameGate.Match` through `TDataFrame.Filter` keeps one of two rows)
 
 ### Phase 11 — gate and close-out
 
@@ -243,3 +252,38 @@ not kinds).
 - **Not in v1**: coercion beyond formats (a decimal string to a number), a
   contract → SQL DDL, a contract → JSON Schema export, cross-field rules (a
   library-owned `TContractKind`, not a callback), a step budget for regex.
+
+## Landing notes — the divergences from the SPEC, as built
+
+Recorded because the SPEC is the contract and these are where the code (rightly)
+left it:
+
+1. **`RecordC`, not `Record`** — `record` is a reserved word in Pascal. The
+   constructor is `RecordC`. (Also in the SPEC's Contracts block.)
+2. **`TFrameGate` replaces the bare `RowPredicateFor`** — `TRowPredicate` is
+   `function(...): Boolean of object`, a method pointer, so a function returning
+   one would return a dangling `Self`. `TFrameGate.Create(FC, report)` /
+   `Gate.Match` / `Gate.Free` is the object. `F.Filter(Gate.Match)` with **no
+   change to `TDataFrame`** (decision 2).
+3. **`TFrameContract` carries its `Registry`** — a compiled `Pattern` index is
+   per-registry (`FPatterns`), so a check on a *fresh* registry indexed into an
+   empty array (`ERangeError`, caught by the bridge test). `CheckRow` and the
+   gate check on `AFrame.Registry`.
+4. **`JsonOf(sub)` is a separate constructor** — the SPEC's `Json` format with a
+   sub-contract is `JsonOf(ASub)` (the node has TWO children: the text operand
+   and the sub-contract). `Format(Text, 'Json')` is the parse-only case.
+5. **The bridge is its own unit** (`Wirthy.Contract.Frame.pas`) — the core
+   passed decision 12's split threshold (2,542 lines).
+
+Two FPC traps the build cost time on, worth carrying:
+
+- **`{$POINTERMATH ON}`** is required to index a typed pointer (`Kids[I]`).
+- **A class method named `Format` shadows `SysUtils.Format`** inside the class
+  body — qualify every RDI call. And **a narrow `case K of ctA..ctD:` over the
+  enum is a `-Sew` error** ("does not handle all possible cases") — use if/else.
+- **A Pascal `{ }` comment does not nest** — a JSON shape inside one ended it.
+
+The mutation checks (Phase 11) each failed a named test: `MaxLength` off by one;
+a `Union` reporting one branch; a path dropping the array index; a `Record`
+accepting a missing required field; a `Pattern` unanchored. All restored; only
+the tests were kept.
