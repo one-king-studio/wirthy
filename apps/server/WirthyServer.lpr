@@ -879,7 +879,7 @@ var
   JE: TJsonError;
   Buf: array of Byte;
   N: PtrUInt;
-  I, Cnt: Integer;
+  I: Integer;
   Sql: string;
 begin
   Status := 500;
@@ -927,7 +927,6 @@ begin
 
       { THE GATE, IN: EVERY row's vkMap against the contract. A row that does
         not conform fails the request - the contract is the gate. }
-      Cnt := 0;
       for I := 0 to F.RowCount - 1 do
       begin
         Row := FrameRowMap(F, I, @A);
@@ -937,7 +936,6 @@ begin
           App.FReactor.Post(Report);
           Exit;
         end;
-        Inc(Cnt);
       end;
 
       W := F.Clone;
@@ -970,7 +968,6 @@ begin
       finally
         W.Free;
       end;
-      if Cnt >= 0 then ;
     finally
       Lbl.Free;
       Keep.Free;
@@ -2051,6 +2048,29 @@ begin
     'path for the file sink, when log.sinks names it'));
   Config.Declare(DeclareString('log.mode', 'async',
     'async (fire and forget, the reactor default) or sync'));
+  { /pg. Declared, not flag-only: a setting known to the flags but not to the
+    store is a setting that silently differs depending on how the server was
+    started (the bug shape the store exists to remove). Now `--pg-*` is just the
+    override layer, so a config file or WIRTHY_PG_HOST works too. }
+  Config.Declare(DeclareString('pg.host', '',
+    'Postgres host for the /pg route; empty leaves the route unclaimed'));
+  Config.Declare(DeclareInt('pg.port', 5432, 'Postgres port'));
+  Config.Declare(DeclareString('pg.user', 'postgres', 'Postgres user'));
+  Config.Declare(DeclareString('pg.pass', '', 'Postgres password'));
+  Config.Declare(DeclareString('pg.db', 'postgres', 'Postgres database'));
+  Config.Declare(DeclareInt('pg.rows', 5000,
+    'rows the /pg query generates'));
+  { TEXT, not DeclareInt: the store's integer kind is 32-bit and a TTL is a
+    millisecond deadline held as Int64 (the flag used StrToInt64Def before this
+    was declared). Declaring it as an integer would start REFUSING values like
+    --pg-ttl 6000000000 that used to work. Parsed and checked at read-back, so
+    a bad value is still a one-line exit-2 refusal. }
+  Config.Declare(DeclareString('pg.ttl-ms', '0',
+    'deadline in ms for a cached /pg value; 0 means never'));
+  { THE SAME, for /cached-slow: it was flag-only too. Benchmark knob (a TTL so
+    the key re-expires under load), but a setting is a setting. }
+  Config.Declare(DeclareString('cached.ttl-ms', '0',
+    'deadline in ms for a cached /cached-slow value; 0 means never'));
   try
     Config.LoadFile(ConfigPath);
   except
@@ -2131,42 +2151,42 @@ begin
         later one is a hit, so an HTTP row cannot price the gate at all. A short
         TTL re-expires the key UNDER LOAD, which is the realistic stampede. }
       Inc(I);
-      CachedTtlMs := StrToInt64Def(ParamStr(I), 0);
+      Config.SetOverride('cached.ttl-ms', ParamStr(I));
     end
     else if (Arg = '--pg-host') and (I < ParamCount) then
     begin
       Inc(I);
-      PgHost := ParamStr(I);
+      Config.SetOverride('pg.host', ParamStr(I));
     end
     else if (Arg = '--pg-port') and (I < ParamCount) then
     begin
       Inc(I);
-      PgPort := Word(StrToIntDef(ParamStr(I), 5432));
+      Config.SetOverride('pg.port', ParamStr(I));
     end
     else if (Arg = '--pg-user') and (I < ParamCount) then
     begin
       Inc(I);
-      PgUser := ParamStr(I);
+      Config.SetOverride('pg.user', ParamStr(I));
     end
     else if (Arg = '--pg-pass') and (I < ParamCount) then
     begin
       Inc(I);
-      PgPass := ParamStr(I);
+      Config.SetOverride('pg.pass', ParamStr(I));
     end
     else if (Arg = '--pg-db') and (I < ParamCount) then
     begin
       Inc(I);
-      PgDb := ParamStr(I);
+      Config.SetOverride('pg.db', ParamStr(I));
     end
     else if (Arg = '--pg-rows') and (I < ParamCount) then
     begin
       Inc(I);
-      PgRows := StrToIntDef(ParamStr(I), 5000);
+      Config.SetOverride('pg.rows', ParamStr(I));
     end
     else if (Arg = '--pg-ttl') and (I < ParamCount) then
     begin
       Inc(I);
-      PgTtlMs := StrToInt64Def(ParamStr(I), 0);
+      Config.SetOverride('pg.ttl-ms', ParamStr(I));
     end
     else if Arg = '--no-cache' then
     begin
@@ -2299,6 +2319,20 @@ begin
     Workers := Config.AsInteger('server.workers');
     DemoFile := Config.AsString('server.file');
     SlowMs := Config.AsInteger('server.slow-ms');
+    { /pg, now resolved from the store like every other setting: the flags above
+      are only its override layer. }
+    PgHost := Config.AsString('pg.host');
+    PgPort := Word(Config.AsInteger('pg.port'));
+    PgUser := Config.AsString('pg.user');
+    PgPass := Config.AsString('pg.pass');
+    PgDb := Config.AsString('pg.db');
+    PgRows := Config.AsInteger('pg.rows');
+    if not TryStrToInt64(Config.AsString('pg.ttl-ms'), PgTtlMs) then
+      raise Exception.Create(
+        'ConfigStore: "pg.ttl-ms" is not an integer');
+    if not TryStrToInt64(Config.AsString('cached.ttl-ms'), CachedTtlMs) then
+      raise Exception.Create(
+        'ConfigStore: "cached.ttl-ms" is not an integer');
   except
     on E: Exception do
     begin

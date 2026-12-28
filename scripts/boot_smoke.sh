@@ -245,4 +245,31 @@ if grep -qiE "unhandled exception|stack trace|Runtime error" "$TLSLOG" 2>/dev/nu
 fi
 rm -f "$TLSLOG" "$TLSOUT"
 
-echo "boot-smoke ok (workers=$WORKERS, /health 200 twice, /json and /config.toml wired, https 200, clean exit)"
+# THE SETTINGS ARE DECLARED IN THE STORE, not flag-only. A setting the flags know
+# and the store does not is one that silently differs by how the server was
+# started (the bug shape the store exists to remove): it cannot come from a
+# config file or WIRTHY_* environment, and a bad value is quietly defaulted
+# instead of refused. `--pg-rows` used to do exactly that (`StrToIntDef(...,
+# 5000)` — garbage became 5000). Now the store refuses it at boot with a
+# one-line exit 2 that NAMES THE KEY — which is the visible proof it is declared.
+PGERR=$(mktemp)
+set +e
+"$SERVER" --port "$((PORT + 2))" --pg-rows notanumber --once-ms 200 \
+  >/dev/null 2>"$PGERR"
+PGRC=$?
+set -e
+if [ "$PGRC" != "2" ]; then
+  echo "boot-smoke: --pg-rows notanumber exited $PGRC, expected 2 (a declared" \
+       "setting refuses a bad value at boot)" >&2
+  cat "$PGERR" >&2
+  rm -f "$PGERR"
+  exit 1
+fi
+if ! grep -q 'pg.rows' "$PGERR" 2>/dev/null; then
+  echo "boot-smoke: the refusal did not name pg.rows: $(cat "$PGERR")" >&2
+  rm -f "$PGERR"
+  exit 1
+fi
+rm -f "$PGERR"
+
+echo "boot-smoke ok (workers=$WORKERS, /health 200 twice, /json and /config.toml wired, https 200, pg settings declared in the store, clean exit)"
