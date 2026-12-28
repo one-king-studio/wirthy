@@ -29,6 +29,8 @@ type
       const AKey2: string; const AVal2: TSerializable): TSerializable;
     { The text of a string-shaped value, for reading a coerced map back. }
     function TextOf(const AValue: TSerializable): string;
+    { The text of a map's named field (for the text-form assertions). }
+    function MapText(const AMap: TSerializable; const AName: string): string;
   protected
     procedure SetUp; override;
     procedure TearDown; override;
@@ -89,6 +91,14 @@ type
     procedure CoerceJsonParsesToTheValueItsSubContractDescribes;
     procedure CoerceUnionTriesBranchesInOrder;
     procedure CoerceARefinementThenChecksIt;
+
+    { ---- the contract as data: its TEXT form (decision 14) ---- }
+    procedure EveryLeafKindRoundTripsThroughTheTextForm;
+    procedure ANestedRecordWithUnionAndPatternRoundTrips;
+    procedure ARefTravelsAsANameAndResolvesAfterDefine;
+    procedure AnUnknownKindFailsTheParse;
+    procedure ABadRegexFailsTheParseNotTheCheck;
+    procedure AMissingParameterFailsTheParse;
 
     { ---- the error list ---- }
     procedure CheckReportsPathContractRuleAndDetail;
@@ -853,6 +863,189 @@ begin
       FReg.Coerce(C, Txt('2'), @A, FLim, OutV, E));
     AssertTrue('20 is fine', FReg.Coerce(C, Txt('20'), @A, FLim, OutV, E));
     AssertEquals('and coerced', Int64(20), OutV.Int64Val);
+  finally
+    A.Done;
+  end;
+end;
+
+{ Read a map field's text, for asserting the serialized shape. }
+function TContractTest.MapText(const AMap: TSerializable; const AName: string): string;
+var
+  St: PSerializableChunk;
+  Idx: Integer;
+  Key, Val: TSerializable;
+begin
+  Result := '';
+  St := nil; Idx := 0;
+  while ValueNext(AMap, St, Idx, Key) do
+  begin
+    if not ValueNext(AMap, St, Idx, Val) then
+      Break;
+    if (TextOf(Key) = AName) and ValueIsStringKind(Val.Kind) then
+      Exit(TextOf(Val));
+  end;
+end;
+
+procedure TContractTest.EveryLeafKindRoundTripsThroughTheTextForm;
+var
+  C, Back: TContract;
+  V: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+begin
+  A.Init(1 shl 16, False);
+  try
+    { each leaf kind: serialize, parse, and the contract behaves the same }
+    C := FReg.Int64;
+    V := ContractToSerializable(C, @A);
+    AssertEquals('the kind name is int64', 'int64', MapText(V, 'kind'));
+    AssertTrue('parses back', ContractFromSerializable(FReg, V, FLim, Back, E));
+    AssertEquals('and it is the same kind', Ord(ctInt64), Ord(Back.Kind));
+
+    C := FReg.Text;
+    V := ContractToSerializable(C, @A);
+    AssertTrue('text parses back', ContractFromSerializable(FReg, V, FLim, Back, E));
+    AssertEquals('and it is text', Ord(ctText), Ord(Back.Kind));
+
+    C := FReg.Bool;
+    V := ContractToSerializable(C, @A);
+    AssertTrue('bool parses back', ContractFromSerializable(FReg, V, FLim, Back, E));
+    AssertTrue('a bool matches', FReg.Check(Back, ValueBool(True), FLim, E));
+    AssertFalse('and an int64 does not', FReg.Check(Back, ValueInt64(1), FLim, E));
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.ANestedRecordWithUnionAndPatternRoundTrips;
+var
+  C, Back: TContract;
+  V, Row: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+begin
+  A.Init(1 shl 16, False);
+  try
+    { a record: id int64, kind union(int64|text), email pattern }
+    C := FReg.RecordC([
+      Field('id', FReg.Int64),
+      Field('kind', FReg.Union([FReg.Int64, FReg.Text])),
+      Field('email', FReg.Pattern(FReg.Text, '[a-z]+@[a-z]+'))]);
+    V := ContractToSerializable(C, @A);
+    AssertTrue('the nested contract parses back',
+      ContractFromSerializable(FReg, V, FLim, Back, E));
+
+    Row := ValueAggregate(vkMap);
+    ValueAppend(@FArena, Row, Txt('id')); ValueAppend(@FArena, Row, ValueInt64(7));
+    ValueAppend(@FArena, Row, Txt('kind')); ValueAppend(@FArena, Row, Txt('cat'));
+    ValueAppend(@FArena, Row, Txt('email')); ValueAppend(@FArena, Row, Txt('a@b'));
+    AssertTrue('the round-tripped record accepts a conforming row',
+      FReg.Check(Back, Row, FLim, E));
+
+    Row := ValueAggregate(vkMap);
+    ValueAppend(@FArena, Row, Txt('id')); ValueAppend(@FArena, Row, ValueInt64(7));
+    ValueAppend(@FArena, Row, Txt('kind')); ValueAppend(@FArena, Row, Txt('cat'));
+    ValueAppend(@FArena, Row, Txt('email')); ValueAppend(@FArena, Row, Txt('nope'));
+    AssertFalse('and refuses a pattern violation',
+      FReg.Check(Back, Row, FLim, E));
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.ARefTravelsAsANameAndResolvesAfterDefine;
+var
+  C, Back: TContract;
+  V: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+begin
+  A.Init(1 shl 16, False);
+  try
+    C := FReg.Ref('item');
+    V := ContractToSerializable(C, @A);
+    AssertEquals('the ref travels as a name', 'item', MapText(V, 'name'));
+    AssertTrue('it parses before the target exists',
+      ContractFromSerializable(FReg, V, FLim, Back, E));
+    { a Ref to an undefined name FAILS a check (it is ctNever) - not a crash }
+    AssertFalse('an undefined ref fails the check',
+      FReg.Check(Back, ValueInt64(1), FLim, E));
+
+    FReg.Define('item', FReg.Int64);
+    AssertTrue('and resolves once Defined', FReg.Check(Back, ValueInt64(1), FLim, E));
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.AnUnknownKindFailsTheParse;
+var
+  V: TSerializable;
+  C: TContract;
+  E: TContractErrors;
+  A: TArena;
+begin
+  A.Init(1 shl 16, False);
+  try
+    V := ValueAggregate(vkMap);
+    ValueAppend(@A, V, ValueString(@A, 'kind'));
+    ValueAppend(@A, V, ValueString(@A, 'nonsense'));
+    AssertFalse('an unknown kind fails the parse',
+      ContractFromSerializable(FReg, V, FLim, C, E));
+    AssertTrue('and it reported', Length(E) > 0);
+    AssertTrue('the detail names the kind', Pos('nonsense', E[0].Detail) > 0);
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.ABadRegexFailsTheParseNotTheCheck;
+var
+  Pat, OfC, V: TSerializable;
+  C: TContract;
+  E: TContractErrors;
+  A: TArena;
+begin
+  A.Init(1 shl 16, False);
+  try
+    { a pattern contract whose regex is an unclosed character class - the
+      serialized map is: kind=pattern, of=text, regex='['. (No nested braces in
+      a Pascal comment: braces do not nest.) }
+    Pat := ValueAggregate(vkMap);
+    ValueAppend(@A, Pat, ValueString(@A, 'kind'));
+    ValueAppend(@A, Pat, ValueString(@A, 'pattern'));
+    OfC := ValueAggregate(vkMap);
+    ValueAppend(@A, OfC, ValueString(@A, 'kind'));
+    ValueAppend(@A, OfC, ValueString(@A, 'text'));
+    ValueAppend(@A, Pat, ValueString(@A, 'of'));
+    ValueAppend(@A, Pat, OfC);
+    ValueAppend(@A, Pat, ValueString(@A, 'regex'));
+    ValueAppend(@A, Pat, ValueString(@A, '['));
+    V := Pat;
+    AssertFalse('a bad regex fails the PARSE (not the check)',
+      ContractFromSerializable(FReg, V, FLim, C, E));
+    AssertTrue('and it reported', Length(E) > 0);
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.AMissingParameterFailsTheParse;
+var
+  V: TSerializable;
+  C: TContract;
+  E: TContractErrors;
+  A: TArena;
+begin
+  A.Init(1 shl 16, False);
+  try
+    { an array with no "of" }
+    V := ValueAggregate(vkMap);
+    ValueAppend(@A, V, ValueString(@A, 'kind'));
+    ValueAppend(@A, V, ValueString(@A, 'array'));
+    AssertFalse('an array with no "of" fails the parse',
+      ContractFromSerializable(FReg, V, FLim, C, E));
+    AssertTrue('and it reported', Length(E) > 0);
   finally
     A.Done;
   end;

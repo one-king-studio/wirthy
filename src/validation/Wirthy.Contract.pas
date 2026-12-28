@@ -219,6 +219,25 @@ function ContractKindName(AKind: TContractKind): string;
 { Deep equality of two values: kind AND content, recursively. }
 function ValueEqual(const A, B: TSerializable): Boolean;
 
+{ ---- the TEXT FORM (SPEC decision 14) ----
+
+  A contract as data: a vkMap carrying its kind, its parameters and its
+  children, so JsonEncode makes a document of it and a contract can be stored,
+  sent, or read from a config file. Every kind round-trips.
+
+  A Ref travels as a NAME (so a recursive type is expressible before its target
+  exists); a bad regex FAILS the parse; no code ever travels in the text. }
+
+{ A contract -> a TSerializable (a vkMap) in AArena. }
+function ContractToSerializable(const AC: TContract; AArena: PArena): TSerializable;
+
+{ A TSerializable (a vkMap) -> a contract in AReg. False with an error list when
+  the value is not a contract (an unknown kind, a missing parameter, a bad
+  regex). Bounded by ALimits. }
+function ContractFromSerializable(AReg: TContractRegistry;
+  const ASerializable: TSerializable; const ALimits: TContractLimits;
+  out AContract: TContract; out AErrors: TContractErrors): Boolean;
+
 implementation
 
 function DefaultContractLimits: TContractLimits;
@@ -2017,6 +2036,507 @@ begin
   P := nil;
   AOut := AValue;
   Result := CoerceAt(AC, AValue, AArena, P, '', 0, ALimits, AOut, AErrors);
+end;
+
+{ ================= the TEXT FORM (SPEC decision 14) ================= }
+
+function ContractToSerializable(const AC: TContract; AArena: PArena): TSerializable;
+var
+  N: PContractNode;
+  I: Integer;
+  Arr, Row: TSerializable;
+begin
+  Result := ValueAggregate(vkMap);
+  ValueAppend(AArena, Result, ValueString(AArena, 'kind'));
+  ValueAppend(AArena, Result, ValueString(AArena, ContractKindName(AC.Kind)));
+  N := AC.Node;
+
+  case AC.Kind of
+    ctAny, ctNull, ctNever, ctBool, ctInt64, ctDouble, ctText, ctBytes:
+      ; { a leaf: the kind is the whole contract }
+
+    ctLiteral: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'value'));
+      ValueAppend(AArena, Result, ValueCopy(AArena, N^.Lit));
+    end;
+
+    ctEnum: begin
+      Arr := ValueAggregate(vkArray);
+      for I := 0 to N^.Count - 1 do
+        ValueAppend(AArena, Arr, ValueCopy(AArena, N^.Kids[I].Node^.Lit));
+      ValueAppend(AArena, Result, ValueString(AArena, 'values'));
+      ValueAppend(AArena, Result, Arr);
+    end;
+
+    ctArray: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'of'));
+      ValueAppend(AArena, Result, ContractToSerializable(N^.Kids^, AArena));
+    end;
+
+    ctTuple: begin
+      Arr := ValueAggregate(vkArray);
+      for I := 0 to N^.Count - 1 do
+        ValueAppend(AArena, Arr, ContractToSerializable(N^.Kids[I], AArena));
+      ValueAppend(AArena, Result, ValueString(AArena, 'items'));
+      ValueAppend(AArena, Result, Arr);
+    end;
+
+    ctRecord: begin
+      Arr := ValueAggregate(vkArray);
+      for I := 0 to N^.Count - 1 do
+      begin
+        Row := ValueAggregate(vkMap);
+        ValueAppend(AArena, Row, ValueString(AArena, 'name'));
+        ValueAppend(AArena, Row, ValueString(AArena, NodeStr(N^.Kids[I].Node)));
+        ValueAppend(AArena, Row, ValueString(AArena, 'contract'));
+        ValueAppend(AArena, Row, ContractToSerializable(N^.Kids[I].Node^.Kids^, AArena));
+        ValueAppend(AArena, Arr, Row);
+      end;
+      ValueAppend(AArena, Result, ValueString(AArena, 'fields'));
+      ValueAppend(AArena, Result, Arr);
+    end;
+
+    ctMap: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'keys'));
+      ValueAppend(AArena, Result, ContractToSerializable(N^.Kids[0], AArena));
+      ValueAppend(AArena, Result, ValueString(AArena, 'values'));
+      ValueAppend(AArena, Result, ContractToSerializable(N^.Kids[1], AArena));
+    end;
+
+    ctUnion, ctIntersect: begin
+      Arr := ValueAggregate(vkArray);
+      for I := 0 to N^.Count - 1 do
+        ValueAppend(AArena, Arr, ContractToSerializable(N^.Kids[I], AArena));
+      ValueAppend(AArena, Result, ValueString(AArena, 'branches'));
+      ValueAppend(AArena, Result, Arr);
+    end;
+
+    ctComplement: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'of'));
+      ValueAppend(AArena, Result, ContractToSerializable(N^.Kids^, AArena));
+    end;
+
+    ctDiscriminated: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'tag'));
+      ValueAppend(AArena, Result, ValueString(AArena, NodeStr(N)));
+      Arr := ValueAggregate(vkArray);
+      for I := 0 to N^.Count - 1 do
+        ValueAppend(AArena, Arr, ContractToSerializable(N^.Kids[I], AArena));
+      ValueAppend(AArena, Result, ValueString(AArena, 'branches'));
+      ValueAppend(AArena, Result, Arr);
+    end;
+
+    ctRef: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'name'));
+      ValueAppend(AArena, Result, ValueString(AArena, NodeStr(N)));
+    end;
+
+    ctMin, ctMax, ctMinLength, ctMaxLength: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'of'));
+      ValueAppend(AArena, Result, ContractToSerializable(N^.Kids^, AArena));
+      ValueAppend(AArena, Result, ValueString(AArena, 'value'));
+      ValueAppend(AArena, Result, ValueInt64(N^.IntVal));
+    end;
+
+    ctFormat: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'of'));
+      ValueAppend(AArena, Result, ContractToSerializable(N^.Kids[0], AArena));
+      ValueAppend(AArena, Result, ValueString(AArena, 'name'));
+      ValueAppend(AArena, Result, ValueString(AArena, NodeStr(N)));
+      if N^.Count = 2 then
+      begin
+        { the Json sub-contract }
+        ValueAppend(AArena, Result, ValueString(AArena, 'sub'));
+        ValueAppend(AArena, Result, ContractToSerializable(N^.Kids[1], AArena));
+      end;
+    end;
+
+    ctPattern: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'of'));
+      ValueAppend(AArena, Result, ContractToSerializable(N^.Kids^, AArena));
+      ValueAppend(AArena, Result, ValueString(AArena, 'regex'));
+      ValueAppend(AArena, Result, ValueString(AArena, NodeStr(N)));
+    end;
+
+    ctOptional, ctNullable: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'of'));
+      ValueAppend(AArena, Result, ContractToSerializable(N^.Kids^, AArena));
+    end;
+
+    ctDefault: begin
+      ValueAppend(AArena, Result, ValueString(AArena, 'of'));
+      ValueAppend(AArena, Result, ContractToSerializable(N^.Kids^, AArena));
+      ValueAppend(AArena, Result, ValueString(AArena, 'value'));
+      ValueAppend(AArena, Result, ValueCopy(AArena, N^.Lit));
+    end;
+  end;
+end;
+
+{ ---- the parse ---- }
+
+function KindFromName(const AName: string; out AKind: TContractKind): Boolean;
+begin
+  Result := True;
+  if AName = 'any' then AKind := ctAny
+  else if AName = 'null' then AKind := ctNull
+  else if AName = 'never' then AKind := ctNever
+  else if AName = 'bool' then AKind := ctBool
+  else if AName = 'int64' then AKind := ctInt64
+  else if AName = 'double' then AKind := ctDouble
+  else if AName = 'text' then AKind := ctText
+  else if AName = 'bytes' then AKind := ctBytes
+  else if AName = 'literal' then AKind := ctLiteral
+  else if AName = 'enum' then AKind := ctEnum
+  else if AName = 'array' then AKind := ctArray
+  else if AName = 'tuple' then AKind := ctTuple
+  else if AName = 'record' then AKind := ctRecord
+  else if AName = 'map' then AKind := ctMap
+  else if AName = 'union' then AKind := ctUnion
+  else if AName = 'intersect' then AKind := ctIntersect
+  else if AName = 'complement' then AKind := ctComplement
+  else if AName = 'discriminated' then AKind := ctDiscriminated
+  else if AName = 'ref' then AKind := ctRef
+  else if AName = 'min' then AKind := ctMin
+  else if AName = 'max' then AKind := ctMax
+  else if AName = 'minlength' then AKind := ctMinLength
+  else if AName = 'maxlength' then AKind := ctMaxLength
+  else if AName = 'format' then AKind := ctFormat
+  else if AName = 'pattern' then AKind := ctPattern
+  else if AName = 'optional' then AKind := ctOptional
+  else if AName = 'nullable' then AKind := ctNullable
+  else if AName = 'default' then AKind := ctDefault
+  else
+    Result := False;
+end;
+
+procedure ParseFail(var AErrors: TContractErrors; const ADetail: string);
+var
+  N: Integer;
+begin
+  N := Length(AErrors);
+  SetLength(AErrors, N + 1);
+  AErrors[N].Path := nil;
+  AErrors[N].Contract := '';
+  AErrors[N].Rule := 'contract';
+  AErrors[N].Detail := ADetail;
+end;
+
+function ParseContract(AReg: TContractRegistry; const AVal: TSerializable;
+  const ALimits: TContractLimits; ADepth: Integer;
+  out AC: TContract; var AErrors: TContractErrors): Boolean;
+var
+  KindName: string;
+  K: TContractKind;
+  V, V1, V2: TSerializable;
+  Vals: array of TSerializable;
+  C1: TContract;
+  Kids: array of TContract;
+  Fields: array of TContractField;
+  St: PSerializableChunk;
+  Idx: Integer;
+  Item: TSerializable;
+begin
+  Result := False;
+  AC.Kind := ctNever;
+  AC.Node := nil;
+
+  if ADepth > ALimits.MaxDepth then
+  begin
+    ParseFail(AErrors, 'contract nesting deeper than MaxDepth');
+    Exit;
+  end;
+  if AVal.Kind <> vkMap then
+  begin
+    ParseFail(AErrors, 'a contract must be a map, got ' + ValueKindName(AVal.Kind));
+    Exit;
+  end;
+  if (not MapField(AVal, 'kind', V)) or (not ValueIsStringKind(V.Kind)) then
+  begin
+    ParseFail(AErrors, 'a contract needs a text "kind"');
+    Exit;
+  end;
+  KindName := ValueTextOf(V);
+  if not KindFromName(KindName, K) then
+  begin
+    ParseFail(AErrors, 'unknown contract kind ''' + KindName + '''');
+    Exit;
+  end;
+
+  case K of
+    ctAny: AC := AReg.Any;
+    ctNull: AC := AReg.Null;
+    ctNever: AC := AReg.Never;
+    ctBool: AC := AReg.Bool;
+    ctInt64: AC := AReg.Int64;
+    ctDouble: AC := AReg.Double;
+    ctText: AC := AReg.Text;
+    ctBytes: AC := AReg.Bytes;
+
+    ctLiteral: begin
+      if not MapField(AVal, 'value', V) then
+      begin
+        ParseFail(AErrors, 'a literal contract needs a "value"');
+        Exit;
+      end;
+      AC := AReg.Literal(V);
+    end;
+
+    ctEnum: begin
+      if (not MapField(AVal, 'values', V)) or (V.Kind <> vkArray) then
+      begin
+        ParseFail(AErrors, 'an enum contract needs a "values" array');
+        Exit;
+      end;
+      Vals := nil;
+      St := nil; Idx := 0;
+      while ValueNext(V, St, Idx, Item) do
+      begin
+        SetLength(Vals, Length(Vals) + 1);
+        { Enum COPIES each value into the registry's arena, so the item may
+          point into the caller's arena and die afterwards. }
+        Vals[High(Vals)] := Item;
+      end;
+      if Length(Vals) = 0 then
+      begin
+        ParseFail(AErrors, 'an enum contract needs at least one value');
+        Exit;
+      end;
+      AC := AReg.Enum(Vals);
+    end;
+
+    ctArray, ctComplement, ctOptional, ctNullable: begin
+      if not MapField(AVal, 'of', V) then
+      begin
+        ParseFail(AErrors, 'a ''' + KindName + ''' contract needs an "of"');
+        Exit;
+      end;
+      if not ParseContract(AReg, V, ALimits, ADepth + 1, C1, AErrors) then
+        Exit;
+      { if/else, not `case`: K is a TContractKind and -Sew wants EVERY arm of
+        the enum in a case, which this narrow arm cannot honestly claim. }
+      if K = ctArray then
+        AC := AReg.ArrayOf(C1)
+      else if K = ctComplement then
+        AC := AReg.Complement(C1)
+      else if K = ctOptional then
+        AC := AReg.Optional(C1)
+      else
+        AC := AReg.Nullable(C1);
+    end;
+
+    ctTuple: begin
+      if (not MapField(AVal, 'items', V)) or (V.Kind <> vkArray) then
+      begin
+        ParseFail(AErrors, 'a tuple contract needs an "items" array');
+        Exit;
+      end;
+      Kids := nil;
+      St := nil; Idx := 0;
+      while ValueNext(V, St, Idx, Item) do
+      begin
+        if not ParseContract(AReg, Item, ALimits, ADepth + 1, C1, AErrors) then
+          Exit;
+        SetLength(Kids, Length(Kids) + 1);
+        Kids[High(Kids)] := C1;
+      end;
+      if Length(Kids) = 0 then
+      begin
+        ParseFail(AErrors, 'a tuple contract needs at least one item');
+        Exit;
+      end;
+      AC := AReg.Tuple(Kids);
+    end;
+
+    ctRecord: begin
+      if (not MapField(AVal, 'fields', V)) or (V.Kind <> vkArray) then
+      begin
+        ParseFail(AErrors, 'a record contract needs a "fields" array');
+        Exit;
+      end;
+      Fields := nil;
+      St := nil; Idx := 0;
+      while ValueNext(V, St, Idx, Item) do
+      begin
+        if (Item.Kind <> vkMap) or (not MapField(Item, 'name', V1)) or
+           (not ValueIsStringKind(V1.Kind)) or (not MapField(Item, 'contract', V2)) then
+        begin
+          ParseFail(AErrors, 'a record field needs a "name" and a "contract"');
+          Exit;
+        end;
+        if not ParseContract(AReg, V2, ALimits, ADepth + 1, C1, AErrors) then
+          Exit;
+        SetLength(Fields, Length(Fields) + 1);
+        Fields[High(Fields)].Name := ValueTextOf(V1);
+        Fields[High(Fields)].Contract := C1;
+      end;
+      if Length(Fields) = 0 then
+      begin
+        ParseFail(AErrors, 'a record contract needs at least one field');
+        Exit;
+      end;
+      AC := AReg.RecordC(Fields);
+    end;
+
+    ctMap: begin
+      if (not MapField(AVal, 'keys', V1)) or (not MapField(AVal, 'values', V2)) then
+      begin
+        ParseFail(AErrors, 'a map contract needs a "keys" and a "values"');
+        Exit;
+      end;
+      if not ParseContract(AReg, V1, ALimits, ADepth + 1, C1, AErrors) then
+        Exit;
+      if not ParseContract(AReg, V2, ALimits, ADepth + 1, AC, AErrors) then
+        Exit;
+      AC := AReg.MapOf(C1, AC);
+    end;
+
+    ctUnion, ctIntersect: begin
+      if (not MapField(AVal, 'branches', V)) or (V.Kind <> vkArray) then
+      begin
+        ParseFail(AErrors, 'a ''' + KindName + ''' contract needs a "branches" array');
+        Exit;
+      end;
+      Kids := nil;
+      St := nil; Idx := 0;
+      while ValueNext(V, St, Idx, Item) do
+      begin
+        if not ParseContract(AReg, Item, ALimits, ADepth + 1, C1, AErrors) then
+          Exit;
+        SetLength(Kids, Length(Kids) + 1);
+        Kids[High(Kids)] := C1;
+      end;
+      if Length(Kids) = 0 then
+      begin
+        ParseFail(AErrors, 'a ''' + KindName + ''' contract needs at least one branch');
+        Exit;
+      end;
+      if K = ctUnion then
+        AC := AReg.Union(Kids)
+      else
+        AC := AReg.Intersect(Kids);
+    end;
+
+    ctDiscriminated: begin
+      if (not MapField(AVal, 'tag', V1)) or (not ValueIsStringKind(V1.Kind)) or
+         (not MapField(AVal, 'branches', V)) or (V.Kind <> vkArray) then
+      begin
+        ParseFail(AErrors, 'a discriminated contract needs a "tag" and a "branches"');
+        Exit;
+      end;
+      Kids := nil;
+      St := nil; Idx := 0;
+      while ValueNext(V, St, Idx, Item) do
+      begin
+        if not ParseContract(AReg, Item, ALimits, ADepth + 1, C1, AErrors) then
+          Exit;
+        SetLength(Kids, Length(Kids) + 1);
+        Kids[High(Kids)] := C1;
+      end;
+      if Length(Kids) = 0 then
+      begin
+        ParseFail(AErrors, 'a discriminated contract needs at least one branch');
+        Exit;
+      end;
+      AC := AReg.Discriminated(ValueTextOf(V1), Kids);
+    end;
+
+    ctRef: begin
+      if (not MapField(AVal, 'name', V1)) or (not ValueIsStringKind(V1.Kind)) then
+      begin
+        ParseFail(AErrors, 'a ref contract needs a "name"');
+        Exit;
+      end;
+      AC := AReg.Ref(ValueTextOf(V1));
+    end;
+
+    ctMin, ctMax, ctMinLength, ctMaxLength: begin
+      if (not MapField(AVal, 'of', V)) or (not MapField(AVal, 'value', V1)) or
+         (V1.Kind <> vkInt64) then
+      begin
+        ParseFail(AErrors, 'a ''' + KindName + ''' contract needs an "of" and an int "value"');
+        Exit;
+      end;
+      if not ParseContract(AReg, V, ALimits, ADepth + 1, C1, AErrors) then
+        Exit;
+      if K = ctMin then
+        AC := AReg.Min(C1, V1.Int64Val)
+      else if K = ctMax then
+        AC := AReg.Max(C1, V1.Int64Val)
+      else if K = ctMinLength then
+        AC := AReg.MinLength(C1, V1.Int64Val)
+      else
+        AC := AReg.MaxLength(C1, V1.Int64Val);
+    end;
+
+    ctFormat: begin
+      if (not MapField(AVal, 'of', V)) or (not MapField(AVal, 'name', V1)) or
+         (not ValueIsStringKind(V1.Kind)) then
+      begin
+        ParseFail(AErrors, 'a format contract needs an "of" and a "name"');
+        Exit;
+      end;
+      if not ParseContract(AReg, V, ALimits, ADepth + 1, C1, AErrors) then
+        Exit;
+      if ValueTextOf(V1) = 'json' then
+      begin
+        { the Json format carries its sub-contract under "sub" }
+        if MapField(AVal, 'sub', V2) then
+        begin
+          if not ParseContract(AReg, V2, ALimits, ADepth + 1, AC, AErrors) then
+            Exit;
+          AC := AReg.JsonOf(AC);
+        end
+        else
+          AC := AReg.JsonOf(AReg.Any);
+        Exit(True);
+      end;
+      AC := AReg.Format(C1, ValueTextOf(V1));
+    end;
+
+    ctPattern: begin
+      if (not MapField(AVal, 'of', V)) or (not MapField(AVal, 'regex', V1)) or
+         (not ValueIsStringKind(V1.Kind)) then
+      begin
+        ParseFail(AErrors, 'a pattern contract needs an "of" and a "regex"');
+        Exit;
+      end;
+      if not ParseContract(AReg, V, ALimits, ADepth + 1, C1, AErrors) then
+        Exit;
+      try
+        AC := AReg.Pattern(C1, ValueTextOf(V1));
+      except
+        on E: EContract do
+        begin
+          { a bad regex FAILS the parse (decision 14 rule 2) }
+          ParseFail(AErrors, E.Message);
+          Exit;
+        end;
+      end;
+    end;
+
+    ctDefault: begin
+      if (not MapField(AVal, 'of', V)) or (not MapField(AVal, 'value', V1)) then
+      begin
+        ParseFail(AErrors, 'a default contract needs an "of" and a "value"');
+        Exit;
+      end;
+      if not ParseContract(AReg, V, ALimits, ADepth + 1, C1, AErrors) then
+        Exit;
+      AC := AReg.Default(C1, V1);
+    end;
+  end;
+
+  Result := True;
+end;
+
+function ContractFromSerializable(AReg: TContractRegistry;
+  const ASerializable: TSerializable; const ALimits: TContractLimits;
+  out AContract: TContract; out AErrors: TContractErrors): Boolean;
+begin
+  AErrors := nil;
+  AContract.Kind := ctNever;
+  AContract.Node := nil;
+  Result := ParseContract(AReg, ASerializable, ALimits, 0, AContract, AErrors);
 end;
 
 end.
