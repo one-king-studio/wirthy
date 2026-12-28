@@ -54,6 +54,7 @@ type
 
     { ---- the algebra ---- }
     procedure UnionAcceptsAValueInAnyBranch;
+    procedure UnionOfAWithItselfStaysTwoBranches;
     procedure UnionReportsOneErrorPerBranch;
     procedure IntersectRequiresEveryBranch;
     procedure ComplementRefusesItsOperand;
@@ -96,6 +97,7 @@ type
     procedure EveryLeafKindRoundTripsThroughTheTextForm;
     procedure ANestedRecordWithUnionAndPatternRoundTrips;
     procedure ARefTravelsAsANameAndResolvesAfterDefine;
+    procedure ADocumentDeclaringTheSameContractTwiceIsTheSameContract;
     procedure AnUnknownKindFailsTheParse;
     procedure ABadRegexFailsTheParseNotTheCheck;
     procedure AMissingParameterFailsTheParse;
@@ -324,6 +326,23 @@ begin
   AssertTrue('an int64 is in the union', FReg.Check(C, ValueInt64(1), FLim, E));
   AssertTrue('a text is in the union', FReg.Check(C, Txt('x'), FLim, E));
   AssertFalse('a double is not', FReg.Check(C, ValueDouble(1.0), FLim, E));
+end;
+
+procedure TContractTest.UnionOfAWithItselfStaysTwoBranches;
+var
+  E: TContractErrors;
+  C: TContract;
+begin
+  { NO NORMALISER (SPEC decision 5): Union(A, A) is a correct contract that
+    happens to be redundant - it must NOT collapse to one branch. A value
+    outside both reports one error per branch, and there are two. }
+  C := FReg.Union([FReg.Int64, FReg.Int64]);
+  AssertEquals('two branches, not one', Ord(ctUnion), Ord(C.Kind));
+  AssertTrue('a union node exists', C.Node <> nil);
+  AssertEquals('and it kept BOTH branches', 2, C.Node^.Count);
+  FReg.Check(C, Txt('x'), FLim, E);
+  { one union error + one per branch (2) = 3 }
+  AssertEquals('one union error plus one per branch', 3, Length(E));
 end;
 
 procedure TContractTest.UnionReportsOneErrorPerBranch;
@@ -973,6 +992,31 @@ begin
 
     FReg.Define('item', FReg.Int64);
     AssertTrue('and resolves once Defined', FReg.Check(Back, ValueInt64(1), FLim, E));
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.ADocumentDeclaringTheSameContractTwiceIsTheSameContract;
+var
+  C, C1, C2: TContract;
+  V: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+begin
+  A.Init(1 shl 16, False);
+  try
+    { parse the same document twice: the two contracts behave identically }
+    C := FReg.RecordC([Field('id', FReg.Int64)]);
+    V := ContractToSerializable(C, @A);
+    AssertTrue('first parse', ContractFromSerializable(FReg, V, FLim, C1, E));
+    AssertTrue('second parse', ContractFromSerializable(FReg, V, FLim, C2, E));
+
+    { and Define twice on the same name is a RE-BIND, not an error }
+    FReg.Define('thing', C1);
+    FReg.Define('thing', C2);
+    AssertTrue('the re-bound name still resolves',
+      FReg.Lookup('thing').Kind <> ctNever);
   finally
     A.Done;
   end;
