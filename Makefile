@@ -271,6 +271,22 @@ $(RELEASE_BIN)/dataframe-bench: $(EXAMPLES)/dataframe_bench.pas $(LIB_SRCS)
 dataframe-bench: $(RELEASE_BIN)/dataframe-bench
 > @$(RELEASE_BIN)/dataframe-bench $(TRANSFORM_BENCH_ROWS) $(TRANSFORM_BENCH_COLS) $(TRANSFORM_BENCH_REPS)
 
+# WHAT A CONTRACT CHECK COSTS. The runtime schema of a TSerializable value:
+# ns per check for the shapes a caller checks (a scalar, a 10-field record, a
+# depth-3 record, an array, a union, a pattern, a coercion), the boundary gate,
+# the contract's text form, and the error path - plus whether a PASSING check
+# allocates. See docs/features/Validation/Validation_v1.SPEC.md Performance.
+CONTRACT_BENCH_ITERS ?= 200000
+CONTRACT_BENCH_REPS ?= 5
+$(RELEASE_BIN)/contract-bench: $(EXAMPLES)/contract_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -Fu$(SRC)/validation -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/contract_bench.pas
+
+contract-bench: $(RELEASE_BIN)/contract-bench
+> @$(RELEASE_BIN)/contract-bench $(CONTRACT_BENCH_ITERS) $(CONTRACT_BENCH_REPS)
+
 # WHAT THE POSTGRES DRIVER COSTS, and whether the reactor claim holds.
 #
 # TWO ARMS. `parse` is the in-process floor - a recorded 16-column DataRow fed
