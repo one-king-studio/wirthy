@@ -349,7 +349,13 @@ begin
       the decorator): ~62 wasted mbedtls_ssl_read calls per request. It was
       always there, but only --ws connections paid it before Phase 4. }
   until FOutLen = Before;
-  if not FUpgradeReady then
+  { KEEP paPark. This used to force paContinue unconditionally, which DISCARDED
+    the inner protocol's park: a cache-aside handler that set TResponse.Await
+    returned paPark, the wrapper turned it into paContinue, so the connection
+    never entered ccWaiting and the producer's ResolveParked was a silent no-op
+    - the client hung. Measured as: /health over TLS 200, GET /pg over TLS
+    times out at 10 s with 0 bytes. }
+  if (not FUpgradeReady) and (AAction <> paPark) then
     AAction := paContinue;
 end;
 
@@ -376,6 +382,11 @@ begin
     Exit(paClose);
   if FUpgradeReady then
     Exit(paUpgrade);
+  { THE INNER PROTOCOL PARKED (it set TResponse.Await and returned paPark):
+    hand that back to the reactor so the connection enters ccWaiting. Nothing
+    is being sent - a parked response has no bytes yet. }
+  if Result = paPark then
+    Exit(paPark);
   if FOutLen > 0 then
     Exit(paRespond);
   Result := paContinue;
