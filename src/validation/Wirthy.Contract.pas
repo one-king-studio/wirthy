@@ -103,10 +103,23 @@ type
     Lit: TSerializable;
   end;
 
+  { ONE STEP of the path a nested check is walking (SPEC: the path is built
+    LAZILY - a step is pushed while a nested check runs, and the path TEXT is
+    formatted only when a failure is recorded, so a passing check builds none). }
+  TContractStep = record
+    IsIndex: Boolean;
+    Index: Integer;     { the array ordinal, for an index step }
+    Name: PByte;        { the field name, ARENA bytes - not owned }
+    NameLen: PtrUInt;
+  end;
+
   { The registry: the arena, the namespace, and the interner (SPEC decision 6). }
   TContractRegistry = class
   private
     FArena: TArena;
+    { THE CURRENT PATH: a push/pop stack of steps (see TContractStep). }
+    FSteps: array of TContractStep;
+    FStepCount: Integer;
     { A scratch arena the Json format parses into (reset at the top of Check). }
     FScratch: TArena;
     { Compiled regexes for Pattern nodes. The node stores an INDEX into this
@@ -116,6 +129,9 @@ type
       Name: string;
       Contract: TContract;
     end;
+    procedure PushName(const ANode: PContractNode);
+    procedure PushIndex(AIndex: Integer);
+    procedure PopStep;
     function NewNode(AKind: TContractKind): PContractNode;
     function NewKids(ACount: Integer): PContract;
     procedure ArenaStr(const AText: string; out AData: PByte; out ALen: PtrUInt);
@@ -731,6 +747,57 @@ end;
 
 { ---- the check ---- }
 
+procedure TContractRegistry.PushName(const ANode: PContractNode);
+begin
+  if FStepCount >= Length(FSteps) then
+    SetLength(FSteps, FStepCount + 8);
+  FSteps[FStepCount].IsIndex := False;
+  FSteps[FStepCount].Index := 0;
+  FSteps[FStepCount].Name := ANode^.StrData;
+  FSteps[FStepCount].NameLen := ANode^.StrLen;
+  Inc(FStepCount);
+end;
+
+procedure TContractRegistry.PushIndex(AIndex: Integer);
+begin
+  if FStepCount >= Length(FSteps) then
+    SetLength(FSteps, FStepCount + 8);
+  FSteps[FStepCount].IsIndex := True;
+  FSteps[FStepCount].Index := AIndex;
+  FSteps[FStepCount].Name := nil;
+  FSteps[FStepCount].NameLen := 0;
+  Inc(FStepCount);
+end;
+
+procedure TContractRegistry.PopStep;
+begin
+  if FStepCount > 0 then
+    Dec(FStepCount);
+end;
+
+{ Build the path TEXT from the step stack - called ONLY when a failure is
+  recorded, which is what makes a passing check allocate no path at all. }
+function StepsToPath(const ASteps: array of TContractStep;
+  ACount: Integer): TContractPath;
+var
+  I: Integer;
+begin
+  Result := nil;
+  SetLength(Result, ACount);
+  for I := 0 to ACount - 1 do
+  begin
+    if ASteps[I].IsIndex then
+      Result[I] := '[' + IntToStr(ASteps[I].Index) + ']'
+    else if ASteps[I].NameLen > 0 then
+    begin
+      SetLength(Result[I], ASteps[I].NameLen);
+      Move(ASteps[I].Name^, Result[I][1], ASteps[I].NameLen);
+    end
+    else
+      Result[I] := '';
+  end;
+end;
+
 function TContractRegistry.Fail(const APath: TContractPath;
   const AContract, ARule, ADetail: string;
   const ALimits: TContractLimits;
@@ -743,7 +810,8 @@ begin
     Exit;
   N := Length(AErrors);
   SetLength(AErrors, N + 1);
-  AErrors[N].Path := APath;
+  { THE PATH IS FORMATTED HERE - the one place it becomes text }
+  AErrors[N].Path := StepsToPath(FSteps, FStepCount);
   AErrors[N].Contract := AContract;
   AErrors[N].Rule := ARule;
   AErrors[N].Detail := ADetail;
@@ -1044,19 +1112,37 @@ begin
   end;
 end;
 
+{ The ordinal of the record field whose name equals AKey, or -1 when the record
+  does not name it. A scan of the RECORD's own names (few), not of the row's
+  pairs - which is what makes a record check O(pairs) instead of O(fields x
+  pairs). }
+function FieldIndex(const AN: PContractNode; const AKey: TSerializable): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  if not ValueIsStringKind(AKey.Kind) then
+    Exit;
+  for I := 0 to AN^.Count - 1 do
+    if (AN^.Kids[I].Node^.StrLen = AKey.DataLen) and
+       ((AKey.DataLen = 0) or
+        (CompareByte(AN^.Kids[I].Node^.StrData^, AKey.Data^, AKey.DataLen) = 0)) then
+      Exit(I);
+end;
+
 function TContractRegistry.CheckAt(const AC: TContract; const AValue: TSerializable;
   const APath: TContractPath; const AName: string; ADepth: Integer;
   const ALimits: TContractLimits; var AErrors: TContractErrors): Boolean;
 var
   N: PContractNode;
   I: Integer;
-  Sub: TContractPath;
   Err: TContractErrors;
   St: PSerializableChunk;
   Idx, Count: Integer;
   Item, Key, Val: TSerializable;
+  SeenArr: array of Boolean;
+  SeenBits: QWord;
   Branch: TContract;
-  Got: TSerializable;
   TagVal: TSerializable;
   TagName: string;
   AnyOk: Boolean;
@@ -1129,11 +1215,11 @@ begin
         St := nil; Idx := 0;
         while ValueNext(AValue, St, Idx, Item) do
         begin
-          Sub := Copy(APath);
-          SetLength(Sub, Length(Sub) + 1);
-          Sub[High(Sub)] := '[' + IntToStr(Count) + ']';
-          if not CheckAt(N^.Kids^, Item, Sub, AName, ADepth + 1, ALimits, AErrors) then
+          { LAZY PATH: a step is pushed, the text is formatted only on failure }
+          PushIndex(Count);
+          if not CheckAt(N^.Kids^, Item, APath, AName, ADepth + 1, ALimits, AErrors) then
             Result := False;
+          PopStep;
           Inc(Count);
         end;
       end;
@@ -1152,11 +1238,10 @@ begin
         St := nil; Idx := 0;
         while ValueNext(AValue, St, Idx, Item) do
         begin
-          Sub := Copy(APath);
-          SetLength(Sub, Length(Sub) + 1);
-          Sub[High(Sub)] := '[' + IntToStr(I) + ']';
-          if not CheckAt(N^.Kids[I], Item, Sub, AName, ADepth + 1, ALimits, AErrors) then
+          PushIndex(I);
+          if not CheckAt(N^.Kids[I], Item, APath, AName, ADepth + 1, ALimits, AErrors) then
             Result := False;
+          PopStep;
           Inc(I);
         end;
       end;
@@ -1166,30 +1251,57 @@ begin
         if AValue.Kind <> vkMap then
           Exit(Fail(APath, AName, 'record', 'expected map, got ' + ValueKindName(AValue.Kind),
             ALimits, AErrors));
+        { ONE PASS OVER THE MAP, not one walk per field: the old MapField-per-field
+          loop was O(fields x pairs) - a 10-field record did 100 key comparisons
+          (measured 2.6 us against 70 ns for a scalar; contract_bench). }
+        { A BITSET for records of up to 64 fields - ZERO ALLOCATION, which is
+          what makes a passing record check allocate nothing (a dynamic
+          SetLength(Seen, ...) per check cost 224 bytes, measured). }
+        SeenBits := 0;
+        SeenArr := nil;
+        if N^.Count > 64 then
+        begin
+          SetLength(SeenArr, N^.Count);
+          for I := 0 to N^.Count - 1 do
+            SeenArr[I] := False;
+        end;
         Result := True;
+        St := nil; Idx := 0;
+        while ValueNext(AValue, St, Idx, Key) do
+        begin
+          if not ValueNext(AValue, St, Idx, Val) then
+            Break;
+          I := FieldIndex(N, Key);
+          if I < 0 then
+            Continue;               { a key the record does not name is IGNORED }
+          if SeenArr <> nil then
+            SeenArr[I] := True
+          else
+            SeenBits := SeenBits or (QWord(1) shl I);
+          PushName(N^.Kids[I].Node);
+          if not CheckAt(N^.Kids[I].Node^.Kids^, Val, APath, AName, ADepth + 1,
+            ALimits, AErrors) then
+            Result := False;
+          PopStep;
+        end;
+        { the fields the map did not carry: Optional passes, required fails }
         for I := 0 to N^.Count - 1 do
         begin
-          { Kids[I] is a field node: StrData = the field name, Kids[0] = its contract }
-          Sub := Copy(APath);
-          SetLength(Sub, Length(Sub) + 1);
-          Sub[High(Sub)] := NodeStr(N^.Kids[I].Node);
-          if MapField(AValue, NodeStr(N^.Kids[I].Node), Got) then
+          if SeenArr <> nil then
           begin
-            if not CheckAt(N^.Kids[I].Node^.Kids^, Got, Sub, AName, ADepth + 1,
-              ALimits, AErrors) then
-              Result := False;
-          end
-          else
-          begin
-            { absent: an Optional field passes; a required field fails }
-            if N^.Kids[I].Node^.Kids^.Kind = ctOptional then
-              { the Optional contract itself is satisfied by absence }
+            if SeenArr[I] then
               Continue;
-            if not Fail(Sub, AName, 'record',
-              'required field "' + NodeStr(N^.Kids[I].Node) + '" is absent',
-              ALimits, AErrors) then
-              Result := False;
-          end;
+          end
+          else if (SeenBits and (QWord(1) shl I)) <> 0 then
+            Continue;
+          if N^.Kids[I].Node^.Kids^.Kind = ctOptional then
+            Continue;
+          PushName(N^.Kids[I].Node);
+          if not Fail(APath, AName, 'record',
+            'required field "' + NodeStr(N^.Kids[I].Node) + '" is absent',
+            ALimits, AErrors) then
+            Result := False;
+          PopStep;
         end;
       end;
 
@@ -1451,6 +1563,7 @@ var
 begin
   AErrors := nil;
   P := nil;
+  FStepCount := 0;      { the LAZY PATH starts empty }
   Result := CheckAt(AC, AValue, P, '', 0, ALimits, AErrors);
 end;
 
@@ -1518,7 +1631,6 @@ function TContractRegistry.CoerceAt(const AC: TContract;
 var
   N: PContractNode;
   I, Count: Integer;
-  Sub: TContractPath;
   St: PSerializableChunk;
   Idx: Integer;
   Item, Key, Val, Got: TSerializable;
@@ -1531,6 +1643,7 @@ var
   TagName: string;
   TagVal: TSerializable;
   Arr, Map: TSerializable;
+  Seen: array of Boolean;
   JErrScratch: TJsonError;
   Consumed: PtrUInt;
 begin
@@ -1698,14 +1811,13 @@ begin
       St := nil; Idx := 0;
       while ValueNext(AValue, St, Idx, Item) do
       begin
-        Sub := Copy(APath);
-        SetLength(Sub, Length(Sub) + 1);
-        Sub[High(Sub)] := '[' + IntToStr(Count) + ']';
-        if not CoerceAt(N^.Kids^, Item, AArena, Sub, AName, ADepth + 1, ALimits,
+        PushIndex(Count);
+        if not CoerceAt(N^.Kids^, Item, AArena, APath, AName, ADepth + 1, ALimits,
           Got, AErrors) then
           Result := False
         else
           ValueAppend(AArena, Arr, Got);
+        PopStep;
         Inc(Count);
       end;
       if Result then
@@ -1725,14 +1837,13 @@ begin
       St := nil; Idx := 0;
       while ValueNext(AValue, St, Idx, Item) do
       begin
-        Sub := Copy(APath);
-        SetLength(Sub, Length(Sub) + 1);
-        Sub[High(Sub)] := '[' + IntToStr(I) + ']';
-        if not CoerceAt(N^.Kids[I], Item, AArena, Sub, AName, ADepth + 1, ALimits,
+        PushIndex(I);
+        if not CoerceAt(N^.Kids[I], Item, AArena, APath, AName, ADepth + 1, ALimits,
           Got, AErrors) then
           Result := False
         else
           ValueAppend(AArena, Arr, Got);
+        PopStep;
         Inc(I);
       end;
       if Result then
@@ -1744,52 +1855,57 @@ begin
         Exit(Fail(APath, AName, 'record', 'cannot coerce ' +
           ValueKindName(AValue.Kind) + ' to a record', ALimits, AErrors));
       Map := ValueAggregate(vkMap);
-      Result := True;
+      SetLength(Seen, N^.Count);
       for I := 0 to N^.Count - 1 do
-      begin
-        Sub := Copy(APath);
-        SetLength(Sub, Length(Sub) + 1);
-        Sub[High(Sub)] := NodeStr(N^.Kids[I].Node);
-        if MapField(AValue, NodeStr(N^.Kids[I].Node), Got) then
-        begin
-          if not CoerceAt(N^.Kids[I].Node^.Kids^, Got, AArena, Sub, AName,
-            ADepth + 1, ALimits, Val, AErrors) then
-            Result := False
-          else
-          begin
-            ValueAppend(AArena, Map, ValueString(AArena, NodeStr(N^.Kids[I].Node)));
-            ValueAppend(AArena, Map, Val);
-          end;
-        end
-        else
-        begin
-          { absent: an Optional passes; a Default takes its value; else a failure }
-          if N^.Kids[I].Node^.Kids^.Kind = ctOptional then
-            Continue;
-          if N^.Kids[I].Node^.Kids^.Kind = ctDefault then
-          begin
-            Val := ValueCopy(AArena, N^.Kids[I].Node^.Kids^.Node^.Lit);
-            ValueAppend(AArena, Map, ValueString(AArena, NodeStr(N^.Kids[I].Node)));
-            ValueAppend(AArena, Map, Val);
-            Continue;
-          end;
-          if not Fail(Sub, AName, 'record',
-            'required field "' + NodeStr(N^.Kids[I].Node) + '" is absent',
-            ALimits, AErrors) then
-            Result := False;
-        end;
-      end;
-      { the keys the record does not name are carried through unchanged }
+        Seen[I] := False;
+      Result := True;
+      { ONE PASS over the map (the same fix as CheckAt's record arm). }
       St := nil; Idx := 0;
       while ValueNext(AValue, St, Idx, Key) do
       begin
         if not ValueNext(AValue, St, Idx, Val) then
           Break;
-        if not IsRecordField(N, ValueTextOf(Key)) then
+        I := FieldIndex(N, Key);
+        if I < 0 then
         begin
+          { a key the record does not name is carried through unchanged }
           ValueAppend(AArena, Map, ValueCopy(AArena, Key));
           ValueAppend(AArena, Map, ValueCopy(AArena, Val));
+          Continue;
         end;
+        Seen[I] := True;
+        PushName(N^.Kids[I].Node);
+        if not CoerceAt(N^.Kids[I].Node^.Kids^, Val, AArena, APath, AName,
+          ADepth + 1, ALimits, Got, AErrors) then
+          Result := False
+        else
+        begin
+          ValueAppend(AArena, Map, ValueString(AArena, NodeStr(N^.Kids[I].Node)));
+          ValueAppend(AArena, Map, Got);
+        end;
+        PopStep;
+      end;
+      { the fields the map did not carry: Optional passes, Default takes its
+        value, a required field fails }
+      for I := 0 to N^.Count - 1 do
+      begin
+        if Seen[I] then
+          Continue;
+        if N^.Kids[I].Node^.Kids^.Kind = ctOptional then
+          Continue;
+        if N^.Kids[I].Node^.Kids^.Kind = ctDefault then
+        begin
+          Val := ValueCopy(AArena, N^.Kids[I].Node^.Kids^.Node^.Lit);
+          ValueAppend(AArena, Map, ValueString(AArena, NodeStr(N^.Kids[I].Node)));
+          ValueAppend(AArena, Map, Val);
+          Continue;
+        end;
+        PushName(N^.Kids[I].Node);
+        if not Fail(APath, AName, 'record',
+          'required field "' + NodeStr(N^.Kids[I].Node) + '" is absent',
+          ALimits, AErrors) then
+          Result := False;
+        PopStep;
       end;
       if Result then
         AOut := Map;
@@ -2035,6 +2151,7 @@ begin
   AErrors := nil;
   P := nil;
   AOut := AValue;
+  FStepCount := 0;      { the LAZY PATH starts empty }
   Result := CoerceAt(AC, AValue, AArena, P, '', 0, ALimits, AOut, AErrors);
 end;
 

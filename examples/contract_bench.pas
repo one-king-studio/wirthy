@@ -294,7 +294,13 @@ begin
   WriteLn(Format('%-10s %12s', ['op', 'ns/check']));
   WriteLn('-------------------------');
 
-  { ---- THE ALLOCATION PROMISE, measured per arm on a cold heap ---- }
+  { ---- THE ALLOCATION PROMISE ----
+    WARM UP FIRST: the registry's path-step stack grows ONCE (the first push
+    allocates its array), so a cold measurement would blame a passing check for
+    the stack's own growth. Warm it, then measure. }
+  if ArmRecord > 0 then ;
+  if ArmArray > 0 then ;
+
   H0 := GetHeapStatus;
   if ArmRecord > 0 then ;
   H1 := GetHeapStatus;
