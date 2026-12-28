@@ -26,7 +26,7 @@ unit Wirthy.Contract;
 interface
 
 uses
-  SysUtils, Wirthy.Arena, Wirthy.Serializable;
+  SysUtils, RegExpr, Wirthy.Slice, Wirthy.Arena, Wirthy.Serializable, Wirthy.Json;
 
 type
   { Raised when a contract is BUILT wrongly - a duplicate record field name, a
@@ -107,6 +107,11 @@ type
   TContractRegistry = class
   private
     FArena: TArena;
+    { A scratch arena the Json format parses into (reset at the top of Check). }
+    FScratch: TArena;
+    { Compiled regexes for Pattern nodes. The node stores an INDEX into this
+      list (a TRegExpr is a class, and a node is arena POD). }
+    FPatterns: array of TRegExpr;
     FNames: array of record
       Name: string;
       Contract: TContract;
@@ -126,6 +131,10 @@ type
       const APath: TContractPath; const AName: string; ADepth: Integer;
       const ALimits: TContractLimits; var AErrors: TContractErrors;
       AOutPresent: Boolean): Boolean;
+    { The named format check over AText. True when it holds. }
+    function FormatHolds(const AName, AText: string; out ADetail: string): Boolean;
+    { Compile a regex for a Pattern node; raises EContract on a bad pattern. }
+    function CompilePattern(const ARegex: string): Integer;
   public
     constructor Create;
     destructor Destroy; override;
@@ -165,6 +174,9 @@ type
     function MinLength(const AC: TContract; AValue: Integer): TContract;
     function MaxLength(const AC: TContract; AValue: Integer): TContract;
     function Format(const AC: TContract; const AName: string): TContract;
+    { A JSON format with a SUB-CONTRACT: the text parses as JSON AND the parsed
+      value matches ASub. Format(Text, 'Json') is the parse-only case. }
+    function JsonOf(const ASub: TContract): TContract;
     function Pattern(const AC: TContract; const ARegex: string): TContract;
     function Optional(const AC: TContract): TContract;
     function Nullable(const AC: TContract): TContract;
@@ -278,12 +290,44 @@ constructor TContractRegistry.Create;
 begin
   inherited Create;
   FArena.Init(1 shl 12, True);   { growable: a contract graph is unbounded }
+  FScratch.Init(1 shl 12, True); { the Json format's parse arena }
+  SetLength(FPatterns, 0);
 end;
 
 destructor TContractRegistry.Destroy;
+var
+  I: Integer;
 begin
+  for I := 0 to High(FPatterns) do
+    FPatterns[I].Free;
+  SetLength(FPatterns, 0);
+  FScratch.Done;
   FArena.Done;
   inherited Destroy;
+end;
+
+function TContractRegistry.CompilePattern(const ARegex: string): Integer;
+var
+  R: TRegExpr;
+  Wrapped: string;
+begin
+  { FULL match: TRegExpr.Exec is an unanchored SEARCH, so anchor it - and use
+    the non-capturing group so a pattern with a top-level alternation (a|b)
+    anchors as a whole. }
+  Wrapped := '^(?:' + ARegex + ')$';
+  R := TRegExpr.Create(Wrapped);
+  try
+    R.Compile;                     { raises ERegExpr on a bad pattern }
+  except
+    on E: ERegExpr do
+    begin
+      R.Free;
+      raise EContract.CreateFmt('Pattern: %s', [E.Message]);
+    end;
+  end;
+  Result := Length(FPatterns);
+  SetLength(FPatterns, Result + 1);
+  FPatterns[Result] := R;
 end;
 
 function TContractRegistry.NewNode(AKind: TContractKind): PContractNode;
@@ -567,12 +611,33 @@ begin
   ArenaStr(AName, Result.Node^.StrData, Result.Node^.StrLen);
 end;
 
-function TContractRegistry.Pattern(const AC: TContract; const ARegex: string): TContract;
+function TContractRegistry.JsonOf(const ASub: TContract): TContract;
+var
+  N: PContractNode;
 begin
-  { A regex is data. The compile-time check and the compiled pattern are the
-    next phase; for now the regex is stored as arena text. }
+  { TWO children: the operand (the text) and the SUB-CONTRACT the parsed value
+    must match. Format(Text, 'Json') is the parse-only case (Count = 1). }
+  N := NewNode(ctFormat);
+  N^.Count := 2;
+  N^.Kids := NewKids(2);
+  N^.Kids[0] := Text;
+  N^.Kids[1] := ASub;
+  ArenaStr('json', N^.StrData, N^.StrLen);
+  Result.Kind := ctFormat;
+  Result.Node := N;
+end;
+
+function TContractRegistry.Pattern(const AC: TContract; const ARegex: string): TContract;
+var
+  Idx: Integer;
+begin
+  { A regex is data. It is COMPILED HERE, so a bad pattern is a build error
+    (EContract), never a value failure; the node holds the index into the
+    compiled list. }
+  Idx := CompilePattern(ARegex);
   Result := Unary(ctPattern, AC);
   ArenaStr(ARegex, Result.Node^.StrData, Result.Node^.StrLen);
+  Result.Node^.IntVal := Idx;
 end;
 
 function TContractRegistry.Optional(const AC: TContract): TContract;
@@ -649,6 +714,243 @@ begin
   AErrors[N].Detail := ADetail;
 end;
 
+{ ---- the format checks (SPEC decision 3) ---- }
+
+function IsDigitByte(B: Byte): Boolean;
+begin
+  Result := (B >= Ord('0')) and (B <= Ord('9'));
+end;
+
+function IsHexByte(B: Byte): Boolean;
+begin
+  Result := IsDigitByte(B) or ((B >= Ord('a')) and (B <= Ord('f'))) or
+    ((B >= Ord('A')) and (B <= Ord('F')));
+end;
+
+{ True for a real calendar date: month 1..12, day 1..days-in-month, leap years. }
+function IsRealDate(const AText: string): Boolean;
+var
+  Y, M, D: Integer;
+  Days: Integer;
+  Leap: Boolean;
+begin
+  Result := False;
+  if Length(AText) <> 10 then
+    Exit;
+  if (AText[5] <> '-') or (AText[8] <> '-') then
+    Exit;
+  if not (IsDigitByte(Ord(AText[1])) and IsDigitByte(Ord(AText[2])) and
+          IsDigitByte(Ord(AText[3])) and IsDigitByte(Ord(AText[4])) and
+          IsDigitByte(Ord(AText[6])) and IsDigitByte(Ord(AText[7])) and
+          IsDigitByte(Ord(AText[9])) and IsDigitByte(Ord(AText[10]))) then
+    Exit;
+  Y := StrToInt(Copy(AText, 1, 4));
+  M := StrToInt(Copy(AText, 6, 2));
+  D := StrToInt(Copy(AText, 9, 2));
+  if (M < 1) or (M > 12) or (D < 1) then
+    Exit;
+  Leap := ((Y mod 4) = 0) and (((Y mod 100) <> 0) or ((Y mod 400) = 0));
+  case M of
+    1, 3, 5, 7, 8, 10, 12: Days := 31;
+    4, 6, 9, 11: Days := 30;
+    2: if Leap then Days := 29 else Days := 28;
+  else
+    Days := 0;
+  end;
+  Result := D <= Days;
+end;
+
+{ HH:MM:SS with an optional fraction: true. }
+function IsRealTime(const AText: string): Boolean;
+var
+  H, M, S, I: Integer;
+  Parts: string;
+begin
+  Result := False;
+  if Length(AText) < 8 then
+    Exit;
+  if (AText[3] <> ':') or (AText[6] <> ':') then
+    Exit;
+  if not (IsDigitByte(Ord(AText[1])) and IsDigitByte(Ord(AText[2])) and
+          IsDigitByte(Ord(AText[4])) and IsDigitByte(Ord(AText[5])) and
+          IsDigitByte(Ord(AText[7])) and IsDigitByte(Ord(AText[8]))) then
+    Exit;
+  H := StrToInt(Copy(AText, 1, 2));
+  M := StrToInt(Copy(AText, 4, 2));
+  S := StrToInt(Copy(AText, 7, 2));
+  if (H > 23) or (M > 59) or (S > 60) then
+    Exit;
+  if Length(AText) > 8 then
+  begin
+    if AText[9] <> '.' then
+      Exit;
+    Parts := Copy(AText, 10, Length(AText));
+    if Parts = '' then
+      Exit;
+    for I := 1 to Length(Parts) do
+      if not IsDigitByte(Ord(Parts[I])) then
+        Exit;
+  end;
+  Result := True;
+end;
+
+function TContractRegistry.FormatHolds(const AName, AText: string;
+  out ADetail: string): Boolean;
+var
+  N: string;
+  I, J: Integer;
+  At: Integer;
+  Domain: string;
+  Local: string;
+  Rest: string;
+begin
+  Result := False;
+  ADetail := '';
+  N := LowerCase(AName);
+
+  if N = 'decimal' then
+  begin
+    { an optional sign, one or more digits or a fraction, an optional exponent }
+    I := 0;                       { digits seen }
+    At := 1;
+    if (At <= Length(AText)) and ((AText[At] = '+') or (AText[At] = '-')) then
+      Inc(At);
+    J := At;
+    while (J <= Length(AText)) and IsDigitByte(Ord(AText[J])) do
+    begin
+      Inc(J);
+      Inc(I);
+    end;
+    At := J;
+    if (At <= Length(AText)) and (AText[At] = '.') then
+    begin
+      Inc(At);
+      J := At;
+      while (J <= Length(AText)) and IsDigitByte(Ord(AText[J])) do
+      begin
+        Inc(J);
+        Inc(I);
+      end;
+      At := J;
+    end;
+    if I = 0 then
+      Exit;                       { no digits anywhere }
+    if (At <= Length(AText)) and ((AText[At] = 'e') or (AText[At] = 'E')) then
+    begin
+      Inc(At);
+      if (At <= Length(AText)) and ((AText[At] = '+') or (AText[At] = '-')) then
+        Inc(At);
+      J := At;
+      while (J <= Length(AText)) and IsDigitByte(Ord(AText[J])) do
+        Inc(J);
+      if J = At then
+        Exit;                     { an exponent with no digits }
+      At := J;
+    end;
+    Result := At > Length(AText);
+    if not Result then
+      ADetail := 'not a decimal: ' + AText;
+    Exit;
+  end;
+
+  if N = 'uuid' then
+  begin
+    Result := (Length(AText) = 36) and
+      (AText[9] = '-') and (AText[14] = '-') and (AText[19] = '-') and (AText[24] = '-');
+    if Result then
+      for I := 1 to 36 do
+        if (I <> 9) and (I <> 14) and (I <> 19) and (I <> 24) and
+           not IsHexByte(Ord(AText[I])) then
+        begin
+          Result := False;
+          Break;
+        end;
+    if not Result then
+      ADetail := 'not a uuid: ' + AText;
+    Exit;
+  end;
+
+  if N = 'date' then
+  begin
+    Result := IsRealDate(AText);
+    if not Result then
+      ADetail := 'not a date (YYYY-MM-DD): ' + AText;
+    Exit;
+  end;
+
+  if N = 'time' then
+  begin
+    Result := IsRealTime(AText);
+    if not Result then
+      ADetail := 'not a time (HH:MM:SS): ' + AText;
+    Exit;
+  end;
+
+  if N = 'datetime' then
+  begin
+    { YYYY-MM-DDTHH:MM:SS with an optional fraction and an optional offset/Z }
+    if (Length(AText) < 19) or not (AText[11] in ['T', 't', ' ']) then
+    begin
+      ADetail := 'not a datetime (YYYY-MM-DDTHH:MM:SS): ' + AText;
+      Exit;
+    end;
+    if not IsRealDate(Copy(AText, 1, 10)) then
+    begin
+      ADetail := 'not a datetime (bad date): ' + AText;
+      Exit;
+    end;
+    { the TIME part, with any zone suffix stripped first }
+    Rest := Copy(AText, 12, Length(AText) - 11);
+    if (Length(Rest) > 0) and ((Rest[Length(Rest)] = 'Z') or (Rest[Length(Rest)] = 'z')) then
+      SetLength(Rest, Length(Rest) - 1)
+    else if (Length(Rest) > 6) and
+            ((Rest[Length(Rest) - 5] = '+') or (Rest[Length(Rest) - 5] = '-')) then
+      SetLength(Rest, Length(Rest) - 6);    { the +HH:MM / -HH:MM offset }
+    Result := IsRealTime(Rest);
+    if not Result then
+      ADetail := 'not a datetime (bad time): ' + AText;
+    Exit;
+  end;
+
+  if N = 'email' then
+  begin
+    { the addr-spec shape: one @, a non-empty local and domain, no whitespace }
+    At := Pos('@', AText);
+    if At = 0 then
+      Exit;
+    { exactly one @ }
+    for I := 1 to Length(AText) do
+      if (AText[I] = '@') and (I <> At) then
+        Exit;
+    Local := Copy(AText, 1, At - 1);
+    Domain := Copy(AText, At + 1, Length(AText));
+    if (Local = '') or (Domain = '') then
+      Exit;
+    for I := 1 to Length(AText) do
+      if (AText[I] <= ' ') or (AText[I] = #9) then
+        Exit;
+    Result := True;
+    Exit;
+  end;
+
+  { unknown }
+  ADetail := 'unknown format ''' + AName + '''';
+  Result := False;
+end;
+
+{ The text of a string-shaped value. The bytes are copied (the value may be a
+  view). }
+function ValueTextOf(const AValue: TSerializable): string;
+begin
+  Result := '';
+  if not ValueIsStringKind(AValue.Kind) then
+    Exit;
+  if AValue.DataLen = 0 then
+    Exit;
+  SetLength(Result, AValue.DataLen);
+  Move(AValue.Data^, Result[1], AValue.DataLen);
+end;
+
 function NodeStr(const AN: PContractNode): string;
 begin
   if (AN = nil) or (AN^.StrLen = 0) then
@@ -713,6 +1015,12 @@ var
   TagName: string;
   AnyOk: Boolean;
   Len: Int64;
+  { the format/pattern arms }
+  AText, ADetail: string;
+  Parsed: TSerializable;
+  Consumed: PtrUInt;
+  JErr: TJsonError;
+  JR: TJsonResult;
 begin
   N := AC.Node;
 
@@ -1013,18 +1321,52 @@ begin
 
     ctFormat:
       begin
+        { the operand first: the format is a refinement over it }
         if not CheckAt(N^.Kids^, AValue, APath, AName, ADepth + 1, ALimits, AErrors) then
           Exit(False);
-        Result := Fail(APath, AName, 'format',
-          'unknown format ''' + NodeStr(N) + '''', ALimits, AErrors);
+        { a text value is required }
+        if not ValueIsStringKind(AValue.Kind) then
+          Exit(Fail(APath, AName, 'format', 'expected text, got ' +
+            ValueKindName(AValue.Kind), ALimits, AErrors));
+        AText := ValueTextOf(AValue);
+        if LowerCase(NodeStr(N)) = 'json' then
+        begin
+          { the text must PARSE ... }
+          FScratch.Reset;
+          JR := JsonDecode(SliceOf(PChar(AText), PtrUInt(Length(AText))), @FScratch,
+            DefaultJsonLimits, Parsed, Consumed, JErr);
+          if JR <> jrComplete then
+            Exit(Fail(APath, AName, 'format', 'not JSON: ' + JErr.Detail,
+              ALimits, AErrors));
+          { ... and if a SUB-CONTRACT is carried, the parsed value must match it }
+          if (N^.Count = 2) and (not CheckAt(N^.Kids[1], Parsed, APath, AName,
+            ADepth + 1, ALimits, AErrors)) then
+            Exit(False);
+          Exit(True);
+        end;
+        if not FormatHolds(NodeStr(N), AText, ADetail) then
+          Exit(Fail(APath, AName, 'format', ADetail, ALimits, AErrors));
+        Result := True;
       end;
 
     ctPattern:
       begin
         if not CheckAt(N^.Kids^, AValue, APath, AName, ADepth + 1, ALimits, AErrors) then
           Exit(False);
-        Result := Fail(APath, AName, 'pattern', 'regex matching is not implemented yet',
-          ALimits, AErrors);
+        if not ValueIsStringKind(AValue.Kind) then
+          Exit(Fail(APath, AName, 'pattern', 'expected text, got ' +
+            ValueKindName(AValue.Kind), ALimits, AErrors));
+        AText := ValueTextOf(AValue);
+        { the bound: a backtracker with no step budget (SPEC decision 7) }
+        if (ALimits.MaxPatternInput > 0) and
+           (Length(AText) > ALimits.MaxPatternInput) then
+          Exit(Fail(APath, AName, 'pattern',
+            SysUtils.Format('text is longer than MaxPatternInput (%d)',
+              [ALimits.MaxPatternInput]), ALimits, AErrors));
+        if not FPatterns[N^.IntVal].Exec(AText) then
+          Exit(Fail(APath, AName, 'pattern',
+            'text does not match /' + NodeStr(N) + '/', ALimits, AErrors));
+        Result := True;
       end;
 
     ctOptional:

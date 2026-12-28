@@ -61,6 +61,24 @@ type
     procedure RefToAnUndefinedNameFails;
     procedure DefineAndRefResolve;
 
+    { ---- refinements that were implemented but not yet tested ---- }
+    procedure DiscriminatedSelectsABranchByItsTag;
+    procedure DiscriminatedNamesAMissingTag;
+    procedure OptionalAcceptsAnAbsentField;
+    procedure NullableAcceptsNull;
+    procedure DefaultFiresOnlyOnCoerceNotOnCheck;
+
+    { ---- formats (decision 3) ---- }
+    procedure EachFormatAcceptsAGoodStringAndRefusesABadOne;
+    procedure AnUnknownFormatNameFails;
+    procedure TheJsonFormatRequiresParseableText;
+    procedure TheJsonFormatChecksItsSubContractAgainstTheParsedValue;
+
+    { ---- Pattern, the regex (decision 7) ---- }
+    procedure PatternMatchesTheWholeText;
+    procedure ABadPatternIsABuildError;
+    procedure PatternOverMaxPatternInputFails;
+
     { ---- the error list ---- }
     procedure CheckReportsPathContractRuleAndDetail;
     procedure ANestedFailurePathNamesTheFieldAndIndex;
@@ -459,6 +477,190 @@ begin
   St := nil; Idx := 0;
   AssertTrue('one error row', ValueNext(R, St, Idx, Item));
   AssertEquals('a map', Ord(vkMap), Ord(Item.Kind));
+end;
+
+procedure TContractTest.DiscriminatedSelectsABranchByItsTag;
+var
+  E: TContractErrors;
+  C: TContract;
+  V: TSerializable;
+  Cat, Dog: TContract;
+begin
+  { two record branches, each fixing the 'kind' tag to a literal }
+  Cat := FReg.RecordC([Field('kind', FReg.Literal(Txt('cat'))), Field('lives', FReg.Int64)]);
+  Dog := FReg.RecordC([Field('kind', FReg.Literal(Txt('dog'))), Field('lives', FReg.Int64)]);
+  C := FReg.Discriminated('kind', [Cat, Dog]);
+
+  V := ValueAggregate(vkMap);
+  ValueAppend(@FArena, V, Txt('kind')); ValueAppend(@FArena, V, Txt('cat'));
+  ValueAppend(@FArena, V, Txt('lives')); ValueAppend(@FArena, V, ValueInt64(9));
+  AssertTrue('the cat branch is selected by the tag', FReg.Check(C, V, FLim, E));
+
+  V := ValueAggregate(vkMap);
+  ValueAppend(@FArena, V, Txt('kind')); ValueAppend(@FArena, V, Txt('dog'));
+  ValueAppend(@FArena, V, Txt('lives')); ValueAppend(@FArena, V, ValueInt64(9));
+  AssertTrue('the dog branch too', FReg.Check(C, V, FLim, E));
+
+  V := ValueAggregate(vkMap);
+  ValueAppend(@FArena, V, Txt('kind')); ValueAppend(@FArena, V, Txt('fish'));
+  ValueAppend(@FArena, V, Txt('lives')); ValueAppend(@FArena, V, ValueInt64(9));
+  AssertFalse('a tag with no branch is refused', FReg.Check(C, V, FLim, E));
+end;
+
+procedure TContractTest.DiscriminatedNamesAMissingTag;
+var
+  E: TContractErrors;
+  C: TContract;
+  V: TSerializable;
+begin
+  C := FReg.Discriminated('kind', [FReg.RecordC([Field('kind', FReg.Literal(Txt('cat')))])]);
+  V := ValueAggregate(vkMap);
+  ValueAppend(@FArena, V, Txt('other')); ValueAppend(@FArena, V, ValueInt64(1));
+  AssertFalse('no tag field at all', FReg.Check(C, V, FLim, E));
+  AssertEquals('the rule is discriminated', 'discriminated', E[0].Rule);
+  AssertTrue('the detail names the tag field', Pos('kind', E[0].Detail) > 0);
+end;
+
+procedure TContractTest.OptionalAcceptsAnAbsentField;
+var
+  E: TContractErrors;
+  C: TContract;
+  V: TSerializable;
+begin
+  C := FReg.RecordC([Field('id', FReg.Int64), Field('nick', FReg.Optional(FReg.Text))]);
+  V := ValueAggregate(vkMap);
+  ValueAppend(@FArena, V, Txt('id')); ValueAppend(@FArena, V, ValueInt64(1));
+  AssertTrue('the optional field may be absent', FReg.Check(C, V, FLim, E));
+end;
+
+procedure TContractTest.NullableAcceptsNull;
+var
+  E: TContractErrors;
+begin
+  AssertTrue('null is accepted', FReg.Check(FReg.Nullable(FReg.Int64), ValueNull, FLim, E));
+  AssertTrue('a value is accepted', FReg.Check(FReg.Nullable(FReg.Int64), ValueInt64(1), FLim, E));
+  AssertFalse('a text is refused', FReg.Check(FReg.Nullable(FReg.Int64), Txt('x'), FLim, E));
+end;
+
+procedure TContractTest.DefaultFiresOnlyOnCoerceNotOnCheck;
+var
+  E: TContractErrors;
+  C: TContract;
+  V: TSerializable;
+begin
+  C := FReg.RecordC([Field('id', FReg.Int64), Field('n', FReg.Default(FReg.Int64, ValueInt64(0)))]);
+  V := ValueAggregate(vkMap);
+  ValueAppend(@FArena, V, Txt('id')); ValueAppend(@FArena, V, ValueInt64(1));
+  { Check: the default field is REQUIRED - a default does not substitute }
+  AssertFalse('a default does not fire on Check', FReg.Check(C, V, FLim, E));
+end;
+
+procedure TContractTest.EachFormatAcceptsAGoodStringAndRefusesABadOne;
+var
+  E: TContractErrors;
+begin
+  { decimal }
+  AssertTrue('a decimal', FReg.Check(FReg.Format(FReg.Text, 'Decimal'), Txt('-12.50'), FLim, E));
+  AssertFalse('no digits', FReg.Check(FReg.Format(FReg.Text, 'Decimal'), Txt('abc'), FLim, E));
+  { uuid }
+  AssertTrue('a uuid',
+    FReg.Check(FReg.Format(FReg.Text, 'Uuid'), Txt('123e4567-e89b-12d3-a456-426614174000'), FLim, E));
+  AssertFalse('not a uuid',
+    FReg.Check(FReg.Format(FReg.Text, 'Uuid'), Txt('nope'), FLim, E));
+  { date }
+  AssertTrue('a date', FReg.Check(FReg.Format(FReg.Text, 'Date'), Txt('2026-02-28'), FLim, E));
+  AssertFalse('feb 30 is not a date',
+    FReg.Check(FReg.Format(FReg.Text, 'Date'), Txt('2026-02-30'), FLim, E));
+  { time }
+  AssertTrue('a time', FReg.Check(FReg.Format(FReg.Text, 'Time'), Txt('23:59:59'), FLim, E));
+  AssertFalse('25:00:00 is not a time',
+    FReg.Check(FReg.Format(FReg.Text, 'Time'), Txt('25:00:00'), FLim, E));
+  { datetime }
+  AssertTrue('a datetime',
+    FReg.Check(FReg.Format(FReg.Text, 'DateTime'), Txt('2026-02-28T23:59:59Z'), FLim, E));
+  AssertFalse('not a datetime',
+    FReg.Check(FReg.Format(FReg.Text, 'DateTime'), Txt('2026-02-28'), FLim, E));
+  { email }
+  AssertTrue('an email',
+    FReg.Check(FReg.Format(FReg.Text, 'Email'), Txt('ada@example.com'), FLim, E));
+  AssertFalse('two at-signs',
+    FReg.Check(FReg.Format(FReg.Text, 'Email'), Txt('a@b@c'), FLim, E));
+  AssertFalse('whitespace',
+    FReg.Check(FReg.Format(FReg.Text, 'Email'), Txt('a b@c.com'), FLim, E));
+end;
+
+procedure TContractTest.AnUnknownFormatNameFails;
+var
+  E: TContractErrors;
+begin
+  AssertFalse('no such format',
+    FReg.Check(FReg.Format(FReg.Text, 'Nonsense'), Txt('anything'), FLim, E));
+  AssertEquals('the rule is format', 'format', E[0].Rule);
+  AssertTrue('the detail names the format', Pos('unknown format', E[0].Detail) > 0);
+end;
+
+procedure TContractTest.TheJsonFormatRequiresParseableText;
+var
+  E: TContractErrors;
+begin
+  AssertTrue('a JSON document',
+    FReg.Check(FReg.Format(FReg.Text, 'Json'), Txt('{"a":1}'), FLim, E));
+  AssertFalse('not JSON',
+    FReg.Check(FReg.Format(FReg.Text, 'Json'), Txt('{oops'), FLim, E));
+  AssertEquals('the rule is format', 'format', E[0].Rule);
+end;
+
+procedure TContractTest.TheJsonFormatChecksItsSubContractAgainstTheParsedValue;
+var
+  E: TContractErrors;
+  C: TContract;
+begin
+  { the text must parse AND the parsed value must match the sub-contract }
+  C := FReg.JsonOf(FReg.RecordC([Field('a', FReg.Int64)]));
+  AssertTrue('a conforming document', FReg.Check(C, Txt('{"a":1}'), FLim, E));
+  AssertFalse('a wrong shape', FReg.Check(C, Txt('{"a":"one"}'), FLim, E));
+end;
+
+procedure TContractTest.PatternMatchesTheWholeText;
+var
+  E: TContractErrors;
+  C: TContract;
+begin
+  C := FReg.Pattern(FReg.Text, '[a-z]+');
+  AssertTrue('a full lowercase word', FReg.Check(C, Txt('abc'), FLim, E));
+  AssertFalse('a prefix match must not pass', FReg.Check(C, Txt('ab1'), FLim, E));
+end;
+
+procedure TContractTest.ABadPatternIsABuildError;
+var
+  Raised: Boolean;
+begin
+  Raised := False;
+  try
+    FReg.Pattern(FReg.Text, '[');
+  except
+    on E: EContract do
+      Raised := True;
+  end;
+  AssertTrue('a bad regex is a BUILD error', Raised);
+end;
+
+procedure TContractTest.PatternOverMaxPatternInputFails;
+var
+  E: TContractErrors;
+  C: TContract;
+  Big: string;
+  I: Integer;
+  L: TContractLimits;
+begin
+  C := FReg.Pattern(FReg.Text, '[a-z]+');
+  Big := '';
+  for I := 1 to 10 do
+    Big := Big + 'abcdefghij';   { 100 chars }
+  L := DefaultContractLimits;
+  L.MaxPatternInput := 8;
+  AssertFalse('over the limit fails rather than running', FReg.Check(C, Txt(Big), L, E));
+  AssertEquals('the rule is pattern', 'pattern', E[0].Rule);
 end;
 
 initialization
