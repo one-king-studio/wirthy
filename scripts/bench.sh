@@ -152,7 +152,10 @@ fi
 rss_tree() {
   T=0
   for P in "$SPID" $(pgrep -P "$SPID" 2>/dev/null); do
-    R=$(awk '/^VmRSS:/{print $2}' "/proc/$P/status" 2>/dev/null)
+    # `2>/dev/null` alone is NOT enough: awk still exits 2 on a missing file,
+    # and under `set -e` that killed the whole run (this is how the /pg block
+    # came to print a header and no row). A sampler must never abort the bench.
+    R=$(awk '/^VmRSS:/{print $2}' "/proc/$P/status" 2>/dev/null || true)
     [ -n "$R" ] && T=$((T + R))
   done
   echo "$T"
@@ -164,7 +167,7 @@ rss_tree() {
 hwm_tree() {
   T=0
   for P in "$SPID" $(pgrep -P "$SPID" 2>/dev/null); do
-    R=$(awk '/^VmHWM:/{print $2}' "/proc/$P/status" 2>/dev/null)
+    R=$(awk '/^VmHWM:/{print $2}' "/proc/$P/status" 2>/dev/null || true)
     [ -n "$R" ] && T=$((T + R))
   done
   echo "$T"
@@ -456,6 +459,12 @@ if pg_up; then
       --pg-pass "$PG_PASS" --pg-db postgres --pg-rows "$PG_ROWS" \
       --pg-ttl "$PG_TTL" $1 $TLSFLAG $WORKERSFLAG \
       >/tmp/wirthy-bench-pg.log 2>&1 </dev/null &
+    # SPID MUST BE THE NEW SERVER. Without this the /pg rows sampled the pid
+    # the /static block left behind - already killed by the loop above - and
+    # the awk over its missing /proc/status exited 2 under `set -e`, so the
+    # script died right after the /pg header and printed NO row at all.
+    SPID=$(server_root_pid)
+    [ -n "$SPID" ] || { echo "pg server restart failed" >&2; return 1; }
     READY=0
     for _ in $(seq 1 60); do
       if curl $CURLFLAGS -m 1 -o /dev/null "$SCHEME://127.0.0.1:$PORT/health" 2>/dev/null; then

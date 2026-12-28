@@ -1072,11 +1072,21 @@ as JSON):
 | --- | ---: | ---: | ---: | ---: |
 | plain **CACHE ON** | **14,881** | 2.59 ms | 54.2 ms | 57,953 |
 | plain **CACHE OFF** (`--no-cache`) | **1,149** | 43.62 ms | 72.0 ms | 0 |
-| TLS CACHE ON | measured after the fix: 200, 69,235 B in 48 ms (one request); a full wrk sweep is the next pass | | | |
+| TLS **CACHE ON** | **1,079** | — | 136.1 ms (p95) | 2,713 |
+| TLS **CACHE OFF** (`--no-cache`) | **600** | — | 154.1 ms (p95) | 0 |
 
-**13× on throughput and 17× on p50** — the cache is the difference between a
-175 KB JSON body per request and a query + two contract gates + a transform +
-a JSON encode per request.
+**The TLS arm, measured after the `paPark` fix** (`BENCH_TLS=1`, same script,
+same 3 s / c=50, re-run 2026-12-28 at 09:0x UTC): the TLS cache-ON arm now
+serves the route instead of hanging — 1,079 req/s, 189.7 MB/s, p95 136 ms,
+2,713 fill_hits and 14 producer_runs (one producer per TTL expiry, the gate
+working over TLS too). TLS cache-OFF: 600 req/s, 0 fill_hits, 1,853 misses,
+39 producer_runs. So over TLS the cache is worth **1.8× throughput** (not the
+13× plaintext shows) — the mbedTLS record cost is the dominant term once the
+body is 175 KB. Peak RSS on the TLS `/pg` arms is 62 MB against 32 MB plain.
+
+**13× on throughput and 17× on p50** (plaintext) — the cache is the difference
+between a 175 KB JSON body per request and a query + two contract gates + a
+transform + a JSON encode per request.
 
 ### A defect found here, since FIXED: `/pg` over TLS hung
 
