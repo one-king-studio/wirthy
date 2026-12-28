@@ -144,6 +144,9 @@ one**, so a missing tool is named rather than silently omitted.
 | 8 | `cache-fill-bench` | what the cache-fill gate buys (in-process, no socket) |
 | 9 | `transform-bench`, `dataframe-bench` | what the data frame costs (in-process, no socket) |
 | — | `pg-bench`, `my-bench` | what each database driver costs, and whether N connections scale on one thread |
+| — | `contract-bench` | what a contract check costs (in-process, no socket) |
+| — | `pipeline-bench` | the whole path on PG rows: contract gate, transform, gate, JSON (needs the private cluster) |
+| — | `/pg` rows in `bench.sh` | the same path over HTTP, TLS × cache 2×2 (needs the private cluster) |
 
 Phase 8 is the stampede gate priced in the process: it asserts the **count**
 (`producer_runs` per burst, 1.00 with the gate and 64.00 without), so a defect
@@ -192,7 +195,9 @@ cluster. `make pg-bench-parse` is the parse arm alone and needs no server.
 | A frame's column scan | **808M rows/s** (one int column, 200k × 64; 588M at 1M rows) | `make dataframe-bench` (phase 9) |
 | A frame in memory | **28.2 B/cell, 1805.5 B/row** at 64 columns (boxed `colmap`) | `make dataframe-bench` (phase 9) |
 | A fused JSON pass vs the value model | **5.48× faster** (40.6 KB document) | `make transcode-bench` |
-| A contract check (the runtime schema) | **70 ns scalar, 2.6 µs a 10-field record, 0 B left allocated** | `make contract-bench` |
+| A contract check (the runtime schema) | **67 ns scalar, 1.03 µs a 10-field record, 0 B allocated** | `make contract-bench` |
+| The whole pipeline on PG rows (gate, transform, gate, JSON) | **2.9 µs/row** (gate-in 1.26 µs, transform 141 ns, gate-out 812 ns, JSON 653 ns) | `make pipeline-bench` |
+| `/pg` over HTTP: cache ON vs OFF | **14,881 vs 1,149 req/s** (13×); p50 2.59 vs 43.62 ms; 175,570 B body | `bash scripts/bench.sh` rows |
 | Binary size, release | **1.62 MB** (demo app) | `docs/research/binary-size.md` |
 
 ## The endpoint table (1 worker, `SCALE=0.2` pass)
@@ -1041,31 +1046,52 @@ gate is not free — it roughly doubles the per-row cost** — but it is the sam
 order as the work the driver already does. The transform is 141 ns/row (the
 frame's mutable design), and the whole four-stage path is 2.9 µs/row.
 
-## `/pg` over HTTP — the cache ON and OFF (`scripts/bench.sh`, 2026-12-28)
+## `/pg` over HTTP — the 2×2: TLS × cache (`scripts/bench.sh`, 2026-12-28)
 
 The demo server's `/pg` route runs the same path inside a request: a real
 query → contract gates → the frame transform → JSON, off the reactor on the
-work pool, and answered from `TCacheStore` when warm. Two arms, one flag apart:
+work pool, and answered from `TCacheStore` when warm.
 
-```
-  /pg CACHE ON     --pg-ttl 200                   one query per expiry
-  /pg CACHE OFF    --pg-ttl 200 --no-fill-gate    every caller runs its own query
-```
+**Two flags, and they are NOT the same thing** — this is the thing that made an
+earlier pass of these numbers wrong:
 
-`wrk -t2 -c50 -d4s`, 5000 rows, TTL 200 ms, one arm at a time:
+| flag | what it does | |
+| --- | --- | --- |
+| `--no-fill-gate` | turns the **stampede gate** off — a HIT IS STILL A HIT | the `/cached-slow` contrast arm |
+| `--no-cache` | the route never reads the store — **every request runs the producer** | the true **without-cache** arm |
 
-| arm | req/s | p50 | p99 | `producer_runs` |
+An earlier table here read `15,677 vs 12,821` on `--no-fill-gate`, with
+`fill_hits=50,947` in the "OFF" arm: that was gate-on vs gate-off-with-a-warm-cache,
+not cache vs no cache. Corrected below.
+
+`wrk -t2 -c50 -d4s`, 5000 rows, TTL 200 ms, one arm at a time.
+**Payload 175,570 B per response** (5000 rows → 2500 after the id-even filter,
+as JSON):
+
+| arm | req/s | p50 | p99 | cache hits |
 | --- | ---: | ---: | ---: | ---: |
-| CACHE ON | **15,677** | 2.55 ms | **49.6 ms** | **18** |
-| CACHE OFF | 12,821 | 3.26 ms | 280.5 ms | 388 |
+| plain **CACHE ON** | **14,881** | 2.59 ms | 54.2 ms | 57,953 |
+| plain **CACHE OFF** (`--no-cache`) | **1,149** | 43.62 ms | 72.0 ms | 0 |
+| TLS CACHE ON | **hangs** — see below | — | — | — |
+| TLS CACHE OFF | not measurable (same hang) | — | — | — |
 
-**18 queries against 388 for the same four seconds** — the gate coalesces the
-misses, and p99 is 5.6× better with it. The hit path is the cache lookup:
-0.32 ms for a 175 KB body against 45 ms cold.
+**13× on throughput and 17× on p50** — the cache is the difference between a
+175 KB JSON body per request and a query + two contract gates + a transform +
+a JSON encode per request.
+
+### A defect found here, NOT fixed: `/pg` over TLS HANGS
+
+`/health` over TLS returns 200, but `GET /pg` over TLS **times out at 10 s and
+returns 0 bytes**. The parked-request path (`ResolveParked`) does not resume a
+connection that is behind `TTlsProtocol` (the decorator). It is not specific to
+`/pg` — `/cached-slow` over TLS would hit the same path. **The TLS arms of this
+2×2 could therefore not be measured.** A future session should chase it: does
+`ResolveParked` reach the underlying slot when the connection is wrapped?
 
 **The arms are SKIPPED WITH A REASON** when no Postgres is up (they reuse the
 private cluster `make pg-bench` starts; `BENCH_PG_PORT`/`BENCH_PG_ROWS`/
-`BENCH_PG_TTL_MS` override).
+`BENCH_PG_TTL_MS` override). The TLS rows come from `BENCH_TLS=1` — the same
+flag every other row uses.
 
 ## Binary size
 
