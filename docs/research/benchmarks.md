@@ -1091,6 +1091,11 @@ set `TResponse.Await` never entered `ccWaiting` and the producer's
 With the fix, `/pg` over TLS answers 200, 69,235 bytes in 48 ms. The TLS arms
 below were measured after it.
 
+**Regression test:** `TNetTlsProtocolTest.AnInnerParkIsCarriedThroughTheDecorator`
+(`src/net/Wirthy.NetTlsProtocol.Test.pas`) — a `TParkingProto` inner returns
+`paPark` and the wrapper must carry it through; it fails with `expected: <4>
+but was: <0>` when either half of `e64cecb` is reverted.
+
 **The arms are SKIPPED WITH A REASON** when no Postgres is up (they reuse the
 private cluster `make pg-bench` starts; `BENCH_PG_PORT`/`BENCH_PG_ROWS`/
 `BENCH_PG_TTL_MS` override). The TLS rows come from `BENCH_TLS=1` — the same

@@ -48,6 +48,34 @@ type
     function IsLongLived: Boolean;
   end;
 
+  { Parks on the first plaintext byte: sets no response, returns paPark. Models
+    an Await route (the /pg cache-aside handler) whose work the loop owns. }
+  TParkingProto = class(TInterfacedObject, IConnectionProtocol)
+  public
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+  end;
+
+  { The CLIENT side needs to WRITE plaintext: an echo never sends anything, so
+    the server's inner protocol would never see a byte. Armed after the
+    handshake so the handshake shuttle carries no application data. }
+  TSenderProto = class(TInterfacedObject, IConnectionProtocol)
+  private
+    FArmed: Boolean;
+    FSent: Boolean;
+    FByte: Byte;
+  public
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+    property Armed: Boolean read FArmed write FArmed;
+  end;
+
   TNetTlsProtocolTest = class(TTestCase)
   private
     class var FCertPem: string;
@@ -65,6 +93,10 @@ type
     { An inner upgrade travels: the wrapper returns paUpgrade and its
       TakeUpgrade hands out a new wrapper over the SAME session. }
     procedure AnInnerUpgradeIsCarriedThroughTheDecorator;
+    { A park travels: the wrapper must not overwrite the inner protocol's
+      paPark (that was the bug - a TLS Await route hung for ever) and must
+      return it unchanged to the reactor so the connection enters ccWaiting. }
+    procedure AnInnerParkIsCarriedThroughTheDecorator;
   end;
 
 implementation
@@ -130,6 +162,64 @@ begin
 end;
 
 function TUpgradingProto.IsLongLived: Boolean;
+begin
+  Result := False;
+end;
+
+{ ---- TParkingProto ------------------------------------------------------- }
+
+function TParkingProto.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  if (AIncoming.Len > 0) and (AIncoming.P <> nil) then
+    Exit(paPark);
+  Result := paContinue;
+end;
+
+function TParkingProto.TakeOutput: TSlice;
+begin
+  Result := SliceEmpty;
+end;
+
+procedure TParkingProto.OnClosed;
+begin
+end;
+
+function TParkingProto.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TParkingProto.IsLongLived: Boolean;
+begin
+  Result := False;
+end;
+
+{ ---- TSenderProto -------------------------------------------------------- }
+
+function TSenderProto.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  Result := paContinue;
+end;
+
+function TSenderProto.TakeOutput: TSlice;
+begin
+  if (not FArmed) or FSent then
+    Exit(SliceEmpty);
+  FSent := True;
+  FByte := Ord('x');
+  Result := SliceOf(@FByte, 1);
+end;
+
+procedure TSenderProto.OnClosed;
+begin
+end;
+
+function TSenderProto.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TSenderProto.IsLongLived: Boolean;
 begin
   Result := False;
 end;
@@ -399,6 +489,52 @@ begin
     AssertTrue('TakeUpgrade is safe to call', True);
     if Next <> nil then
       Next.OnClosed;
+  finally
+    Srv.OnClosed;
+    Cli.OnClosed;
+    Srv.Free;
+    Cli.Free;
+  end;
+end;
+
+procedure TNetTlsProtocolTest.AnInnerParkIsCarriedThroughTheDecorator;
+var
+  Srv, Cli: TTlsProtocol;
+  Snd: TSenderProto;
+  S: TSlice;
+  I: Integer;
+  Act: TProtocolAction;
+begin
+  { The bug this pins: TTlsProtocol.Pump forced paContinue over the inner
+    protocol's paPark, so a parked (Await) response over TLS never entered
+    ccWaiting and the request hung for ever. }
+  Snd := TSenderProto.Create;
+  Srv := TTlsProtocol.Create(ServerCred, TParkingProto.Create);
+  Cli := TTlsProtocol.Create(ClientCred, Snd);
+  try
+    AssertTrue('handshake first', DriveHandshake(Srv, Cli));
+    AssertTrue('and the server is ready', Srv.State = tlsWrappedReady);
+
+    { Arm only now: the handshake shuttle must carry no application data. }
+    Snd.Armed := True;
+
+    Act := paContinue;
+    for I := 1 to 50 do
+    begin
+      S := Cli.TakeOutput;
+      if S.Len > 0 then
+      begin
+        Act := Srv.OnData(S);
+        if Act <> paContinue then
+          Break;
+      end;
+      Cli.OnData(SliceEmpty);
+      Srv.OnData(SliceEmpty);
+    end;
+
+    AssertEquals('the wrapper carries the inner park through',
+      Ord(paPark), Ord(Act));
+    AssertTrue('and is not in a failed state', Srv.State = tlsWrappedReady);
   finally
     Srv.OnClosed;
     Cli.OnClosed;
