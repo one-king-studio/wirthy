@@ -491,8 +491,10 @@ if pg_up; then
   }
   # ONE ARM: label + the extra server flag. Prints the throughput row, then the
   # DETAIL THE OPERATOR ASKED FOR: the payload size and the hit/miss/producer
-  # counters, so the number is readable (a cache-on run is mostly HITS; a
-  # cache-off run is ALL PRODUCERS).
+  # counters, so the number is readable. READ THE COUNTERS TOGETHER: a cache-on
+  # run is mostly HITS; `--no-cache` alone still COALESCES through the fill gate
+  # (many waiters, few producers); only `--no-cache --no-fill-gate` is one
+  # producer per caller.
   run_pg_arm() {
     LABEL=$1
     EXTRA=$2
@@ -514,14 +516,21 @@ if pg_up; then
     echo "    -> payload ${PSIZE} B per response"
     echo "    -> producer_runs $B0 -> $B1   fill_hits $H0 -> $H1   fill_misses $M0 -> $M1"
   }
-  # the 2x2: the shape of the answer is the CACHE rows (plain), then the same
-  # two under TLS (BENCH_TLS=1 makes SCHEME https and TLSFLAG --tls-self-signed).
+  # THREE ARMS, and the middle one is NOT what its first label claimed.
+  # `--no-cache` only skips the cache READ - the FILL GATE is still on, so
+  # callers still coalesce onto one producer (measured: fill_misses 2,100 ->
+  # producer_runs 41, waiters_joined 2,058). That is a legitimate arm (a warm
+  # cache can never happen here), but "every request runs the producer" is only
+  # true of the THIRD arm, `--no-cache --no-fill-gate`, where every caller runs
+  # its own producer. Both are measured so the difference is visible.
   if [ -n "$TLSFLAG" ]; then
     run_pg_arm "/pg TLS  CACHE ON"  ""
-    run_pg_arm "/pg TLS  CACHE OFF" "--no-cache"
+    run_pg_arm "/pg TLS  NO CACHE (gate)" "--no-cache"
+    run_pg_arm "/pg TLS  NO CACHE+NO GATE" "--no-cache --no-fill-gate"
   else
     run_pg_arm "/pg plain CACHE ON"  ""
-    run_pg_arm "/pg plain CACHE OFF" "--no-cache"
+    run_pg_arm "/pg plain NO CACHE (gate)" "--no-cache"
+    run_pg_arm "/pg plain NO CACHE+NO GATE" "--no-cache --no-fill-gate"
   fi
 else
   echo "--- /pg: SKIPPED - no Postgres on 127.0.0.1:$PG_PORT" \

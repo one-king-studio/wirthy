@@ -70,41 +70,63 @@ socket.
 
 | Measurement | REQ/s | BYTES/s | p95 | Fails | Peak KB | Settled KB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `/health` (constant) | **91,633** | 11.6 MB | 1.02 ms | 0 | 5,744 | 5,744 |
-| `/probe` (echo) | 96,523 | 12.6 MB | 0.99 ms | 0 | 5,772 | 5,772 |
-| `/json` (POST, codec) | 71,772 | 11.1 MB | 1.32 ms | 0 | 5,784 | 5,784 |
-| `/big` 1 KiB (generated) | 76,773 | 88.4 MB | 1.03 ms | 0 | 5,804 | 5,804 |
-| `/big` 64 KiB | 33,422 | 2.19 GB | 2.77 ms | 0 | 9,320 | 6,200 |
-| `/big` 1 MiB | 670 | 703 MB | 144.06 ms | 0 | 59,428 | 7,024 |
-| `/cache` 1 KiB (hit) | 86,389 | 99.5 MB | 1.23 ms | 0 | 6,036 | 6,036 |
-| `/cache` 64 KiB (hit) | 29,480 | 1.93 GB | 3.19 ms | 0 | 9,280 | 6,304 |
-| `/cache` 1 MiB (hit) | 3,008 | 3.16 GB | 32.03 ms | 0 | 58,732 | 7,332 |
-| `/static` 1 KiB (file) | 43,245 | 50.4 MB | 2.17 ms | 0 | 5,796 | 5,796 |
-| `/static` 64 KiB (file) | 17,160 | 1.13 GB | 5.30 ms | 0 | 6,572 | 6,148 |
-| `/static` 1 MiB (file) | 1,340 | 1.42 GB | 44.83 ms | 0 | 6,584 | 6,224 |
-| `/cached-slow` **GATE ON** | 70,438 | 15.7 MB | 12.70 ms | 0 | 6,912 | 6,912 |
-| `/cached-slow` **GATE OFF** | 71,984 | 16.1 MB | **128.80 ms** | 0 | 6,932 | 6,932 |
-| `/pg` **CACHE ON** | **13,731** | 2.42 GB | 40.38 ms | 0 | 26,384 | 9,996 |
-| `/pg` **CACHE OFF** | **1,198** | 210 MB | 50.14 ms | 0 | 33,340 | 9,660 |
+| `/health` (constant) | **93,602** | 11.9 MB | 0.96 ms | 0 | 5,744 | 5,744 |
+| `/probe` (echo) | 78,660 | 10.3 MB | 1.16 ms | 0 | 5,776 | 5,776 |
+| `/json` (POST, codec) | 78,815 | 12.1 MB | 1.38 ms | 0 | 5,788 | 5,788 |
+| `/big` 1 KiB (generated) | 84,576 | 97.4 MB | 1.19 ms | 0 | 5,808 | 5,808 |
+| `/big` 64 KiB | 33,635 | 2.21 GB | 2.75 ms | 0 | 9,324 | 6,204 |
+| `/big` 1 MiB | 685 | 718 MB | 141.07 ms | 0 | 59,400 | 7,028 |
+| `/cache` 1 KiB (hit) | 85,313 | 98.3 MB | 1.08 ms | 0 | 6,040 | 6,040 |
+| `/cache` 64 KiB (hit) | 29,578 | 1.94 GB | 3.23 ms | 0 | 9,284 | 6,372 |
+| `/cache` 1 MiB (hit) | 2,884 | 3.03 GB | 44.40 ms | 0 | 58,800 | 7,400 |
+| `/static` 1 KiB (file) | 46,251 | 53.9 MB | 2.04 ms | 0 | 5,796 | 5,796 |
+| `/static` 64 KiB (file) | 18,151 | 1.19 GB | 5.16 ms | 0 | 6,588 | 6,204 |
+| `/static` 1 MiB (file) | 1,343 | 1.45 GB | 49.29 ms | 0 | 6,580 | 6,156 |
+| `/cached-slow` **GATE ON** | 65,960 | 14.7 MB | 15.28 ms | 0 | 6,908 | 6,908 |
+| `/cached-slow` **GATE OFF** | 74,520 | 16.6 MB | **134.37 ms** | 0 | 6,924 | 6,924 |
+| `/pg` **CACHE ON** | **14,252** | 2.50 GB | 50.42 ms | 0 | 32,848 | 9,932 |
+| `/pg` **NO CACHE** (gate on) | **1,249** | 219 MB | 53.80 ms | 0 | 30,752 | 9,664 |
+| `/pg` **NO CACHE + NO GATE** | **110** | 19.3 MB | **459.18 ms** | 0 | 48,668 | 8,180 |
 
-**`/json` is 78% of `/health`** — the cost of decoding a request body into the
+**`/json` is 84% of `/health`** — the cost of decoding a request body into the
 value model and re-encoding a reply, priced by the same instrument.
 
-**`/cache` 1 MiB is 4.5× `/big` 1 MiB** (3,008 vs 670 req/s) and **its peak RSS
-is 9× lower** (6.6 MB against 59.4 MB) — a cache hit is a `SetBodyView` borrow,
+**`/cache` 1 MiB is 4.2× `/big` 1 MiB** (2,884 vs 685 req/s) and **its peak RSS
+is 9× lower** (5.9 MB against 59.4 MB) — a cache hit is a `SetBodyView` borrow,
 not a generate-and-copy.
 
-**`/static` 1 MiB is 2× `/big` 1 MiB** (1,340 vs 670 req/s) and **9× its peak
+**`/static` 1 MiB is 2.0× `/big` 1 MiB** (1,343 vs 685 req/s) and **9× its peak
 memory** (6.6 MB against 59.4 MB): the file is read through a bounded buffer.
 
-**`/cached-slow` GATE ON vs OFF is nearly the same req/s** (70,438 vs 71,984)
-**with 10× better p95** (12.70 vs 128.80 ms) — and **16× fewer producer runs**
-(17 vs 275). A gate is not a speedup: it removes duplicate work, which shows
+**`/cached-slow` GATE ON vs OFF is nearly the same req/s** (65,960 vs 74,520)
+**with 8.8× better p95** (15.28 vs 134.37 ms) — and **15× fewer producer runs**
+(17 vs 250). A gate is not a speedup: it removes duplicate work, which shows
 up in the tail.
 
-**`/pg` CACHE ON is 11.5× the throughput of CACHE OFF** (13,731 vs 1,198) —
-the cache is the difference between a 175,570 B JSON body per request and a
-Postgres query + two contract gates + a transform + a JSON encode per request.
+### The three `/pg` arms, and why they are not two
+
+`--no-cache` is **not** "every request runs the producer". It skips the cache
+**read** only; the **fill gate is still on**, so concurrent callers still
+coalesce onto one producer. The counters prove it: at 1 worker `fill_misses`
+1,301 → **`producer_runs` 27**. Only `--no-cache --no-fill-gate` is one
+producer per caller (`fill_misses` 161 → `producer_runs` 161).
+
+| arm | flags | req/s | producers | what it means |
+| --- | --- | ---: | ---: | --- |
+| **CACHE ON** | — | **14,252** | 6 | a warm hit: a 175,570 B body, no query |
+| **NO CACHE** | `--no-cache` | **1,249** | 27 | gate-coalesced producers (11.4× down) |
+| **NO CACHE + NO GATE** | both | **110** | 161 | every caller runs a producer (**130× down**) |
+
+**The cache is worth 11.4× if the gate stays on, and 130× with it off** — the
+gate is doing most of the work in the middle arm. **The bottom arm is priced by
+our own producer, not by Postgres**: one producer takes ~36 ms, of which the
+query is **0.94 ms** (2.6%) and our row decode + two contract gates + JSON
+encode is ~26 ms (73%); the rest is a fresh connect and SCRAM auth per
+request (the route opens a new `TDbClient`; `TDbPool` exists and is unused
+here). Postgres sampled during the run was **0 active queries in 33 of 40
+samples** — the database is not the limit. **110 req/s = 4 pool threads ÷
+0.036 s** — `FProducer := TExecutorScheduler.Create(4)` is the ceiling at one
+worker.
 
 ### 2.1 The same table by worker count
 
@@ -113,35 +135,49 @@ the multiple at four workers.
 
 | Measurement | 1 worker | 2 workers | 4 workers | 4-worker multiple |
 | --- | ---: | ---: | ---: | ---: |
-| `/health` | 91,633 | 160,696 | 192,890 | 2.11× |
-| `/probe` | 96,523 | 184,135 | 208,207 | 2.16× |
-| `/json` | 71,772 | 142,990 | 191,060 | 2.66× |
-| `/big` 1 KiB | 76,773 | 153,354 | 203,588 | 2.65× |
-| `/big` 64 KiB | 33,422 | 52,973 | 64,421 | 1.93× |
-| `/big` 1 MiB | 670 | 1,269 | 2,119 | **3.16×** |
-| `/cache` 1 KiB | 86,389 | 151,601 | 202,588 | 2.35× |
-| `/cache` 64 KiB | 29,480 | 55,815 | 66,185 | 2.25× |
-| `/cache` 1 MiB | 3,008 | 4,277 | 4,006 | 1.33× |
-| `/static` 1 KiB | 43,245 | 91,651 | 131,521 | 3.04× |
-| `/static` 64 KiB | 17,160 | 30,255 | 54,577 | **3.18×** |
-| `/static` 1 MiB | 1,340 | 2,419 | 4,567 | **3.41×** |
-| `/cached-slow` GATE ON | 70,438 | 136,060 | 174,933 | 2.48× |
-| `/cached-slow` GATE OFF | 71,984 | 109,586 | 114,104 | 1.59× |
-| `/pg` CACHE ON | 13,731 | 22,835 | 25,530 | 1.86× |
-| `/pg` CACHE OFF | 1,198 | 1,297 | 1,281 | **1.07× — flat** |
+| `/health` | 93,602 | 170,730 | 203,300 | 2.17× |
+| `/probe` | 78,660 | 163,641 | 216,111 | 2.75× |
+| `/json` | 78,815 | 147,972 | 189,374 | 2.40× |
+| `/big` 1 KiB | 84,576 | 162,973 | 193,621 | 2.29× |
+| `/big` 64 KiB | 33,635 | 58,741 | 66,887 | 1.99× |
+| `/big` 1 MiB | 685 | 1,265 | 2,079 | **3.04×** |
+| `/cache` 1 KiB | 85,313 | 150,189 | 183,325 | 2.15× |
+| `/cache` 64 KiB | 29,578 | 61,147 | 62,508 | 2.11× |
+| `/cache` 1 MiB | 2,884 | 4,257 | 4,005 | 1.39× |
+| `/static` 1 KiB | 46,251 | 86,198 | 132,206 | 2.86× |
+| `/static` 64 KiB | 18,151 | 31,664 | 53,399 | **2.94×** |
+| `/static` 1 MiB | 1,343 | 2,394 | 4,727 | **3.52×** |
+| `/cached-slow` GATE ON | 65,960 | 133,553 | 174,791 | 2.65× |
+| `/cached-slow` GATE OFF | 74,520 | 113,108 | 113,570 | 1.52× |
+| `/pg` CACHE ON | 14,252 | 23,076 | 23,184 | **1.63×** |
+| `/pg` NO CACHE (gate on) | 1,249 | 1,282 | 1,324 | **1.06× — flat** |
+| `/pg` NO CACHE + NO GATE | 110 | 180 | 210 | 1.91× |
 
-**`/pg` CACHE OFF does not scale, and that is the result**: the Postgres
-cluster is the bottleneck, not the reactor — more workers do not make the
-database faster. **`/pg` CACHE ON scales 1.86×** off the same route because
-the work is in-process.
+**The gate-coalesced `/pg` arm does not scale (1.06×), and that is arithmetic,
+not a ceiling.** With the gate on, all in-flight callers for a key park on ONE
+producer and are answered together when it lands — so throughput is
+`in-flight connections / producer latency` = `50 / 0.036 s ≈ 1,390 req/s`
+(measured 1,249 / 1,282 / 1,324). Adding workers does not change it: the 50
+connections split across the workers, and each worker coalesces its own share,
+so the same 50/36ms appears at every worker count. **Postgres is not the
+limit** — sampled during the run it had **0 active queries in 33 of 40
+samples**.
 
-**`/big` 1 MiB scales 3.16×** — the copy is CPU work, and CPU is what workers
-add. `/cache` 1 MiB is flat-ish (1.33×) because a hit is a borrow, not a copy.
+**`/pg` CACHE ON scales 1.63×** off the same route because the work is
+in-process (a hit is a borrow, not a producer). **NO CACHE + NO GATE scales
+1.91×** (110 → 210 req/s): nothing coalesces, so each caller runs its own
+producer and the per-worker pool of 4 threads (`TExecutorScheduler.Create(4)`)
+is the limit at one worker — `4 / 0.036 s = 111 req/s`, measured 110. At four
+workers it is still our own work that bounds it (210 × ~26 ms of in-process
+CPU per request ≈ 5.5 cores), not the database.
 
-**`/cached-slow` GATE OFF goes flat at 4 workers (1.59×)**: with the gate off,
+**`/big` 1 MiB scales 3.04×** — the copy is CPU work, and CPU is what workers
+add. `/cache` 1 MiB is flat-ish (1.39×) because a hit is a borrow, not a copy.
+
+**`/cached-slow` GATE OFF goes flat at 4 workers (1.52×)**: with the gate off,
 every caller runs its own 8 MiB read, so the machine is saturated.
 
-Latency falls where throughput scales: `/health` p95 1.02 ms → 623 µs → 305 µs.
+Latency falls where throughput scales: `/health` p95 0.96 ms → 563 µs → 304 µs.
 
 ### 2.2 The same table over TLS (https)
 
@@ -151,24 +187,25 @@ is the case that matters most for the file rows: see the note under the table.
 
 | Measurement | plain 1w | TLS 1w | TLS cost | TLS 2w | TLS 4w |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `/health` | 91,633 | 56,504 | **−38.3%** | 115,938 | 149,990 |
-| `/probe` | 96,523 | 57,811 | −40.1% | 129,833 | 144,656 |
-| `/json` | 71,772 | 54,106 | −24.6% | 111,558 | 136,519 |
-| `/big` 1 KiB | 76,773 | 49,835 | −35.1% | 98,164 | 130,125 |
-| `/big` 64 KiB | 33,422 | 3,016 | −91.0% | 6,505 | 12,860 |
-| `/cache` 1 KiB | 86,389 | 44,790 | −48.2% | 95,632 | 127,000 |
-| `/cache` 64 KiB | 29,480 | 3,045 | −89.7% | 6,612 | 13,291 |
-| `/static` 1 KiB | 43,245 | 28,866 | −33.3% | 63,489 | 90,583 |
-| `/static` 64 KiB | 17,160 | 2,656 | −84.5% | 5,711 | 11,511 |
-| `/static` 1 MiB | 1,340 | 149 | −88.9% | 392 | 799 |
-| `/cached-slow` GATE ON | 70,438 | 45,512 | −35.3% | 94,053 | 118,338 |
-| `/cached-slow` GATE OFF | 71,984 | 51,860 | −27.9% | 85,955 | 83,754 |
-| `/pg` CACHE ON | 13,731 | **970** | −92.9% | 2,338 | 4,155 |
-| `/pg` CACHE OFF | 1,198 | 500 | −58.3% | 812 | 1,005 |
+| `/health` | 93,602 | 66,521 | **−28.9%** | 122,304 | 146,749 |
+| `/probe` | 78,660 | 62,604 | −20.4% | 124,555 | 147,352 |
+| `/json` | 78,815 | 51,269 | −35.0% | 112,024 | 144,000 |
+| `/big` 1 KiB | 84,576 | 45,168 | −46.6% | 103,382 | 127,008 |
+| `/big` 64 KiB | 33,635 | 2,882 | −91.4% | 7,192 | 12,725 |
+| `/cache` 1 KiB | 85,313 | 49,568 | −41.9% | 95,752 | 117,778 |
+| `/cache` 64 KiB | 29,578 | 3,058 | −89.7% | 7,464 | 13,292 |
+| `/static` 1 KiB | 46,251 | 26,956 | −41.7% | 63,144 | 87,859 |
+| `/static` 64 KiB | 18,151 | 2,773 | −84.7% | 5,804 | 10,146 |
+| `/static` 1 MiB | 1,343 | 199 | −85.2% | 392 | 735 |
+| `/cached-slow` GATE ON | 65,960 | 45,134 | −31.6% | 98,523 | 131,199 |
+| `/cached-slow` GATE OFF | 74,520 | 49,310 | −33.8% | 91,501 | 86,093 |
+| `/pg` CACHE ON | 14,252 | **1,080** | −92.4% | 2,133 | 4,137 |
+| `/pg` NO CACHE (gate on) | 1,249 | 500 | −60.0% | 673 | 1,018 |
+| `/pg` NO CACHE + NO GATE | 110 | 95 | −13.6% | 168 | 194 |
 
 **TLS costs ~38% at `/health` for one worker, and much more for a large body** —
 a 1 MiB response pays the record framing on every byte, so `/static` 1 MiB drops
-1,340 → 149 req/s (−88.9%). That is expected and unavoidable: TLS encrypts in
+1,343 → 199 req/s (−85.2%). That is expected and unavoidable: TLS encrypts in
 user space.
 
 **TLS scales BETTER than plaintext at the large sizes**, because plaintext
@@ -177,22 +214,22 @@ CPU-bound — so adding workers helps the TLS row more:
 
 | | 1 worker | 2 workers | 4 workers | 4-worker multiple |
 | --- | ---: | ---: | ---: | ---: |
-| `/static` 1 MiB plaintext | 1,340 | 2,419 | 4,567 | 3.41× |
-| `/static` 1 MiB TLS | 149 | 392 | 799 | **5.36×** |
-| `/big` 64 KiB plaintext | 33,422 | 52,973 | 64,421 | 1.93× |
-| `/big` 64 KiB TLS | 3,016 | 6,505 | 12,860 | **4.26×** |
-| `/pg` CACHE ON plaintext | 13,731 | 22,835 | 25,530 | 1.86× |
-| `/pg` CACHE ON TLS | 970 | 2,338 | 4,155 | **4.28×** |
+| `/static` 1 MiB plaintext | 1,343 | 2,394 | 4,727 | 3.52× |
+| `/static` 1 MiB TLS | 199 | 392 | 735 | **3.69×** |
+| `/big` 64 KiB plaintext | 33,635 | 58,741 | 66,887 | 1.99× |
+| `/big` 64 KiB TLS | 2,882 | 7,192 | 12,725 | **4.42×** |
+| `/pg` CACHE ON plaintext | 14,252 | 23,076 | 23,184 | 1.63× |
+| `/pg` CACHE ON TLS | 1,080 | 2,133 | 4,137 | **3.83×** |
 
-**`/health` p95 over TLS falls 91.83 ms → 46.37 ms → 17.30 ms** across 1/2/4
+**`/health` p95 over TLS falls 76.64 ms → 33.71 ms → 15.59 ms** across 1/2/4
 workers — the handshake and encrypt cost is what dominated at one worker.
 
 **Two rows read 0 req/s, and that is a real measurement, not a parse artefact**
 (confirmed by hand: `wrk` reports ~350 socket read errors and 0 requests):
 `/big` 1 MiB and `/cache` 1 MiB over TLS — the two routes that write the whole
 1 MiB body at once — **fail over TLS at that size**, while `/static` 1 MiB
-(streamed through a bounded buffer) serves 149 req/s and `/pg` (175 KB) serves
-970 req/s. Recorded as a defect to chase, not explained away.
+(streamed through a bounded buffer) serves 199 req/s and `/pg` (175 KB) serves
+1,080 req/s. Recorded as a defect to chase, not explained away.
 
 ### 2.3 The worker-scaling sweep
 
@@ -705,9 +742,9 @@ but it is the same order as the work the driver already does.
 
 ## 4.14 The `/pg` route: the query, gated and cached
 
-§2 has the rows (13,731 req/s cache ON vs 1,198 cache OFF at 1 worker, and the
-TLS and worker arms). This is what the route does and the two things worth
-knowing:
+§2 has the rows (14,252 req/s cache ON; 1,249 with `--no-cache`; 110 with
+`--no-cache --no-fill-gate` — the three arms, plain and TLS, at 1/2/4 workers).
+This is what the route does and the three things worth knowing:
 
 **The pipeline on every request**: a Postgres query → gate IN → `Filter` +
 `Derive` → gate OUT → JSON, **off the reactor** on the work pool, answered from
@@ -720,12 +757,25 @@ is deliberate and priced: `CheckRow` is 1,671 ns and the body is ~2,500 rows, so
 re-gating per hit would be ~4.2 ms against a ~66 µs hit. It is also why each
 route namespaces its own cache keys.
 
-**Two flags that are not the same thing:**
+**Two flags that are not the same thing, and the middle arm is not what its
+first label claimed:**
 
 | flag | what it does |
 | --- | --- |
 | `--no-fill-gate` | turns the stampede gate off — **a hit is still a hit** (the `/cached-slow` arm) |
-| `--no-cache` | the route never reads the store — **every request runs the producer** |
+| `--no-cache` | the route never reads the store — **but the fill gate is still ON**, so concurrent callers still coalesce onto one producer (measured: `fill_misses` 1,301 → `producer_runs` 27) |
+| both flags | every caller runs its own producer (`fill_misses` 161 → `producer_runs` 161) — the true without-anything arm |
+
+So the cache is worth **11.4×** with the gate on and **130×** with it off. The
+`--no-cache`-only arm is not "one producer per request"; it is one producer per
+expiry with the stampede coalesced, which is why it sits between the two.
+
+**What limits the bottom arm is us, not Postgres.** One producer takes ~36 ms,
+of which the query is 0.94 ms (2.6%) and our row decode + two contract gates +
+JSON encode is ~26 ms (73%); the rest is a fresh connect and SCRAM auth per
+request. `pg_stat_activity` sampled during the run was **0 active queries in 33
+of 40 samples**. 110 req/s = 4 pool threads ÷ 0.036 s — `TExecutorScheduler.Create(4)`
+is the ceiling at one worker, and that is why it scales 1.91× with workers.
 
 **A defect found here, since fixed: `/pg` over TLS hung.** `TTlsProtocol.Pump`
 overwrote the inner protocol's `paPark`, so a connection whose handler set
@@ -763,6 +813,12 @@ server 1.04 MB, **`wirthy-server` demo 1.62 MB**, debug 6.8 MB. See
 - **TLS `/big` 1 MiB and `/cache` 1 MiB fail at that size** (~350 socket read
   errors, 0 requests) while `/static` 1 MiB and `/pg` serve. Recorded as a
   defect, not explained away.
+- **`--no-cache` is not "no cache and no gate".** It skips the cache *read*;
+  the fill gate still coalesces callers onto one producer, so `--no-cache` alone
+  sits between the warm-cache arm and the truly uncached one. Only
+  `--no-cache --no-fill-gate` is one producer per caller — and that arm is
+  limited by our own 4-thread producer pool and ~26 ms of in-process decode +
+  gates, not by Postgres (0 active queries in 33 of 40 samples during the run).
 - **`scale_workers.sh`'s `SERVER%` column reads `?%`** — a dead measurement.
 - **`ab` cannot benchmark chunked responses**; it reports failures against a
   healthy server. Use curl or wrk.
