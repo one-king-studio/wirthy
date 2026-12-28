@@ -79,7 +79,7 @@ Each phase ends green on `make check`.
 - [x] **Test** / **Implement**: `Intersect`, `Complement`
 - [x] **Test** / **Implement**: `Exclude`, `Extract` (sugar — build the
       composition; assert the resulting contract is the composition)
-- [ ] **Test** / **Implement**: `Discriminated(tag, branches)` — a branch
+- [x] **Test** / **Implement**: `Discriminated(tag, branches)` — a branch
       selected by the tag field; a missing tag fails naming the tag
 - [ ] **Test**: `Union(A, A)` stays a two-branch union (no normaliser — SPEC
       decision 5)
@@ -87,30 +87,30 @@ Each phase ends green on `make check`.
 ### Phase 5 — refinements and recursion
 
 - [x] **Test** / **Implement**: `Min`, `Max`, `MinLength`, `MaxLength`
-- [ ] **Test** / **Implement**: `Optional`, `Nullable`, `Default` (implemented, untested)
-- [ ] **Test** / **Implement**: `Define`, `Ref`, `Lookup`; a recursive type of
+- [x] **Test** / **Implement**: `Optional`, `Nullable`, `Default`
+- [x] **Test** / **Implement**: `Define`, `Ref`, `Lookup`; a recursive type of
       depth 3 checks; an undefined `Ref` fails with `unknown contract '<name>'`
       (it is `ctNever`, not a crash)
 
 ### Phase 6 — formats (checks)
 
-- [ ] **Test** / **Implement**: `Format` + the seven names — `Json`, `Decimal`,
+- [x] **Test** / **Implement**: `Format` + the seven names — `Json`, `Decimal`,
       `Uuid`, `Date`, `DateTime`, `Time`, `Email` — each accepting a good string
       and refusing a bad one
-- [ ] **Test**: an unknown format name fails with `unknown format '<name>'`
-- [ ] **Test**: `Json` with a sub-contract — the text parses AND the parsed
+- [x] **Test**: an unknown format name fails with `unknown format '<name>'`
+- [x] **Test**: `Json` with a sub-contract — the text parses AND the parsed
       value matches the sub-contract
 
 ### Phase 7 — regex (`Pattern`)
 
-- [ ] **Test**: FPC's `regexpr` is on the unit path and links in this project's
+- [x] **Test**: FPC's `regexpr` is on the unit path and links in this project's
       build (a probe in the unit's test: `TRegExpr.Create` + `Exec`)
-- [ ] **Test** / **Implement**: `Pattern(contract, regex)` — a good text matches,
+- [x] **Test** / **Implement**: `Pattern(contract, regex)` — a good text matches,
       a bad one fails with rule `pattern`, and the match is a **full** match
       (`^`/`$` implied)
-- [ ] **Test**: an invalid regex raises `EContract` at BUILD time, not on the
+- [x] **Test**: an invalid regex raises `EContract` at BUILD time, not on the
       check
-- [ ] **Test**: text longer than `MaxPatternInput` fails with rule `pattern`
+- [x] **Test**: text longer than `MaxPatternInput` fails with rule `pattern`
       instead of running the pattern; a compiled pattern is cached on the node
       (assert the count of compiles, not a timing)
 
