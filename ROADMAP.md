@@ -31,10 +31,12 @@ been read as a build order and it is not one:
   everything else is a driver. **`log` and `events` are done** and `cache` and
   `queue` are done, so the live order is `cache → queue → cluster →
   database wire protocols (Postgres, then MySQL) → validation → storage →
-  session → auth`. **Validation is the live item now** (it was deferred
-  2026-12-23 so the wire protocols could land first — they have). It is a
-  **library of its own** — contracts, the runtime schema of a `TSerializable`
-  value — and it *is* the runtime typing (decision 23, 2026-12-26).
+  session → auth`. **`Validation` is DONE** (closed 2026-12-28: `src/validation/
+  Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`, 57 tests, both the
+  runtime schema and the frame bridge). It was a **library of its own** —
+  contracts, the runtime schema of a `TSerializable` value — and it *is* the
+  runtime typing (decision 23, 2026-12-26). **`Storage` is the live item now**,
+  and it has no `FEATURE.md` yet — that is the next artifact.
 - **The battery list is not a wish to be Laravel.** It exists because Wirthy
   ships no package manager, so the framework must supply what npm would.
 
@@ -106,7 +108,7 @@ core first: the framework *is* those libraries running in our reactor.
 | `Caching` | **done** | the RESP server on `TReactorCore` — `src/cache`, plus the **cache fill gate** (`TCacheFill`, stampede coalescing) |
 | `Queues` | **done** | `src/queue` — durable, leased, retrying, dead-lettering, a blocking pop that parks the connection |
 | `Cluster` | **done** | `src/cluster` — the supervisor lifted out of `src/server`; protocol-agnostic |
-| `Validation` | **next** | **contracts — the runtime schema of a `TSerializable` value**: composable, named, checkable data; no code generation, no static types. **It IS the runtime typing** (decision 23 in `docs/features/Data_Frame/DataFrame_v1.SPEC.md`) and **not a feature of the dataframe** — the frame carries a contract as metadata and validation maps it to a `TColumnKind` + a `TRowPredicate`. Formats (JSON, decimal, date, uuid) are checks, not new value kinds. `src/validation` (index 11), `support` its only dependency. **FEATURE + SPEC + TODO written** (`docs/features/Validation/`) — **building**; regex and coercion are in scope, callbacks are not (a contract is pure data, with a text form). Was deferred 2026-12-23 behind the wire protocols, which have landed |
+| `Validation` | **done** | **contracts — the runtime schema of a `TSerializable` value**: composable, named, checkable data; no code generation, no static types. **It IS the runtime typing** (decision 23 in `docs/features/Data_Frame/DataFrame_v1.SPEC.md`) and **not a feature of the dataframe** — the frame carries a contract as metadata and validation maps it to a `TColumnKind` + a `TRowPredicate`. Formats (JSON, decimal, date, uuid) are checks, not new value kinds. `src/validation` (index 11), `support` its only dependency. **FEATURE + SPEC + TODO written** (`docs/features/Validation/`) — **done** (closed 2026-12-28: `src/validation/Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`, 57 tests, `Wirthy.Contract.Test` and the live bridge in `TestPgLive`); regex and coercion are in scope, callbacks are not (a contract is pure data, with a text form). Was deferred 2026-12-23 behind the wire protocols and closed once they landed |
 | `Events` | **done** | the event bus, `src/events` — supervisor-routed, drop-and-count |
 | `Logging` | **done** | `src/log` — structured, fire-and-forget, drained per reactor turn |
 
@@ -115,19 +117,19 @@ core first: the framework *is* those libraries running in our reactor.
 | Feature | State | Notes |
 | --- | --- | --- |
 | `Database` | **building** | **the Postgres wire protocol, then MySQL** — speak the protocol directly on the reactor instead of binding a packaged client. Connection, migrations, **raw SQL** — no ORM, no query builder. See `docs/features/Database_Wire_Protocols/` |
-| `Storage` | planned | local filesystem service |
+| `Storage` | **scoped** | **the filesystem service**, `src/storage` (index 13, `uses: support, log`) — a driver: one contract for read/write/list/delete/exists, a bounded streamed read, atomic write, path rules in one place, instead of the six private copies of the same syscall sequence today. [FEATURE](docs/features/Storage/FEATURE.md) written 2026-12-28; **no SPEC yet** — that is the next artifact. Unblocks `session` and the `Database` row's deferred migrations |
 | `Sessions` | planned | cookie + store; needs http and storage |
 | `Auth` | planned | guards, providers, password hashing |
 | `Views` | planned | template rendering, layouts, escaping |
 
-**Everything above is done and gated except `Validation` (next — contracts, the
-runtime typing, decision 23) and the `Database` wire protocols (building).** The
-wire protocols have landed; what remains on that row is a reactor-side consumer
-and migrations. `Validation` is the live item: the reactor already drives
-outbound sockets (`IOutboundCall`), so speaking Postgres and MySQL directly is what
-demonstrates it — and it is the driver `src/database`
-has been waiting for. A packaged client would hide exactly the capability the
-runtime is for.
+**Everything above is done and gated except the `Database` row (what remains
+there is a reactor-side consumer and migrations) — and `Storage`, which is
+`planned` and has no `FEATURE.md` yet: it is the live item.** `Validation` is
+DONE (contracts, the runtime typing, decision 23; `src/validation`, 57 tests).
+The reactor already drives outbound sockets (`IOutboundCall`), so speaking
+Postgres and MySQL directly is what demonstrates it — and it is the driver
+`src/database` has been waiting for. A packaged client would hide exactly the
+capability the runtime is for.
 
 **No ORM, and no query builder.** An ORM existed to save a human from typing SQL;
 that trade does not survive an agent writing the code, and a hand-written query is
@@ -223,8 +225,10 @@ when a decision is actually made.
   protocols, TLS, the RSA exchange, the pool and the outbound call) — see
   `docs/features/Database_Wire_Protocols/`. Open on that row: a reactor-side
   consumer that drives the pool, and migrations (deferred to the framework side).
-  **`Validation` is no longer deferred** — it is the next feature: contracts, a
-  library of its own, and per decision 23 it *is* the runtime typing.
+  **`Validation` landed and closed** (2026-12-28): contracts, a library of its
+  own, and per decision 23 it *is* the runtime typing. **`Storage` is the next
+  feature** — `planned`, with no `FEATURE.md` yet; that is the artifact to write
+  next.
 
 ## Conventions for this document
 
