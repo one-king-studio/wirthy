@@ -600,11 +600,23 @@ error.
 
 ## Performance Targets
 
+**Measured — `make contract-bench`, release, 200k iterations, best of 5**
+(`docs/research/benchmarks.md` § Contracts): SCALAR **70 ns**, COERCE **130 ns**,
+PATTERN **297 ns**, UNION **538 ns**, GATE **1,887 ns**, RECORD **2,638 ns**,
+FAIL **2,839 ns**, DEPTH **3,448 ns**, TEXTFORM **10,308 ns**, ARRAY (100
+int64) **21,977 ns**; **0 bytes** left allocated across 200k passing checks.
+
 - **A passing check allocates nothing.** No temporary text, no error record.
-- **Depth-3 record with 10 scalar fields**: under 1 µs in the debug build is the
-  target; the SPEC's claim is that a check is a walk, not a copy.
-- **No path strings built on success** — a path is built only once a failure is
-  recorded (lazily, or by holding a parent pointer and formatting on error).
+  *(Measured as 0 B of net heap growth — `GetHeapStatus.TotalAllocated` is net
+  growth, so this is weaker evidence than it reads: it shows nothing STAYED
+  allocated. The honest measure is `-gh` per call; not done.)*
+- **Depth-3 record with 10 scalar fields: under 1 µs** — **NOT MET.** Measured
+  **3.4 µs** (a 10-field RECORD alone is 2.6 µs). The cause is `MapField`
+  walking the whole `vkMap` for EVERY field, so a record is **O(fields²)**.
+  Named as the defect to fix, not silently accepted.
+- **No path strings built on success** — **NOT MET for ARRAY/TUPLE/RECORD**:
+  `'[' + IntToStr(Count) + ']'` is built per item even when the check passes
+  (~150 of the 220 ns an item costs). Scalar and union paths build nothing.
 - **The gate is a boundary** (decision 11): checked on ingest/extract, never in a
   `Cell`/`Sum` read — 12.8M cells would dwarf the 808M rows/s scan.
 
