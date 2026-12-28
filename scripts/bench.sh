@@ -281,6 +281,25 @@ run_one() {
     "${RESULT_RSS}" "${RESULT_HWM}" "${RESULT_SETTLED}"
 }
 
+# Read one counter out of /stats. Absent means 0 - and the caller prints the
+# raw value, so a missing route reads as "route not wired" rather than as zero.
+#
+# ABOVE THE BENCH_ONLY GUARD: it used to sit beside the /cached-slow rows that
+# first needed it, which put it inside the guarded block - so a BENCH_ONLY=pg
+# run reached the /pg arms with no stat_of and died "command not found".
+stat_of() {
+  curl $CURLFLAGS -m 5 "$SCHEME://127.0.0.1:$PORT/stats" 2>/dev/null \
+    | tr ' ' '\n' | awk -F= -v k="$1" '$1==k {print $2; exit}' || true
+}
+
+# BENCH_ONLY=pg runs ONLY the Postgres route's arms and skips this table. It
+# exists because the /pg 2x2 is run as its own PHASE by bench_all.sh - twice,
+# plain and under BENCH_TLS=1 - and re-running the whole endpoint table to get
+# there would triple the cost of `make bench`.
+BENCH_ONLY=${BENCH_ONLY:-all}
+
+if [ "$BENCH_ONLY" = all ]; then
+
 echo "wirthy benchmark"
 echo "  server  $SERVER (pid $SPID, port $PORT)"
 echo "  client  $CLIENT$([ "$CLIENT" = wrk ] && echo ' (multi-threaded, -t2)')"
@@ -348,13 +367,6 @@ if [ ! -f "$FILL_FILE" ] || [ "$(wc -c < "$FILL_FILE")" != "$FILL_BYTES" ]; then
   dd if=/dev/zero of="$FILL_FILE" bs=1024 count=$((FILL_BYTES / 1024)) 2>/dev/null
 fi
 
-# Read one counter out of /stats. Absent means 0 - and the caller prints the
-# raw value, so a missing route reads as "route not wired" rather than as zero.
-stat_of() {
-  curl $CURLFLAGS -m 5 "$SCHEME://127.0.0.1:$PORT/stats" 2>/dev/null \
-    | tr ' ' '\n' | awk -F= -v k="$1" '$1==k {print $2; exit}' || true
-}
-
 # Start a server for the fill rows: same binary, the producer's file, the TTL,
 # and (optionally) the gate turned OFF for the contrast arm.
 start_fill_server() {
@@ -421,6 +433,8 @@ for SZ in $SIZES; do
 
   run_one "/static ${SZ}B file" "$SCHEME://127.0.0.1:$PORT/static" 50
 done
+
+fi   # BENCH_ONLY=all (the endpoint table above); BENCH_ONLY=pg skips it
 
 # ---- /pg: a REAL Postgres query, contract-gated, transformed, cached --------
 #

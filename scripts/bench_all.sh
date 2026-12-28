@@ -296,6 +296,65 @@ else
     "$DATAFRAMEBENCH / $TRANSFORMBENCH is missing - run 'make dataframe-bench' first"
 fi
 
+# --- 10. the /pg route: query -> contracts -> JSON, cache ON/OFF, TLS --------
+#
+# THE INTEGRATED PATH over HTTP, AND THE ONLY PHASE THAT MEASURES A ROUTE TIED
+# TO A REAL DATABASE. It was NOT in `make bench` at all: bench.sh has had the
+# /pg 2x2 since f56211a, but bench_all.sh never passed BENCH_TLS (so the TLS
+# arms never ran) and never started the cluster (so the phase was skipped with
+# "no Postgres"). The arms below are the 2x2 - TLS on/off x cache on/off - and
+# the TLS ones caught the `paPark` hang (e64cecb), which is exactly the kind of
+# defect only the full sweep finds.
+#
+# bench.sh owns the rows; this phase supplies the cluster and the two flag
+# combinations (plain, then BENCH_TLS=1). It reuses the same private cluster
+# `make pg-bench` starts, under build/pgbench on port 54400.
+PG_BIN=${PG_BIN:-/usr/pgsql-19/bin}
+PG_PORT=${PG_BENCH_PORT:-54400}
+pg_phase() {
+  mkdir -p build/pgbench
+  [ -f build/pgbench/pw ] || printf 'pencil\n' > build/pgbench/pw
+  [ -d build/pgbench/data ] || "$PG_BIN/initdb" -D "$(pwd)/build/pgbench/data" \
+    -U postgres --auth=scram-sha-256 --pwfile=build/pgbench/pw --no-sync \
+    > build/pgbench/initdb.log 2>&1
+  "$PG_BIN/pg_ctl" -D "$(pwd)/build/pgbench/data" stop -m immediate \
+    > build/pgbench/stale.log 2>&1 || true
+  "$PG_BIN/pg_ctl" -D "$(pwd)/build/pgbench/data" -l "$(pwd)/build/pgbench/pg.log" \
+    -o "-p $PG_PORT -k $(pwd)/build/pgbench -c listen_addresses=127.0.0.1 -c max_connections=200" \
+    start > build/pgbench/ctl.log 2>&1
+  i=0
+  while [ $i -lt 60 ]; do
+    "$PG_BIN/pg_isready" -h 127.0.0.1 -p "$PG_PORT" >/dev/null 2>&1 && break
+    i=$((i + 1)); sleep 0.5
+  done
+  if ! "$PG_BIN/pg_isready" -h 127.0.0.1 -p "$PG_PORT" >/dev/null 2>&1; then
+    echo "the private cluster never became ready (build/pgbench/pg.log)"
+    return 1
+  fi
+
+  RC=0
+  echo '--- /pg plain: the 2x2 (TLS off) ---'
+  BENCH_ONLY=pg sh scripts/bench.sh "$PORT" "$DUR" || RC=1
+  if command -v wrk >/dev/null 2>&1; then
+    echo
+    echo '--- /pg TLS: the same 2x2 over https (BENCH_TLS=1) ---'
+    BENCH_ONLY=pg BENCH_TLS=1 sh scripts/bench.sh "$PORT" "$DUR" || RC=1
+  else
+    echo "the TLS arms need wrk (ab cannot speak TLS) - skipped"
+  fi
+
+  "$PG_BIN/pg_ctl" -D "$(pwd)/build/pgbench/data" stop -m immediate \
+    > build/pgbench/stop.log 2>&1 || true
+  return "$RC"
+}
+
+if [ -x "$PG_BIN/pg_ctl" ]; then
+  phase "the /pg route over HTTP: query -> contracts -> JSON, cache ON/OFF, TLS (bench.sh)" pg_phase
+else
+  skip "the /pg route over HTTP" \
+    "no Postgres at $PG_BIN (make pg-bench starts the private cluster, or set PG_BIN)"
+fi
+
 # --- summary ----------------------------------------------------------------
 echo
 echo "=== summary"
