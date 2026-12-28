@@ -132,11 +132,11 @@ Each phase ends green on `make check`.
 
 ### Phase 9 — the contract as data (its TEXT form)
 
-- [ ] **Test** / **Implement**: `ContractToSerializable` — every kind round-trips
+- [x] **Test** / **Implement**: `ContractToSerializable` — every kind round-trips
       through `ContractFromSerializable`; assert the JSON text
-- [ ] **Test**: a nested record-with-union-with-pattern round-trips
-- [ ] **Test**: a `Ref` stays a NAME and resolves once its target is `Define`d
-- [ ] **Test**: an unknown kind / a missing `of` / an invalid regex fails the
+- [x] **Test**: a nested record-with-union-with-pattern round-trips
+- [x] **Test**: a `Ref` stays a NAME and resolves once its target is `Define`d
+- [x] **Test**: an unknown kind / a missing `of` / an invalid regex fails the
       parse with an error (not an exception)
 - [ ] **Test**: a document declaring the same contract twice is the same
       contract (`Define` re-bind); the parse is bounded by `TContractLimits`
