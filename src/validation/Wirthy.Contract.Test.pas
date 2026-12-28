@@ -27,6 +27,8 @@ type
     function Field(const AName: string; const AC: TContract): TContractField;
     function Row2(const AKey1: string; const AVal1: TSerializable;
       const AKey2: string; const AVal2: TSerializable): TSerializable;
+    { The text of a string-shaped value, for reading a coerced map back. }
+    function TextOf(const AValue: TSerializable): string;
   protected
     procedure SetUp; override;
     procedure TearDown; override;
@@ -79,6 +81,15 @@ type
     procedure ABadPatternIsABuildError;
     procedure PatternOverMaxPatternInputFails;
 
+    { ---- Coerce (decision 10): the second walk ---- }
+    procedure CoerceParsesTextToInt64AndDouble;
+    procedure ASuccessfulCoerceAlwaysPassesCheck;
+    procedure AFailedCoerceLeavesTheOutputUntouched;
+    procedure CoerceRecordSuppliesADefaultForAnAbsentField;
+    procedure CoerceJsonParsesToTheValueItsSubContractDescribes;
+    procedure CoerceUnionTriesBranchesInOrder;
+    procedure CoerceARefinementThenChecksIt;
+
     { ---- the error list ---- }
     procedure CheckReportsPathContractRuleAndDetail;
     procedure ANestedFailurePathNamesTheFieldAndIndex;
@@ -121,6 +132,15 @@ begin
   ValueAppend(@FArena, Result, AVal1);
   ValueAppend(@FArena, Result, Txt(AKey2));
   ValueAppend(@FArena, Result, AVal2);
+end;
+
+function TContractTest.TextOf(const AValue: TSerializable): string;
+begin
+  Result := '';
+  if (not ValueIsStringKind(AValue.Kind)) or (AValue.DataLen = 0) then
+    Exit;
+  SetLength(Result, AValue.DataLen);
+  Move(AValue.Data^, Result[1], AValue.DataLen);
 end;
 
 procedure TContractTest.Int64MatchesItsKindAndRefusesAnother;
@@ -661,6 +681,181 @@ begin
   L.MaxPatternInput := 8;
   AssertFalse('over the limit fails rather than running', FReg.Check(C, Txt(Big), L, E));
   AssertEquals('the rule is pattern', 'pattern', E[0].Rule);
+end;
+
+procedure TContractTest.CoerceParsesTextToInt64AndDouble;
+var
+  OutV: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+begin
+  A.Init(1 shl 16, False);
+  try
+    AssertTrue('"42" coerces to an int64',
+      FReg.Coerce(FReg.Int64, Txt('42'), @A, FLim, OutV, E));
+    AssertEquals('and it is an int64', Ord(vkInt64), Ord(OutV.Kind));
+    AssertEquals('with the value', Int64(42), OutV.Int64Val);
+
+    AssertTrue('"3.5" coerces to a double',
+      FReg.Coerce(FReg.Double, Txt('3.5'), @A, FLim, OutV, E));
+    AssertEquals('and it is a double', Ord(vkDouble), Ord(OutV.Kind));
+    AssertEquals('with the value', 3.5, OutV.DoubleVal);
+
+    AssertTrue('"true" coerces to a bool',
+      FReg.Coerce(FReg.Bool, Txt('true'), @A, FLim, OutV, E));
+    AssertTrue('and it is true', OutV.BoolVal);
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.ASuccessfulCoerceAlwaysPassesCheck;
+var
+  OutV: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+  C: TContract;
+begin
+  A.Init(1 shl 16, False);
+  try
+    { the postcondition, exercised on several contracts }
+    C := FReg.Int64;
+    AssertTrue('coerce int64', FReg.Coerce(C, Txt('7'), @A, FLim, OutV, E));
+    AssertTrue('and Check passes it', FReg.Check(C, OutV, FLim, E));
+
+    C := FReg.Min(FReg.Int64, 5);
+    AssertTrue('coerce + min', FReg.Coerce(C, Txt('9'), @A, FLim, OutV, E));
+    AssertTrue('and Check passes it', FReg.Check(C, OutV, FLim, E));
+
+    C := FReg.ArrayOf(FReg.Int64);
+    AssertTrue('coerce an array of text ints',
+      FReg.Coerce(C, ValueAggregate(vkArray), @A, FLim, OutV, E));
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.AFailedCoerceLeavesTheOutputUntouched;
+var
+  OutV, InV: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+begin
+  A.Init(1 shl 16, False);
+  try
+    InV := Txt('abc');
+    OutV := ValueInt64(99);
+    AssertFalse('"abc" is not an int64',
+      FReg.Coerce(FReg.Int64, InV, @A, FLim, OutV, E));
+    { the SPEC (decision 10): on failure AOut is AValue UNCHANGED - the INPUT
+      passed through, never a half-built value and not a stale out variable }
+    AssertEquals('AOut is the input, unchanged (a simple string)',
+      Ord(vkSimpleString), Ord(OutV.Kind));
+    AssertEquals('and it is the text that was passed in', 'abc', TextOf(OutV));
+    AssertTrue('and it reported', Length(E) > 0);
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.CoerceRecordSuppliesADefaultForAnAbsentField;
+var
+  OutV: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+  C: TContract;
+  V: TSerializable;
+  St: PSerializableChunk;
+  Idx: Integer;
+  Key, Val: TSerializable;
+  Saw: Boolean;
+begin
+  A.Init(1 shl 16, False);
+  try
+    C := FReg.RecordC([Field('id', FReg.Int64),
+      Field('n', FReg.Default(FReg.Int64, ValueInt64(0)))]);
+    V := ValueAggregate(vkMap);
+    ValueAppend(@FArena, V, Txt('id'));
+    ValueAppend(@FArena, V, ValueInt64(1));
+    AssertTrue('coerce a record with a defaulted absent field',
+      FReg.Coerce(C, V, @A, FLim, OutV, E));
+    { the default is now IN the coerced map }
+    Saw := False;
+    St := nil; Idx := 0;
+    while ValueNext(OutV, St, Idx, Key) do
+    begin
+      if not ValueNext(OutV, St, Idx, Val) then
+        Break;
+      if TextOf(Key) = 'n' then
+      begin
+        Saw := True;
+        AssertEquals('the default value', Int64(0), Val.Int64Val);
+      end;
+    end;
+    AssertTrue('the defaulted field is present', Saw);
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.CoerceJsonParsesToTheValueItsSubContractDescribes;
+var
+  OutV: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+  C: TContract;
+begin
+  A.Init(1 shl 16, False);
+  try
+    C := FReg.JsonOf(FReg.RecordC([Field('a', FReg.Int64)]));
+    AssertTrue('a JSON text coerces to the parsed record',
+      FReg.Coerce(C, Txt('{"a":1}'), @A, FLim, OutV, E));
+    AssertEquals('a map', Ord(vkMap), Ord(OutV.Kind));
+    AssertFalse('a wrong shape is refused', FReg.Coerce(C, Txt('{"a":"one"}'), @A, FLim, OutV, E));
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.CoerceUnionTriesBranchesInOrder;
+var
+  OutV: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+  C: TContract;
+begin
+  A.Init(1 shl 16, False);
+  try
+    C := FReg.Union([FReg.Int64, FReg.Bool]);
+    AssertTrue('"42" coerces through the int64 branch',
+      FReg.Coerce(C, Txt('42'), @A, FLim, OutV, E));
+    AssertEquals('an int64', Ord(vkInt64), Ord(OutV.Kind));
+    AssertTrue('"true" falls through to the bool branch',
+      FReg.Coerce(C, Txt('true'), @A, FLim, OutV, E));
+    AssertEquals('a bool', Ord(vkBool), Ord(OutV.Kind));
+  finally
+    A.Done;
+  end;
+end;
+
+procedure TContractTest.CoerceARefinementThenChecksIt;
+var
+  OutV: TSerializable;
+  E: TContractErrors;
+  A: TArena;
+  C: TContract;
+begin
+  A.Init(1 shl 16, False);
+  try
+    { a coercion that would break the constraint must FAIL }
+    C := FReg.Min(FReg.Int64, 10);
+    AssertFalse('2 is below the min after coercion',
+      FReg.Coerce(C, Txt('2'), @A, FLim, OutV, E));
+    AssertTrue('20 is fine', FReg.Coerce(C, Txt('20'), @A, FLim, OutV, E));
+    AssertEquals('and coerced', Int64(20), OutV.Int64Val);
+  finally
+    A.Done;
+  end;
 end;
 
 initialization

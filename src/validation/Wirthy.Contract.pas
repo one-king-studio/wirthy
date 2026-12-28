@@ -133,6 +133,11 @@ type
       AOutPresent: Boolean): Boolean;
     { The named format check over AText. True when it holds. }
     function FormatHolds(const AName, AText: string; out ADetail: string): Boolean;
+    { The coercion walk (decision 10). }
+    function CoerceAt(const AC: TContract; const AValue: TSerializable;
+      AArena: PArena; const APath: TContractPath; const AName: string;
+      ADepth: Integer; const ALimits: TContractLimits;
+      out AOut: TSerializable; var AErrors: TContractErrors): Boolean;
     { Compile a regex for a Pattern node; raises EContract on a bad pattern. }
     function CompilePattern(const ARegex: string): Integer;
   public
@@ -192,6 +197,17 @@ type
       const ALimits: TContractLimits; out AErrors: TContractErrors): Boolean;
     function CheckToSerializable(const AC: TContract; const AValue: TSerializable;
       AArena: PArena; const ALimits: TContractLimits): TSerializable;
+
+    { ---- the COERCE (decision 10) ---- }
+    { A value in, a value out: convert AValue to the shape AC describes, and
+      report. Returns True when the coercion produced a value that matches AC -
+      the POSTCONDITION: a successful Coerce always passes Check. On failure,
+      AErrors says why and AOut is AValue UNCHANGED (never a half-built value).
+      A Default supplies a missing record field on Coerce; it never fires on
+      Check. }
+    function Coerce(const AC: TContract; const AValue: TSerializable;
+      AArena: PArena; const ALimits: TContractLimits;
+      out AOut: TSerializable; out AErrors: TContractErrors): Boolean;
   end;
 
 { The default bounds: depth 64, no error cap, pattern input 4096. }
@@ -959,6 +975,17 @@ begin
   Move(AN^.StrData^, Result[1], AN^.StrLen);
 end;
 
+{ True when the record node N names AName as one of its fields. }
+function IsRecordField(const AN: PContractNode; const AName: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to AN^.Count - 1 do
+    if NodeStr(AN^.Kids[I].Node) = AName then
+      Exit(True);
+end;
+
 { The number of items in an aggregate, counted by walking it. }
 function AggregateCount(const AValue: TSerializable): Integer;
 var
@@ -1439,6 +1466,557 @@ begin
     ValueAppend(AArena, Arr, Row);
   end;
   Result := Arr;
+end;
+
+{ ---- the COERCE (decision 10): a second walk, with one guarantee ----
+  If Coerce returns True, Check on the result returns True. Every branch either
+  produces a value the contract describes, or fails and leaves AOut alone. }
+
+{ A normalised decimal text: leading '+' dropped; a bare ".5" becomes "0.5" and
+  a bare "5." becomes "5". The input is known to be a decimal (the Format check
+  has passed). }
+function NormaliseDecimal(const AText: string): string;
+var
+  T: string;
+  I: Integer;
+begin
+  T := AText;
+  if (T <> '') and (T[1] = '+') then
+    Delete(T, 1, 1);
+  if (T <> '') and (T[1] = '.') then
+    Insert('0', T, 1);
+  { a trailing dot with nothing after it: drop it (it is a number, not a shape) }
+  I := Pos('.', T);
+  if (I > 0) and (I = Length(T)) then
+    Delete(T, I, 1);
+  Result := T;
+end;
+
+function TContractRegistry.CoerceAt(const AC: TContract;
+  const AValue: TSerializable; AArena: PArena; const APath: TContractPath;
+  const AName: string; ADepth: Integer; const ALimits: TContractLimits;
+  out AOut: TSerializable; var AErrors: TContractErrors): Boolean;
+var
+  N: PContractNode;
+  I, Count: Integer;
+  Sub: TContractPath;
+  St: PSerializableChunk;
+  Idx: Integer;
+  Item, Key, Val, Got: TSerializable;
+  Err: TContractErrors;
+  AnyOk: Boolean;
+  Txt2, S: string;
+  NumI: Int64;
+  NumD: Double;
+  Branch: TContract;
+  TagName: string;
+  TagVal: TSerializable;
+  Arr, Map: TSerializable;
+  JErrScratch: TJsonError;
+  Consumed: PtrUInt;
+begin
+  Result := False;
+  AOut := AValue;
+  N := AC.Node;
+
+  if ADepth > ALimits.MaxDepth then
+    Exit(Fail(APath, AName, 'depth', 'contract nesting deeper than MaxDepth', ALimits, AErrors));
+
+  case AC.Kind of
+    ctAny: begin
+      AOut := AValue;
+      Result := True;
+    end;
+
+    ctNull: begin
+      AOut := AValue;
+      Result := (AValue.Kind = vkNull) or
+        Fail(APath, AName, 'null', 'cannot coerce to null', ALimits, AErrors);
+    end;
+
+    ctNever: Result := Fail(APath, AName, 'never', 'no value matches never', ALimits, AErrors);
+
+    ctBool: begin
+      if AValue.Kind = vkBool then
+      begin
+        AOut := AValue;
+        Exit(True);
+      end;
+      if ValueIsStringKind(AValue.Kind) then
+      begin
+        S := LowerCase(ValueTextOf(AValue));
+        if (S = 'true') or (S = '1') then
+        begin
+          AOut := ValueBool(True);
+          Exit(True);
+        end;
+        if (S = 'false') or (S = '0') then
+        begin
+          AOut := ValueBool(False);
+          Exit(True);
+        end;
+      end;
+      if (AValue.Kind = vkInt64) and (AValue.Int64Val in [0, 1]) then
+      begin
+        AOut := ValueBool(AValue.Int64Val = 1);
+        Exit(True);
+      end;
+      Result := Fail(APath, AName, 'bool', 'cannot coerce ' +
+        ValueKindName(AValue.Kind) + ' to bool', ALimits, AErrors);
+    end;
+
+    ctInt64: begin
+      if AValue.Kind = vkInt64 then
+      begin
+        AOut := AValue;
+        Exit(True);
+      end;
+      if AValue.Kind = vkDouble then
+      begin
+        { ONLY when exact - a coercion must not round silently }
+        if (AValue.DoubleVal >= -9223372036854775808.0) and
+           (AValue.DoubleVal < 9223372036854775808.0) and
+           (AValue.DoubleVal = Int(AValue.DoubleVal)) then
+        begin
+          AOut := ValueInt64(Trunc(AValue.DoubleVal));
+          Exit(True);
+        end;
+      end;
+      if ValueIsStringKind(AValue.Kind) then
+      begin
+        if TryStrToInt64(ValueTextOf(AValue), NumI) then
+        begin
+          AOut := ValueInt64(NumI);
+          Exit(True);
+        end;
+      end;
+      Result := Fail(APath, AName, 'int64', 'cannot coerce to int64', ALimits, AErrors);
+    end;
+
+    ctDouble: begin
+      if AValue.Kind = vkDouble then
+      begin
+        AOut := AValue;
+        Exit(True);
+      end;
+      if AValue.Kind = vkInt64 then
+      begin
+        AOut := ValueDouble(AValue.Int64Val);
+        Exit(True);
+      end;
+      if ValueIsStringKind(AValue.Kind) then
+      begin
+        if TryStrToFloat(ValueTextOf(AValue), NumD) then
+        begin
+          AOut := ValueDouble(NumD);
+          Exit(True);
+        end;
+      end;
+      Result := Fail(APath, AName, 'double', 'cannot coerce to double', ALimits, AErrors);
+    end;
+
+    ctText: begin
+      if ValueIsStringKind(AValue.Kind) then
+      begin
+        AOut := ValueCopy(AArena, AValue);
+        Exit(True);
+      end;
+      case AValue.Kind of
+        vkInt64: begin AOut := ValueString(AArena, IntToStr(AValue.Int64Val)); Exit(True); end;
+        vkDouble: begin AOut := ValueString(AArena, FloatToStr(AValue.DoubleVal)); Exit(True); end;
+        vkBool: begin
+          if AValue.BoolVal then AOut := ValueString(AArena, 'true')
+          else AOut := ValueString(AArena, 'false');
+          Exit(True);
+        end;
+      else
+        Result := Fail(APath, AName, 'text', 'cannot coerce ' +
+          ValueKindName(AValue.Kind) + ' to text', ALimits, AErrors);
+      end;
+    end;
+
+    ctBytes: begin
+      if AValue.Kind = vkBytes then
+      begin
+        AOut := ValueCopy(AArena, AValue);
+        Exit(True);
+      end;
+      if ValueIsStringKind(AValue.Kind) then
+      begin
+        AOut := ValueBytes(AArena, AValue.Data, AValue.DataLen);
+        Exit(True);
+      end;
+      Result := Fail(APath, AName, 'bytes', 'cannot coerce to bytes', ALimits, AErrors);
+    end;
+
+    ctLiteral: begin
+      { coerces then requires equality; never changes a value to MATCH }
+      if ValueEqual(AValue, N^.Lit) then
+      begin
+        AOut := AValue;
+        Exit(True);
+      end;
+      Result := Fail(APath, AName, 'literal', 'expected the literal value', ALimits, AErrors);
+    end;
+
+    ctEnum: begin
+      for I := 0 to N^.Count - 1 do
+        if ValueEqual(AValue, N^.Kids[I].Node^.Lit) then
+        begin
+          AOut := AValue;
+          Exit(True);
+        end;
+      Result := Fail(APath, AName, 'enum', 'expected one of the enum values', ALimits, AErrors);
+    end;
+
+    ctArray: begin
+      if AValue.Kind <> vkArray then
+        Exit(Fail(APath, AName, 'array', 'cannot coerce ' +
+          ValueKindName(AValue.Kind) + ' to array', ALimits, AErrors));
+      Arr := ValueAggregate(vkArray);
+      Result := True;
+      Count := 0;
+      St := nil; Idx := 0;
+      while ValueNext(AValue, St, Idx, Item) do
+      begin
+        Sub := Copy(APath);
+        SetLength(Sub, Length(Sub) + 1);
+        Sub[High(Sub)] := '[' + IntToStr(Count) + ']';
+        if not CoerceAt(N^.Kids^, Item, AArena, Sub, AName, ADepth + 1, ALimits,
+          Got, AErrors) then
+          Result := False
+        else
+          ValueAppend(AArena, Arr, Got);
+        Inc(Count);
+      end;
+      if Result then
+        AOut := Arr;
+    end;
+
+    ctTuple: begin
+      if AValue.Kind <> vkArray then
+        Exit(Fail(APath, AName, 'tuple', 'cannot coerce to tuple', ALimits, AErrors));
+      Count := AggregateCount(AValue);
+      if Count <> N^.Count then
+        Exit(Fail(APath, AName, 'tuple',
+          SysUtils.Format('expected %d items, got %d', [N^.Count, Count]), ALimits, AErrors));
+      Arr := ValueAggregate(vkArray);
+      Result := True;
+      I := 0;
+      St := nil; Idx := 0;
+      while ValueNext(AValue, St, Idx, Item) do
+      begin
+        Sub := Copy(APath);
+        SetLength(Sub, Length(Sub) + 1);
+        Sub[High(Sub)] := '[' + IntToStr(I) + ']';
+        if not CoerceAt(N^.Kids[I], Item, AArena, Sub, AName, ADepth + 1, ALimits,
+          Got, AErrors) then
+          Result := False
+        else
+          ValueAppend(AArena, Arr, Got);
+        Inc(I);
+      end;
+      if Result then
+        AOut := Arr;
+    end;
+
+    ctRecord: begin
+      if AValue.Kind <> vkMap then
+        Exit(Fail(APath, AName, 'record', 'cannot coerce ' +
+          ValueKindName(AValue.Kind) + ' to a record', ALimits, AErrors));
+      Map := ValueAggregate(vkMap);
+      Result := True;
+      for I := 0 to N^.Count - 1 do
+      begin
+        Sub := Copy(APath);
+        SetLength(Sub, Length(Sub) + 1);
+        Sub[High(Sub)] := NodeStr(N^.Kids[I].Node);
+        if MapField(AValue, NodeStr(N^.Kids[I].Node), Got) then
+        begin
+          if not CoerceAt(N^.Kids[I].Node^.Kids^, Got, AArena, Sub, AName,
+            ADepth + 1, ALimits, Val, AErrors) then
+            Result := False
+          else
+          begin
+            ValueAppend(AArena, Map, ValueString(AArena, NodeStr(N^.Kids[I].Node)));
+            ValueAppend(AArena, Map, Val);
+          end;
+        end
+        else
+        begin
+          { absent: an Optional passes; a Default takes its value; else a failure }
+          if N^.Kids[I].Node^.Kids^.Kind = ctOptional then
+            Continue;
+          if N^.Kids[I].Node^.Kids^.Kind = ctDefault then
+          begin
+            Val := ValueCopy(AArena, N^.Kids[I].Node^.Kids^.Node^.Lit);
+            ValueAppend(AArena, Map, ValueString(AArena, NodeStr(N^.Kids[I].Node)));
+            ValueAppend(AArena, Map, Val);
+            Continue;
+          end;
+          if not Fail(Sub, AName, 'record',
+            'required field "' + NodeStr(N^.Kids[I].Node) + '" is absent',
+            ALimits, AErrors) then
+            Result := False;
+        end;
+      end;
+      { the keys the record does not name are carried through unchanged }
+      St := nil; Idx := 0;
+      while ValueNext(AValue, St, Idx, Key) do
+      begin
+        if not ValueNext(AValue, St, Idx, Val) then
+          Break;
+        if not IsRecordField(N, ValueTextOf(Key)) then
+        begin
+          ValueAppend(AArena, Map, ValueCopy(AArena, Key));
+          ValueAppend(AArena, Map, ValueCopy(AArena, Val));
+        end;
+      end;
+      if Result then
+        AOut := Map;
+    end;
+
+    ctMap: begin
+      if AValue.Kind <> vkMap then
+        Exit(Fail(APath, AName, 'map', 'cannot coerce to a map', ALimits, AErrors));
+      Map := ValueAggregate(vkMap);
+      Result := True;
+      St := nil; Idx := 0;
+      while ValueNext(AValue, St, Idx, Key) do
+      begin
+        if not ValueNext(AValue, St, Idx, Val) then
+          Break;
+        if not CoerceAt(N^.Kids[0], Key, AArena, APath, AName, ADepth + 1,
+          ALimits, Got, AErrors) then
+          Result := False
+        else
+          ValueAppend(AArena, Map, Got);
+        if not CoerceAt(N^.Kids[1], Val, AArena, APath, AName, ADepth + 1,
+          ALimits, Got, AErrors) then
+          Result := False
+        else
+          ValueAppend(AArena, Map, Got);
+      end;
+      if Result then
+        AOut := Map;
+    end;
+
+    ctUnion: begin
+      { the FIRST branch that coerces wins }
+      for I := 0 to N^.Count - 1 do
+      begin
+        Err := nil;
+        if CoerceAt(N^.Kids[I], AValue, AArena, APath, AName, ADepth + 1,
+          ALimits, Got, Err) then
+        begin
+          AOut := Got;
+          Exit(True);
+        end;
+      end;
+      { none did: report the union error and each branch's first failure }
+      Fail(APath, AName, 'union', 'no branch matched', ALimits, AErrors);
+      for I := 0 to N^.Count - 1 do
+      begin
+        Err := nil;
+        CoerceAt(N^.Kids[I], AValue, AArena, APath, AName, ADepth + 1,
+          ALimits, Got, Err);
+        if (ALimits.MaxErrors > 0) and (Length(AErrors) >= ALimits.MaxErrors) then
+          Break;
+        if Length(Err) > 0 then
+        begin
+          SetLength(AErrors, Length(AErrors) + 1);
+          AErrors[High(AErrors)] := Err[0];
+          AErrors[High(AErrors)].Rule := 'union/' + Err[0].Rule;
+        end;
+      end;
+      Result := False;
+    end;
+
+    ctIntersect, ctComplement: begin
+      { pure GATES: no single value to produce - check only }
+      Err := nil;
+      if CheckAt(AC, AValue, APath, AName, ADepth, ALimits, Err) then
+      begin
+        AOut := AValue;
+        Exit(True);
+      end;
+      Result := Fail(APath, AName, ContractKindName(AC.Kind),
+        'the value does not satisfy the gate', ALimits, AErrors);
+    end;
+
+    ctDiscriminated: begin
+      if AValue.Kind <> vkMap then
+        Exit(Fail(APath, AName, 'discriminated', 'cannot coerce to a discriminated map',
+          ALimits, AErrors));
+      TagName := NodeStr(N);
+      if not MapField(AValue, TagName, TagVal) then
+        Exit(Fail(APath, AName, 'discriminated',
+          'the tag field "' + TagName + '" is absent', ALimits, AErrors));
+      AnyOk := False;
+      Branch.Kind := ctNever; Branch.Node := nil;
+      for I := 0 to N^.Count - 1 do
+        if N^.Kids[I].Kind = ctRecord then
+        begin
+          for Idx := 0 to N^.Kids[I].Node^.Count - 1 do
+            if NodeStr(N^.Kids[I].Node^.Kids[Idx].Node) = TagName then
+            begin
+              if (N^.Kids[I].Node^.Kids[Idx].Node^.Kids^.Kind = ctLiteral) and
+                 ValueEqual(TagVal, N^.Kids[I].Node^.Kids[Idx].Node^.Kids^.Node^.Lit) then
+              begin
+                Branch := N^.Kids[I];
+                AnyOk := True;
+              end;
+              Break;
+            end;
+        end;
+      if not AnyOk then
+        Exit(Fail(APath, AName, 'discriminated',
+          'no branch matches the tag "' + TagName + '"', ALimits, AErrors));
+      Result := CoerceAt(Branch, AValue, AArena, APath, AName, ADepth + 1,
+        ALimits, AOut, AErrors);
+    end;
+
+    ctRef: begin
+      TagName := NodeStr(N);
+      Branch := Lookup(TagName);
+      if Branch.Kind = ctNever then
+        Exit(Fail(APath, AName, 'ref', 'unknown contract ''' + TagName + '''',
+          ALimits, AErrors));
+      Result := CoerceAt(Branch, AValue, AArena, APath, TagName, ADepth + 1,
+        ALimits, AOut, AErrors);
+    end;
+
+    ctFormat: begin
+      { a format that CHANGES the kind: Json parses the text to the value its
+        sub-contract describes. Everything else normalises TEXT. }
+      if LowerCase(NodeStr(N)) = 'json' then
+      begin
+        if not ValueIsStringKind(AValue.Kind) then
+          Exit(Fail(APath, AName, 'format', 'expected text, got ' +
+            ValueKindName(AValue.Kind), ALimits, AErrors));
+        Txt2 := ValueTextOf(AValue);
+        FScratch.Reset;
+        if JsonDecode(SliceOf(PChar(Txt2), PtrUInt(Length(Txt2))), @FScratch,
+             DefaultJsonLimits, Got, Consumed, JErrScratch) <> jrComplete then
+          Exit(Fail(APath, AName, 'format', 'not JSON: ' + JErrScratch.Detail,
+            ALimits, AErrors));
+        AOut := ValueCopy(AArena, Got);
+        if N^.Count = 2 then
+        begin
+          Err := nil;
+          if not CheckAt(N^.Kids[1], AOut, APath, AName, ADepth + 1, ALimits, Err) then
+          begin
+            if Length(Err) > 0 then
+            begin
+              SetLength(AErrors, Length(AErrors) + 1);
+              AErrors[High(AErrors)] := Err[0];
+            end;
+            Exit(False);
+          end;
+        end;
+        Exit(True);
+      end;
+      { a text-normalising format: the operand must be text, and the value is
+        the NORMALISED text }
+      if not ValueIsStringKind(AValue.Kind) then
+        Exit(Fail(APath, AName, 'format', 'expected text, got ' +
+          ValueKindName(AValue.Kind), ALimits, AErrors));
+      Txt2 := ValueTextOf(AValue);
+      if not FormatHolds(NodeStr(N), Txt2, S) then
+        Exit(Fail(APath, AName, 'format', S, ALimits, AErrors));
+      if LowerCase(NodeStr(N)) = 'decimal' then
+        AOut := ValueString(AArena, NormaliseDecimal(Txt2))
+      else
+        AOut := ValueCopy(AArena, AValue);
+      Result := True;
+    end;
+
+    ctPattern: begin
+      if not CoerceAt(N^.Kids^, AValue, AArena, APath, AName, ADepth + 1,
+        ALimits, AOut, AErrors) then
+        Exit(False);
+      { the refinement is CHECKED on the coerced value }
+      Err := nil;
+      if not CheckAt(AC, AOut, APath, AName, ADepth, ALimits, Err) then
+      begin
+        if Length(Err) > 0 then
+        begin
+          SetLength(AErrors, Length(AErrors) + 1);
+          AErrors[High(AErrors)] := Err[0];
+        end;
+        Exit(False);
+      end;
+      Result := True;
+    end;
+
+    ctMin, ctMax, ctMinLength, ctMaxLength: begin
+      { refine: coerce the operand, then CHECK the refinement }
+      if not CoerceAt(N^.Kids^, AValue, AArena, APath, AName, ADepth + 1,
+        ALimits, Got, AErrors) then
+        Exit(False);
+      Err := nil;
+      if not CheckAt(AC, Got, APath, AName, ADepth, ALimits, Err) then
+      begin
+        if Length(Err) > 0 then
+        begin
+          SetLength(AErrors, Length(AErrors) + 1);
+          AErrors[High(AErrors)] := Err[0];
+        end;
+        Exit(False);
+      end;
+      AOut := Got;
+      Result := True;
+    end;
+
+    ctOptional: begin
+      { identical to the operand; optionality is a record-field property }
+      Result := CoerceAt(N^.Kids^, AValue, AArena, APath, AName, ADepth + 1,
+        ALimits, AOut, AErrors);
+    end;
+
+    ctNullable: begin
+      if AValue.Kind = vkNull then
+      begin
+        AOut := AValue;
+        Exit(True);
+      end;
+      Result := CoerceAt(N^.Kids^, AValue, AArena, APath, AName, ADepth + 1,
+        ALimits, AOut, AErrors);
+    end;
+
+    ctDefault: begin
+      Result := CoerceAt(N^.Kids^, AValue, AArena, APath, AName, ADepth + 1,
+        ALimits, AOut, AErrors);
+    end;
+  end;
+
+  { the POSTCONDITION: a successful coercion must pass Check }
+  if Result then
+  begin
+    Err := nil;
+    if not CheckAt(AC, AOut, APath, AName, 0, ALimits, Err) then
+    begin
+      if Length(Err) > 0 then
+      begin
+        SetLength(AErrors, Length(AErrors) + 1);
+        AErrors[High(AErrors)] := Err[0];
+      end;
+      AOut := AValue;
+      Result := False;
+    end;
+  end;
+end;
+
+function TContractRegistry.Coerce(const AC: TContract; const AValue: TSerializable;
+  AArena: PArena; const ALimits: TContractLimits;
+  out AOut: TSerializable; out AErrors: TContractErrors): Boolean;
+var
+  P: TContractPath;
+begin
+  AErrors := nil;
+  P := nil;
+  AOut := AValue;
+  Result := CoerceAt(AC, AValue, AArena, P, '', 0, ALimits, AOut, AErrors);
 end;
 
 end.
