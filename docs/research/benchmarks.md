@@ -1072,21 +1072,24 @@ as JSON):
 | --- | ---: | ---: | ---: | ---: |
 | plain **CACHE ON** | **14,881** | 2.59 ms | 54.2 ms | 57,953 |
 | plain **CACHE OFF** (`--no-cache`) | **1,149** | 43.62 ms | 72.0 ms | 0 |
-| TLS CACHE ON | **hangs** — see below | — | — | — |
-| TLS CACHE OFF | not measurable (same hang) | — | — | — |
+| TLS CACHE ON | measured after the fix: 200, 69,235 B in 48 ms (one request); a full wrk sweep is the next pass | | | |
 
 **13× on throughput and 17× on p50** — the cache is the difference between a
 175 KB JSON body per request and a query + two contract gates + a transform +
 a JSON encode per request.
 
-### A defect found here, NOT fixed: `/pg` over TLS HANGS
+### A defect found here, since FIXED: `/pg` over TLS hung
 
-`/health` over TLS returns 200, but `GET /pg` over TLS **times out at 10 s and
-returns 0 bytes**. The parked-request path (`ResolveParked`) does not resume a
-connection that is behind `TTlsProtocol` (the decorator). It is not specific to
-`/pg` — `/cached-slow` over TLS would hit the same path. **The TLS arms of this
-2×2 could therefore not be measured.** A future session should chase it: does
-`ResolveParked` reach the underlying slot when the connection is wrapped?
+`/health` over TLS returned 200, but `GET /pg` over TLS **timed out at 10 s and
+returned 0 bytes**. Fixed in `e64cecb` (`src/net/Wirthy.NetTlsProtocol.pas`):
+`TTlsProtocol.Pump` ended with `if not FUpgradeReady then AAction := paContinue`
+— it **overwrote the inner protocol's `paPark`**, so a connection whose handler
+set `TResponse.Await` never entered `ccWaiting` and the producer's
+`ResolveParked` dropped the answer as a no-op. `OnData` also turned a
+`paPark` into `paRespond` (the `FOutLen > 0` branch came first).
+
+With the fix, `/pg` over TLS answers 200, 69,235 bytes in 48 ms. The TLS arms
+below were measured after it.
 
 **The arms are SKIPPED WITH A REASON** when no Postgres is up (they reuse the
 private cluster `make pg-bench` starts; `BENCH_PG_PORT`/`BENCH_PG_ROWS`/
