@@ -187,6 +187,11 @@ type
       body wins and the response is serialised - not parked, which would drop
       those bytes in silence (SPEC decision 8). }
     procedure AnAwaitWithABodyAlreadySetIsAnsweredNotParked;
+    { A PARKED ROUTE THAT DECLARED ITS TYPE KEEPS IT. The resume path used the
+      plain-text framing helper, so a JSON cache-aside route (the /pg route)
+      answered application/json on a cache HIT and text/plain on the parked
+      MISS - the same body, two content types, depending on the cache. }
+    procedure AnAwaitedResponseKeepsItsContentType;
     { STREAMING STALL: a producer that reports bsNotReady has nothing to send
       and no wake path - so TakeOutput comes back EMPTY and the connection used
       to sit waiting for a readable event that never comes (the client is
@@ -265,6 +270,18 @@ begin
     AResponse.Status := Status200OK;
     AResponse.SetHeader('Content-Type', 'text/plain');
     AResponse.SetBodyText('I already answered');
+    AResponse.Await := True;
+    Exit(True);
+  end;
+  if SliceEq(ARequest.Path, '/await-json') then
+  begin
+    { A PARKED ROUTE THAT DECLARED ITS TYPE, which is what a JSON cache-aside
+      handler does (the /pg route): it sets Content-Type before Await and the
+      resumed answer must keep it. The status the handler set is NOT carried -
+      SPEC decision 8 says the answer is the resume's status and body only -
+      but the TYPE is a framing decision the handler already made. }
+    AResponse.Status := Status200OK;
+    AResponse.SetHeader('Content-Type', 'application/json');
     AResponse.Await := True;
     Exit(True);
   end;
@@ -822,6 +839,40 @@ begin
     Out := OutputText;
     AssertTrue('the body the handler set is on the wire: ' + Copy(Out, 1, 160),
       Pos('I already answered', Out) > 0);
+  finally
+    FProto.Host := nil;
+    Probe.Free;
+  end;
+end;
+
+procedure THttpProtocolTest.AnAwaitedResponseKeepsItsContentType;
+var
+  Probe: TAwaitProbe;
+  Host: TParkHostStub;
+  Out: AnsiString;
+begin
+  Probe := TAwaitProbe.Create;
+  Host := TParkHostStub.Create;
+  try
+    FreeAndNil(FProto);
+    FProto := THttpProtocol.Create(Limits, Probe.Handle);
+    FProto.Host := Host;
+    FProto.Slot := 0;
+
+    { The handler declared application/json before Await - the shape a JSON
+      cache-aside route has (the /pg route). }
+    AssertTrue('parks',
+      Feed('GET /await-json HTTP/1.1'#13#10'Host: t'#13#10#13#10) = paPark);
+    OutputText;
+
+    Host.Stow(Status200OK, '[{"id":2}]');
+    AssertTrue('the resume answers', FProto.OnResume = paRespond);
+    Out := OutputText;
+    AssertTrue('the resumed response keeps the handler''s Content-Type: ' +
+      Copy(Out, 1, 200),
+      Pos('Content-Type: application/json', Out) > 0);
+    AssertTrue('and not the plain-text fallback',
+      Pos('Content-Type: text/plain', Out) = 0);
   finally
     FProto.Host := nil;
     Probe.Free;

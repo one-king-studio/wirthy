@@ -1054,6 +1054,13 @@ begin
   end;
 
   Inc(FillMisses);
+  { THE TYPE IS DECLARED BEFORE PARKING, because the resumed answer is framed
+    by the ONE serialiser and would otherwise go out as text/plain - so this
+    route answered application/json on a cache HIT and text/plain on the parked
+    MISS: the same bytes, two content types, depending on the cache. The header
+    survives the park; the status and body come from the resume (SPEC
+    decision 8). }
+  AResponse.SetHeader('Content-Type', 'application/json');
   if FillGateOff then
   begin
     RunPgProducer(Key, ACtx.Slot);

@@ -82,6 +82,13 @@ type
       serves every connection. Reset at the start of Run, so a caller that does
       not check it cannot read the previous request's await. }
     FAwaiting: Boolean;
+    { THE CONTENT TYPE THE HANDLER DECLARED BEFORE IT PARKED. A JSON
+      cache-aside route sets Content-Type and then Await; the resumed response
+      is framed by the ONE serialiser, which without this answered text/plain -
+      so the same route answered application/json on a cache HIT and text/plain
+      on the parked MISS. The header is read off FResp here, where it is still
+      live, and reported alongside Awaiting. }
+    FAwaitContentType: string;
     { The response scratch. One arena and one header array serve every connection
       on this thread, like the reactor's own parse scratch. }
     FRespHeaders: array[0..31] of THeader;
@@ -151,6 +158,9 @@ type
       resumes it later through ResolveParked. False for every ordinary
       response. }
     property Awaiting: Boolean read FAwaiting;
+    { The Content-Type the handler declared before Await, or '' when it set
+      none. Read after Run, like Awaiting. }
+    property AwaitContentType: string read FAwaitContentType;
   end;
 
 implementation
@@ -215,6 +225,12 @@ begin
   begin
     FAwaiting := True;
     FLastStatus := FResp.Status;
+    { THE HANDLER'S CONTENT TYPE, read while FResp is still live: this is the
+      only moment it exists. Empty when the handler set none, and the resume
+      then falls back to text/plain. }
+    FAwaitContentType := '';
+    if FResp.HasHeader('Content-Type') then
+      FAwaitContentType := SliceText(FResp.GetHeader('Content-Type'));
     Exit(True);
   end;
   { AN AWAIT RESPONSE MUST CARRY NOTHING (SPEC decision 8). A handler that set

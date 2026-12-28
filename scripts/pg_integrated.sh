@@ -141,6 +141,14 @@ run_test_half() {
   esac
   got_rows=$(grep -o '"id":' "$OUT/first.json" 2>/dev/null | wc -l | tr -d ' ')
   check "rows in the body" "$got_rows" "$WANT_ROWS"
+  # THE MISS (parked) PATH'S CONTENT TYPE. The resumed answer is framed by the
+  # ONE serialiser; before the fix a route that declared JSON on the hit path
+  # answered text/plain here - the same bytes, two content types, depending on
+  # the cache. Asserted on the FIRST request, which is the parked miss.
+  miss_type=$(curl $CURLF -m 15 -o /dev/null -D - \
+    "$SCHEME://127.0.0.1:$PORT/pg?k=integrated-miss" 2>/dev/null \
+    | tr -d '\r' | awk -F': ' 'tolower($1)=="content-type"{print $2; exit}')
+  check "the MISS (parked) path's Content-Type is JSON" "$miss_type" "application/json"
 
   # THE CACHE HIT: same key, second request. Bytes identical, the hit counter
   # up, the producer NOT re-run. This is the difference the benchmark prices.

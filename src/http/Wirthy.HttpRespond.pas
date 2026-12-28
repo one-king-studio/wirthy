@@ -75,7 +75,8 @@ function ReactorSink(var ACtx: TReactorSinkCtx; P: PCoreConnection;
   to what BuildResponse has always produced. }
 function BuildResponseTo(const ASink: TResponseSink; AStatus: Word;
   const ABody: string; AKeepAlive: Boolean;
-  out ACloseAfterWrite: Boolean): Boolean;
+  out ACloseAfterWrite: Boolean;
+  const AContentType: string = 'text/plain'): Boolean;
 
 { Write ONLY the head for a body the caller will stream itself - a file served
   through a bounded buffer. The length is known (fstat), so the framing is
@@ -205,7 +206,8 @@ end;
 
 function BuildResponseTo(const ASink: TResponseSink; AStatus: Word;
   const ABody: string; AKeepAlive: Boolean;
-  out ACloseAfterWrite: Boolean): Boolean;
+  out ACloseAfterWrite: Boolean;
+  const AContentType: string): Boolean;
 var
   Head: string;
   Total: Int64;
@@ -232,7 +234,7 @@ begin
   Head := 'HTTP/1.1 ' + IntToStr(AStatus) + ' ' + ReasonPhrase(AStatus) + #13#10
     + 'Date: ' + HttpDateNow + #13#10
     + 'Content-Length: ' + IntToStr(BodyLen) + #13#10
-    + 'Content-Type: text/plain'#13#10
+    + 'Content-Type: ' + AContentType + #13#10
     + 'Connection: ' + ConnHdr + #13#10
     + #13#10;
 

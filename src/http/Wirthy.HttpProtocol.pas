@@ -150,6 +150,11 @@ type
     { Set while a park is in flight, so a second OnData cannot start a request
       on top of it. }
     FParked: Boolean;
+    { The Content-Type the parking handler declared, so the resumed answer is
+      framed with it. Without this the ONE serialiser answered text/plain and a
+      JSON route served application/json on a HIT and text/plain on the parked
+      MISS - the same bytes, two content types, depending on the cache. }
+    FParkContentType: string;
     { The bounded-buffer file body for a /static response, owned for exactly
       one request. Freed when the last chunk is produced or when the
       connection closes, whichever comes first. }
@@ -196,7 +201,8 @@ type
     procedure SinkCommitBlock(AUsed: PtrUInt);
     function AppendBytes(const AData: PByte; ALen: PtrUInt): Boolean;
     function BuildErrorResponse(AStatus: Word; const ABody: string;
-      AKeepAlive: Boolean): Boolean;
+      AKeepAlive: Boolean;
+      const AContentType: string = 'text/plain'): Boolean;
     { Pull one bounded chunk of a streaming body into FOutput. Returns True when
       bytes were queued. }
     function PullChunk: Boolean;
@@ -304,6 +310,7 @@ begin
   FFileHook := nil;
   FParkKeepAlive := False;
   FParked := False;
+  FParkContentType := '';
   { No container: the protocol layer never names one (docs/features/
     Http_As_Protocol: DI stays optional). TRequestState returns a nil scope and
     the whole path works without DI. }
@@ -376,14 +383,15 @@ begin
 end;
 
 function THttpProtocol.BuildErrorResponse(AStatus: Word; const ABody: string;
-  AKeepAlive: Boolean): Boolean;
+  AKeepAlive: Boolean;
+  const AContentType: string): Boolean;
 var
   CloseAfter: Boolean;
 begin
   { Through the ONE serialiser, so an error response cannot drift from the
     format a handler's response gets. }
   Result := Wirthy.HttpRespond.BuildResponseTo(FSink, AStatus, ABody, AKeepAlive,
-    CloseAfter);
+    CloseAfter, AContentType);
 end;
 
 function THttpProtocol.PullChunk: Boolean;
@@ -727,6 +735,10 @@ begin
   if Ok and FDispatcher.Awaiting then
   begin
     FParkKeepAlive := KeepAlive;
+    { THE TYPE THE HANDLER DECLARED, captured before the dispatcher's response
+      record is reused by the next request - the resumed answer is framed by
+      the ONE serialiser and would otherwise be text/plain. }
+    FParkContentType := FDispatcher.AwaitContentType;
     Delete(FInput, 1, Res.Consumed);
     Inc(FRequestsServed);
     if FHost <> nil then
@@ -894,6 +906,7 @@ var
   Status: Word;
   Body: string;
   KeepAlive: Boolean;
+  ParkType: string;
 begin
   { Whatever the connection parked on has finished. Take the result and
     serialise it through the ONE serialiser, so a resumed response is framed
@@ -929,7 +942,15 @@ begin
     Exit;
   end;
 
-  if not BuildErrorResponse(Status, Body, KeepAlive) then
+  { THE HANDLER'S OWN TYPE when it declared one; text/plain otherwise, which is
+    what every pre-existing caller got. The one serialiser is shared with the
+    error paths, so the type is passed rather than assumed. }
+  if FParkContentType = '' then
+    ParkType := 'text/plain'
+  else
+    ParkType := FParkContentType;
+
+  if not BuildErrorResponse(Status, Body, KeepAlive, ParkType) then
   begin
     { The result did not fit the sink. Close rather than send a truncated
       response that lies about its Content-Length. }
