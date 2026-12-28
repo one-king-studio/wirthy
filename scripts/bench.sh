@@ -423,10 +423,16 @@ done
 #
 # THE INTEGRATED PATH over HTTP: the route runs a real query, gates the rows
 # against a contract, transforms them in place, gates the transformed rows
-# again, encodes to JSON - and answers from the cache when warm. Same two arms
-# as /cached-slow, same flag: --pg-ttl makes the key RE-EXPIRE UNDER LOAD (so a
-# wrk run prices the miss and the gate, not only the hit path), and
-# --no-fill-gate is the contrast (every caller runs its own query).
+# again, encodes to JSON - and answers from the cache when warm.
+#
+# THE 2x2 THE OPERATOR ASKED FOR: TLS on/off x cache on/off, on the SAME route.
+#   TLS is the server's own flag (--tls-self-signed, as for every other row),
+#   so this whole block simply runs twice - once plain, once under BENCH_TLS=1.
+#
+# TWO CACHE FLAGS, AND THEY ARE NOT THE SAME THING (this bit me once):
+#   --no-fill-gate  only turns the stampede gate OFF. A HIT IS STILL A HIT.
+#   --no-cache      the route never reads the store: EVERY request runs the
+#                   whole producer. That is the true without-cache arm.
 #
 # NEEDS A POSTGRES. It reuses the private cluster `make pg-bench` starts (the
 # pgbench data dir under build/, port PG_BENCH_PORT); if that is not running the
@@ -441,7 +447,7 @@ pg_up() {
 }
 echo
 if pg_up; then
-  echo "--- /pg (a real query + contract gates + transform + JSON), rows=$PG_ROWS ---"
+  echo "--- /pg: a real query + contract gates + transform + JSON, rows=$PG_ROWS TTL=${PG_TTL}ms ---"
   start_pg_server() {
     for P in $(pgrep -x wirthy-server 2>/dev/null); do kill "$P" 2>/dev/null || true; done
     sleep 0.5
@@ -460,6 +466,10 @@ if pg_up; then
     done
     [ "$READY" = 1 ]
   }
+  # ONE ARM: label + the extra server flag. Prints the throughput row, then the
+  # DETAIL THE OPERATOR ASKED FOR: the payload size and the hit/miss/producer
+  # counters, so the number is readable (a cache-on run is mostly HITS; a
+  # cache-off run is ALL PRODUCERS).
   run_pg_arm() {
     LABEL=$1
     EXTRA=$2
@@ -467,16 +477,29 @@ if pg_up; then
       echo "$LABEL: server never became ready" >&2
       return
     fi
-    BEFORE=$(stat_of producer_runs)
-    BEFORE=${BEFORE:-0}
+    # THE PAYLOAD SIZE, from one real response (this is what the client parses
+    # per request: the JSON the contract gates let through).
+    PSIZE=$(curl $CURLFLAGS -m 10 -o /dev/null -w '%{size_download}' \
+      "$SCHEME://127.0.0.1:$PORT/pg?k=probe" 2>/dev/null || echo 0)
+    B0=$(stat_of producer_runs);  B0=${B0:-0}
+    H0=$(stat_of fill_hits);      H0=${H0:-0}
+    M0=$(stat_of fill_misses);    M0=${M0:-0}
     run_one "$LABEL" "$SCHEME://127.0.0.1:$PORT/pg?k=bench" 50
-    AFTER=$(stat_of producer_runs)
-    AFTER=${AFTER:-0}
-    echo "    -> $LABEL: producer_runs $BEFORE -> $AFTER  (one query per expiry \
-with the gate on; one per CALLER with it off)"
+    B1=$(stat_of producer_runs);  B1=${B1:-0}
+    H1=$(stat_of fill_hits);      H1=${H1:-0}
+    M1=$(stat_of fill_misses);    M1=${M1:-0}
+    echo "    -> payload ${PSIZE} B per response"
+    echo "    -> producer_runs $B0 -> $B1   fill_hits $H0 -> $H1   fill_misses $M0 -> $M1"
   }
-  run_pg_arm "/pg CACHE ON" ""
-  run_pg_arm "/pg CACHE OFF" "--no-fill-gate"
+  # the 2x2: the shape of the answer is the CACHE rows (plain), then the same
+  # two under TLS (BENCH_TLS=1 makes SCHEME https and TLSFLAG --tls-self-signed).
+  if [ -n "$TLSFLAG" ]; then
+    run_pg_arm "/pg TLS  CACHE ON"  ""
+    run_pg_arm "/pg TLS  CACHE OFF" "--no-cache"
+  else
+    run_pg_arm "/pg plain CACHE ON"  ""
+    run_pg_arm "/pg plain CACHE OFF" "--no-cache"
+  fi
 else
   echo "--- /pg: SKIPPED - no Postgres on 127.0.0.1:$PG_PORT" \
        "(run 'make pg-bench' once to start the private cluster); nothing measured ---"

@@ -178,6 +178,10 @@ type
       producer, which is the stampede. Same route, same producer, one flag -
       that is what makes the two rows comparable. }
     FillGateOff: Boolean;
+    { --no-cache: /pg NEVER reads the store, so every request runs the whole
+      producer. THE TRUE WITHOUT-CACHE ARM: --no-fill-gate only removes the
+      stampede gate (a hit is still a hit), which is NOT the same thing. }
+    NoCache: Boolean;
     { /pg's CONNECTION. Empty Host means the route is not claimed (it needs a
       real Postgres, so it is opt-in like --proxy). }
     PgHost: string;
@@ -1024,7 +1028,7 @@ begin
   end;
   K := Sl(Key);
 
-  if FCache.Get(K, V) then
+  if (not NoCache) and FCache.Get(K, V) then
   begin
     Inc(FillHits);
     AResponse.Status := 200;
@@ -1900,6 +1904,7 @@ var
     that turns the fill gate off. }
   CachedTtlMs: Int64;
   FillGateOff: Boolean;
+  NoCache: Boolean;
   { /pg: the connection, the row count and the TTL. Empty PgHost means the
     route is not claimed. }
   PgHost, PgUser, PgPass, PgDb: string;
@@ -1950,6 +1955,7 @@ begin
   DirectMode := False;
   CachedTtlMs := 0;
   FillGateOff := False;
+  NoCache := False;
   PgHost := '';
   PgPort := 5432;
   PgUser := 'postgres';
@@ -2148,6 +2154,13 @@ begin
       Inc(I);
       PgTtlMs := StrToInt64Def(ParamStr(I), 0);
     end
+    else if Arg = '--no-cache' then
+    begin
+      { THE TRUE WITHOUT-CACHE ARM: every request runs the producer. Not the
+        same as --no-fill-gate, which only turns off the stampede gate - a hit
+        is still a hit. }
+      NoCache := True;
+    end
     else if Arg = '--no-fill-gate' then
     begin
       { THE CONTRAST ARM: every caller that misses runs its own producer. Same
@@ -2302,6 +2315,7 @@ begin
   App.DirectRead := DirectMode;
   App.CachedSlowTtlMs := CachedTtlMs;
   App.FillGateOff := FillGateOff;
+  App.NoCache := NoCache;
   App.PgHost := PgHost;
   App.PgPort := PgPort;
   App.PgUser := PgUser;
