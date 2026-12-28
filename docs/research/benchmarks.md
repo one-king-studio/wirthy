@@ -127,7 +127,7 @@ make bench              # everything, ~3 minutes
 make bench SCALE=0.2   # quick pass: 1 s per measurement
 ```
 
-`scripts/bench_all.sh` runs eleven phases in a fixed order and prints a summary of
+`scripts/bench_all.sh` runs twelve phases in a fixed order and prints a summary of
 PASS / SKIP-with-reason per phase. **A skipped phase must not read as a passed
 one**, so a missing tool is named rather than silently omitted.
 
@@ -143,10 +143,10 @@ one**, so a missing tool is named rather than silently omitted.
 | 7 | `queue-bench` | what the queue costs (its own worker, a temp SQLite file) |
 | 8 | `cache-fill-bench` | what the cache-fill gate buys (in-process, no socket) |
 | 9 | `transform-bench`, `dataframe-bench` | what the data frame costs (in-process, no socket) |
+| 10 | `bench.sh` `BENCH_ONLY=pg`, twice (plain, `BENCH_TLS=1`) | the `/pg` route over HTTP: query → contracts → JSON, cache ON/OFF, TLS — starts and stops the private cluster itself |
 | — | `pg-bench`, `my-bench` | what each database driver costs, and whether N connections scale on one thread |
 | — | `contract-bench` | what a contract check costs (in-process, no socket) |
 | — | `pipeline-bench` | the whole path on PG rows: contract gate, transform, gate, JSON (needs the private cluster) |
-| — | `/pg` rows in `bench.sh` | the same path over HTTP, TLS × cache 2×2 (needs the private cluster) |
 
 Phase 8 is the stampede gate priced in the process: it asserts the **count**
 (`producer_runs` per burst, 1.00 with the gate and 64.00 without), so a defect
@@ -169,6 +169,11 @@ the bench phases do not). It starts a private SCRAM cluster under
 `build/pgbench` on port 54400, runs an in-process parse arm and a concurrency
 sweep, runs `pgbench` beside them as the reference client, and stops the
 cluster. `make pg-bench-parse` is the parse arm alone and needs no server.
+
+**The `/pg` OVER-HTTP 2×2 IS a `make bench` phase** (phase 10) — it starts and
+stops that same private cluster itself. Below, `make pg-bench` stays the
+driver-level bench (parse floor, fan-out, pgbench); the `/pg` rows are the
+route under HTTP.
 
 ## The headline claims
 
@@ -1131,6 +1136,23 @@ but was: <0>` when either half of `e64cecb` is reverted.
 private cluster `make pg-bench` starts; `BENCH_PG_PORT`/`BENCH_PG_ROWS`/
 `BENCH_PG_TTL_MS` override). The TLS rows come from `BENCH_TLS=1` — the same
 flag every other row uses.
+
+**These rows are now a `make bench` PHASE** (`scripts/bench_all.sh`, phase 10,
+"the /pg route over HTTP"), not only a standalone `scripts/bench.sh` run. They
+were NOT before, and that is why the TLS arm's `paPark` hang went unnoticed
+until a hand run: `bench_all.sh` never set `BENCH_TLS` and never started the
+cluster, so the phase was skipped whenever no cluster was up.
+
+- the phase starts the private cluster itself (`build/pgbench`, port 54400) and
+  stops it after;
+- `bench.sh` gained `BENCH_ONLY=pg` so the phase runs ONLY the `/pg` arms —
+  bench_all.sh runs it twice (plain, then `BENCH_TLS=1`) and re-running the
+  whole endpoint table for that would triple the cost of `make bench`;
+- a `stat_of` (the `/stats` counter reader) that sat inside the block
+  `BENCH_ONLY` guards was moved above it — a pg-only run had been dying with
+  `stat_of: command not found`.
+
+Standalone: `BENCH_ONLY=pg make bench` (or `BENCH_ONLY=pg BENCH_TLS=1 ...`).
 
 ## Binary size
 
