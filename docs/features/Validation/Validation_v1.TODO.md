@@ -143,14 +143,16 @@ Each phase ends green on `make check`.
 
 ### Phase 10 — the dataframe bridge (the frame is NOT edited)
 
-- [ ] **Test** / **Implement**: `ColumnKindOf` — a scalar contract maps to the
+- [x] **Test** / **Implement**: `ColumnKindOf` — a scalar contract maps to the
       frame's `TColumnKind`, an unsupported contract to `ckAny`
-- [ ] **Test** / **Implement**: `RowPredicateFor` returns a `TRowPredicate` that
-      `TDataFrame.Filter` and a `TStreamFrame`'s batch consume as-is
-- [ ] **Test** / **Implement**: `CheckRow` on a row (`vkMap`) — the shape of a
-      result set
-- [ ] **Test**: the whole bridge in one test — a frame built from a query's rows,
-      a `TFrameContract`, a row that conforms and a row that does not
+- [x] **Test** / **Implement**: `TFrameGate.Match` returns a `TRowPredicate` that
+      `TDataFrame.Filter` consumes as-is. (NOT a bare `RowPredicateFor`: a
+      `TRowPredicate` is `of object`, so it needs the gate object to point at.)
+- [x] **Test** / **Implement**: `CheckRow` on a row (`vkMap`) — the shape of a
+      result set; a column the row omits is a failure
+- [ ] **Test**: the whole bridge in one test against a LIVE query (needs the
+      Postgres cluster) — a frame built from a query's rows, a `TFrameContract`,
+      a row that conforms and a row that does not
 
 ### Phase 11 — gate and close-out
 
