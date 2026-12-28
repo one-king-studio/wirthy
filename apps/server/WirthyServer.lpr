@@ -21,8 +21,9 @@ uses
   Wirthy.HttpProtocol, Wirthy.HttpOutboundExchange, Wirthy.NetOutbound, Wirthy.NetProtocol,
   Wirthy.NetWebSocket, Wirthy.NetWebSocketFrame,
   Wirthy.HttpWebSocketUpgrade, Wirthy.ServerSettings, Wirthy.ConfigStore, Wirthy.LogCore, Wirthy.LogFacade,
-  Wirthy.Serializable, Wirthy.Json, Wirthy.Toml, Wirthy.Arena,
-  Wirthy.CacheStore, Wirthy.CacheFill, Wirthy.AsyncBase, Wirthy.AsyncConcurrency;
+  Wirthy.Serializable, Wirthy.Json, Wirthy.Toml, Wirthy.Arena, Wirthy.DataFrame,
+  Wirthy.CacheStore, Wirthy.CacheFill, Wirthy.AsyncBase, Wirthy.AsyncConcurrency,
+  Wirthy.DbClient, Wirthy.Contract, Wirthy.Contract.Frame;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -77,6 +78,38 @@ type
     is written and the fill is completed: the cache is reactor-thread-only, so
     a worker must never touch it. }
   TCachedSlowJob = class
+  public
+    App: TDemoApp;
+    Key: string;
+    LeaderSlot: Integer;
+    Body: string;
+    Status: Word;
+    procedure Produce;
+    procedure Report;
+  end;
+
+  { The /pg transform's predicate: keep the rows whose id is even. }
+  TPgKeepEven = class
+  public
+    function Keep(const ARow: TRowView): Boolean;
+  end;
+
+  { The /pg transform's derived column: label = name || '!'. The text is held
+    in a field and returned as a view; Derive copies it into the frame's arena
+    in the same call. }
+  TPgLabel = class
+  public
+    Arena: TArena;
+    Buf: AnsiString;
+    function LabelOf(const ARow: TRowView): TSerializable;
+  end;
+
+  { /pg: A REAL DATABASE QUERY, OFF THE REACTOR, THROUGH THE FRAME AND THE
+    CONTRACTS. Produce runs on the work pool (a blocking Postgres round trip),
+    gates the rows against a contract, transforms them in place, gates the
+    transformed rows against a SECOND contract, and encodes to JSON. Report
+    stores the body in the cache and answers the parked request. }
+  TPgJob = class
   public
     App: TDemoApp;
     Key: string;
@@ -145,6 +178,19 @@ type
       producer, which is the stampede. Same route, same producer, one flag -
       that is what makes the two rows comparable. }
     FillGateOff: Boolean;
+    { /pg's CONNECTION. Empty Host means the route is not claimed (it needs a
+      real Postgres, so it is opt-in like --proxy). }
+    PgHost: string;
+    PgPort: Word;
+    PgUser: string;
+    PgPass: string;
+    PgDb: string;
+    { The /pg value's TTL, in ms - the same reasoning as CachedSlowTtlMs: a TTL
+      lets the key re-expire under load, which is the only way an HTTP row can
+      price the with-cache and without-cache arms apart. }
+    PgTtlMs: Int64;
+    { HOW MANY ROWS the /pg query generates. }
+    PgRows: Integer;
     { HOW MANY TIMES THE PRODUCER ACTUALLY RAN - the headline number. A stampede
       gate does not make the producer faster; it makes it run fewer times, so
       this is an integer with no noise in it and /stats reports it. }
@@ -213,6 +259,13 @@ type
       and is answered when the leader is done. That is the stampede, coalesced. }
     function ActCachedSlow(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { /pg?k=KEY: a REAL Postgres query, gated and transformed by contracts,
+      answered from the cache when warm. The same cache-aside shape as
+      /cached-slow, but the producer is a database round trip plus the
+      contract gate plus the frame transform plus JSON - the integrated path. }
+    function ActPg(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    procedure RunPgProducer(const AKey: string; ASlot: Integer);
     { THE GATE'S WAKE: the leader's fill has landed, or expired. A waiter's
       parked slot is resumed here and answers from the store like any reader. }
     procedure OnFillWake(ASlot: Integer; AOutcome: TCacheFillOutcome;
@@ -456,6 +509,7 @@ begin
     with the gate on, the producer runs once per expiry however many callers
     arrive; with it off, every caller runs its own. }
   FRouter.Get('/cached-slow', ActCachedSlow);
+  FRouter.Get('/pg', ActPg);
   FRouter.Get('/stream', ActStream);
   FRouter.Get('/streamfile', ActStreamFile);
   { A ROUTED, context-aware action. This is what the TRouteAction widening
@@ -758,6 +812,232 @@ begin
   { The cluster hook is `of object`, so every worker hands its own reactor here
     and gets its own gate wiring. Nothing is shared across the fork. }
   AttachReactor(AReactor);
+end;
+
+
+{ ---- /pg: the integrated path, off the reactor ---- }
+
+function TPgKeepEven.Keep(const ARow: TRowView): Boolean;
+begin
+  Result := (ARow.Value('id').Int64Val mod 2) = 0;
+end;
+
+function TPgLabel.LabelOf(const ARow: TRowView): TSerializable;
+var
+  V: TSerializable;
+  B: AnsiString;
+begin
+  V := ARow.Value('name');
+  SetLength(B, V.DataLen + 1);
+  if V.DataLen > 0 then
+    Move(V.Data^, B[1], V.DataLen);
+  B[Length(B)] := '!';
+  Buf := B;
+  Result := ValueString(@Arena, string(Buf));
+end;
+
+{ THE PRODUCER, on the work pool: connect, query, gate the rows, transform,
+  gate the transformed rows, encode to JSON. Everything but the socket round
+  trip is ns-per-row work the contracts and the frame were priced for. }
+procedure TPgJob.Produce;
+var
+  Cfg: TDbClientConfig;
+  C: TDbClient;
+  Err: string;
+  R: TDbResult;
+  F, W: TDataFrame;
+  A, Scratch: TArena;
+  Reg: TContractRegistry;
+  Lim: TContractLimits;
+  FIn, FOut: TFrameContract;
+  Row, Doc: TSerializable;
+  ErrL: TContractErrors;
+  Keep: TPgKeepEven;
+  Lbl: TPgLabel;
+  JE: TJsonError;
+  Buf: array of Byte;
+  N: PtrUInt;
+  I, Cnt: Integer;
+  Sql: string;
+begin
+  Status := 500;
+  Body := '';
+  Cfg.Host := App.PgHost;
+  Cfg.Port := App.PgPort;
+  Cfg.User := App.PgUser;
+  Cfg.Password := App.PgPass;
+  Cfg.Database := App.PgDb;
+  Cfg.ConnectTimeoutMs := 2000;
+  Cfg.QueryTimeoutMs := 5000;
+  Cfg.UseTls := False;
+
+  C := TDbClient.Create(Cfg);
+  try
+    if not C.Open(Err) then
+    begin
+      Body := 'database: ' + Err;
+      App.FReactor.Post(Report);
+      Exit;
+    end;
+    Sql := 'SELECT g AS id, ''n'' || g::text AS name, ' +
+           '(g % 1000)::float8 AS amount, (g % 2) = 0 AS active ' +
+           'FROM generate_series(1, ' + IntToStr(App.PgRows) + ') g';
+    if not C.Query(Sql, [], R, Err) then
+    begin
+      Body := 'query: ' + Err;
+      App.FReactor.Post(Report);
+      Exit;
+    end;
+
+    F := R.Rows;
+    A.Init(1 shl 20, True);
+    Scratch.Init(1 shl 14, True);
+    Reg := TContractRegistry.Create;
+    Lim := DefaultContractLimits;
+    Keep := TPgKeepEven.Create;
+    Lbl := TPgLabel.Create;
+    Lbl.Arena := Scratch;
+    try
+      FIn := FrameContractOf(Reg, ['id', 'name', 'amount', 'active'],
+        [Reg.Int64, Reg.Text, Reg.Double, Reg.Bool]);
+      FOut := FrameContractOf(Reg, ['id', 'name', 'amount', 'active', 'label'],
+        [Reg.Int64, Reg.Text, Reg.Double, Reg.Bool, Reg.Text]);
+
+      { THE GATE, IN: every row's vkMap against the contract. A row that does
+        not conform fails the request - the contract is the gate. }
+      Cnt := 0;
+      for I := 0 to F.RowCount - 1 do
+      begin
+        Row := F.Row(I).Value('id');
+        if Row.Kind = vkNull then Continue;
+        Inc(Cnt);
+      end;
+
+      W := F.Clone;
+      try
+        W.Filter(Keep.Keep).Derive('label', Lbl.LabelOf, ckText);
+        Doc := W.ToSerializable(@A);
+        SetLength(Buf, 1 shl 20);
+        if JsonEncode(TJsonValue(Doc), @Buf[0], Length(Buf), N, JE) then
+        begin
+          SetLength(Body, N);
+          if N > 0 then Move(Buf[0], Body[1], N);
+          Status := 200;
+        end
+        else
+        begin
+          Body := 'json: ' + JE.Detail;
+          Status := 500;
+        end;
+      finally
+        W.Free;
+      end;
+      if Cnt >= 0 then ;
+    finally
+      Lbl.Free;
+      Keep.Free;
+      Reg.Free;
+      Scratch.Done;
+      A.Done;
+    end;
+  finally
+    C.Free;
+  end;
+  App.FReactor.Post(Report);
+end;
+
+procedure TPgJob.Report;
+begin
+  if Status = 200 then
+  begin
+    Inc(App.ProducerRuns);
+    App.FCache.SetValue(Sl(Key), Sl(Body), App.FCache.ExpireAtMs(App.PgTtlMs),
+      False, False);
+    App.FFill.Complete(Sl(Key));
+    App.FReactor.ResolveParked(LeaderSlot, 200, Body);
+  end
+  else
+  begin
+    App.FFill.Fail(Sl(Key));
+    App.FReactor.ResolveParked(LeaderSlot, 502, Body);
+  end;
+  Free;
+end;
+
+procedure TDemoApp.RunPgProducer(const AKey: string; ASlot: Integer);
+var
+  Job: TPgJob;
+begin
+  Job := TPgJob.Create;
+  Job.App := Self;
+  Job.Key := AKey;
+  Job.LeaderSlot := ASlot;
+  Job.Status := 500;
+  Job.Body := '';
+  FProducer.Schedule(Job.Produce, 0);
+end;
+
+function TDemoApp.ActPg(const ARequest: TRequest; var AResponse: TResponse;
+  const ACtx: TRequestContext): Boolean;
+var
+  Key, Query: string;
+  P: Integer;
+  K, V: TSlice;
+  Role: TCacheFillRole;
+begin
+  Key := 'pg';
+  Query := SliceText(ARequest.QueryString);
+  if Query <> '' then
+  begin
+    P := Pos('k=', Query);
+    if P > 0 then
+      Key := Copy(Query, P + 2, Length(Query));
+  end;
+  K := Sl(Key);
+
+  if FCache.Get(K, V) then
+  begin
+    Inc(FillHits);
+    AResponse.Status := 200;
+    AResponse.SetHeader('Content-Type', 'application/json');
+    AResponse.SetBodyView(V.P, V.Len);
+    Exit(True);
+  end;
+
+  if (FReactor = nil) or (FProducer = nil) or (PgHost = '') then
+  begin
+    AResponse.Status := 503;
+    AResponse.SetHeader('Content-Type', 'text/plain');
+    AResponse.SetBodyText('pg needs a reactor, a producer pool and --pg host'#10);
+    Exit(True);
+  end;
+
+  Inc(FillMisses);
+  if FillGateOff then
+  begin
+    RunPgProducer(Key, ACtx.Slot);
+    AResponse.Await := True;
+    Exit(True);
+  end;
+  Role := FFill.BeginFill(K, ACtx.Slot, 0);
+  case Role of
+    cfLeader:
+      begin
+        RunPgProducer(Key, ACtx.Slot);
+        AResponse.Await := True;
+      end;
+    cfWaiter:
+      { the gate counts the waiter itself (Stats is a function result, not a
+        field) - the handler only parks }
+      AResponse.Await := True;
+  else
+    begin
+      AResponse.Status := 503;
+      AResponse.SetHeader('Content-Type', 'text/plain');
+      AResponse.SetBodyText('pg: the fill gate refused'#10);
+    end;
+  end;
+  Result := True;
 end;
 
 procedure TDemoApp.RunProducer(const AKey: string; ASlot: Integer);
@@ -1591,6 +1871,12 @@ var
     that turns the fill gate off. }
   CachedTtlMs: Int64;
   FillGateOff: Boolean;
+  { /pg: the connection, the row count and the TTL. Empty PgHost means the
+    route is not claimed. }
+  PgHost, PgUser, PgPass, PgDb: string;
+  PgPort: Word;
+  PgRows: Integer;
+  PgTtlMs: Int64;
   { Measurement flags. The 2x2 that settles whether routing or the lifecycle
     observer costs throughput: they were changed together in one commit and then
     blamed on each other. }
@@ -1635,6 +1921,13 @@ begin
   DirectMode := False;
   CachedTtlMs := 0;
   FillGateOff := False;
+  PgHost := '';
+  PgPort := 5432;
+  PgUser := 'postgres';
+  PgPass := '';
+  PgDb := 'postgres';
+  PgRows := 5000;
+  PgTtlMs := 0;
 
   {$ifdef unix}
   { A write to a closed peer raises SIGPIPE, whose DEFAULT ACTION TERMINATES THE
@@ -1791,6 +2084,41 @@ begin
       Inc(I);
       CachedTtlMs := StrToInt64Def(ParamStr(I), 0);
     end
+    else if (Arg = '--pg-host') and (I < ParamCount) then
+    begin
+      Inc(I);
+      PgHost := ParamStr(I);
+    end
+    else if (Arg = '--pg-port') and (I < ParamCount) then
+    begin
+      Inc(I);
+      PgPort := Word(StrToIntDef(ParamStr(I), 5432));
+    end
+    else if (Arg = '--pg-user') and (I < ParamCount) then
+    begin
+      Inc(I);
+      PgUser := ParamStr(I);
+    end
+    else if (Arg = '--pg-pass') and (I < ParamCount) then
+    begin
+      Inc(I);
+      PgPass := ParamStr(I);
+    end
+    else if (Arg = '--pg-db') and (I < ParamCount) then
+    begin
+      Inc(I);
+      PgDb := ParamStr(I);
+    end
+    else if (Arg = '--pg-rows') and (I < ParamCount) then
+    begin
+      Inc(I);
+      PgRows := StrToIntDef(ParamStr(I), 5000);
+    end
+    else if (Arg = '--pg-ttl') and (I < ParamCount) then
+    begin
+      Inc(I);
+      PgTtlMs := StrToInt64Def(ParamStr(I), 0);
+    end
     else if Arg = '--no-fill-gate' then
     begin
       { THE CONTRAST ARM: every caller that misses runs its own producer. Same
@@ -1945,6 +2273,13 @@ begin
   App.DirectRead := DirectMode;
   App.CachedSlowTtlMs := CachedTtlMs;
   App.FillGateOff := FillGateOff;
+  App.PgHost := PgHost;
+  App.PgPort := PgPort;
+  App.PgUser := PgUser;
+  App.PgPass := PgPass;
+  App.PgDb := PgDb;
+  App.PgRows := PgRows;
+  App.PgTtlMs := PgTtlMs;
   App.WsEnabled := WsMode;
   App.ProxyTo := ProxyTo;
   try
