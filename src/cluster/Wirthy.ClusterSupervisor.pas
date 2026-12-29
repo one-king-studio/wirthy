@@ -151,6 +151,11 @@ type
     { THE SELF-PIPE'S READ END and the external index it is watched at, for
       SIGCHLD. -1 until RunSupervisor creates and registers it. }
     FReapPipeRd: Integer;
+    { THIS instance's write end. The signal handler can only see the
+      process-wide GReapPipeWrite (a bare cdecl procedure cannot capture an
+      instance), so the global stays - but an instance must never close a pipe
+      that is not its own. }
+    FReapPipeWrite: Integer;
     FReapExtIndex: Integer;
     procedure MakeReapPipe;
     procedure MakeBusPairs;
@@ -384,22 +389,49 @@ begin
   FStopping := False;
   FBusConfigure := nil;
   FReapPipeRd := -1;
+  FReapPipeWrite := -1;
   FReapExtIndex := -1;
 end;
 
 destructor TClusterSupervisor.Destroy;
+var
+  I: Integer;
 begin
   if FSharedFd >= 0 then
+  begin
     fpClose(FSharedFd);
+    FSharedFd := -1;
+  end;
+  { THE BUS PAIRS. Without this a supervisor created and freed leaks 2 fds per
+    worker - the pair was made for the fork and nothing else ever closed it.
+    Close whichever end each slot still holds: after the fork the supervisor
+    holds only its own ends, in a test fixture both. }
+  for I := 0 to High(FBusSuperEnd) do
+    if FBusSuperEnd[I] >= 0 then
+    begin
+      fpClose(FBusSuperEnd[I]);
+      FBusSuperEnd[I] := -1;
+    end;
+  for I := 0 to High(FBusWorkerEnd) do
+    if FBusWorkerEnd[I] >= 0 then
+    begin
+      fpClose(FBusWorkerEnd[I]);
+      FBusWorkerEnd[I] := -1;
+    end;
   if FReapPipeRd >= 0 then
   begin
     fpClose(FReapPipeRd);
     FReapPipeRd := -1;
   end;
-  if GReapPipeWrite >= 0 then
+  { OURS TO CLOSE, not the process-wide one: a second supervisor in the same
+    process has its own pipe, and disarm the handler's global only when it still
+    points at the descriptor we are closing. }
+  if FReapPipeWrite >= 0 then
   begin
-    fpClose(GReapPipeWrite);
-    GReapPipeWrite := -1;
+    if GReapPipeWrite = FReapPipeWrite then
+      GReapPipeWrite := -1;
+    fpClose(FReapPipeWrite);
+    FReapPipeWrite := -1;
   end;
   inherited;
 end;
@@ -521,6 +553,15 @@ begin
       supervisor's read end would keep it readable for ever after the last
       child died - the loop would spin. Close both ends and disarm the
       handler, which is inherited. }
+    { CLOSE BOTH ENDS. The comment above always said so, but only the read end
+      was closed: every worker inherited an open WRITER on the supervisor's
+      pipe, so the pipe never saw EOF - masking a read end that should have
+      gone quiet. A worker must hold neither end. }
+    if FReapPipeWrite >= 0 then
+    begin
+      fpClose(FReapPipeWrite);
+      FReapPipeWrite := -1;
+    end;
     GReapPipeWrite := -1;
     if FReapPipeRd >= 0 then
     begin
@@ -554,9 +595,10 @@ begin
     Exit;
   end;
   FReapPipeRd := Fds[0];
+  FReapPipeWrite := Fds[1];
   GReapPipeWrite := Fds[1];
   SetNonBlocking(FReapPipeRd);
-  SetNonBlocking(GReapPipeWrite);
+  SetNonBlocking(FReapPipeWrite);
 end;
 
 procedure TClusterSupervisor.DrainReapPipe;
@@ -608,7 +650,7 @@ end;
 
 function TClusterSupervisor.ReapPipeWriteFd: Integer;
 begin
-  Result := GReapPipeWrite;
+  Result := FReapPipeWrite;
 end;
 
 function TClusterSupervisor.RebuildBusPair(AIndex: Integer): Boolean;

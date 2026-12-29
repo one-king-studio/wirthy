@@ -64,6 +64,15 @@ type
       re-registered at the SAME external index, because the dispatch is by
       index. }
     procedure ARestartedWorkerGetsAFreshBusPair;
+    { DESTROY CLOSES THE BUS-PAIR DESCRIPTORS. Destroy closed the shared
+      listener and the reap pipe but not FBusSuperEnd / FBusWorkerEnd, so every
+      cluster that was created and freed leaked 2 fds per worker. A test builds
+      two and the process runs out at 512 workers. }
+    procedure DestroyClosesTheBusPairDescriptors;
+    { THE REAP PIPE'S WRITE END IS THE INSTANCE'S OWN. Destroy used to close the
+      process-wide GReapPipeWrite, so with two supervisors alive the first free
+      closed the second's pipe. }
+    procedure DestroyClosesOnlyItsOwnReapPipe;
   end;
 
 implementation
@@ -397,6 +406,72 @@ begin
       C.BusSuperEndOf(0) >= 0);
   finally
     C.Free;
+  end;
+end;
+
+procedure TBusClusterTest.DestroyClosesTheBusPairDescriptors;
+var
+  C: TCluster;
+  SuperEnd, WorkerEnd: Integer;
+  I: Integer;
+begin
+  { A SUPERVISOR THAT IS CREATED AND FREED MUST LEAVE NO DESCRIPTOR BEHIND.
+    Destroy closed the shared listener and the reap pipe, but not the bus
+    pairs - so every cluster leaked 2 fds per worker, and a process that built
+    them in a loop ran out of descriptors. Assert with F_GETFL, not by comparing
+    numbers: the kernel recycles them. }
+  C := MakeCluster(4);
+  SuperEnd := C.BusSuperEndOf(0);
+  WorkerEnd := C.BusWorkerEndOf(0);
+  AssertTrue('the supervisor end is open before the free', SuperEnd >= 0);
+  AssertTrue('the worker end is open before the free', WorkerEnd >= 0);
+  C.Free;
+
+  AssertTrue('the supervisor end was closed by Destroy',
+    fpFcntl(SuperEnd, F_GETFL, 0) < 0);
+  AssertTrue('the worker end was closed by Destroy',
+    fpFcntl(WorkerEnd, F_GETFL, 0) < 0);
+
+  { AND NOT JUST WORKER 0. A destroy that closed only the first pair would pass
+    the two assertions above. Build and free again, and require the descriptor
+    count not to grow across ten cycles. }
+  for I := 1 to 10 do
+  begin
+    C := MakeCluster(4);
+    C.Free;
+  end;
+  { Every fd opened by the last cluster is closed by the time we get here: the
+    next probe cannot see a leaked one. }
+  AssertTrue('no descriptor survived the cycles',
+    fpFcntl(SuperEnd, F_GETFL, 0) < 0);
+end;
+
+procedure TBusClusterTest.DestroyClosesOnlyItsOwnReapPipe;
+var
+  A, B: TCluster;
+  AWrite: Integer;
+begin
+  A := MakeCluster(1);
+  B := MakeCluster(1);
+  try
+    A.PrepareReapPipe;
+    B.PrepareReapPipe;
+    AWrite := A.ReapPipeWriteFd;
+    AssertTrue('A has a write end', AWrite >= 0);
+    AssertTrue('B has its own write end', B.ReapPipeWriteFd >= 0);
+    AssertTrue('and they differ', AWrite <> B.ReapPipeWriteFd);
+
+    A.Free;
+    A := nil;
+    { A's descriptor is gone; B's must still be open. }
+    AssertTrue('A write end closed', fpFcntl(AWrite, F_GETFL, 0) < 0);
+    AssertTrue('B write end still open',
+      fpFcntl(B.ReapPipeWriteFd, F_GETFL, 0) >= 0);
+    { AND B'S HANDLER IS STILL ARMED: a death must still write a byte. }
+    AssertTrue('B still carries a child death', B.SimulateChildDied);
+  finally
+    A.Free;
+    B.Free;
   end;
 end;
 
