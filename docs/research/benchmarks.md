@@ -187,26 +187,34 @@ is the case that matters most for the file rows: see the note under the table.
 
 | Measurement | plain 1w | TLS 1w | TLS cost | TLS 2w | TLS 4w |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `/health` | 93,602 | 66,521 | **−28.9%** | 122,304 | 146,749 |
-| `/probe` | 78,660 | 62,604 | −20.4% | 124,555 | 147,352 |
-| `/json` | 78,815 | 51,269 | −35.0% | 112,024 | 144,000 |
-| `/big` 1 KiB | 84,576 | 45,168 | −46.6% | 103,382 | 127,008 |
-| `/big` 64 KiB | 33,635 | 2,882 | −91.4% | 7,192 | 12,725 |
-| `/cache` 1 KiB | 85,313 | 49,568 | −41.9% | 95,752 | 117,778 |
-| `/cache` 64 KiB | 29,578 | 3,058 | −89.7% | 7,464 | 13,292 |
-| `/static` 1 KiB | 46,251 | 26,956 | −41.7% | 63,144 | 87,859 |
-| `/static` 64 KiB | 18,151 | 2,773 | −84.7% | 5,804 | 10,146 |
-| `/static` 1 MiB | 1,343 | 199 | −85.2% | 392 | 735 |
-| `/cached-slow` GATE ON | 65,960 | 45,134 | −31.6% | 98,523 | 131,199 |
-| `/cached-slow` GATE OFF | 74,520 | 49,310 | −33.8% | 91,501 | 86,093 |
-| `/pg` CACHE ON | 14,252 | **1,080** | −92.4% | 2,133 | 4,137 |
-| `/pg` NO CACHE (gate on) | 1,249 | 500 | −60.0% | 673 | 1,018 |
-| `/pg` NO CACHE + NO GATE | 110 | 95 | −13.6% | 168 | 194 |
+| `/health` | 93,602 | 62,171 | **−33.6%** | 123,454 | 152,148 |
+| `/probe` | 78,660 | 57,501 | −26.9% | 125,296 | 144,104 |
+| `/json` | 78,815 | 51,846 | −34.2% | 114,773 | 136,620 |
+| `/big` 1 KiB | 84,576 | 43,144 | −49.0% | 102,406 | 126,787 |
+| `/big` 64 KiB | 33,635 | 3,029 | −91.0% | 7,313 | 13,104 |
+| `/big` 1 MiB | 685 | 141 | −79.4% | 340 | 638 |
+| `/cache` 1 KiB | 85,313 | 44,987 | −47.3% | 100,445 | 130,125 |
+| `/cache` 64 KiB | 29,578 | 2,991 | −89.9% | 7,479 | 13,392 |
+| `/cache` 1 MiB | 2,884 | 173 | −94.0% | 455 | 813 |
+| `/static` 1 KiB | 46,251 | 29,535 | −36.1% | 63,326 | 97,320 |
+| `/static` 64 KiB | 18,151 | 3,154 | −82.6% | 5,761 | 11,178 |
+| `/static` 1 MiB | 1,343 | 149 | −88.9% | 395 | 795 |
+| `/cached-slow` GATE ON | 65,960 | 46,115 | −30.1% | 98,273 | 128,122 |
+| `/cached-slow` GATE OFF | 74,520 | 52,798 | −29.1% | 83,520 | 86,072 |
+| `/pg` CACHE ON | 14,252 | **1,073** | −92.5% | 2,033 | 4,544 |
+| `/pg` NO CACHE (gate on) | 1,249 | 500 | −60.0% | 739 | 991 |
+| `/pg` NO CACHE + NO GATE | 110 | 97 | −11.8% | 167 | 197 |
 
-**TLS costs ~38% at `/health` for one worker, and much more for a large body** —
+**TLS costs ~34% at `/health` for one worker, and much more for a large body** —
 a 1 MiB response pays the record framing on every byte, so `/static` 1 MiB drops
-1,343 → 199 req/s (−85.2%). That is expected and unavoidable: TLS encrypts in
+1,343 → 149 req/s (−88.9%). That is expected and unavoidable: TLS encrypts in
 user space.
+
+**The two 1 MiB rows that used to read 0 req/s now serve** — `/big` 1 MiB 141
+req/s and `/cache` 1 MiB 173 req/s at one worker, scaling 4.5× and 4.7× to four.
+They were truncated past 786 KB by a TLS guard that counted total laps instead
+of progress (`90a0781`); before the fix `curl` returned 200 with 786,253 of
+1,048,576 bytes and `wrk` saw ~350 socket read errors. See §5.
 
 **TLS scales BETTER than plaintext at the large sizes**, because plaintext
 `/static` 1 MiB is close to the loopback bandwidth floor while the TLS path is
@@ -215,21 +223,22 @@ CPU-bound — so adding workers helps the TLS row more:
 | | 1 worker | 2 workers | 4 workers | 4-worker multiple |
 | --- | ---: | ---: | ---: | ---: |
 | `/static` 1 MiB plaintext | 1,343 | 2,394 | 4,727 | 3.52× |
-| `/static` 1 MiB TLS | 199 | 392 | 735 | **3.69×** |
+| `/static` 1 MiB TLS | 149 | 395 | 795 | **5.34×** |
 | `/big` 64 KiB plaintext | 33,635 | 58,741 | 66,887 | 1.99× |
-| `/big` 64 KiB TLS | 2,882 | 7,192 | 12,725 | **4.42×** |
+| `/big` 64 KiB TLS | 3,029 | 7,313 | 13,104 | **4.33×** |
+| `/big` 1 MiB TLS | 141 | 340 | 638 | **4.52×** |
 | `/pg` CACHE ON plaintext | 14,252 | 23,076 | 23,184 | 1.63× |
-| `/pg` CACHE ON TLS | 1,080 | 2,133 | 4,137 | **3.83×** |
+| `/pg` CACHE ON TLS | 1,073 | 2,033 | 4,544 | **4.23×** |
 
-**`/health` p95 over TLS falls 76.64 ms → 33.71 ms → 15.59 ms** across 1/2/4
+**`/health` p95 over TLS falls 68.27 ms → 27.01 ms → 11.74 ms** across 1/2/4
 workers — the handshake and encrypt cost is what dominated at one worker.
 
-**Two rows read 0 req/s, and that is a real measurement, not a parse artefact**
-(confirmed by hand: `wrk` reports ~350 socket read errors and 0 requests):
-`/big` 1 MiB and `/cache` 1 MiB over TLS — the two routes that write the whole
-1 MiB body at once — **fail over TLS at that size**, while `/static` 1 MiB
-(streamed through a bounded buffer) serves 199 req/s and `/pg` (175 KB) serves
-1,080 req/s. Recorded as a defect to chase, not explained away.
+**The peak RSS of a TLS 1 MiB response is ~220 MB at one worker** (`/big` 1 MiB
+peak 219,536 KB, `/cache` 1 MiB 219,472 KB), against 59 MB plaintext — ~4.3 MB
+per connection at c=50, where the plaintext arm holds ~1.2 MB. `settled` drops
+back to ~12 MB, so it is a per-response cost and not a leak. **Not
+investigated why**: the obvious suspect is the decorator's ciphertext buffers
+for a whole 1 MiB body, but that is a guess and is not measured.
 
 ### 2.3 The worker-scaling sweep
 
@@ -810,9 +819,14 @@ server 1.04 MB, **`wirthy-server` demo 1.62 MB**, debug 6.8 MB. See
   from one that leaks.
 - **The 4-worker rows are partly client-limited** (`wrk -t2`): the `T`-8 sweep
   reached 254k on the same configuration, so the 4-worker table is a floor.
-- **TLS `/big` 1 MiB and `/cache` 1 MiB fail at that size** (~350 socket read
-  errors, 0 requests) while `/static` 1 MiB and `/pg` serve. Recorded as a
-  defect, not explained away.
+- **A TLS 1 MiB response is ~4.4 MB per connection at c=50** (peak 219 MB
+  against 59 MB plaintext; settled back to ~12 MB, so it is per-response, not a
+  leak). Not investigated why.
+- **TLS responses past ~786 KB used to truncate** — fixed in `90a0781`:
+  `TTlsProtocol.PushInnerOutput` counted total laps rather than
+  laps-without-progress, so a body past 48 records failed the session with "TLS
+  write made no progress" (curl: 200 with 786,253 of 1,048,576 bytes). The two
+  TLS 1 MiB rows in §2.2 are measured after the fix.
 - **`--no-cache` is not "no cache and no gate".** It skips the cache *read*;
   the fill gate still coalesces callers onto one producer, so `--no-cache` alone
   sits between the warm-cache arm and the truly uncached one. Only
