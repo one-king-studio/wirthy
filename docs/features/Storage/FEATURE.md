@@ -149,7 +149,7 @@ about the three questions**, which is why the copies diverge.
 - `src/work` — **the consumer's** choice to offload a read; not a dependency of
   this unit.
 - `docs/design/batteries-and-drivers.md` — the driver/core split.
-- `docs/guidelines/architecture.md` — index 13, the allowed edges.
+- `docs/guidelines/architecture.md` — index 12, the allowed edges.
 
 ### External
 

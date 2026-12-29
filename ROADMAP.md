@@ -35,8 +35,9 @@ been read as a build order and it is not one:
   Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`, 57 tests, both the
   runtime schema and the frame bridge). It was a **library of its own** —
   contracts, the runtime schema of a `TSerializable` value — and it *is* the
-  runtime typing (decision 23, 2026-12-26). **`Storage` is the live item now**,
-  and it has no `FEATURE.md` yet — that is the next artifact.
+  runtime typing (decision 23, 2026-12-26). **`Storage` is the live item now** —
+  FEATURE and v2 SPEC written (v1 SPEC kept as the filesystem record), 21 settled
+  decisions; the next artifact is `Storage_v2.TODO.md`.
 - **The battery list is not a wish to be Laravel.** It exists because Wirthy
   ships no package manager, so the framework must supply what npm would.
 
@@ -117,7 +118,7 @@ core first: the framework *is* those libraries running in our reactor.
 | Feature | State | Notes |
 | --- | --- | --- |
 | `Database` | **building** | **the Postgres wire protocol, then MySQL** — speak the protocol directly on the reactor instead of binding a packaged client. Connection, migrations, **raw SQL** — no ORM, no query builder. See `docs/features/Database_Wire_Protocols/` |
-| `Storage` | **specced** | **the filesystem service**, `src/storage` (index 12, `uses: support, log`) — a driver: one contract for read/write/list/delete/exists, a bounded streamed read, atomic write, path rules in one place, instead of the six private copies of the same syscall sequence today. [FEATURE](docs/features/Storage/FEATURE.md) + [SPEC](docs/features/Storage/Storage_v2.SPEC.md) written 2026-12-28: 12 settled decisions — the root bounds every path (`..`/absolute *refused*, not normalised), a missing file is a value, write is atomic (temp + rename), and the streamed read uses storage's OWN produce type because `src/storage` (12) may not use `src/http` (17). **No code yet.** Unblocks `session` and the `Database` row's deferred migrations |
+| `Storage` | **specced** | **the filesystem service**, `src/storage` (index 12, `uses: support, log`) — a driver: one contract for read/write/list/delete/exists, a bounded streamed read, atomic write, path rules in one place, instead of the six private copies of the same syscall sequence today. [FEATURE](docs/features/Storage/FEATURE.md) + [SPEC](docs/features/Storage/Storage_v2.SPEC.md) written 2026-12-28; v2 has 21 settled decisions — the root bounds every path (`..`/absolute *refused*, not normalised), a missing file is a value, write is atomic (temp + rename), and the streamed read uses storage's OWN produce type because `src/storage` (12) may not use `src/http` (17). **No code yet.** Unblocks `session` and the `Database` row's deferred migrations |
 | `Process` | **specced** | **run a host process** — `src/process` (proposed, above `support`): exit code, bounded capture, a timeout that kills the process group, a streamed stdout, stdin, a **PTY** (not an emulator), no shell by default. Over FPC's `fcl-process` and the RTL PTY primitives. [FEATURE](docs/features/Process/FEATURE.md) · [SPEC](docs/features/Process/Process_v1.SPEC.md). **No code yet** |
 | `Sessions` | planned | cookie + store; needs http and storage |
 | `Auth` | planned | guards, providers, password hashing |
@@ -228,8 +229,8 @@ when a decision is actually made.
   consumer that drives the pool, and migrations (deferred to the framework side).
   **`Contract` landed and closed** (2026-12-28): contracts, a library of its
   own, and per decision 23 it *is* the runtime typing. **`Storage` is the next
-  feature** — `planned`, with no `FEATURE.md` yet; that is the artifact to write
-  next.
+  feature** — FEATURE + v2 SPEC written, 21 settled decisions; the TODO is the
+  artifact to write next.
 
 ## Conventions for this document
 

@@ -27,7 +27,7 @@ emulated promise.
 | # | Decision | Why |
 | --- | --- | --- |
 | 1 | **`IStorage` is an interface** (not the v1 class) | Capability negotiation is `Supports()` — the mechanism `src/net` and `src/server` already use for `IResumableProtocol` / `IHttpHooks`. A class cannot be queried for a capability it may not have |
-| 2 | **A small core, capabilities as separate interfaces** | The core is the five verbs + a bounded read; everything optional is an interface a driver may also implement. No fat interface with holes |
+| 2 | **A small core, capabilities as separate interfaces** | The core is the read/write/delete/exists/size verbs, the path rule, and the three restored verbs of decision 19; everything optional is an interface a driver may also implement. No fat interface with holes |
 | 3 | **A capability set for introspection** | `Capabilities: TStorageCapabilities` — cheap, testable, and what a driver's `INFO` and a test assert against. The interfaces are the mechanism; the set is the description |
 | 4 | **`TBlob` is the one stream object, named for the domain — not for HTTP** | `src/storage` (12) may not use `src/http` (17), so the stream type is storage's own; `src/http` adapts it in one thin wrapper. It mirrors the HTTP body's shape so the adapter *is* thin |
 | 5 | **Streaming is the default; materialization is explicit and capped** | A read pulls at most `AMax` into the caller's buffer. A whole-`string` read is `Materialize`, refused over `StorageMaxReadBytes` — never an implicit read of a 2 GB object |
@@ -43,6 +43,11 @@ emulated promise.
 | 15 | **The one-way rule holds** | `src/storage` (12) uses `support`, `log`, `cache` (the SQLite binding lives there), `async`, `net` — and never `http` (17), `database`, `session`, `view` or `server` |
 | 16 | **`uses: support, log` at the v1 boundary; the SQLite driver may use the binding in `src/cache`** | `Wirthy.Sqlite.pas` is index 9, below storage, and `SQLITE_ENABLE_FTS5` is already compiled in — the driver needs no new dependency |
 | 17 | **A driver is a unit, not a new library** — unless it must reach above the ladder | The local and SQLite drivers live in `src/storage`. A driver that needs an HTTP client (S3) is a **separate library above `http`** in `WIRTHY_LIBS`, because storage may not import `src/http` |
+| 18 | **A driver is created by a factory FUNCTION, bounded by a `TStorageRoot`** | The contract is an interface, so the caller never holds the concrete class. `LocalStorage(ARoot): IStorage` / `SqliteStorage(APath): IStorage`. The interface's reference count owns the driver, so the "never `Free` through an interface" hazard cannot occur — there is no `Free` to call. `TStorageRoot` is carried forward from v1 unchanged (decision 7 depends on it) |
+| 19 | **`Rename`, `EnsureDirectory` and `Append` are core verbs** | v2's capability enum named `scRename`, `scDirectories` and `scAppend` while the contract declared no way to call them; v1 had `EnsureDirectory` and `Append`. `Append` is a core verb and NOT a `TBlobWriter` mode: v1 decision 6 says append must not be atomic-renamed, and a writer carries Commit-then-rename semantics — folding it in would make the non-atomic path the exception inside the atomic one. It is the `LogCore` sink's shape: create if absent, seek to end, write |
+| 20 | **`TBlob` reports WHY a pull failed through `Error: string`** | `Produce` keeps the `TBlobState` return so the HTTP bridge stays one thin function (`TBodyProduce`'s shape is unchanged); the reason travels on the object, read after `sbError`, valid until `Close`. A missing key is `sbError` with `Error = 'no file: <key>'` — the same text `ReadAll` gives. An `out AError` on `Produce` would have changed the signature the adapter mirrors |
+| 21 | **`AMode` is the create-time permission mode; `0` means `StorageDefaultMode` (`0644`)** | As v1 decision 9: honoured when the key is created, never applied to an existing key. `0` is accepted as "the default" rather than refused, so a caller that does not care about the mode passes nothing |
+| 22 | **`TBlob` is a Blob-style HANDLE, not a value record; the content type lives on `TStorageMeta`** | A JS `Blob` is a handle too: immutable bytes, `size`, a stream, a whole-value read — not the bytes in memory. `TBlob` mirrors it: `Size` / `Produce` (the stream) / `Materialize` (opt-in, capped) / `Close`. It carries **no** content type, because the stream handle should not answer a naming question, and because the local filesystem stores no MIME at all. `TStorageMeta.ContentType` is the driver's own knowledge (S3 `Content-Type`, a SQLite meta column), `''` when the driver has none — **never guessed from a key's extension**. The caller (an HTTP route) decides the type, as `HttpFileBody` does today |
 
 ## Contracts
 
@@ -60,9 +65,22 @@ type
   TBlobProduce = function(ABuf: PByte; AMax: Integer;
     out AWritten: Integer): TBlobState of object;
 
-  { ONE BLOB: a bounded read over one key. The descriptor (or the driver's
+  { THE ROOT a key is resolved against (v1 decision 1, carried forward by
+    decision 18). A record over a string so a caller can pass one by value and a
+    test can build it without a service. }
+  TStorageRoot = record
+    Path: string;          { absolute; empty means "no root" - tests only, and
+                             the driver refuses it unless AllowNoRoot is set }
+    AllowNoRoot: Boolean;
+  end;
+
+  { ONE BLOB: a HANDLE to immutable bytes under one key - the JS Blob model, not
+    a value record (decision 22). It holds NO bytes and NO content type: Size,
+    Produce (the stream) and Materialize (the whole-value read) are the three
+    questions, Close releases the descriptor. The descriptor (or the driver's
     equivalent) is opened by OpenBlob and released at EOF, at the first error,
-    or on Close - whichever first, idempotently. }
+    or on Close - whichever first, idempotently. Metadata, including the
+    content type, is TStorageMeta behind IStorageMeta.Stat. }
   TBlob = class
   public
     { True when the driver knows the size - it becomes Content-Length. }
@@ -71,6 +89,9 @@ type
     function Produce(ABuf: PByte; AMax: Integer;
       out AWritten: Integer): TBlobState;
     function AsProduce: TBlobProduce;
+    { WHY the pull failed (decision 20). '' until a Produce returns sbError;
+      valid until Close. A missing key reads 'no file: <key>'. }
+    function Error: string;
     { OPT-IN and CAPPED. Refused over StorageMaxReadBytes, with a reason that
       names the limit - never truncated, never implicit. }
     function Materialize(out AData: string; out AError: string): Boolean;
@@ -99,11 +120,18 @@ type
     Size: Int64;
     MtimeMs: Int64;
     Mode: Cardinal;
+    { The driver's OWN content type, when it stores one (S3's Content-Type, a
+      SQLite meta column). '' when the driver has none - the local filesystem
+      stores no MIME. NEVER guessed from the key's extension: that is a naming
+      convention, and the caller (a route) decides it (decision 22). }
+    ContentType: string;
     ETag: string;          { the driver's identity for the bytes, when it has one }
     Extra: TSerializable;  { driver-specific metadata - arbitrary per key }
   end;
 
-  { THE CORE: five verbs plus a bounded read. Every driver implements this. }
+  { THE CORE: the verbs every driver implements, plus a bounded read.
+    AMode is the CREATE-TIME PERMISSION MODE (decision 21); 0 means
+    StorageDefaultMode. It is never applied to an existing key (v1 decision 9). }
   IStorage = interface
     ['{B2D6E9A1-4C7F-4F30-9A18-6E5D2C3B7A90}']
     function Capabilities: TStorageCapabilities;
@@ -115,13 +143,22 @@ type
       out AError: string): Boolean;
     function ReadAll(const AKey: string; out AData: string;
       out AError: string): Boolean;
-    { Nil when the key is refused; a missing key surfaces on the first Produce. }
+    { Nil when the key is refused; a missing key surfaces on the first Produce,
+      with TBlob.Error = 'no file: <key>' (decision 20). }
     function OpenBlob(const AKey: string): TBlob;
     { Nil when the key is refused or the driver cannot stream-write. }
     function OpenWrite(const AKey: string; AMode: Cardinal): TBlobWriter;
     function WriteAll(const AKey, AData: string; AMode: Cardinal;
       out AError: string): Boolean;
     function Delete(const AKey: string; out AError: string): Boolean;
+    { RENAME (decision 19). Atomic only where scAtomicRename is set; a driver
+      without it still implements the verb and says so in Capabilities. }
+    function Rename(const AFrom, ATo: string; out AError: string): Boolean;
+    { Idempotent (v1 decision 12). The only way a directory is created. }
+    function EnsureDirectory(const AKey: string; out AError: string): Boolean;
+    { APPEND (decision 19): create if absent, seek to end, write. NOT atomic -
+      it is the LogCore sink's shape (v1 decision 6). }
+    function Append(const AKey, AData: string; out AError: string): Boolean;
   end;
 
   { OPTIONAL CAPABILITIES - asked for with Supports(IStorageList, L). }
@@ -156,6 +193,15 @@ const
   { The whole-blob cap for Materialize / ReadAll. 8 MiB: a config file or a JSON
     blob, not a download. A larger blob goes through TBlob.Produce. }
   StorageMaxReadBytes = 8 * 1024 * 1024;
+  { The create-time permission mode when the caller passes AMode = 0
+    (decision 21). Not world-writable, and not world-readable either. }
+  StorageDefaultMode = &644;
+
+{ THE DRIVERS (decision 18). A factory function returns the interface, so the
+  caller never holds - and therefore never frees - the concrete class. The
+  interface's reference count owns the driver. }
+function LocalStorage(const ARoot: TStorageRoot): IStorage;
+function SqliteStorage(const APath: string): IStorage;
 ```
 
 ### The HTTP bridge — one file, in `src/http`
@@ -179,10 +225,10 @@ produced. A blob that knows its size supplies `TBodyLength`, so it gets
 
 ## Drivers and their capabilities
 
-| capability | local FS (`TLocalStorage`) | SQLite (`TSqliteStorage`) | S3 | WebDAV |
+| capability | local FS (`LocalStorage`) | SQLite (`SqliteStorage`) | S3 | WebDAV |
 | --- | :--: | :--: | :--: | :--: |
 | read, write, stream write, list, glob | ✔ | ✔ | ✔ (list = driver index) | ✔ |
-| metadata | ✔ mode/size/mtime | ✔ + arbitrary JSON | ✔ `x-amz-meta-*`, etag | ✔ PROPFIND |
+| metadata | ✔ mode/size/mtime (`ContentType` = `''` — no MIME on disk) | ✔ + arbitrary JSON (`ContentType` from a meta column) | ✔ `x-amz-meta-*`, `Content-Type`, etag | ✔ PROPFIND |
 | directories | ✔ | ✔ (a convention row) | ✘ (prefix only) | ✔ `MKCOL` |
 | rename / move | ✔ | ✔ | ✔ composed: copy + delete | ✔ native `MOVE` |
 | **atomic** rename | ✔ | ✔ (one transaction) | ✘ | ✘ |
@@ -235,6 +281,10 @@ in-memory-ish double that lets session/auth/view tests never touch a disk.
   driver and the capability — never silently ignored, never emulated without its
   guarantee being stated.
 - A missing key is `False` + a reason (the `TDbClient.Open(out AError)` idiom).
+- A missing key on `OpenBlob` is not visible until the first `Produce`: it
+  returns `sbError` and `TBlob.Error` reads `'no file: <key>'` (decision 20).
+- An append to a key inside a directory that does not exist fails with the
+  directory named — a write never creates parents implicitly (v1 rule).
 - `EStorageError` is for a **programming** error only (a nil driver, use after
   `Destroy`) — never for an ordinary storage condition.
 
@@ -257,6 +307,18 @@ Colocated in `src/storage/*.Test.pas`, registered in `tests/WirthyTests.pas`.
       False on a driver that has none.
 - [ ] SQLite driver: a round trip, a glob, a metadata round trip, and a
       transaction rollback leaves the prior bytes.
+- [ ] `RenameMovesAKey` and `EnsureDirectoryIsIdempotent` — the two verbs restored
+      by decision 19, on both in-tree drivers.
+- [ ] `AppendAddsToTheEnd` — create-if-absent then append, and the appended bytes
+      are at the end, not over the top (decision 19).
+- [ ] `ABlobReportsWhyAPullFailed` — a missing key is `sbError` with
+      `Error = 'no file: <key>'` (decision 20).
+- [ ] `ModeIsSetAtCreateOnly` — a file created with `AMode = 0` gets
+      `StorageDefaultMode`, and a rewrite of an existing file does not change its
+      mode (decision 21).
+- [ ] `StatReportsTheContentTypeTheDriverKnows` — a SQLite driver returns the
+      type stored in its meta column; the local driver returns `''` and does NOT
+      invent one from the key's extension (decision 22).
 - [ ] `TestArchitecture` green: `src/storage` never uses `http`.
 - [ ] `make test-leak` clean: no blob, writer or statement survives.
 
@@ -297,3 +359,13 @@ Colocated in `src/storage/*.Test.pas`, registered in `tests/WirthyTests.pas`.
 - **`O_DIRECT`** as a per-read option (`DeriveFromFile`'s `--direct` knob).
 - **A listing index for the slow drivers** (S3, WebDAV) — driver-private, not in
   this contract.
+- **Byte ranges** (a Blob-style `slice`): `TBlob` reads from byte 0 today, and
+  decision 14 already says a compressed blob is whole-object with no ranges. The
+  local driver needs one `fpLSeek` and S3 a `Range` header, so it is cheap — but
+  it was never specced and nothing needs it yet. Add it to `OpenBlob` (or a
+  `TBlob` method) when the first caller wants a range, rather than guessing the
+  shape now.
+- **Serve-time content type**: decision 22 keeps MIME out of the driver, so an
+  app that serves blobs over HTTP needs its own key→type table (a route
+  declaration, or a small map in `src/http`). Worth its own unit if more than
+  one caller ends up writing one.
