@@ -68,7 +68,7 @@ no reason to build.
    supervisor. A framework dispatcher is synchronous and in-process; this one is
    cross-process infrastructure.
 
-5. **Logging with a per-turn drain** (`docs/features/Logging/`).
+5. **Logging with a per-turn drain** (`docs/features/Log_Core/` for the library, `docs/features/Logging/` for the service and facade).
    The reactor calls `TLog.Drain` once per turn so no sink ever runs on its
    stack — because a blocking write there stalls unrelated connections
    (`docs/research/blocking-io.md`). Infrastructure registering work with the

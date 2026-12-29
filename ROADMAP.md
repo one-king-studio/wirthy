@@ -110,7 +110,7 @@ core first: the framework *is* those libraries running in our reactor.
 | `Cluster` | **done** | `src/cluster` — the supervisor lifted out of `src/server`; protocol-agnostic |
 | `Contract` | **done** | **contracts — the runtime schema of a `TSerializable` value**: composable, named, checkable data; no code generation, no static types. **It IS the runtime typing** (decision 23 in `docs/features/Data_Frame/DataFrame_v1.SPEC.md`) and **not a feature of the dataframe** — the frame carries a contract as metadata and validation maps it to a `TColumnKind` + a `TRowPredicate`. Formats (JSON, decimal, date, uuid) are checks, not new value kinds. `src/validation` (index 11), `support` its only dependency. **FEATURE + SPEC + TODO written** (`docs/features/Contract/`) — **done** (closed 2026-12-28: `src/validation/Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`, 57 tests, `Wirthy.Contract.Test` and the live bridge in `TestPgLive`); regex and coercion are in scope, callbacks are not (a contract is pure data, with a text form). Was deferred 2026-12-23 behind the wire protocols and closed once they landed |
 | `Events` | **done** | the event bus, `src/events` — supervisor-routed, drop-and-count |
-| `Logging` | **done** | `src/log` — structured, fire-and-forget, drained per reactor turn |
+| `Logging` | **done** | `src/log` — two halves: `Log_Core`, a foundation library (record, level, sink seam, dispatcher, four sinks; fire-and-forget, drained per reactor turn), and the `Logging` service plus `TLog` facade that applications call |
 
 ### Drivers (after the core)
 

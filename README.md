@@ -111,7 +111,7 @@ binary.
 | **Cache fill gate** — stampede coalescing (1 producer run vs 64) | ✔ |
 | **Queue** — durable, leased, retrying, dead-lettering, blocking pop | ✔ |
 | **Event bus** — cross-process, supervisor-routed | ✔ |
-| **Logging** — fire-and-forget, bounded queue, per-turn drain | ✔ |
+| **Logging** — fire-and-forget, bounded queue, per-turn drain (`Log_Core` library + `TLog` facade) | ✔ |
 | **DI container / config / routing** — scopes, boot-time resolution | ✔ |
 | **Database** — Postgres and MySQL wire protocols on the reactor, TLS, the RSA public-key exchange, a bounded pool | ✔ |
 | **Storage, session, auth, views** | next — see [`ROADMAP.md`](ROADMAP.md) |
