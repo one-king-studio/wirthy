@@ -509,12 +509,19 @@ if pg_up; then
     B0=$(stat_of producer_runs);  B0=${B0:-0}
     H0=$(stat_of fill_hits);      H0=${H0:-0}
     M0=$(stat_of fill_misses);    M0=${M0:-0}
+    P0=$(stat_of pg_pool_refusals); P0=${P0:-0}
     run_one "$LABEL" "$SCHEME://127.0.0.1:$PORT/pg?k=bench" 50
     B1=$(stat_of producer_runs);  B1=${B1:-0}
     H1=$(stat_of fill_hits);      H1=${H1:-0}
     M1=$(stat_of fill_misses);    M1=${M1:-0}
+    P1=$(stat_of pg_pool_refusals); P1=${P1:-0}
     echo "    -> payload ${PSIZE} B per response"
     echo "    -> producer_runs $B0 -> $B1   fill_hits $H0 -> $H1   fill_misses $M0 -> $M1"
+    # THE CONNECTION POOL'S NUMBER. A borrow that finds no free connection is
+    # REFUSED (MaxWaiters = 0) and the request answers 503 - so on an arm where
+    # every caller runs a producer (--no-cache --no-fill-gate) the pool bound,
+    # not the query, is what the row measures. Printed so that is visible.
+    echo "    -> pg_pool_refusals $P0 -> $P1  (a refused borrow is a 503, not a producer)"
   }
   # THREE ARMS, and the middle one is NOT what its first label claimed.
   # `--no-cache` only skips the cache READ - the FILL GATE is still on, so
