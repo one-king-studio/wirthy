@@ -41,11 +41,23 @@ implies — and blocks the calling thread with no bound on the output.
   reactor runs it on `src/work` — the same rule as `DeriveFromFile`.
 - **No shell by default** — `Executable` + argv, so a caller's data can never
   become shell syntax.
+- **Drive an interactive CLI through a PTY.** A program that refuses to run
+  without a terminal (`isatty` check, a prompt, a progress bar, a pager) is
+  launched on a pseudo-terminal, with stdin, stdout and stderr on the slave and
+  a window size supplied. **A PTY is not a terminal emulator** — no escape
+  sequences are interpreted; the bytes are passed through.
+- **Stdin**, for both modes: a pipe-driven child and a PTY-driven one both need
+  an answer to "it asked me something".
 
 ## Non-Goals
 
 - A job queue — that is `src/queue`; this runs a process now, on a worker.
-- A PTY / terminal emulator.
+- **A terminal emulator** — parsing VT escape sequences, a screen model, Unicode
+  width, sixel/kitty graphics. A PTY (below) passes bytes through; it does not
+  interpret them. Only a full-screen TUI would need the emulator, and that is a
+  library the size of libvterm.
+- **The kitty protocol** (graphics or keyboard) — that is what a *terminal*
+  speaks to a *human*, not what a program uses to drive a child.
 - Supervision of long-lived daemons — `src/cluster` supervises *its own* workers;
   this is a child you launched.
 - Sandboxing / containers / privilege dropping.
@@ -64,6 +76,9 @@ implies — and blocks the calling thread with no bound on the output.
   that a large output is not buffered whole.
 - As an operator, I want a child that hangs to be killed after a timeout rather
   than leaking a process.
+- As an application author, I want to drive a CLI that insists on a terminal —
+  answering its prompt, reading its progress output — without an emulator in
+  the middle.
 
 ## Acceptance Criteria
 
@@ -79,6 +94,13 @@ implies — and blocks the calling thread with no bound on the output.
 - [ ] **No shell** unless requested — arguments are argv, never interpolated.
 - [ ] `CurrentDirectory` and `Environment` can be set per run.
 - [ ] A missing executable is a value (`False` + a reason), the errno named.
+- [ ] **A PTY mode**: the child runs on a pseudo-terminal (a real `isatty` child
+      succeeds), a window size is set, and the caller writes to it and reads
+      from it.
+- [ ] **Stdin** can be written to a running child — a pipe-driven child and a
+      PTY-driven one alike.
+- [ ] On a PTY close, the child is terminated (the group), not left on a
+      dangling master.
 
 ### Non-functional
 
@@ -108,6 +130,10 @@ implies — and blocks the calling thread with no bound on the output.
 
 ### External
 
-- FPC's bundled **`fcl-process`** (`TProcess`), or `BaseUnix` if the contract
-  needs something `TProcess` cannot do.
+- FPC's bundled **`fcl-process`** (`TProcess`) for the pipe path.
+- For the **PTY path**: `unix98pty` (`fpposix_openpt`/`fpgrantpt`/`fpunlockpt`/
+  `fpptsname`), `BaseUnix` (`fpFork`/`fpSetsid`/`fpDup2`/`fpExecv`) and
+  `termio` (`TIOCSCTTY`/`TIOCSWINSZ`/`TCSETATTR`) — all RTL, all present.
+  `openpty`/`forkpty` are **not** bound by FPC, so the classic dance is written
+  out rather than called.
 - **No vendored dependency.**

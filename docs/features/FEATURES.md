@@ -83,7 +83,7 @@ A capability the OS or another process provides; the framework adds one contract
 | --- | --- | --- |
 | `Database_Wire_Protocols` | `building` | [FEATURE](Database_Wire_Protocols/FEATURE.md) · [SPEC](Database_Wire_Protocols/DatabaseWireProtocols_v1.SPEC.md) · [TODO](Database_Wire_Protocols/DatabaseWireProtocols_v1.TODO.md) — the Postgres and MySQL wire protocols spoken directly on the reactor — TLS, auth, queries, pool. Raw SQL, no ORM. Open: migrations, and a reactor-side consumer of the pool. |
 | `Storage` | `specced` | [FEATURE](Storage/FEATURE.md) · [SPEC](Storage/Storage_v2.SPEC.md) — the storage service: `IStorage` plus explicit capabilities, `TBlob` streaming, a local driver and a SQLite driver. One contract for whatever stores bytes. No code yet; unblocks sessions and the database migrations. |
-| `Process` | `specced` | [FEATURE](Process/FEATURE.md) · [SPEC](Process/Process_v1.SPEC.md) — run a host process: exit code, bounded capture, a timeout that kills the group, a streamed stdout, no shell by default. Over FPC's `fcl-process`. No code yet. |
+| `Process` | `specced` | [FEATURE](Process/FEATURE.md) · [SPEC](Process/Process_v1.SPEC.md) — run a host process: exit code, bounded capture, a timeout that kills the group, a streamed stdout, stdin, and a **PTY** for a child that insists on a terminal. No shell by default. Over FPC's `fcl-process` and the RTL PTY primitives. No code yet. |
 
 ## Application layer
 
