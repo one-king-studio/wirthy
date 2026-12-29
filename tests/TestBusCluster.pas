@@ -20,7 +20,7 @@ interface
 uses
   Classes, SysUtils, fpcunit, testregistry, BaseUnix,
   Wirthy.HttpTypes, Wirthy.HttpRouter, Wirthy.ContainerRegistry, Wirthy.ServerHttpReactor, Wirthy.ServerSettings,
-  Wirthy.ServerCluster;
+  Wirthy.ServerCluster, Wirthy.ClusterSupervisor;
 
 type
   { A holder so the dummy handler can be a METHOD. TRequestHandler is `of object`,
@@ -73,6 +73,11 @@ type
       process-wide GReapPipeWrite, so with two supervisors alive the first free
       closed the second's pipe. }
     procedure DestroyClosesOnlyItsOwnReapPipe;
+    { WORKER COUNT RESOLUTION. OnlineCpus used to count lines in /proc/cpuinfo,
+      which does not exist on macOS - so `--workers auto` silently became ONE
+      worker there. Assert the portable answer, and the ceiling. }
+    procedure OnlineCpusIsAtLeastOne;
+    procedure ResolveWorkerCountHonoursTheRequestAndTheCeiling;
   end;
 
 implementation
@@ -473,6 +478,30 @@ begin
     A.Free;
     B.Free;
   end;
+end;
+
+procedure TBusClusterTest.OnlineCpusIsAtLeastOne;
+begin
+  { THE PORTABLE ANSWER. GetCPUCount is the RTL's per-platform count; a
+    /proc/cpuinfo read returns 1 on Darwin. This machine has more than one core,
+    so an answer of 1 means the platform path is broken again. }
+  AssertTrue('at least one cpu', OnlineCpus >= 1);
+  { THE ASSERTION THAT MATTERS is equality with the RTL's own per-platform
+    count: a hand-rolled /proc/cpuinfo read disagreed with it on Darwin, where
+    the file does not exist. NOT "> 1" - that would fail on a single-core runner
+    for a reason that is not a defect. }
+  AssertEquals('and it is the RTL count, not a /proc read',
+    GetCPUCount, OnlineCpus);
+end;
+
+procedure TBusClusterTest.ResolveWorkerCountHonoursTheRequestAndTheCeiling;
+begin
+  AssertEquals('an explicit count is kept', 3, ResolveWorkerCount(3));
+  AssertEquals('auto resolves to the cpu count', OnlineCpus,
+    ResolveWorkerCount(0));
+  AssertEquals('and a negative request is auto too', OnlineCpus,
+    ResolveWorkerCount(-1));
+  AssertEquals('a sane ceiling applies', 256, ResolveWorkerCount(100000));
 end;
 
 initialization

@@ -289,10 +289,9 @@ begin
     Buf := PByte((PtrUInt(Raw) + (Align - 1)) and not PtrUInt(Align - 1));
     while True do
     begin
-      if UseDirect then
-        N := fpRead(Fd, Buf^, ChunkBytes)
-      else
-        N := fpRead(Fd, Buf^, ChunkBytes);
+      { ONE CALL. The if/else here had two identical arms - the alignment is what
+        O_DIRECT needs and the buffer is aligned above either way. }
+      N := fpRead(Fd, Buf^, ChunkBytes);
       if N < 0 then
       begin
         if UseDirect then

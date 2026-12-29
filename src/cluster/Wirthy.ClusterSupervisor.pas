@@ -323,27 +323,15 @@ begin
 end;
 
 function OnlineCpus: Integer;
-var
-  SL: TStringList;
-  I: Integer;
 begin
-  Result := 1;
-  SL := TStringList.Create;
-  try
-    try
-      SL.LoadFromFile('/proc/cpuinfo');
-    except
-      Exit(1);
-    end;
-    Result := 0;
-    for I := 0 to SL.Count - 1 do
-      if Pos('processor', SL[I]) = 1 then
-        Inc(Result);
-    if Result < 1 then
-      Result := 1;
-  finally
-    SL.Free;
-  end;
+  { THE RTL ALREADY KNOWS. GetCPUCount is in the system unit and is implemented
+    per platform (sysconf on Linux, sysctl on Darwin). Reading /proc/cpuinfo by
+    hand - which this did - returns 1 on macOS, where the file does not exist,
+    so `--workers auto` silently became one worker on the platform this project
+    also supports. }
+  Result := GetCPUCount;
+  if Result < 1 then
+    Result := 1;
 end;
 
 function ResolveWorkerCount(ARequested: Integer): Integer;
