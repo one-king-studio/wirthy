@@ -52,9 +52,14 @@ path — being the one with no middleware — is the one that gets missed.
 
 - **One guard, three surfaces**: the API, MCP and the WebSocket upgrade pass
   through the same middleware link.
-- **Stateless**: a bearer token is verified from the token itself (signature +
-  claims), no session lookup. A session store, if an app wants one, is a guard
-  behind the same interface.
+- **Stateless by default**: a bearer token is verified from the token itself
+  (signature + claims), no session lookup. A session store, if an app wants
+  one, is a guard behind the same interface.
+- **Revocable when asked**: a JWT verifies its own signature and expiry, so it
+  cannot be revoked cheaply. An opt-in decorator guard checks a **validity
+  allow-list** (cache-first, store on a miss) so a revocation is enforced in one
+  in-process read per request, and a verified principal's claims can be trusted
+  for the rest of the request.
 - **A principal** (`TPrincipal`: subject, scopes, claims) attached to the
   request for the handler to read.
 - **A 401 that is correct**: `WWW-Authenticate: Bearer …` with a `resource_metadata`
@@ -71,6 +76,10 @@ path — being the one with no middleware — is the one that gets missed.
   verifies the tokens OAuth (or JWT) issues.
 - Password storage policy beyond calling the KDF (PBKDF2 in `Wirthy.Hash`).
 - 2FA, remember-me, rate limiting.
+- **Pushing a revocation into an already-open WebSocket.** The guard runs on
+  the upgrade request; after the 101 there is no request to re-check. Revocation
+  reaches a live socket only if the app consults its own check per message or
+  on a timer tick.
 
 ## The finding this design depends on
 
@@ -111,13 +120,19 @@ same time.)
   **403**.
 - [ ] `ReasonPhrase` has 401/403 (and the common codes) — a status line reads
   `401 Unauthorized`.
+- [ ] A revoked token is 401 (never 200), and a cache eviction is a store read,
+  never a verdict (an allow-list, not a deny-list).
+- [ ] Verification happens once per request; the principal's claims are trusted
+  afterwards without re-validating.
 
 ### Non-functional
 
-- [ ] Stateless verification: no store lookup on the request path.
+- [ ] Stateless verification by default: no store lookup on the request path.
+- [ ] Revocation, when enabled, costs one in-process cache read per request — no
+  blocking read on the reactor thread.
 - [ ] Constant-time signature/token compare.
-- [ ] `src/auth` uses only `support` (and `session` if a session guard is added);
-  the HTTP adapter lives in `src/http`.
+- [ ] `src/auth` uses only `support`, `cache` (the validity store) and
+  `session` if a session guard is added; the HTTP adapter lives in `src/http`.
 
 ## Dependencies
 
