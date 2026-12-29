@@ -245,9 +245,9 @@ keep by being *used*, so each step is proven by a real consumer before the next:
 
 1. **Core, single-threaded** — a scheduler (queue/asap), a bounded subject, a
    future, a cancellation token, and a virtual clock. Tested standalone.
-2. **First vertical: the TUI drain** ([`TUI_Event_Graph`](../TUI_Event_Graph/FEATURE.md)
-   v1) — the core under real load, fixing the unbounded-drain freeze. **This is
-   the proof.**
+2. **First vertical: the TUI drain** ([hildi](https://github.com/one-king-studio/hildi)'s
+   `TUI_Event_Graph` v1) — the core under real load, fixing the unbounded-drain
+   freeze. **This is the proof.**
 3. **Observables and `Scan`** — the TUI's state-as-a-stream (v2).
 4. **The executor** — when a consumer needs work off the calling thread (the
    Agent to Agent (A2A), or parallel tools); it then subsumes the hand-rolled
