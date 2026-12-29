@@ -1,7 +1,7 @@
 # Component Specification: Crypto v1
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
-**Status:** specced — no code.
+**Status:** implemented — `src/support/Wirthy.Crypto.pas` (12 tests).
 **Unit:** `src/support/Wirthy.Crypto.pas` (index 1, a leaf).
 
 ## Purpose

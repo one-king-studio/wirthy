@@ -1,6 +1,6 @@
 # Feature: Crypto (the crypto library)
 
-**Status:** specced — no code. **See:** [Crypto_v1.SPEC.md](Crypto_v1.SPEC.md) — the design.
+**Status:** implemented — `src/support/Wirthy.Crypto.pas` (12 tests). **See:** [Crypto_v1.SPEC.md](Crypto_v1.SPEC.md) — the design.
 
 ## Overview
 
