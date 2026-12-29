@@ -236,27 +236,78 @@ end;
 
 function ReasonPhrase(AStatus: Word): string;
 begin
+  { THE WHOLE IANA HTTP STATUS CODE REGISTRY - not only the codes this server
+    sends. A peer can answer with any of them (a 508 from a proxy, a 103 early
+    hint), and the status line is Status + ' ' + ReasonPhrase(Status), so an
+    unlisted code reads 'Unknown'. 306 and 509 are deliberately absent: neither
+    is a registered code, so there is nothing canonical to say. }
   case AStatus of
+    { 1xx }
+    100: Result := 'Continue';
+    101: Result := 'Switching Protocols';
+    102: Result := 'Processing';
+    103: Result := 'Early Hints';
+    { 2xx }
     200: Result := 'OK';
     201: Result := 'Created';
     202: Result := 'Accepted';
+    203: Result := 'Non-Authoritative Information';
     204: Result := 'No Content';
+    205: Result := 'Reset Content';
+    206: Result := 'Partial Content';
+    207: Result := 'Multi-Status';
+    208: Result := 'Already Reported';
+    226: Result := 'IM Used';
+    { 3xx }
+    300: Result := 'Multiple Choices';
     301: Result := 'Moved Permanently';
     302: Result := 'Found';
+    303: Result := 'See Other';
     304: Result := 'Not Modified';
+    305: Result := 'Use Proxy';
+    307: Result := 'Temporary Redirect';
+    308: Result := 'Permanent Redirect';
+    { 4xx }
     400: Result := 'Bad Request';
     401: Result := 'Unauthorized';
+    402: Result := 'Payment Required';
     403: Result := 'Forbidden';
     404: Result := 'Not Found';
     405: Result := 'Method Not Allowed';
+    406: Result := 'Not Acceptable';
+    407: Result := 'Proxy Authentication Required';
+    408: Result := 'Request Timeout';
+    409: Result := 'Conflict';
+    410: Result := 'Gone';
+    411: Result := 'Length Required';
+    412: Result := 'Precondition Failed';
     413: Result := 'Payload Too Large';
+    414: Result := 'URI Too Long';
+    415: Result := 'Unsupported Media Type';
+    416: Result := 'Range Not Satisfiable';
+    417: Result := 'Expectation Failed';
+    421: Result := 'Misdirected Request';
+    422: Result := 'Unprocessable Content';
+    423: Result := 'Locked';
+    424: Result := 'Failed Dependency';
+    425: Result := 'Too Early';
+    426: Result := 'Upgrade Required';
+    428: Result := 'Precondition Required';
     429: Result := 'Too Many Requests';
     431: Result := 'Request Header Fields Too Large';
+    451: Result := 'Unavailable For Legal Reasons';
+    { 5xx }
     500: Result := 'Internal Server Error';
     501: Result := 'Not Implemented';
     502: Result := 'Bad Gateway';
     503: Result := 'Service Unavailable';
+    504: Result := 'Gateway Timeout';
     505: Result := 'HTTP Version Not Supported';
+    506: Result := 'Variant Also Negotiates';
+    507: Result := 'Insufficient Storage';
+    508: Result := 'Loop Detected';
+    510: Result := 'Not Extended';
+    511: Result := 'Network Authentication Required';
   else
     Result := 'Unknown';
   end;

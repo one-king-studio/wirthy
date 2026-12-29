@@ -25,6 +25,10 @@ type
       line is Status + ' ' + ReasonPhrase(Status). Auth answers 401/403 and MCP
       answers 202, so all three must be real phrases. }
     procedure ReasonPhraseKnowsAuthAndMcpCodes;
+    { THE WHOLE IANA REGISTRY, not just the codes we happen to send: a status a
+      peer answers with (a 508 from a proxy, a 103 early hint) must not read as
+      'Unknown'. 101 matters most - the WebSocket upgrade writes it. }
+    procedure ReasonPhraseCoversTheIanaRegistry;
     procedure DefaultLimitsAreSane;
     procedure RequestHeaderIsCaseInsensitive;
     procedure RequestHeaderMissingYieldsEmpty;
@@ -90,6 +94,63 @@ begin
   AssertEquals('Found', ReasonPhrase(302));
   AssertEquals('Not Modified', ReasonPhrase(304));
   AssertEquals('Too Many Requests', ReasonPhrase(429));
+end;
+
+procedure THttpTypesTest.ReasonPhraseCoversTheIanaRegistry;
+begin
+  { THE WHOLE REGISTRY, not just the codes this server sends. A peer can answer
+    any of these and the status line must not read 'Unknown'. The IANA HTTP
+    Status Code Registry, with the two historical names noted where they apply. }
+  { 1xx }
+  AssertEquals('Continue', ReasonPhrase(100));
+  AssertEquals('Switching Protocols', ReasonPhrase(101));
+  AssertEquals('Processing', ReasonPhrase(102));
+  AssertEquals('Early Hints', ReasonPhrase(103));
+  { 2xx }
+  AssertEquals('Non-Authoritative Information', ReasonPhrase(203));
+  AssertEquals('Reset Content', ReasonPhrase(205));
+  AssertEquals('Partial Content', ReasonPhrase(206));
+  AssertEquals('Multi-Status', ReasonPhrase(207));
+  AssertEquals('Already Reported', ReasonPhrase(208));
+  AssertEquals('IM Used', ReasonPhrase(226));
+  { 3xx }
+  AssertEquals('Multiple Choices', ReasonPhrase(300));
+  AssertEquals('See Other', ReasonPhrase(303));
+  AssertEquals('Use Proxy', ReasonPhrase(305));
+  AssertEquals('Temporary Redirect', ReasonPhrase(307));
+  AssertEquals('Permanent Redirect', ReasonPhrase(308));
+  { 4xx }
+  AssertEquals('Payment Required', ReasonPhrase(402));
+  AssertEquals('Not Acceptable', ReasonPhrase(406));
+  AssertEquals('Proxy Authentication Required', ReasonPhrase(407));
+  AssertEquals('Request Timeout', ReasonPhrase(408));
+  AssertEquals('Conflict', ReasonPhrase(409));
+  AssertEquals('Gone', ReasonPhrase(410));
+  AssertEquals('Length Required', ReasonPhrase(411));
+  AssertEquals('Precondition Failed', ReasonPhrase(412));
+  AssertEquals('URI Too Long', ReasonPhrase(414));
+  AssertEquals('Unsupported Media Type', ReasonPhrase(415));
+  AssertEquals('Range Not Satisfiable', ReasonPhrase(416));
+  AssertEquals('Expectation Failed', ReasonPhrase(417));
+  AssertEquals('Misdirected Request', ReasonPhrase(421));
+  AssertEquals('Unprocessable Content', ReasonPhrase(422));
+  AssertEquals('Locked', ReasonPhrase(423));
+  AssertEquals('Failed Dependency', ReasonPhrase(424));
+  AssertEquals('Too Early', ReasonPhrase(425));
+  AssertEquals('Upgrade Required', ReasonPhrase(426));
+  AssertEquals('Precondition Required', ReasonPhrase(428));
+  AssertEquals('Unavailable For Legal Reasons', ReasonPhrase(451));
+  { 5xx }
+  AssertEquals('Gateway Timeout', ReasonPhrase(504));
+  AssertEquals('Variant Also Negotiates', ReasonPhrase(506));
+  AssertEquals('Insufficient Storage', ReasonPhrase(507));
+  AssertEquals('Loop Detected', ReasonPhrase(508));
+  AssertEquals('Not Extended', ReasonPhrase(510));
+  AssertEquals('Network Authentication Required', ReasonPhrase(511));
+  { The two unassigned gaps stay Unknown - they are not codes, so nothing
+    canonical can be said. 306 was a draft "Switch Proxy"; 509 never existed. }
+  AssertEquals('Unknown', ReasonPhrase(306));
+  AssertEquals('Unknown', ReasonPhrase(509));
 end;
 
 procedure THttpTypesTest.DefaultLimitsAreSane;
