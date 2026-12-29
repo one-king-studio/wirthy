@@ -206,6 +206,12 @@ type
     PgTtlMs: Int64;
     { HOW MANY ROWS the /pg query generates. }
     PgRows: Integer;
+    { HOW MANY CONNECTIONS the /pg pool holds. It is a SETTING, not a constant,
+      because it bounds what the route can do: a borrow with none free is
+      REFUSED (MaxWaiters = 0), so a caller with 50 concurrent misses needs a
+      pool that size or it collects 503s. The operator's number; the default is
+      PgPoolConnections. }
+    PgPoolSize: Integer;
     { THE CONNECTION POOL for /pg. TDbPool is REACTOR-THREAD ONLY, and that is
       honoured: the BORROW is in RunPgProducer and the RETURN in TPgJob.Report,
       both on the reactor thread. The worker thread only USES the connection it
@@ -1094,16 +1100,17 @@ begin
   if (FPgPool <> nil) or (PgHost = '') then
     Exit;
   Cfg := Default(TDbPoolConfig);
-  Cfg.MaxConnections := PgPoolConnections;
+  Cfg.MaxConnections := PgPoolSize;
   { NEVER QUEUE: a borrow that finds no free connection is REFUSED and the
     request answers 503. Queueing would need a second park - the request is
     already parked on the fill gate, and a connection wake arriving after that
-    park was resolved has nowhere to go. A refusal is the bounded answer. }
+    park was resolved has nowhere to go. A refusal is the bounded answer, and
+    --pg-pool-size is how an operator raises the bound. }
   Cfg.MaxWaiters := 0;
   Cfg.Wake := nil;
   FPgPool := TDbPool.Create(Cfg);
-  SetLength(FPgClients, PgPoolConnections);
-  for I := 0 to PgPoolConnections - 1 do
+  SetLength(FPgClients, PgPoolSize);
+  for I := 0 to PgPoolSize - 1 do
   begin
     FPgClients[I] := TDbClient.Create(PgClientConfig);
     if not FPgClients[I].Open(Err) then
@@ -2097,6 +2104,7 @@ var
   PgHost, PgUser, PgPass, PgDb: string;
   PgPort: Word;
   PgRows: Integer;
+  PgPoolSize: Integer;
   PgTtlMs: Int64;
   { Measurement flags. The 2x2 that settles whether routing or the lifecycle
     observer costs throughput: they were changed together in one commit and then
@@ -2149,6 +2157,7 @@ begin
   PgPass := '';
   PgDb := 'postgres';
   PgRows := 5000;
+  PgPoolSize := PgPoolConnections;
   PgTtlMs := 0;
 
   {$ifdef unix}
@@ -2236,6 +2245,11 @@ begin
   Config.Declare(DeclareString('pg.db', 'postgres', 'Postgres database'));
   Config.Declare(DeclareInt('pg.rows', 5000,
     'rows the /pg query generates'));
+  { THE CONNECTION POOL'S BOUND. A borrow with none free is REFUSED (the pool
+    does not queue), so this is the route's concurrency ceiling: set it to the
+    load you expect, or a burst of misses collects 503s. }
+  Config.Declare(DeclareInt('pg.pool-size', PgPoolConnections,
+    'connections the /pg pool holds; a borrow with none free is refused'));
   { TEXT, not DeclareInt: the store's integer kind is 32-bit and a TTL is a
     millisecond deadline held as Int64 (the flag used StrToInt64Def before this
     was declared). Declaring it as an integer would start REFUSING values like
@@ -2358,6 +2372,11 @@ begin
     begin
       Inc(I);
       Config.SetOverride('pg.rows', ParamStr(I));
+    end
+    else if (Arg = '--pg-pool-size') and (I < ParamCount) then
+    begin
+      Inc(I);
+      Config.SetOverride('pg.pool-size', ParamStr(I));
     end
     else if (Arg = '--pg-ttl') and (I < ParamCount) then
     begin
@@ -2503,6 +2522,7 @@ begin
     PgPass := Config.AsString('pg.pass');
     PgDb := Config.AsString('pg.db');
     PgRows := Config.AsInteger('pg.rows');
+    PgPoolSize := Config.AsInteger('pg.pool-size');
     if not TryStrToInt64(Config.AsString('pg.ttl-ms'), PgTtlMs) then
       raise Exception.Create(
         'ConfigStore: "pg.ttl-ms" is not an integer');
@@ -2546,6 +2566,7 @@ begin
   App.PgPass := PgPass;
   App.PgDb := PgDb;
   App.PgRows := PgRows;
+  App.PgPoolSize := PgPoolSize;
   App.PgTtlMs := PgTtlMs;
   App.WsEnabled := WsMode;
   App.ProxyTo := ProxyTo;

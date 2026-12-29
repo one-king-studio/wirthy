@@ -84,13 +84,17 @@ socket.
 | `/static` 1 MiB (file) | 1,343 | 1.45 GB | 49.29 ms | 0 | 6,580 | 6,156 |
 | `/cached-slow` **GATE ON** | 65,960 | 14.7 MB | 15.28 ms | 0 | 6,908 | 6,908 |
 | `/cached-slow` **GATE OFF** | 74,520 | 16.6 MB | **134.37 ms** | 0 | 6,924 | 6,924 |
-| `/pg` **CACHE ON** | **15,582** | 2.74 GB | 29.71 ms | 0 | 33,356 | 13,896 |
-| `/pg` **NO CACHE** (gate on) | **1,445** | 254 MB | 56.26 ms | 0 | 36,072 | 15,244 |
-| `/pg` **NO CACHE + NO GATE** | **71,857** | 37.3 MB | 53.96 ms | **71,758** | 63,164 | 32,288 |
+| `/pg` **CACHE ON** | **15,701** | 2.76 GB | 29.47 ms | 0 | 31,784 | 14,780 |
+| `/pg` **NO CACHE** (gate on) | **1,296** | 228 MB | 54.65 ms | 0 | 35,884 | 15,240 |
+| `/pg` **NO CACHE + NO GATE** | **146** | 25.6 MB | **355.15 ms** | 0 | 181,788 | 151,492 |
 
-**The bottom row is a REFUSAL rate, not a producer rate** — see *The three `/pg`
-arms* below: with the fill gate off, every caller borrows a connection, the pool
-holds 8, and `MaxWaiters = 0` means a borrow that finds none answers **503**.
+**`/pg` needs `--pg-pool-size` on the both-flags arm.** `/pg` borrows from a
+`TDbPool` and a borrow that finds none free is **refused** (the pool does not
+queue), so the pool is the route's concurrency ceiling: the bench passes
+`--pg-pool-size $((BENCH_PG_POOL / workers))` (default total 64) because with
+the default 8 the both-flags arm — where *every* caller borrows — answered
+**503 for 71,758 of 71,857 requests** instead of running producers. With the
+pool sized it is 0 failures and a genuine producer rate again.
 
 **`/json` is 84% of `/health`** — the cost of decoding a request body into the
 value model and re-encoding a reply, priced by the same instrument.
@@ -117,22 +121,23 @@ producer per caller.
 
 | arm | flags | req/s | producers | what it means |
 | --- | --- | ---: | ---: | --- |
-| **CACHE ON** | — | **15,582** | 6 | a warm hit: a 175,570 B body, no query |
-| **NO CACHE** | `--no-cache` | **1,445** | 29 | gate-coalesced producers (10.8× down) |
-| **NO CACHE + NO GATE** | both | **71,857** | 145 | **not a producer rate — see below** |
+| **CACHE ON** | — | **15,701** | 6 | a warm hit: a 175,570 B body, no query |
+| **NO CACHE** | `--no-cache` | **1,296** | 28 | gate-coalesced producers (12.1× down) |
+| **NO CACHE + NO GATE** | both | **146** | 197 | every caller runs a producer (**108× down**) |
 
-**The bottom arm is BOUNDED BY THE CONNECTION POOL, not by the query.** `/pg`
-borrows from a `TDbPool` (8 connections, `MaxWaiters = 0` — a borrow with no
-free connection is **refused** and answers 503). With the fill gate off every
-caller borrows, so at c=50 the pool turns most requests away: the row reads
-71,857 req/s with **71,758 failures**, and `pg_pool_refusals` went 0 → 71,797.
-**It is a refusal rate, not a throughput rate, and must not be read as one.**
-Two things would change it, neither done: raise `PgPoolConnections`, or let a
-borrow queue (`MaxWaiters > 0` + a wake). The arm is kept as measured because
-the counter that explains it is printed in the same output.
+**`/pg` borrows from a `TDbPool`, and a borrow that finds none free is
+REFUSED** (`MaxWaiters = 0` — the pool does not queue), so the pool is the
+route's concurrency ceiling. The bench passes
+`--pg-pool-size $((BENCH_PG_POOL / workers))` (default total 64, above c=50),
+because with the default 8 the both-flags arm — where *every* caller borrows —
+answered **503 for 71,758 of 71,857 requests** instead of running producers.
+Sizing it makes that arm a genuine producer rate again: 146 req/s, 0 failures,
+197 producers for 197 misses. **The pool total is split across workers** (4
+workers × 64 = 256 exceeded the cluster's `max_connections = 200` and every
+`/pg` answered `502 database: no pooled connection`).
 
 **The two real arms are the top two, and both have 0 failures.** The cache is
-worth **10.8×** with the gate on. Their bottleneck is our own producer, not
+worth **12.1×** with the gate on. Their bottleneck is our own producer, not
 Postgres: one producer is ~36 ms, of which the query is **0.94 ms (2.6%)** and
 our row decode + two contract gates + JSON encode is ~26 ms (73%). Postgres
 sampled during the run was **0 active queries in 33 of 40 samples**. The
@@ -159,25 +164,25 @@ the multiple at four workers.
 | `/static` 1 MiB | 1,343 | 2,394 | 4,727 | **3.52×** |
 | `/cached-slow` GATE ON | 65,960 | 133,553 | 174,791 | 2.65× |
 | `/cached-slow` GATE OFF | 74,520 | 113,108 | 113,570 | 1.52× |
-| `/pg` CACHE ON | 15,582 | 24,772 | 24,226 | **1.55×** |
-| `/pg` NO CACHE (gate on) | 1,445 | 1,590 | 1,654 | **1.14× — flat** |
-| `/pg` NO CACHE + NO GATE | 71,857 | 93,608 | 54,781 | **pool-bound — see §2** |
+| `/pg` CACHE ON | 15,701 | 24,361 | 28,178 | **1.79×** |
+| `/pg` NO CACHE (gate on) | 1,296 | 1,584 | 1,615 | **1.25× — flat** |
+| `/pg` NO CACHE + NO GATE | 146 | 232 | 277 | 1.90× |
 
-**The gate-coalesced `/pg` arm does not scale (1.14×), and that is arithmetic,
+**The gate-coalesced `/pg` arm does not scale (1.25×), and that is arithmetic,
 not a ceiling.** With the gate on, all in-flight callers for a key park on ONE
 producer and are answered together when it lands — so throughput is
 `in-flight connections / producer latency` = `50 / 0.036 s ≈ 1,390 req/s`
-(measured 1,445 / 1,590 / 1,654). Adding workers does not change it: the 50
+(measured 1,296 / 1,584 / 1,615). Adding workers does not change it: the 50
 connections split across the workers, and each worker coalesces its own share,
 so the same 50/36ms appears at every worker count. **Postgres is not the
 limit** — sampled during the run it had **0 active queries in 33 of 40
 samples**.
 
-**`/pg` CACHE ON scales 1.55×** off the same route because the work is
-in-process (a hit is a borrow, not a producer). **NO CACHE + NO GATE does not
-scale at all (71,857 → 54,781), because it is the connection pool that bounds
-it** — 8 connections per worker against 50 concurrent callers, `MaxWaiters = 0`,
-so most of those "requests" are 503s (see §2).
+**`/pg` CACHE ON scales 1.79×** off the same route because the work is
+in-process (a hit is a borrow, not a producer). **NO CACHE + NO GATE scales
+1.90×** (146 → 277) with the pool sized for its concurrency — the bench passes
+`--pg-pool-size $((BENCH_PG_POOL / workers))`, and the total is split because
+4 workers × 64 = 256 exceeded the cluster's `max_connections = 200`.
 
 **`/big` 1 MiB scales 3.04×** — the copy is CPU work, and CPU is what workers
 add. `/cache` 1 MiB is flat-ish (1.39×) because a hit is a borrow, not a copy.
@@ -209,9 +214,9 @@ is the case that matters most for the file rows: see the note under the table.
 | `/static` 1 MiB | 1,343 | 149 | −88.9% | 395 | 795 |
 | `/cached-slow` GATE ON | 65,960 | 46,115 | −30.1% | 98,273 | 128,122 |
 | `/cached-slow` GATE OFF | 74,520 | 52,798 | −29.1% | 83,520 | 86,072 |
-| `/pg` CACHE ON | 15,582 | **1,063** | −93.2% | 2,077 | 4,792 |
-| `/pg` NO CACHE (gate on) | 1,445 | 557 | −61.5% | 881 | 1,078 |
-| `/pg` NO CACHE + NO GATE | 71,857 | 44,412 | **pool-bound** | 55,212 | 33,423 |
+| `/pg` CACHE ON | 15,701 | **1,016** | −93.5% | 2,079 | 4,803 |
+| `/pg` NO CACHE (gate on) | 1,296 | 570 | −56.0% | 948 | 1,127 |
+| `/pg` NO CACHE + NO GATE | 146 | 135 | −7.5% | 210 | 252 |
 
 **TLS costs ~34% at `/health` for one worker, and much more for a large body** —
 a 1 MiB response pays the record framing on every byte, so `/static` 1 MiB drops
@@ -235,8 +240,8 @@ CPU-bound — so adding workers helps the TLS row more:
 | `/big` 64 KiB plaintext | 33,635 | 58,741 | 66,887 | 1.99× |
 | `/big` 64 KiB TLS | 3,029 | 7,313 | 13,104 | **4.33×** |
 | `/big` 1 MiB TLS | 141 | 340 | 638 | **4.52×** |
-| `/pg` CACHE ON plaintext | 15,582 | 24,772 | 24,226 | 1.55× |
-| `/pg` CACHE ON TLS | 1,063 | 2,077 | 4,792 | **4.51×** |
+| `/pg` CACHE ON plaintext | 15,701 | 24,361 | 28,178 | 1.79× |
+| `/pg` CACHE ON TLS | 1,016 | 2,079 | 4,803 | **4.73×** |
 
 **`/health` p95 over TLS falls 68.27 ms → 27.01 ms → 11.74 ms** across 1/2/4
 workers — the handshake and encrypt cost is what dominated at one worker.
@@ -759,9 +764,9 @@ but it is the same order as the work the driver already does.
 
 ## 4.14 The `/pg` route: the query, gated and cached
 
-§2 has the rows (15,582 req/s cache ON; 1,445 with `--no-cache`; the
-`--no-cache --no-fill-gate` arm is pool-bounded — see §2 — plain and TLS, at
-1/2/4 workers). This is what the route does and the three things worth knowing:
+§2 has the rows (15,701 req/s cache ON; 1,296 with `--no-cache`; 146 with
+`--no-cache --no-fill-gate`, 0 failures — plain and TLS, at 1/2/4 workers).
+This is what the route does and the three things worth knowing:
 
 **The pipeline on every request**: a Postgres query → gate IN → `Filter` +
 `Derive` → gate OUT → JSON, **off the reactor** on the work pool, answered from
@@ -783,7 +788,7 @@ first label claimed:**
 | `--no-cache` | the route never reads the store — **but the fill gate is still ON**, so concurrent callers still coalesce onto one producer (measured: `fill_misses` 1,362 → `producer_runs` 29) |
 | both flags | every caller runs its own producer (`fill_misses` 69,969 → `producer_runs` 145) — and **most are refused by the connection pool**, see below |
 
-So the cache is worth **10.8×** with the gate on. The `--no-cache`-only arm is
+So the cache is worth **12.1×** with the gate on. The `--no-cache`-only arm is
 not "one producer per request"; it is one producer per expiry with the stampede
 coalesced, which is why it sits between the two.
 
@@ -793,14 +798,15 @@ JSON encode is ~26 ms (73%). `pg_stat_activity` sampled during the run was **0
 active queries in 33 of 40 samples**. The per-worker ceiling is
 `FProducer := TExecutorScheduler.Create(4)` — 4 threads.
 
-**The both-flags arm is bounded by the connection pool, and its row is a
-refusal rate.** `/pg` borrows from a `TDbPool` of 8 connections with
-`MaxWaiters = 0` (a borrow that finds none is refused → 503). With the fill gate
-off every caller borrows, so at c=50 the pool turns most of them away: the row
-reads 71,857 req/s with **71,758 failures** and `pg_pool_refusals` 0 → 71,797.
-**Do not read it as throughput.** Kept as measured, with the counter printed in
-the same output, because that is the honest shape of the arm against a bounded
-pool.
+**The both-flags arm needs a pool sized for its concurrency.** `/pg` borrows
+from a `TDbPool` with `MaxWaiters = 0` (a borrow that finds none is **refused**
+→ 503), so the pool is the route's ceiling. With the default 8 and every caller
+borrowing, that arm once read 71,857 req/s with **71,758 failures**. The bench
+now passes `--pg-pool-size $((BENCH_PG_POOL / workers))` (default total 64):
+the arm is 146 req/s, 0 failures, 197 producers for 197 misses. **The total is
+split across workers** — 4 × 64 = 256 exceeded the cluster's
+`max_connections = 200`, and every `/pg` answered `502 database: no pooled
+connection` (the pool could not open its clients).
 
 **A defect found here, since fixed: `/pg` over TLS hung.** `TTlsProtocol.Pump`
 overwrote the inner protocol's `paPark`, so a connection whose handler set
@@ -846,13 +852,14 @@ server 1.04 MB, **`wirthy-server` demo 1.62 MB**, debug 6.8 MB. See
 - **`--no-cache` is not "no cache and no gate".** It skips the cache *read*;
   the fill gate still coalesces callers onto one producer, so `--no-cache` alone
   sits between the warm-cache arm and the truly uncached one. Only
-  `--no-cache --no-fill-gate` is one producer per caller — and **that arm is
-  bounded by the connection pool, not by the query**: 8 pooled connections with
-  `MaxWaiters = 0` refuse most of 50 concurrent callers, so its row is a 503
-  rate (71,857 req/s, 71,758 failures, `pg_pool_refusals` 0 → 71,797). The two
-  real arms are the top two; their ceiling is our 4-thread producer pool and
-  ~26 ms of in-process decode + gates, not Postgres (0 active queries in 33 of
-  40 samples).
+  `--no-cache --no-fill-gate` is one producer per caller — and **that arm needs
+  `--pg-pool-size` sized for its concurrency**: `/pg` borrows from a `TDbPool`
+  and a borrow that finds none is refused (503), so with the default 8 the arm
+  read 71,857 req/s with 71,758 failures. The bench sizes the pool
+  (`BENCH_PG_POOL / workers`, total 64) and the arm is 146 req/s, 0 failures.
+  The ceiling of the two real arms is our 4-thread producer pool and ~26 ms of
+  in-process decode + gates, not Postgres (0 active queries in 33 of 40
+  samples).
 - **`scale_workers.sh`'s `SERVER%` column reads `?%`** — a dead measurement.
 - **`ab` cannot benchmark chunked responses**; it reports failures against a
   healthy server. Use curl or wrk.

@@ -459,6 +459,18 @@ PG_PORT=${BENCH_PG_PORT:-54400}
 PG_ROWS=${BENCH_PG_ROWS:-5000}
 PG_TTL=${BENCH_PG_TTL_MS:-200}
 PG_PASS=${BENCH_PG_PASS:-pencil}
+# THE CONNECTION POOL'S BOUND. A borrow with none free is REFUSED (the pool
+# does not queue), so on the --no-cache --no-fill-gate arm - where EVERY caller
+# borrows - it has to cover the client concurrency (c=50) or the row measures
+# 503s. Override it with BENCH_PG_POOL when the arm is not the both-flags one.
+#
+# ONE POOL PER WORKER, so this is a TOTAL divided by the worker count: 4 workers
+# x 64 = 256 connections against the private cluster's max_connections=200 made
+# every /pg answer 502 "database: no pooled connection" - the pool could not
+# open its clients, not a pool refusal. Keeping the TOTAL fixed avoids it.
+PG_POOL_TOTAL=${BENCH_PG_POOL:-64}
+PG_POOL=$((PG_POOL_TOTAL / WORKERS))
+[ "$PG_POOL" -lt 1 ] && PG_POOL=1
 pg_up() {
   "$PG_BIN/pg_isready" -h 127.0.0.1 -p "$PG_PORT" >/dev/null 2>&1
 }
@@ -471,7 +483,7 @@ if pg_up; then
     setsid nohup "$SERVER" --port "$PORT" \
       --pg-host 127.0.0.1 --pg-port "$PG_PORT" --pg-user postgres \
       --pg-pass "$PG_PASS" --pg-db postgres --pg-rows "$PG_ROWS" \
-      --pg-ttl "$PG_TTL" $1 $TLSFLAG $WORKERSFLAG \
+      --pg-ttl "$PG_TTL" --pg-pool-size "$PG_POOL" $1 $TLSFLAG $WORKERSFLAG \
       >/tmp/wirthy-bench-pg.log 2>&1 </dev/null &
     # SPID MUST BE THE NEW SERVER. Without this the /pg rows sampled the pid
     # the /static block left behind - already killed by the loop above - and
