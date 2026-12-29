@@ -1,8 +1,8 @@
 # Feature: Cluster (the process supervisor)
 
 **Status:** shipped — `src/cluster/Wirthy.ClusterSupervisor.pas` (index 8,
-`uses: net, events, log`). This FEATURE is written retrospectively, from the
-unit and its tests; there is no SPEC.md yet.
+`uses: net, events, log`). Written retrospectively from the unit and its tests.
+**See:** [Cluster_v1.SPEC.md](Cluster_v1.SPEC.md) — the design.
 
 ## Overview
 
