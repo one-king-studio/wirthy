@@ -161,8 +161,12 @@ type
     function Append(const AKey, AData: string; out AError: string): Boolean;
   end;
 
-  { OPTIONAL CAPABILITIES - asked for with Supports(IStorageList, L). }
+  { OPTIONAL CAPABILITIES - asked for with Supports(IStorageList, L).
+    EVERY interface here carries a GUID: FPC refuses `Supports(I, ...)` on an
+    interface without one ("Interface type has no valid GUID"), and Supports is
+    the whole negotiation mechanism (decision 1). }
   IStorageList = interface
+    ['{C4E7A2B3-1D58-4A69-9F03-7B2E6D1C8A44}']
     function List(const APrefix: string; out AKeys: TStringArray;
       out AError: string): Boolean;
     { A glob over keys. The pattern language is the driver's, bounded and
@@ -172,12 +176,14 @@ type
   end;
 
   IStorageMeta = interface
+    ['{D9A1F5C7-3E42-4B8D-A61C-5F0B2E7D9C31}']
     function Stat(const AKey: string; out AMeta: TStorageMeta;
       out AError: string): Boolean;
   end;
 
   { EXACT-KEY LOCKING ONLY. Not a directory lock, not a prefix lock. }
   IStorageLock = interface
+    ['{E2B8C6D4-7A19-4F35-8C02-9D4E1B6A7F58}']
     function Acquire(const AKey: string; AWaitMs: Integer;
       out AError: string): Boolean;
     procedure Release(const AKey: string);
@@ -185,6 +191,7 @@ type
 
   { RESERVED - tabled. Named now so the capability enum does not churn later. }
   IStorageSearch = interface
+    ['{F5C3D9E1-6B27-4A84-9E15-2C7D0F3B8A62}']
     function Search(const AQuery: string; out AHits: TStringArray;
       out AError: string): Boolean;
   end;

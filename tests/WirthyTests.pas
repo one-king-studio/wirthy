@@ -31,6 +31,7 @@ uses
   Wirthy.SqliteDb.Test, Wirthy.CacheDisk.Test, Wirthy.CacheHost.Test,
   Wirthy.CacheDiskJob.Test, Wirthy.CacheFill.Test,
   Wirthy.QueueStore.Test, Wirthy.QueueDriver.Test, Wirthy.QueueHost.Test,
+  Wirthy.Storage.Test,
   Wirthy.HttpTypes.Test, Wirthy.HttpParser.Test, Wirthy.HttpProtocol.Test,
   Wirthy.NetBufferPool.Test, Wirthy.NetAsyncBridge.Test, Wirthy.NetListen.Test,
   Wirthy.HttpResponse.Test, Wirthy.HttpRespond.Test,
