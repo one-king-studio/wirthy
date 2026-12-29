@@ -1,6 +1,9 @@
 # Feature: Storage (the filesystem service)
 
-**Status:** scoped — this file. No SPEC yet.
+**Status:** specced — no code. **See:** [Storage_v2.SPEC.md](Storage_v2.SPEC.md)
+(the contract: an interface, capabilities, `TBlob`) and
+[Storage_v1.SPEC.md](Storage_v1.SPEC.md) (the local-filesystem design it
+supersedes, kept as the record of the settled filesystem decisions).
 **See:** `docs/guidelines/architecture.md` (`src/storage` — filesystem abstraction,
 `uses: support, log`).
 

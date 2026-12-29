@@ -35,6 +35,7 @@ these; these may use nothing above.
 | `Serialization` | `done` | [FEATURE](Serialization/FEATURE.md) · [SPEC](Serialization/Serialization_v1.SPEC.md) · [DONE](Serialization/Serialization_v1.DONE.md) — `TSerializable`, the typed value model the formats share, with RESP3, JSON and TOML codecs. The framing both the event bus and the cache are built on. |
 | `Slice` | `done` | `TSlice`: a pointer-plus-length view and allocation-free compares — the zero-copy type the parsers use. 13 tests. |
 | `Base64` | `done` | Base64 encode/decode, shared by the WebSocket handshake and SCRAM. Deliberately lenient on input (unpadded, whitespace allowed). |
+| `Compress` | `specced` | [FEATURE](Compress/FEATURE.md) · [SPEC](Compress/Compress_v1.SPEC.md) — deflate/inflate over FPC's pure-Pascal paszlib (static, no `libz.so`): zlib and gzip formats, a bounded inflate, a stream pair. No code yet. |
 | `Data_Frame` | `done` | [FEATURE](Data_Frame/FEATURE.md) · [SPEC](Data_Frame/DataFrame_v1.SPEC.md) · [DONE](Data_Frame/DataFrame_v1.DONE.md) — `TDataFrame`: one owning row set stored column-major with a row as a view, the transforms, and JSON encoding. 0.31× the memory of a row map and ~13× faster scans. |
 | `Contract` | `done` | [FEATURE](Contract/FEATURE.md) · [SPEC](Contract/Contract_v1.SPEC.md) · [DONE](Contract/Contract_v1.DONE.md) — the runtime schema of a `TSerializable` value: composable, named, checkable data, no code generation and no static types. This is the runtime typing. |
 | `Log_Core` | `done` | [FEATURE](Log_Core/FEATURE.md) · [SPEC](Log_Core/Log_Core_v1.SPEC.md) · [DONE](Log_Core/Log_Core_v1.DONE.md) — The logging library: the level, the record, the sink seam, the dispatcher and four sinks. `lmAsync` copies into a bounded queue and returns, so no sink ever runs on the reactor thread. |
@@ -81,7 +82,7 @@ A capability the OS or another process provides; the framework adds one contract
 | Feature | Status | Notes |
 | --- | --- | --- |
 | `Database_Wire_Protocols` | `building` | [FEATURE](Database_Wire_Protocols/FEATURE.md) · [SPEC](Database_Wire_Protocols/DatabaseWireProtocols_v1.SPEC.md) · [TODO](Database_Wire_Protocols/DatabaseWireProtocols_v1.TODO.md) — the Postgres and MySQL wire protocols spoken directly on the reactor — TLS, auth, queries, pool. Raw SQL, no ORM. Open: migrations, and a reactor-side consumer of the pool. |
-| `Storage` | `specced` | [FEATURE](Storage/FEATURE.md) · [SPEC](Storage/Storage_v1.SPEC.md) — the filesystem service: one contract for read, stream, write and delete, with path rules in one place. Specced, no code yet; unblocks sessions and the database migrations. |
+| `Storage` | `specced` | [FEATURE](Storage/FEATURE.md) · [SPEC](Storage/Storage_v2.SPEC.md) — the storage service: `IStorage` plus explicit capabilities, `TBlob` streaming, a local driver and a SQLite driver. One contract for whatever stores bytes. No code yet; unblocks sessions and the database migrations. |
 
 ## Application layer
 
