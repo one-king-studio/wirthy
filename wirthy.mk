@@ -25,7 +25,7 @@ WIRTHY_DIR ?= $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 # anything. One word per library, and the names are the directory names under
 # src/.
 WIRTHY_LIBS := async support net container work config log events cluster \
-               cache queue validation storage database session auth view http \
+               cache queue contract storage database session auth view http \
                server
 
 WIRTHY_SRC ?= $(WIRTHY_DIR)/src

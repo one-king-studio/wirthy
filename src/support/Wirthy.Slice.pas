@@ -1,7 +1,7 @@
 unit Wirthy.Slice;
 { TSlice: a byte view over storage owned by someone else.
 
-  Lives in src/support (leaf) because validation, routing and session all need a
+  Lives in src/support (leaf) because contract, routing and session all need a
   text view, and none of them may depend on src/http (the one-way rule).
 
   ABSOLUTE (P + Len), not base-relative: the request arena is fixed-size and

@@ -74,7 +74,7 @@ would otherwise each have to grow into.
 ## Non-Goals
 
 - **No schema object, no index, no query planner.** The schema-like thing — a
-  contract (a typed rule set) — lives in `src/validation`, its own library
+  contract (a typed rule set) — lives in `src/contract`, its own library
   (`docs/features/Contract/`); a frame column may carry one as **metadata** and
   nothing is checked until asked. There is no planner and no index.
 - **No expression DSL** — stages and transforms take callbacks.

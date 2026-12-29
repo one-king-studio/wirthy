@@ -1,6 +1,6 @@
 # Feature: Contract (the runtime schema of a value)
 
-**Status:** done — `src/validation/Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`
+**Status:** done — `src/contract/Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`
 (57 tests), the live-query bridge test in `tests/TestPgLive.pas`, `make check`
 green at 1550. See `Contract_v1.DONE.md`.
 **See:** `docs/features/Contract/Contract_v1.SPEC.md` — the design.
@@ -23,7 +23,7 @@ both.
 It **is not a feature of the dataframe.** The dataframe *leverages* it: a
 dataframe column can carry a contract as **metadata**, and nothing is checked
 until someone asks. In the other direction the dependency is one-way —
-`src/validation` uses `src/support`; the frame never knows a contract exists
+`src/contract` uses `src/support`; the frame never knows a contract exists
 (SPEC decision 2).
 
 The influence is **protobuf's schema**, without its code generation: a protobuf
@@ -55,7 +55,7 @@ a row".
    or gate a result that does not conform.
 
 **Rung 1 of the Ponytail ladder, asked honestly:** does this exist already? No —
-there is no validator, no schema of any kind, no `src/validation` unit (the
+there is no validator, no schema of any kind, no `src/contract` unit (the
 directory holds only a `.gitkeep`). Does it need building? Yes: the framework
 ships no package manager, so the application has nowhere else to get one, and
 its value is the integration with *this* value model.
@@ -161,7 +161,7 @@ invented except the contract algebra itself.
 
 ### Non-Functional Requirements
 
-- [ ] **Only dependency: `TSerializable`** (`src/validation` uses `src/support`).
+- [ ] **Only dependency: `TSerializable`** (`src/contract` uses `src/support`).
 - [ ] **Value-testable**: every operator is a unit test over a value; no socket,
       no reactor, no database.
 - [ ] **No allocation on a passing check**; an error allocates only its strings,
@@ -171,7 +171,7 @@ invented except the contract algebra itself.
 
 ## Constraints
 
-- **The one-way rule.** `src/validation` is index 11 and may use `support`
+- **The one-way rule.** `src/contract` is index 11 and may use `support`
   (index 1) and the libraries above it; `src/database` (13) and `src/http` (17)
   may use it; it may never use them. **The frame cannot use it** — so the
   contract is never a field of a `TDataFrame`.
@@ -207,7 +207,7 @@ invented except the contract algebra itself.
   a union reports per-branch failures — the SPEC carries the shape of a union
   error.
 - **Risk: the frame gets a schema it should not own.** Mitigation: option B —
-  `TFrameContract` lives in `src/validation`, the frame is untouched, and the
+  `TFrameContract` lives in `src/contract`, the frame is untouched, and the
   one-way gate keeps it that way.
 - **Risk: the check lands on a hot read path.** Mitigation: metadata until
   asked; the gate is a boundary (ingest, extract, explicit check), never a

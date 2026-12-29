@@ -19,7 +19,7 @@ FPCARGS = [
     "-Sh", "-vw", "-Sew", "-O-", "-Crtio", "-Sa", "-gl",
 ]
 LIBS = ["async", "support", "net", "container", "work", "config", "log",
-        "events", "cluster", "cache", "queue", "validation", "storage",
+        "events", "cluster", "cache", "queue", "contract", "storage",
         "database", "session", "auth", "view", "http", "server"]
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 TARGET = sys.argv[2] if len(sys.argv) > 2 else "tests/WirthyTests.pas"

@@ -30,7 +30,7 @@ gate both had it.
     src/cluster    process supervisor         uses: net, events, log
     src/cache      cache contract             uses: support, log
     src/queue      jobs and workers           uses: support, log, events
-    src/validation rules, validator           uses: support
+    src/contract   contracts, runtime typing  uses: support
     src/storage    filesystem abstraction     uses: support, log
     src/database   connection, query, migrate uses: support, log, storage
     src/session    session store              uses: support, storage
@@ -47,7 +47,7 @@ plug into the reactor); everything else is a **driver**. `src/cluster` sits BELO
 protocol-agnostic and the HTTP reactor is only one worker it can host. `src/work`
 is above `container` because its only dependencies are the Async Core and the
 service container — a driver that may not touch `src/http` can still offload
-blocking work. `src/validation` is pure over the serializer, so it sits above
+blocking work. `src/contract` is pure over the serializer, so it sits above
 `storage`/`database` where nothing can tempt it into a database dependency.
 
 **`src/events` is a BUS, not a Laravel dispatcher.** It is an event bus with a

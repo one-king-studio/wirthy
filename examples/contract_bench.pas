@@ -2,7 +2,7 @@ program contract_bench;
 {$mode delphi}{$H+}
 { WHAT A CONTRACT CHECK COSTS — the runtime schema of a TSerializable value.
 
-  THE QUESTION. `src/validation/Wirthy.Contract.pas` says a contract is DATA: a
+  THE QUESTION. `src/contract/Wirthy.Contract.pas` says a contract is DATA: a
   kind tag plus an arena-owned node, walked to check a value. This bench prices
   that walk — what a caller actually pays per check, what a FAILING check costs
   (the error list, the path), and the SPEC's own promise that a PASSING check

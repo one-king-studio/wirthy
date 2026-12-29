@@ -1,9 +1,9 @@
 # Component Specification: Contract v1
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
-**Status:** done — implemented in `src/validation/Wirthy.Contract.pas` and
-`src/validation/Wirthy.Contract.Frame.pas`.
-**Unit:** `src/validation/Wirthy.Contract.pas` (index 11), beside no other wirthy
+**Status:** done — implemented in `src/contract/Wirthy.Contract.pas` and
+`src/contract/Wirthy.Contract.Frame.pas`.
+**Unit:** `src/contract/Wirthy.Contract.pas` (index 11), beside no other wirthy
 library but `support`.
 
 ## Purpose
@@ -22,7 +22,7 @@ interns them, the check, and the structured failures.
 | # | Decision | Value |
 | --- | --- | --- |
 | 1 | **A contract is a value, not a class hierarchy** | A contract is a record — a kind tag plus a reference into an **arena-owned node**. Every constructor answers a `TContract`, so a contract is copyable and compose without ownership questions. A node is immutable once built. |
-| 2 | **The frame never knows about contracts** (operator, 2026-12-26 — option B) | `src/support` is index 1 and cannot use `src/validation` (index 11). So a `TDataFrame` column **does not** hold a contract. `src/validation` maps a contract to a `TColumnKind` + a `TRowPredicate` a frame consumes; a "frame contract" (`TFrameContract`) is validation's own type, not the frame's. Today's `TColumnKind` stays a storage/arithmetic label. |
+| 2 | **The frame never knows about contracts** (operator, 2026-12-26 — option B) | `src/support` is index 1 and cannot use `src/contract` (index 11). So a `TDataFrame` column **does not** hold a contract. `src/contract` maps a contract to a `TColumnKind` + a `TRowPredicate` a frame consumes; a "frame contract" (`TFrameContract`) is validation's own type, not the frame's. Today's `TColumnKind` stays a storage/arithmetic label. |
 | 3 | **Formats are not value kinds** (operator, 2026-12-26 — format only) | A new `TSerializableKind` is justified only when a codec needs round-trip fidelity or arithmetic needs semantics (`FEATURE`, *Goals*). JSON, decimal, date/time, uuid, email are **formats**: a `Text`/`Bytes` contract plus a check. `TSerializableKind` is unchanged. |
 | 4 | **Failures are data** (operator, 2026-12-26 — yes) | A check answers `Boolean` and appends to a list of `TContractError` (path, contract, rule, detail) — no exception, and the list encodes to `vkArray` of `vkMap` for `JsonEncode`. |
 | 5 | **The algebra is membership over values, not type-level reduction** | Every operator is defined by whether a value is in it. `Exclude(A,B)` = `A ∩ ¬B`; `Extract(A,B)` = `A ∩ B`; `Complement(A)` = values not in `A`. Nothing normalises a union or a record. (This is what makes TypeScript-grade operators expressible without a type theory.) |
@@ -32,9 +32,9 @@ interns them, the check, and the structured failures.
 | 9 | **Path is a value, built on the way down** | A path is an array of steps (field name / index) as text, `a.b[3].c`. It is built once per descent and only formatted on failure. |
 | 10 | **Contracts COERCE as well as check** (amended 2026-12-27) | A contract has two directions: **check** (`Check`, no value change) and **coerce** (`Coerce`: a value in, a value out — the converted shape plus a report). A text that holds `"42"` and a `Int64` contract coerce to `vkInt64(42)`; a text that holds `{"a":1}` and a `Json`-format contract whose sub-contract says `<record a:int64>` coerce to the parsed record; a decimal string coerces to a validated decimal string normalised (leading `+` dropped, `.5` → `0.5`). **Coercion never invents a value**: it either produces a value matching the contract and reports success, or reports the failure and leaves the output untouched. A `Default` supplies a missing field on coercion (a record field absent → the default), never on a pure check. Formats therefore have BOTH directions: a `Formatter` parses and a `Validator` gates. A coercion that succeeds is guaranteed to pass `Check` (the coercion's postcondition). |
 | 11 | **The dataframe gate is a boundary, not a read path** | Nothing is checked by `AddRow`, `Cell`, `Sum` or `Filter`. Checking is explicit: `Check`, or on an **insert** (the `TFrameContract` check before a frame's rows are built), or on an **extract** (the check after a value is read out). `ponytail` ceiling: a per-cell check on 12.8M cells would dwarf the 808M rows/s scan. |
-| 12 | **A single library, two units if it grows** | `src/validation` is the slot (`architecture.md`: "rules, validator"). v1 is one unit — `Wirthy.Contract.pas`. Split when one file exceeds ~1,200 lines. |
+| 12 | **A single library, two units if it grows** | `src/contract` is the slot (`architecture.md`: "contracts, runtime typing"). v1 is one unit — `Wirthy.Contract.pas`. Split when one file exceeds ~1,200 lines. |
 | 13 | **`Where` is GONE; configuration stays data** | The operator, 2026-12-27: *"Ultimately validation should be configurable purely as data and the need to have a `Where` callback will make this antithetical."* So the `Where(fn)` operator and its `TContractTest` callback type are **removed**. A contract is expressible **without calling code**: `Pattern` (regex, decision 7) covers a shape, `Format` a named check, and coercion a conversion. If something truly cannot be expressed, it is a **new `TContractKind` + constructor** in the library, not a callback on the contract. (Rationale: a callback in a contract means a contract can only be **built in the program that wants it** — so it cannot be sent, persisted, compared, or produced from a config file. Data contracts are data.) |
-| 14 | **A contract has a TEXT form** (2026-12-27 — "fully document and spec") | "Configurable purely as data" means a contract must be **writable and readable**: `ContractToSerializable` (a `vkMap`, so `JsonEncode` makes a document of it) and `ContractFromSerializable` (a `TSerializable` → a contract in a registry, `False` + errors on a bad document). Every kind round-trips. **A `Ref` is a NAME on the wire** (so a recursive type is expressible before its target exists); a **bad regex is a failure of the parse**; and **no code ever travels in the text** (the whole point of decision 13). Bounded by `TContractLimits`. No JSON parsing here — the caller decodes, because `src/validation` keeps its one dependency. |
+| 14 | **A contract has a TEXT form** (2026-12-27 — "fully document and spec") | "Configurable purely as data" means a contract must be **writable and readable**: `ContractToSerializable` (a `vkMap`, so `JsonEncode` makes a document of it) and `ContractFromSerializable` (a `TSerializable` → a contract in a registry, `False` + errors on a bad document). Every kind round-trips. **A `Ref` is a NAME on the wire** (so a recursive type is expressible before its target exists); a **bad regex is a failure of the parse**; and **no code ever travels in the text** (the whole point of decision 13). Bounded by `TContractLimits`. No JSON parsing here — the caller decodes, because `src/contract` keeps its one dependency. |
 
 **On decision 1, the ceiling and upgrade path, as the ladder requires:** a
 record-plus-node is the cheapest thing that composes without ownership
@@ -271,7 +271,7 @@ kind's own keys, and the children nested. Every kind round-trips.
 **The parse is bounded** — `TContractLimits` applies (a deeply nested contract
 document is not a stack overflow), and the text is a `TSerializable` the caller
 already has, so **no JSON parsing happens here**: `JsonDecode` is the caller's,
-which keeps `src/validation` free of a codec dependency beyond the existing one.
+which keeps `src/contract` free of a codec dependency beyond the existing one.
 
 **This is what "configurable purely as data" means** (the operator, 2026-12-27):
 a contract read out of a `config.toml`, a contract posted from another process,
@@ -280,7 +280,7 @@ a contract stored beside a table — all the same value through
 
 ### The dataframe bridge (decision 2)
 
-**In its own unit**: `src/validation/Wirthy.Contract.Frame.pas` — the contract
+**In its own unit**: `src/contract/Wirthy.Contract.Frame.pas` — the contract
 core passed decision 12's split threshold (2,542 lines).
 
 ```pascal
@@ -472,7 +472,7 @@ coercion is the library's own function per format.
   error list.
 - **Needs:** `Wirthy.Serializable` (the value), `Wirthy.Json` (one format),
   `Wirthy.DataFrame` **only** for the `TColumnKind`/`TRowPredicate` types in the
-  bridge — and because `src/validation` is above `src/support`, that edge is
+  bridge — and because `src/contract` is above `src/support`, that edge is
   legal (index 1 < index 11).
 - **Side effects:** none beyond its own arena.
 
@@ -652,7 +652,7 @@ allocated across 200k passing checks.
 
 ### Quality
 
-- [ ] `TestArchitecture` stays green: `src/validation` uses only libraries above
+- [ ] `TestArchitecture` stays green: `src/contract` uses only libraries above
       it (and the `TDataFrame` edge is `validation → support`, legal)
 - [ ] No memory leaks under `make test-leak`
 - [ ] The dataframe is **not modified** (decision 2 — the bridge uses its

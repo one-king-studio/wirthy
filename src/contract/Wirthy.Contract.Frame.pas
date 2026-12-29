@@ -2,12 +2,12 @@ unit Wirthy.Contract.Frame;
 { THE DATAFRAME BRIDGE - a contract turned into what a TDataFrame already takes.
 
   SPEC decision 2: the frame NEVER KNOWS ABOUT CONTRACTS. src/support is index 1
-  and cannot use src/validation (index 11), so a TDataFrame column does not hold
+  and cannot use src/contract (index 11), so a TDataFrame column does not hold
   a contract. This unit is the mapping in the OTHER direction: a frame contract
   (validation's own type) answers a TColumnKind for storage and a TRowPredicate
   for a gate - both of which the frame already consumes, with no change to it.
 
-  It is a SEPARATE UNIT because src/validation/Wirthy.Contract.pas passed the
+  It is a SEPARATE UNIT because src/contract/Wirthy.Contract.pas passed the
   split threshold of SPEC decision 12 — the core contract algebra and this
   bridge are two concerns.
 

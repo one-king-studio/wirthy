@@ -6,13 +6,13 @@
 ## Overview
 
 **DONE — 63/63 boxes, `make check` green at 1550 tests.** Two units and their
-tests: `src/validation/Wirthy.Contract.pas` (2,542 lines, `Wirthy.Contract.Test`
-52 tests) and `src/validation/Wirthy.Contract.Frame.pas` (the dataframe bridge,
+tests: `src/contract/Wirthy.Contract.pas` (2,542 lines, `Wirthy.Contract.Test`
+52 tests) and `src/contract/Wirthy.Contract.Frame.pas` (the dataframe bridge,
 `Wirthy.Contract.Frame.Test` 5 tests), plus one live test in `tests/TestPgLive.pas`
-(`AQueryResultIsCheckedAgainstAFrameContract`), and `src/validation` is now a
+(`AQueryResultIsCheckedAgainstAFrameContract`), and `src/contract` is now a
 real library rather than a `.gitkeep`.
 
-Build `src/validation/Wirthy.Contract.pas` — the runtime contract library —
+Build `src/contract/Wirthy.Contract.pas` — the runtime contract library —
 test-first, one behaviour at a time. Pure over `Wirthy.Serializable`: no codec,
 no socket, no reactor, no database. **The dataframe is not edited** (SPEC
 decision 2): the bridge is a `TColumnKind` mapper and a `TRowPredicate` factory
@@ -177,7 +177,7 @@ Each phase ends green on `make check`.
       `DefaultFiresOnlyOnCoerceNotOnCheck`;
       a `Pattern` matching a substring (the `^(?:...)$` anchors dropped) ->
       `PatternMatchesTheWholeText`
-- [x] **Architecture**: `src/validation` uses `support` (index 1) only —
+- [x] **Architecture**: `src/contract` uses `support` (index 1) only —
       `make check`'s architecture gate stays green (and `TestArchitecture` proves
       the edge is legal)
 - [x] **Leak gate**: `make test-leak` green (no allocation on a passing check)
@@ -211,8 +211,8 @@ Each phase ends green on `make check`.
 ### New Files
 
 ```
-src/validation/Wirthy.Contract.pas
-src/validation/Wirthy.Contract.Test.pas
+src/contract/Wirthy.Contract.pas
+src/contract/Wirthy.Contract.Test.pas
 ```
 
 ### Modified Files

@@ -281,7 +281,7 @@ CONTRACT_BENCH_REPS ?= 5
 $(RELEASE_BIN)/contract-bench: $(EXAMPLES)/contract_bench.pas $(LIB_SRCS)
 > @mkdir -p $(RELEASE_BIN) $(RELUNITS)
 > $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
->     -Fu$(SRC)/validation -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -Fu$(SRC)/contract -FU$(RELUNITS) -FE$(RELEASE_BIN) \
 >     -o$@ $(EXAMPLES)/contract_bench.pas
 
 contract-bench: $(RELEASE_BIN)/contract-bench
@@ -313,7 +313,7 @@ $(RELEASE_BIN)/pg-bench: $(EXAMPLES)/pg_bench.pas $(LIB_SRCS)
 > $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
 >     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/work -Fu$(SRC)/config \
 >     -Fu$(SRC)/log -Fu$(SRC)/events -Fu$(SRC)/cluster -Fu$(SRC)/cache \
->     -Fu$(SRC)/queue -Fu$(SRC)/validation -Fu$(SRC)/storage \
+>     -Fu$(SRC)/queue -Fu$(SRC)/contract -Fu$(SRC)/storage \
 >     -Fu$(SRC)/database -FU$(RELUNITS) -FE$(RELEASE_BIN) \
 >     -o$@ $(EXAMPLES)/pg_bench.pas
 
@@ -330,7 +330,7 @@ $(RELEASE_BIN)/pipeline-bench: $(EXAMPLES)/pipeline_bench.pas $(LIB_SRCS)
 > $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
 >     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/work -Fu$(SRC)/config \
 >     -Fu$(SRC)/log -Fu$(SRC)/events -Fu$(SRC)/cluster -Fu$(SRC)/cache \
->     -Fu$(SRC)/queue -Fu$(SRC)/validation -Fu$(SRC)/storage \
+>     -Fu$(SRC)/queue -Fu$(SRC)/contract -Fu$(SRC)/storage \
 >     -Fu$(SRC)/database $(TLS_LDFLAGS) -FU$(RELUNITS) -FE$(RELEASE_BIN) \
 >     -o$@ $(EXAMPLES)/pipeline_bench.pas
 
@@ -423,7 +423,7 @@ $(RELEASE_BIN)/my-bench: $(EXAMPLES)/my_bench.pas $(LIB_SRCS)
 > $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
 >     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/work -Fu$(SRC)/config \
 >     -Fu$(SRC)/log -Fu$(SRC)/events -Fu$(SRC)/cluster -Fu$(SRC)/cache \
->     -Fu$(SRC)/queue -Fu$(SRC)/validation -Fu$(SRC)/storage \
+>     -Fu$(SRC)/queue -Fu$(SRC)/contract -Fu$(SRC)/storage \
 >     -Fu$(SRC)/database -FU$(RELUNITS) -FE$(RELEASE_BIN) \
 >     -o$@ $(EXAMPLES)/my_bench.pas
 

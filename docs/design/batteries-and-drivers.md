@@ -26,7 +26,7 @@ external.
 ## Why the current structure fits — and the four things to fix
 
 `src/<library>/` with the one-way order *is* the "pick libraries, run them on the
-reactor" shape. `src/cache`, `src/queue` and `src/validation` already have slots
+reactor" shape. `src/cache`, `src/queue` and `src/contract` already have slots
 in the enforced order, and `TReactorCore` (`src/net`) is already protocol-agnostic
 (1,234 lines, uses only async + support) — a cache or a queue driver is just
 another `IConnectionProtocol` on the seam or an `IOutboundCall`.
