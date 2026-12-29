@@ -1,8 +1,8 @@
 # Feature: Work (the offload pool)
 
 **Status:** shipped — `src/work/Wirthy.WorkPool.pas` (index 4,
-`uses: async, container`). This FEATURE is written retrospectively, from the
-unit and its test; there is no SPEC.md yet.
+`uses: async, container`). Written retrospectively from the unit and its test.
+**See:** [Work_v1.SPEC.md](Work_v1.SPEC.md) — the design.
 
 ## Overview
 
