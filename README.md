@@ -114,7 +114,7 @@ binary.
 | **Logging** — fire-and-forget, bounded queue, per-turn drain | ✔ |
 | **DI container / config / routing** — scopes, boot-time resolution | ✔ |
 | **Database** — Postgres and MySQL wire protocols on the reactor, TLS, the RSA public-key exchange, a bounded pool | ✔ |
-| **Validation, storage, session, auth, views** | next — see [`ROADMAP.md`](ROADMAP.md) |
+| **Storage, session, auth, views** | next — see [`ROADMAP.md`](ROADMAP.md) |
 | **The harness** | next — see below |
 
 **1,492 tests**, plus a leak gate, three isolation gates (the async core, the

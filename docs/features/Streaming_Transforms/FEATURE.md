@@ -41,7 +41,7 @@ does the loop a caller would write already do it? The loop is easy for a filter
 and a sum; it is **not** easy to get right when the stages compose, when a stage
 retains rows (the arena-lifetime trap), or when the source streams in batches.
 The reusable part is the **stage contract and the retention rule**, not the
-arithmetic. And a validation stage — the deferred `Validation` slot — is a
+arithmetic. And a validation stage — the deferred `Contract` slot — is a
 filter, so this is where it lands.
 
 **Rungs 2–6:** the value model and its iterator exist; nothing in the RTL does
@@ -186,7 +186,7 @@ whole-data-in-memory model this feature exists to avoid).
 - **Bounded or spilling** sort / group-by / distinct, once a real consumer needs
   them and the bound can be stated.
 - **NDJSON**, so a file of rows is a first-class source.
-- **A validation stage** — the deferred `Validation` slot is a filter over rows;
+- **A validation stage** — the deferred `Contract` slot is a filter over rows;
   this is where it would live.
 - **A parallel pipeline** over `src/work`, if the profile says the transform is
   the cost.
@@ -202,7 +202,7 @@ They must not share a name — `Transcode` is taken by the codec-level pass.
 
 **Where it sits.** Pure over `TSerializable`, so it belongs beside the value
 model (`src/support`, index 1, "leaf helpers, uses nothing of ours") or a new
-library just above it. The deferred `Validation` slot is the same shape — pure
+library just above it. The deferred `Contract` slot is the same shape — pure
 over the serializer — and a validation rule is a filter stage, so the two are
 adjacent; that is recorded as a future consideration rather than merged into
 this feature.

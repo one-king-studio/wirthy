@@ -31,7 +31,7 @@ been read as a build order and it is not one:
   everything else is a driver. **`log` and `events` are done** and `cache` and
   `queue` are done, so the live order is `cache → queue → cluster →
   database wire protocols (Postgres, then MySQL) → validation → storage →
-  session → auth`. **`Validation` is DONE** (closed 2026-12-28: `src/validation/
+  session → auth`. **`Contract` is DONE** (closed 2026-12-28: `src/validation/
   Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`, 57 tests, both the
   runtime schema and the frame bridge). It was a **library of its own** —
   contracts, the runtime schema of a `TSerializable` value — and it *is* the
@@ -108,7 +108,7 @@ core first: the framework *is* those libraries running in our reactor.
 | `Caching` | **done** | the RESP server on `TReactorCore` — `src/cache`, plus the **cache fill gate** (`TCacheFill`, stampede coalescing) |
 | `Queues` | **done** | `src/queue` — durable, leased, retrying, dead-lettering, a blocking pop that parks the connection |
 | `Cluster` | **done** | `src/cluster` — the supervisor lifted out of `src/server`; protocol-agnostic |
-| `Validation` | **done** | **contracts — the runtime schema of a `TSerializable` value**: composable, named, checkable data; no code generation, no static types. **It IS the runtime typing** (decision 23 in `docs/features/Data_Frame/DataFrame_v1.SPEC.md`) and **not a feature of the dataframe** — the frame carries a contract as metadata and validation maps it to a `TColumnKind` + a `TRowPredicate`. Formats (JSON, decimal, date, uuid) are checks, not new value kinds. `src/validation` (index 11), `support` its only dependency. **FEATURE + SPEC + TODO written** (`docs/features/Validation/`) — **done** (closed 2026-12-28: `src/validation/Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`, 57 tests, `Wirthy.Contract.Test` and the live bridge in `TestPgLive`); regex and coercion are in scope, callbacks are not (a contract is pure data, with a text form). Was deferred 2026-12-23 behind the wire protocols and closed once they landed |
+| `Contract` | **done** | **contracts — the runtime schema of a `TSerializable` value**: composable, named, checkable data; no code generation, no static types. **It IS the runtime typing** (decision 23 in `docs/features/Data_Frame/DataFrame_v1.SPEC.md`) and **not a feature of the dataframe** — the frame carries a contract as metadata and validation maps it to a `TColumnKind` + a `TRowPredicate`. Formats (JSON, decimal, date, uuid) are checks, not new value kinds. `src/validation` (index 11), `support` its only dependency. **FEATURE + SPEC + TODO written** (`docs/features/Contract/`) — **done** (closed 2026-12-28: `src/validation/Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`, 57 tests, `Wirthy.Contract.Test` and the live bridge in `TestPgLive`); regex and coercion are in scope, callbacks are not (a contract is pure data, with a text form). Was deferred 2026-12-23 behind the wire protocols and closed once they landed |
 | `Events` | **done** | the event bus, `src/events` — supervisor-routed, drop-and-count |
 | `Logging` | **done** | `src/log` — structured, fire-and-forget, drained per reactor turn |
 
@@ -124,7 +124,7 @@ core first: the framework *is* those libraries running in our reactor.
 
 **Everything above is done and gated except the `Database` row (what remains
 there is a reactor-side consumer and migrations) — and `Storage`, which is
-`planned` and has no `FEATURE.md` yet: it is the live item.** `Validation` is
+`planned` and has no `FEATURE.md` yet: it is the live item.** `Contract` is
 DONE (contracts, the runtime typing, decision 23; `src/validation`, 57 tests).
 The reactor already drives outbound sockets (`IOutboundCall`), so speaking
 Postgres and MySQL directly is what demonstrates it — and it is the driver
@@ -225,7 +225,7 @@ when a decision is actually made.
   protocols, TLS, the RSA exchange, the pool and the outbound call) — see
   `docs/features/Database_Wire_Protocols/`. Open on that row: a reactor-side
   consumer that drives the pool, and migrations (deferred to the framework side).
-  **`Validation` landed and closed** (2026-12-28): contracts, a library of its
+  **`Contract` landed and closed** (2026-12-28): contracts, a library of its
   own, and per decision 23 it *is* the runtime typing. **`Storage` is the next
   feature** — `planned`, with no `FEATURE.md` yet; that is the artifact to write
   next.

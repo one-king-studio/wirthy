@@ -1,9 +1,9 @@
-# Feature: Validation (contracts — the runtime schema)
+# Feature: Contract (the runtime schema of a value)
 
 **Status:** done — `src/validation/Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`
 (57 tests), the live-query bridge test in `tests/TestPgLive.pas`, `make check`
-green at 1550. See `Validation_v1.DONE.md`.
-**See:** `docs/features/Validation/Validation_v1.SPEC.md` — the design.
+green at 1550. See `Contract_v1.DONE.md`.
+**See:** `docs/features/Contract/Contract_v1.SPEC.md` — the design.
 
 ## Overview
 

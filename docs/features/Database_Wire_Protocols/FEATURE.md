@@ -206,6 +206,6 @@ negotiation and `caching_sha2_password` are more involved; doing it second
 means the pool, the await model and the byte-testable state machine are already
 proven.
 
-**The roadmap choice, restated.** Validation is deferred behind this: the wire
+**The roadmap choice, restated.** Contract is deferred behind this: the wire
 protocols are what `src/database` has been waiting for, and they are the
 capability only the reactor can show — a thing a packaged client hides.

@@ -64,7 +64,7 @@ would otherwise each have to grow into.
 - **A kind per column** — the runtime typing that avoids defining a statically
   typed record per row shape. **Decision 23: the kind is not a label — the
   contract is the type, and validation is the runtime typing.** The contract
-  library is its own (`docs/features/Validation/`); the frame *leverages* it —
+  library is its own (`docs/features/Contract/`); the frame *leverages* it —
   a column may carry a contract as **metadata**, checked only when asked.
 - **The map/reduce subset as methods**: filter, select, drop, rename, derive,
   cast, fill-null, limit, and the O(1) accumulators.
@@ -75,7 +75,7 @@ would otherwise each have to grow into.
 
 - **No schema object, no index, no query planner.** The schema-like thing — a
   contract (a typed rule set) — lives in `src/validation`, its own library
-  (`docs/features/Validation/`); a frame column may carry one as **metadata** and
+  (`docs/features/Contract/`); a frame column may carry one as **metadata** and
   nothing is checked until asked. There is no planner and no index.
 - **No expression DSL** — stages and transforms take callbacks.
 - **No join.**

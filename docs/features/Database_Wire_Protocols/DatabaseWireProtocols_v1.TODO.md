@@ -14,7 +14,7 @@ Postgres first (the regular framing), then MySQL. Each phase gates on
 
 - [x] `FEATURE.md`, `SPEC.md`, this file
 - [x] Add the row to `docs/features/FEATURES.md`
-- [x] Re-order the ROADMAP: the wire protocols before `Validation`
+- [x] Re-order the ROADMAP: the wire protocols before `Contract`
 
 ### Phase 1 — the Postgres message layer (bytes only)
 

@@ -1,4 +1,4 @@
-# Component Specification: Validation (contracts) v1
+# Component Specification: Contract v1
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
 **Status:** done — implemented in `src/validation/Wirthy.Contract.pas` and
@@ -506,7 +506,7 @@ coercion is the library's own function per format.
 - **The error list:** a caller-owned array of records with owned strings (not
   arena-managed) — a failure outlives the arena that produced the value.
 
-## Validation Rules
+## Check Rules
 
 ### Input
 
@@ -531,7 +531,7 @@ coercion is the library's own function per format.
 
 ## Error Handling
 
-**Validation errors are data** (decision 4) — `TContractError`, not an exception.
+**A failed check is data** (decision 4) — `TContractError`, not an exception.
 The one exception the library raises is a **build** mistake (a `Record` with
 duplicate field names, a `Tuple` with zero items) — a `EContract` — in the same
 spirit as `EDataFrame` on a bad column name: a programming error, not a value

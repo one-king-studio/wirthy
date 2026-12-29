@@ -1,6 +1,6 @@
-# Implementation Plan: Validation (contracts) v1 (DONE)
+# Implementation Plan: Contract v1 (DONE)
 
-**Related Specification:** `Validation_v1.SPEC.md`
+**Related Specification:** `Contract_v1.SPEC.md`
 **Related Feature:** [FEATURE.md](FEATURE.md)
 
 ## Overview
@@ -30,11 +30,11 @@ Each phase ends green on `make check`.
 
 ### Phase 0 — the artifact chain
 
-- [x] `FEATURE.md`, `Validation_v1.SPEC.md`, this TODO
-- [x] Add the `Validation` row to `docs/features/FEATURES.md` (`specced`)
+- [x] `FEATURE.md`, `Contract_v1.SPEC.md`, this TODO
+- [x] Add the `Contract` row to `docs/features/FEATURES.md` (`specced`)
 - [x] Amend `docs/features/Data_Frame/DataFrame_v1.SPEC.md` **decision 23**
       (contracts are their own library; the frame leverages them)
-- [x] Amend `ROADMAP.md` (Validation is the live item, not deferred)
+- [x] Amend `ROADMAP.md` (Contract is the live item, not deferred)
 
 ### Phase 1 — the node arena and the scalar leaves
 
