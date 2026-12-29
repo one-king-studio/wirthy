@@ -23,7 +23,7 @@ uses
   Wirthy.HttpWebSocketUpgrade, Wirthy.ServerSettings, Wirthy.ConfigStore, Wirthy.LogCore, Wirthy.LogFacade,
   Wirthy.Serializable, Wirthy.Json, Wirthy.Toml, Wirthy.Arena, Wirthy.DataFrame,
   Wirthy.CacheStore, Wirthy.CacheFill, Wirthy.AsyncBase, Wirthy.AsyncConcurrency,
-  Wirthy.DbClient, Wirthy.Contract, Wirthy.Contract.Frame;
+  Wirthy.DbClient, Wirthy.DbPool, Wirthy.Contract, Wirthy.Contract.Frame;
 
 const
   { The response path currently copies the whole body into ONE pooled buffer
@@ -36,6 +36,13 @@ const
   { /big is a response-size test: it returns exactly the number of bytes asked
     for, so the response path can be exercised past the old 16 KiB ceiling. }
   MaxBigBytes = 8 * 1024 * 1024;
+
+  { THE /pg CONNECTION POOL. 8 connections (DbPoolDefaultMaxConnections) is
+    above the 4 producer threads, so a borrow is refused only under a burst of
+    DIFFERENT keys - and a refused borrow answers 503 rather than queueing,
+    because the request is already parked on the fill gate and a second park
+    would need a second wake path. }
+  PgPoolConnections = 8;
 
 type
   { ONE streamed file, with its own descriptor and cursor.
@@ -114,6 +121,10 @@ type
     App: TDemoApp;
     Key: string;
     LeaderSlot: Integer;
+    { THE BORROWED CONNECTION ID. Borrowed on the reactor before the job is
+      scheduled, used on the worker thread, RETURNED on the reactor in Report.
+      -1 when the borrow was refused (the job is not scheduled then). }
+    ConnId: Integer;
     Body: string;
     Status: Word;
     procedure Produce;
@@ -195,6 +206,17 @@ type
     PgTtlMs: Int64;
     { HOW MANY ROWS the /pg query generates. }
     PgRows: Integer;
+    { THE CONNECTION POOL for /pg. TDbPool is REACTOR-THREAD ONLY, and that is
+      honoured: the BORROW is in RunPgProducer and the RETURN in TPgJob.Report,
+      both on the reactor thread. The worker thread only USES the connection it
+      was handed (TPgJob.ConnId) - one borrower at a time by construction.
+      MaxWaiters = 0: a bounded pool that REFUSES beats one that queues. }
+    FPgPool: TDbPool;
+    FPgClients: array of TDbClient;
+    { Why a pool client could not be opened, when that happened at boot. }
+    PgPoolNote: string;
+    { Borrowed connections, for the operator. }
+    PgBorrows: Int64;
     { HOW MANY TIMES THE PRODUCER ACTUALLY RAN - the headline number. A stampede
       gate does not make the producer faster; it makes it run fewer times, so
       this is an integer with no noise in it and /stats reports it. }
@@ -269,7 +291,19 @@ type
       contract gate plus the frame transform plus JSON - the integrated path. }
     function ActPg(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
-    procedure RunPgProducer(const AKey: string; ASlot: Integer);
+    { BUILD THE /pg CONNECTION POOL. Called from AttachReactor, so it runs on
+      the reactor thread of the worker that will use it - TDbPool's contract.
+      No connection is opened for a route that is not claimed (PgHost = ''). }
+    procedure BuildPgPool;
+    { The client config every pooled connection is opened with. }
+    function PgClientConfig: TDbClientConfig;
+    { Replace a pooled client that has gone closed: a fresh one, because
+      TDbClient.Open on an existing client does not free its previous protocol
+      object. Called from Report, so it runs on the reactor thread. }
+    procedure RepairPgClient(AConnId: Integer);
+    { Schedule the producer for a slot that ALREADY holds a borrowed
+      connection (-1 when the borrow was refused: the caller answered 503). }
+    procedure RunPgProducer(const AKey: string; ASlot, AConnId: Integer);
     { THE GATE'S WAKE: the leader's fill has landed, or expired. A waiter's
       parked slot is resumed here and answers from the store like any reader. }
     procedure OnFillWake(ASlot: Integer; AOutcome: TCacheFillOutcome;
@@ -488,6 +522,11 @@ begin
     worker still inside a producer must not outlive the app it reports to. }
   FreeAndNil(FFill);
   FreeAndNil(FProducer);
+  { THE /pg POOL AND ITS CONNECTIONS, before the container they would log to. }
+  for I := 0 to Length(FPgClients) - 1 do
+    FreeAndNil(FPgClients[I]);
+  SetLength(FPgClients, 0);
+  FreeAndNil(FPgPool);
   FreeAndNil(FContainer);
   FreeAndNil(FRouter);
   inherited;
@@ -559,10 +598,21 @@ end;
 
 function TDemoApp.ActStats(const ARequest: TRequest;
   var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+var
+  PoolFree, PoolRefusals: Integer;
 begin
   { Counts come from the lifecycle STREAM, not from hand-placed counters, so a
     zero here would mean the OnStage wiring is broken. That makes this route a
     live check on the observability path rather than decoration. }
+  PoolFree := 0;
+  PoolRefusals := 0;
+  if FPgPool <> nil then
+  begin
+    PoolFree := FPgPool.FreeCount;
+    PoolRefusals := 0;
+    if FPgPool.Refusals > 0 then
+      PoolRefusals := Integer(FPgPool.Refusals);
+  end;
   AResponse.Status := 200;
   AResponse.SetHeader('Content-Type', 'text/plain');
   AResponse.SetBodyText(
@@ -581,7 +631,14 @@ begin
     ' fills_started=' + IntToStr(FFill.Stats.FillsStarted) +
     ' waiters_joined=' + IntToStr(FFill.Stats.WaitersJoined) +
     ' waiters_answered=' + IntToStr(FFill.Stats.WaitersAnswered) +
-    ' fill_refusals=' + IntToStr(FFill.Stats.Refusals) + #10);
+    ' fill_refusals=' + IntToStr(FFill.Stats.Refusals) + #10 +
+    { THE /pg CONNECTION POOL. pg_borrows counts successful borrows (one per
+      producer), pg_pool_refusals the borrows that found no connection, so a
+      burst of different keys is visible as refusals rather than as a hang.
+      The counters are 0 when the route is not claimed - there is no pool. }
+    'pg_borrows=' + IntToStr(PgBorrows) +
+    ' pg_pool_refusals=' + IntToStr(PoolRefusals) +
+    ' pg_pool_free=' + IntToStr(PoolFree) + #10);
   Result := True;
 end;
 
@@ -814,6 +871,9 @@ begin
   { THE PRODUCER'S POOL, created on the worker that will use it. }
   if FProducer = nil then
     FProducer := TExecutorScheduler.Create(4);
+  { THE /pg CONNECTION POOL: one per worker, on the reactor thread that
+    borrows from it (TDbPool has no lock, by design). }
+  BuildPgPool;
 end;
 
 procedure TDemoApp.AttachWorkerReactor(AReactor: TReactor);
@@ -863,7 +923,6 @@ end;
   trip is ns-per-row work the contracts and the frame were priced for. }
 procedure TPgJob.Produce;
 var
-  Cfg: TDbClientConfig;
   C: TDbClient;
   Err: string;
   R: TDbResult;
@@ -884,20 +943,23 @@ var
 begin
   Status := 500;
   Body := '';
-  Cfg.Host := App.PgHost;
-  Cfg.Port := App.PgPort;
-  Cfg.User := App.PgUser;
-  Cfg.Password := App.PgPass;
-  Cfg.Database := App.PgDb;
-  Cfg.ConnectTimeoutMs := 2000;
-  Cfg.QueryTimeoutMs := 5000;
-  Cfg.UseTls := False;
-
-  C := TDbClient.Create(Cfg);
+  { THE CONNECTION IS BORROWED, NOT OPENED. The borrow happened in
+    RunPgProducer on the reactor thread (TDbPool is reactor-thread only); this
+    is the USE, which is the only part that belongs on a worker. The client is
+    already authenticated - the connect + SCRAM exchange is what the pool
+    exists to stop paying per request. }
+  if (ConnId < 0) or (ConnId >= Length(App.FPgClients)) or
+     (App.FPgClients[ConnId] = nil) then
+  begin
+    Body := 'database: no pooled connection';
+    App.FReactor.Post(Report);
+    Exit;
+  end;
+  C := App.FPgClients[ConnId];
   try
-    if not C.Open(Err) then
+    if C.Closed then
     begin
-      Body := 'database: ' + Err;
+      Body := 'database: the pooled connection is closed';
       App.FReactor.Post(Report);
       Exit;
     end;
@@ -976,13 +1038,20 @@ begin
       A.Done;
     end;
   finally
-    C.Free;
+    { NO FREE: the client belongs to the pool and is returned in Report, on
+      the reactor thread - TDbPool is reactor-thread only. }
   end;
   App.FReactor.Post(Report);
 end;
 
 procedure TPgJob.Report;
 begin
+  { RUNS ON THE REACTOR THREAD (posted), so this is where the connection goes
+    back to the pool - TDbPool is reactor-thread only. A failed exchange
+    repairs the client first: a closed or failed connection must not be handed
+    to the next borrower. }
+  if (Status <> 200) and (ConnId >= 0) then
+    App.RepairPgClient(ConnId);
   if Status = 200 then
   begin
     Inc(App.ProducerRuns);
@@ -996,10 +1065,83 @@ begin
     App.FFill.Fail(Sl(Key));
     App.FReactor.ResolveParked(LeaderSlot, 502, Body);
   end;
+  if (ConnId >= 0) and (App.FPgPool <> nil) then
+    App.FPgPool.Return(ConnId);
   Free;
 end;
 
-procedure TDemoApp.RunPgProducer(const AKey: string; ASlot: Integer);
+function TDemoApp.PgClientConfig: TDbClientConfig;
+begin
+  Result := Default(TDbClientConfig);
+  Result.Host := PgHost;
+  Result.Port := PgPort;
+  Result.User := PgUser;
+  Result.Password := PgPass;
+  Result.Database := PgDb;
+  Result.ConnectTimeoutMs := 2000;
+  Result.QueryTimeoutMs := 5000;
+  Result.UseTls := False;
+end;
+
+procedure TDemoApp.BuildPgPool;
+var
+  Cfg: TDbPoolConfig;
+  I: Integer;
+  Err: string;
+begin
+  { ONE POOL PER WORKER, on the reactor thread that will borrow from it. No
+    connection is opened for a route that is not claimed. }
+  if (FPgPool <> nil) or (PgHost = '') then
+    Exit;
+  Cfg := Default(TDbPoolConfig);
+  Cfg.MaxConnections := PgPoolConnections;
+  { NEVER QUEUE: a borrow that finds no free connection is REFUSED and the
+    request answers 503. Queueing would need a second park - the request is
+    already parked on the fill gate, and a connection wake arriving after that
+    park was resolved has nowhere to go. A refusal is the bounded answer. }
+  Cfg.MaxWaiters := 0;
+  Cfg.Wake := nil;
+  FPgPool := TDbPool.Create(Cfg);
+  SetLength(FPgClients, PgPoolConnections);
+  for I := 0 to PgPoolConnections - 1 do
+  begin
+    FPgClients[I] := TDbClient.Create(PgClientConfig);
+    if not FPgClients[I].Open(Err) then
+    begin
+      { A pool that could not open is no pool: say why, and the route answers
+        503 rather than borrowing a connection that will not work. }
+      PgPoolNote := 'database: ' + Err;
+      FPgClients[I].Free;
+      FPgClients[I] := nil;
+    end;
+  end;
+end;
+
+procedure TDemoApp.RepairPgClient(AConnId: Integer);
+var
+  Err: string;
+begin
+  { A FAILED / CLOSED CONNECTION IS REPLACED, not reopened: TDbClient.Open
+    assigns FProto without freeing a previous one, so reopening the same object
+    would leak it. A fresh client is the honest repair. Runs on the reactor
+    thread (Report). }
+  if (AConnId < 0) or (AConnId >= Length(FPgClients)) then
+    Exit;
+  if FPgClients[AConnId] <> nil then
+  begin
+    FPgClients[AConnId].Free;
+    FPgClients[AConnId] := nil;
+  end;
+  FPgClients[AConnId] := TDbClient.Create(PgClientConfig);
+  if not FPgClients[AConnId].Open(Err) then
+  begin
+    PgPoolNote := 'database: ' + Err;
+    FPgClients[AConnId].Free;
+    FPgClients[AConnId] := nil;
+  end;
+end;
+
+procedure TDemoApp.RunPgProducer(const AKey: string; ASlot, AConnId: Integer);
 var
   Job: TPgJob;
 begin
@@ -1007,6 +1149,7 @@ begin
   Job.App := Self;
   Job.Key := AKey;
   Job.LeaderSlot := ASlot;
+  Job.ConnId := AConnId;
   Job.Status := 500;
   Job.Body := '';
   FProducer.Schedule(Job.Produce, 0);
@@ -1019,6 +1162,7 @@ var
   P: Integer;
   K, V: TSlice;
   Role: TCacheFillRole;
+  ConnId: Integer;
 begin
   Key := 'pg';
   Query := SliceText(ARequest.QueryString);
@@ -1063,7 +1207,19 @@ begin
   AResponse.SetHeader('Content-Type', 'application/json');
   if FillGateOff then
   begin
-    RunPgProducer(Key, ACtx.Slot);
+    { THE BORROW IS ON THE REACTOR THREAD - TDbPool's contract. Only a caller
+      that is actually going to RUN a producer borrows; a gate waiter does
+      not. }
+    ConnId := -1;
+    if (FPgPool = nil) or (FPgPool.Borrow(ACtx.Slot, ConnId) <> poBorrowed) then
+    begin
+      AResponse.Status := 503;
+      AResponse.SetHeader('Content-Type', 'text/plain');
+      AResponse.SetBodyText('pg: the connection pool is exhausted'#10);
+      Exit(True);
+    end;
+    Inc(PgBorrows);
+    RunPgProducer(Key, ACtx.Slot, ConnId);
     AResponse.Await := True;
     Exit(True);
   end;
@@ -1071,7 +1227,20 @@ begin
   case Role of
     cfLeader:
       begin
-        RunPgProducer(Key, ACtx.Slot);
+        { ONLY THE LEADER BORROWS. A waiter is already parked on the fill. }
+        ConnId := -1;
+        if (FPgPool = nil) or (FPgPool.Borrow(ACtx.Slot, ConnId) <> poBorrowed) then
+        begin
+          { No connection: fail the fill so the waiters are released rather
+            than held for a producer that will never run. }
+          FFill.Fail(K);
+          AResponse.Status := 503;
+          AResponse.SetHeader('Content-Type', 'text/plain');
+          AResponse.SetBodyText('pg: the connection pool is exhausted'#10);
+          Exit(True);
+        end;
+        Inc(PgBorrows);
+        RunPgProducer(Key, ACtx.Slot, ConnId);
         AResponse.Await := True;
       end;
     cfWaiter:
