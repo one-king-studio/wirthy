@@ -111,5 +111,9 @@ Colocated `src/work/Wirthy.WorkPool.Test.pas`, registered in
 ## Future Considerations
 
 - In-flight cancellation (a job already running cannot be stopped).
-- A per-pool `WakeFd` — the unit currently keeps one `eventfd` per process
-  (`GEventfdReady`), which is the documented single-pool ceiling.
+
+**Corrected 2026-12-29.** This section used to claim the unit kept one `eventfd`
+per process (`GEventfdReady`) — a "single-pool ceiling". That was wrong on both
+counts: `eventfd()` returns a fresh descriptor per call and the unit has always
+stored it per instance (`FWakeFd`). Verified: two pools get distinct fds (3 and
+4). The dead global is gone; `WakeFd` is per pool, as it should be.

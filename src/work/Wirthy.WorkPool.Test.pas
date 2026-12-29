@@ -44,6 +44,11 @@ type
       no inner guard, so an exception used to leave the worker thread and kill
       it - one dead worker of four silently quarters the offload capacity. }
     procedure ARaisingJobIsAnsweredAndTheWorkerSurvives;
+    { THE WAKEUP DESCRIPTOR IS PER POOL. A comment in the unit claimed one
+      eventfd per process was the design; eventfd() returns a fresh fd per call
+      and the pool has always stored it per instance. A shared one would let two
+      pools drain each other's wakeups. }
+    procedure EachPoolHasItsOwnWakeDescriptor;
   end;
 
 implementation
@@ -170,6 +175,27 @@ begin
     AssertEquals('and it is the good job', 200, Out_.Status);
   finally
     Pool.Free;
+  end;
+end;
+
+procedure TWorkPoolTest.EachPoolHasItsOwnWakeDescriptor;
+var
+  A, B: TWorkPool;
+begin
+  { TWO POOLS, TWO DESCRIPTORS. A shared eventfd would let one pool's
+    DrainWake swallow the other's completion signal - and a comment in the unit
+    claimed the single descriptor was by design. It never was: eventfd()
+    returns a fresh fd per call. }
+  A := TWorkPool.Create(1);
+  B := TWorkPool.Create(1);
+  try
+    AssertTrue('A has a wake fd', A.WakeFd >= 0);
+    AssertTrue('B has a wake fd', B.WakeFd >= 0);
+    AssertTrue('and they are distinct (A=' + IntToStr(A.WakeFd) +
+      ', B=' + IntToStr(B.WakeFd) + ')', A.WakeFd <> B.WakeFd);
+  finally
+    B.Free;
+    A.Free;
   end;
 end;
 

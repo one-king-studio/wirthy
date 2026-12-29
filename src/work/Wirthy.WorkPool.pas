@@ -181,13 +181,13 @@ function DeriveFromFile(const APath: string; const ADirect: Boolean;
 
 implementation
 
-var
-  { One eventfd per pool would be cleaner, but the syscall signature takes an
-    initial value and flags only - no per-instance identity - and one pool per
-    process is the design. Declared as a direct libc external because FPC binds
-    only the syscall NUMBERS, not the function. }
-  GEventfdReady: Boolean = False;
+{ Declared as a direct libc external because FPC binds only the syscall NUMBERS,
+  not the function.
 
+  THE EVENTFD IS PER POOL. A comment here used to claim one per process was the
+  design and that the syscall had "no per-instance identity" - both are wrong:
+  eventfd() returns a fresh descriptor on every call, and this unit has always
+  stored it per instance (FWakeFd). Verified: two pools get distinct fds. }
 function eventfd(initval: cuint; flags: cint): cint; cdecl; external 'c' name 'eventfd';
 
 const
@@ -461,8 +461,7 @@ begin
   FDirect := False;
 
   FWakeFd := eventfd(0, EFD_NONBLOCK or EFD_CLOEXEC);
-  GEventfdReady := FWakeFd >= 0;
-  if not GEventfdReady then
+  if FWakeFd < 0 then
     raise Exception.CreateFmt('eventfd failed: errno %d', [fpgeterrno]);
 
   { Async Core's pool, so the framework's own concurrency primitive is the one
