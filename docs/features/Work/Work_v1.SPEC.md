@@ -24,6 +24,7 @@ HTTP server submits to it without reaching into `src/server`.
 | 7 | **A raised exception answers the slot, never kills the worker** | Both the generic job path and the file path are guarded; the outcome is status 500 with the message |
 | 8 | **Each item gets its own service scope** (when a container is set) | A worker thread cannot see request state, and nothing request-scoped may cross that boundary |
 | 9 | **Destroy frees what never ran** | The executor holds only a method pointer, so an item it never ran is the pool's to free — with the `TWorkJob` it owns |
+| 10 | **One `fpRead` call in the O_DIRECT loop** | The `if UseDirect` branches were byte-identical: alignment is what O_DIRECT needs, not a different call |
 
 ## Contracts
 

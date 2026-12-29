@@ -120,6 +120,7 @@ hanging test), so the assertion surface is the fork-free seams.
 | 1 | `Destroy` closed the shared listener and the reap pipe but **not the bus pairs** — a supervisor created and freed leaked 2 fds per worker | close both `FBusSuperEnd` and `FBusWorkerEnd` |
 | 2 | The child's comment said "close both ends" but only the **read** end was closed — every worker inherited an open writer on the supervisor's pipe | close `FReapPipeWrite` in the child |
 | 3 | `GReapPipeWrite` was a process global that **any** instance's `Destroy` closed, so with two supervisors alive the first free closed the second's pipe | a per-instance `FReapPipeWrite`; the global is disarmed only if it still points at the descriptor being closed |
+| 4 | `OnlineCpus` counted `processor` lines in `/proc/cpuinfo` — the file does not exist on macOS, so `--workers auto` silently became **one worker** there | use the RTL's `GetCPUCount`, which is already per-platform (sysconf / sysctl); `OnlineCpus` and `ResolveWorkerCount` now have tests |
 
 ## Future Considerations
 
