@@ -98,6 +98,7 @@ The pieces an application assembles.
 | `Logging` | `done` | [FEATURE](Logging/FEATURE.md) · [SPEC](Logging/Logging_v1.SPEC.md) · [DONE](Logging/Logging_v1.DONE.md) — the logging service and the `TLog` facade: `Log.Info(...)` from anywhere via the global container, wired once at boot, plus `TServiceContainer.Current`. The library half is `Log_Core`. |
 | `Auth` | `specced` | [FEATURE](Auth/FEATURE.md) · [SPEC](Auth/Auth_v1.SPEC.md) — **one authentication layer** for the API, a stateless **MCP** endpoint and the **WebSocket** upgrade: one bearer guard (the middleware link covers `/ws` too), a per-request principal, a 401 with `WWW-Authenticate`. Closed by default. No code yet. |
 | `OAuth` | `specced` | [FEATURE](OAuth/FEATURE.md) · [SPEC](OAuth/OAuth_v1.SPEC.md) — an OAuth 2.1 authorization server adequate for **MCP**: RFC 8414/9728 discovery, RFC 7591 dynamic registration, PKCE (S256), RFC 8707 resource indicators, ES256 JWT access tokens, rotating refresh tokens. No code yet. |
+| `Mcp` | `specced` | [FEATURE](Mcp/FEATURE.md) · [SPEC](Mcp/Mcp_v1.SPEC.md) — a **stateless** MCP server over Streamable HTTP: one POST endpoint speaking JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`), 202 for a notification, 405 for GET/DELETE, Origin validation, and the **same Auth middleware** as the API and WebSocket (401 + `WWW-Authenticate` `resource_metadata`, `aud` check). No code yet. |
 
 ## Retired
 
