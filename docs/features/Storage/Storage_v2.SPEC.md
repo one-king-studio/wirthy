@@ -167,6 +167,8 @@ type
     the whole negotiation mechanism (decision 1). }
   IStorageList = interface
     ['{C4E7A2B3-1D58-4A69-9F03-7B2E6D1C8A44}']
+    { KEYS, not bare names - the same thing Glob returns, so a caller can hand
+      an element straight back to ReadAll without re-attaching the prefix. }
     function List(const APrefix: string; out AKeys: TStringArray;
       out AError: string): Boolean;
     { A glob over keys. The pattern language is the driver's, bounded and

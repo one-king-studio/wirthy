@@ -48,6 +48,26 @@ type
     procedure CapabilitiesMatchTheDriver;
   end;
 
+type
+  TSqliteStorageTest = class(TTestCase)
+  private
+    FPath: string;
+    FS: IStorage;
+    procedure RemoveDb;
+  protected
+    procedure SetUp; override;
+    procedure TearDown; override;
+  published
+    procedure ASqliteRoundTrip;
+    procedure ASqliteGlob;
+    procedure ASqliteStatMetadata;
+    procedure ASqliteAbortLeavesThePriorBytes;
+    procedure ASqliteAppendRoundTripsNulBytes;
+    procedure ASqliteBlobReadsInChunks;
+    procedure ASqliteMissingKeyIsAValue;
+  end;
+
+
 implementation
 
 procedure TStorageTest.RemoveTree(const APath: string);
@@ -344,9 +364,11 @@ begin
   L := AsList(FS);
   AssertTrue('the driver lists', L <> nil);
   AssertTrue('list', L.List('d', Keys, Err));
-  AssertEquals('two names', 2, Length(Keys));
-  AssertEquals('sorted first', 'a.txt', Keys[0]);
-  AssertEquals('sorted second', 'b.txt', Keys[1]);
+  AssertEquals('two keys', 2, Length(Keys));
+  { KEYS, not bare names: List(APrefix) returns AKeys, so a caller can hand one
+    straight back to ReadAll. A bare name would need the prefix re-attached. }
+  AssertEquals('sorted first', 'd/a.txt', Keys[0]);
+  AssertEquals('sorted second', 'd/b.txt', Keys[1]);
 end;
 
 procedure TStorageTest.GlobMatchesKeys;
@@ -407,7 +429,183 @@ begin
   AssertTrue('no search claim', not (scSearch in C));
 end;
 
+{ ==========================================================================
+  THE SQLITE DRIVER: one temp file is the store, the same contract as the
+  local one. The four the TODO names, plus APPEND WITH NUL BYTES - the probe
+  that decided the append implementation (SQLite's `||` truncates a BLOB at its
+  first NUL, so Append is a read-concat-write). }
+
+
+procedure TSqliteStorageTest.SetUp;
+begin
+  FPath := IncludeTrailingPathDelimiter(GetTempDir(False)) +
+    'wirthy-storage-' + IntToStr(GetProcessID) + '-' +
+    IntToStr(Random(1000000)) + '.db';
+  FS := SqliteStorage(FPath);
+end;
+
+procedure TSqliteStorageTest.RemoveDb;
+begin
+  if FPath = '' then
+    Exit;
+  DeleteFile(FPath);
+  DeleteFile(FPath + '-wal');
+  DeleteFile(FPath + '-shm');
+  DeleteFile(FPath + '-journal');
+  FPath := '';
+end;
+
+procedure TSqliteStorageTest.TearDown;
+begin
+  FS := nil;
+  RemoveDb;
+end;
+
+procedure TSqliteStorageTest.ASqliteRoundTrip;
+var
+  Err, Data: string;
+  Sz: Int64;
+begin
+  AssertTrue('write', FS.WriteAll('a.txt', 'hello', 0, Err));
+  AssertTrue('exists', FS.Exists('a.txt'));
+  AssertTrue('read', FS.ReadAll('a.txt', Data, Err));
+  AssertEquals('the bytes come back', 'hello', Data);
+  AssertTrue('size', FS.SizeOf('a.txt', Sz, Err));
+  AssertEquals('the size is 5', Int64(5), Sz);
+end;
+
+procedure TSqliteStorageTest.ASqliteGlob;
+var
+  Err: string;
+  Keys: TStringArray;
+  L: IStorageList;
+begin
+  AssertTrue('w1', FS.WriteAll('g/a.txt', '1', 0, Err));
+  AssertTrue('w2', FS.WriteAll('g/a.bin', '2', 0, Err));
+  AssertTrue('the driver globs', Supports(FS, IStorageList, L));
+  AssertTrue('glob', L.Glob('g/*.txt', Keys, Err));
+  AssertEquals('one match', 1, Length(Keys));
+  AssertEquals('the txt key', 'g/a.txt', Keys[0]);
+  AssertTrue('list', L.List('g', Keys, Err));
+  AssertEquals('two keys', 2, Length(Keys));
+  AssertEquals('sorted first', 'g/a.bin', Keys[0]);
+  AssertEquals('sorted second', 'g/a.txt', Keys[1]);
+end;
+
+procedure TSqliteStorageTest.ASqliteStatMetadata;
+var
+  Err: string;
+  M: TStorageMeta;
+  SM: IStorageMeta;
+begin
+  AssertTrue('write', FS.WriteAll('page.html', '<html>', 0, Err));
+  AssertTrue('the driver stats', Supports(FS, IStorageMeta, SM));
+  AssertTrue('stat', SM.Stat('page.html', M, Err));
+  AssertEquals('the size is reported', Int64(6), M.Size);
+  AssertEquals('the mode is reported', Cardinal(StorageDefaultMode), M.Mode);
+  AssertEquals('no content type was stored', '', M.ContentType);
+  AssertTrue('and an mtime was recorded', M.MtimeMs > 0);
+end;
+
+procedure TSqliteStorageTest.ASqliteAbortLeavesThePriorBytes;
+var
+  Err, Data: string;
+  W: TBlobWriter;
+  B: TBytes;
+begin
+  AssertTrue('first write', FS.WriteAll('s.txt', 'hello', 0, Err));
+  SetLength(B, 5);
+  Move('bye!!'[1], B[0], 5);
+  W := FS.OpenWrite('s.txt', 0);
+  try
+    AssertTrue('write', W.Write(@B[0], 5, Err));
+    W.Abort;
+  finally
+    W.Free;
+  end;
+  AssertTrue('read after abort', FS.ReadAll('s.txt', Data, Err));
+  AssertEquals('abort leaves the prior bytes', 'hello', Data);
+
+  W := FS.OpenWrite('s.txt', 0);
+  try
+    AssertTrue('write', W.Write(@B[0], 5, Err));
+    AssertTrue('commit', W.Commit(Err));
+  finally
+    W.Free;
+  end;
+  AssertTrue('read after commit', FS.ReadAll('s.txt', Data, Err));
+  AssertEquals('commit replaced the bytes', 'bye!!', Data);
+end;
+
+procedure TSqliteStorageTest.ASqliteAppendRoundTripsNulBytes;
+var
+  Err, Data, Chunk: string;
+begin
+  { FOUR BYTES INCLUDING TWO NULS: the reason Append is not `data || ?` — that
+    truncated at the first NUL when it was probed. }
+  Chunk := #1#0#2#0;
+  AssertTrue('append 1', FS.Append('bin.dat', Chunk, Err));
+  AssertTrue('append 2', FS.Append('bin.dat', Chunk, Err));
+  AssertTrue('read', FS.ReadAll('bin.dat', Data, Err));
+  AssertEquals('8 bytes, NULs intact', 8, Length(Data));
+  AssertTrue('the same 8 bytes', Data = Chunk + Chunk);
+end;
+
+procedure TSqliteStorageTest.ASqliteBlobReadsInChunks;
+var
+  Err, Whole, Assembled: string;
+  I: Integer;
+  B: TBlob;
+  Buf: array[0..99] of Byte;
+  N: Integer;
+  St: TBlobState;
+begin
+  SetLength(Whole, 1000);
+  for I := 1 to Length(Whole) do
+    Whole[I] := Chr(65 + (I mod 26));
+  AssertTrue('write', FS.WriteAll('big.bin', Whole, 0, Err));
+  B := FS.OpenBlob('big.bin');
+  AssertTrue('a blob', B <> nil);
+  try
+    Assembled := '';
+    repeat
+      St := B.Produce(@Buf[0], SizeOf(Buf), N);
+      AssertTrue('never more than the buffer', N <= SizeOf(Buf));
+      if N > 0 then
+      begin
+        SetLength(Assembled, Length(Assembled) + N);
+        Move(Buf[0], Assembled[Length(Assembled) - N + 1], N);
+      end;
+    until St <> sbMore;
+    AssertEquals('the pull ended cleanly', Ord(sbDone), Ord(St));
+    AssertTrue('content matches', Assembled = Whole);
+  finally
+    B.Free;
+  end;
+end;
+
+procedure TSqliteStorageTest.ASqliteMissingKeyIsAValue;
+var
+  Err, Data: string;
+  B: TBlob;
+  Buf: array[0..63] of Byte;
+  N: Integer;
+begin
+  AssertFalse('ReadAll of a missing key', FS.ReadAll('nope.txt', Data, Err));
+  AssertTrue('with a reason naming the key', Pos('nope.txt', Err) > 0);
+  B := FS.OpenBlob('nope.txt');
+  AssertTrue('a handle is returned', B <> nil);
+  try
+    AssertEquals('the first Produce fails', Ord(sbError),
+      Ord(B.Produce(@Buf[0], 64, N)));
+    AssertTrue('and the reason names the key', Pos('nope.txt', B.Error) > 0);
+  finally
+    B.Free;
+  end;
+end;
+
 initialization
   RegisterTest(TStorageTest);
+  RegisterTest(TSqliteStorageTest);
 
 end.

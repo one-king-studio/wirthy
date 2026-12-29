@@ -158,6 +158,9 @@ function StorageRefuseKey(const AKey: string): string;
 
 implementation
 
+uses
+  ctypes, SyncObjs, Wirthy.Sqlite;
+
 const
   LocalCapabilities: TStorageCapabilities = [
     scRead, scWrite, scStreamWrite, scList, scGlob, scMetadata,
@@ -989,13 +992,16 @@ end;
 function TLocalStorage.List(const APrefix: string; out AKeys: TStringArray;
   out AError: string): Boolean;
 var
-  Path: string;
+  Path, Pref: string;
   R: TSearchRec;
 begin
   Result := False;
   AKeys := nil;
   AError := '';
-  if not ResolveKey(APrefix, Path, AError) then
+  Pref := APrefix;
+  while (Length(Pref) > 0) and (Pref[Length(Pref)] = '/') do
+    Pref := Copy(Pref, 1, Length(Pref) - 1);
+  if not ResolveKey(Pref, Path, AError) then
     Exit;
   if not DirectoryExists(Path) then
   begin
@@ -1010,7 +1016,12 @@ begin
         if (R.Name <> '.') and (R.Name <> '..') then
         begin
           SetLength(AKeys, Length(AKeys) + 1);
-          AKeys[Length(AKeys) - 1] := R.Name;
+          { KEYS, not bare names: the contract's List(APrefix) returns AKeys, so
+            a caller can hand one straight back to ReadAll. }
+          if Pref = '' then
+            AKeys[Length(AKeys) - 1] := R.Name
+          else
+            AKeys[Length(AKeys) - 1] := Pref + '/' + R.Name;
         end;
       until FindNext(R) <> 0;
     finally
@@ -1173,6 +1184,870 @@ begin
     FLocks.Delete(I);
 end;
 
+{ ---- the SQLite driver ----
+  One file is the store. The table is sqlar-shaped: `files(path PK, data, size,
+  mtime_ms, mode, is_dir, content_type)`. Listing, glob and metadata are SQL; a
+  directory is a convention ROW (is_dir = 1), which is what a driver with no
+  hierarchy can offer.
+
+  APPEND IS A READ-CONCAT-WRITE, NOT `data || ?`. Verified with a probe:
+  SQLite's `||` TRUNCATES A BLOB AT ITS FIRST NUL - four zero bytes became a
+  one-byte text value. A storage driver must round-trip arbitrary bytes, so
+  Append reads the row under the write lock, concatenates in memory and writes
+  it back.
+
+  ONE SERIALIZED WRITER: a critical section around every write, the shape
+  Wirthy.SqliteDb uses. One connection serves both reads and writes here (a
+  driver is blocking by contract, so there is no concurrency to pool for). }
+
+const
+  SqliteCapabilities: TStorageCapabilities = [
+    scRead, scWrite, scStreamWrite, scList, scGlob, scMetadata,
+    scDirectories, scRename, scAtomicRename, scAtomicWrite, scAppend, scLock];
+
+  SqliteSchema =
+    'CREATE TABLE IF NOT EXISTS files (' +
+    ' path TEXT PRIMARY KEY,' +
+    ' data BLOB NOT NULL,' +
+    ' size INTEGER NOT NULL,' +
+    ' mtime_ms INTEGER NOT NULL,' +
+    ' mode INTEGER NOT NULL,' +
+    ' is_dir INTEGER NOT NULL,' +
+    ' content_type TEXT NOT NULL)';
+
+function SqliteErrText(ADb: Psqlite3): string;
+begin
+  Result := string(AnsiString(sqlite3_errmsg(ADb)));
+end;
+
+procedure SqliteBindText(ASt: Psqlite3_stmt; AIdx: cint; const AText: string);
+var
+  U: AnsiString;
+begin
+  U := AnsiString(AText);
+  if Length(U) = 0 then
+    sqlite3_bind_text(ASt, AIdx, PAnsiChar(''), 0, SQLiteTransient)
+  else
+    sqlite3_bind_text(ASt, AIdx, @U[1], Length(U), SQLiteTransient);
+end;
+
+procedure SqliteBindBlob(ASt: Psqlite3_stmt; AIdx: cint; const AData: string);
+begin
+  if Length(AData) = 0 then
+    sqlite3_bind_blob(ASt, AIdx, nil, 0, SQLiteTransient)
+  else
+    sqlite3_bind_blob(ASt, AIdx, @AData[1], Length(AData), SQLiteTransient);
+end;
+
+{ sqlite3_column_blob returns a TEXT column's bytes too, so this reads any
+  string-shaped column without binding sqlite3_column_text (the binding does
+  not declare it). }
+function SqliteColumnText(ASt: Psqlite3_stmt; AIdx: cint): string;
+var
+  P: PByte;
+  N: cint;
+begin
+  Result := '';
+  N := sqlite3_column_bytes(ASt, AIdx);
+  if N <= 0 then
+    Exit;
+  P := sqlite3_column_blob(ASt, AIdx);
+  if P = nil then
+    Exit;
+  SetLength(Result, N);
+  Move(P^, Result[1], N);
+end;
+
+function SqliteColumnBlob(ASt: Psqlite3_stmt; AIdx: cint): string;
+var
+  P: PByte;
+  N: cint;
+begin
+  Result := '';
+  N := sqlite3_column_bytes(ASt, AIdx);
+  if N <= 0 then
+    Exit;
+  P := sqlite3_column_blob(ASt, AIdx);
+  if P = nil then
+    Exit;
+  SetLength(Result, N);
+  Move(P^, Result[1], N);
+end;
+
+{ Wall-clock milliseconds for the mtime column: a row must keep its meaning
+  across processes, and GetTickCount64 is not a wall clock. The same conversion
+  Wirthy.LogCore does, so there is no DateUtils dependency for one sum. }
+function SqliteNowMs: Int64;
+var
+  D: TDateTime;
+begin
+  D := LocalTimeToUniversal(Now);
+  Result := Round((D - 25569.0) * 86400000.0);
+end;
+
+type
+  { ONE BLOB over a row. SQLite holds the value in memory anyway, so the whole
+    value is read at open and Produce pulls from it in the caller's chunks. }
+  TSqliteBlob = class(TBlob)
+  private
+    FData: string;
+    FPos: Integer;
+    FKey: string;
+    FMissing: Boolean;
+    FError: string;
+  public
+    constructor Create(const AKey, AData: string; AMissing: Boolean);
+    function Size(out ALength: Int64): Boolean; override;
+    function Produce(ABuf: PByte; AMax: Integer;
+      out AWritten: Integer): TBlobState; override;
+    function Error: string; override;
+    procedure Close; override;
+  end;
+
+constructor TSqliteBlob.Create(const AKey, AData: string; AMissing: Boolean);
+begin
+  inherited Create;
+  FKey := AKey;
+  FData := AData;
+  FPos := 1;
+  FMissing := AMissing;
+  FError := '';
+end;
+
+function TSqliteBlob.Size(out ALength: Int64): Boolean;
+begin
+  if FMissing then
+  begin
+    ALength := 0;
+    Exit(False);
+  end;
+  ALength := Length(FData);
+  Result := True;
+end;
+
+function TSqliteBlob.Produce(ABuf: PByte; AMax: Integer;
+  out AWritten: Integer): TBlobState;
+var
+  N: Integer;
+begin
+  AWritten := 0;
+  if FMissing then
+  begin
+    FError := ErrNoFile(FKey);
+    Exit(sbError);
+  end;
+  if AMax <= 0 then
+    Exit(sbMore);
+  if FPos > Length(FData) then
+    Exit(sbDone);
+  N := Length(FData) - FPos + 1;
+  if N > AMax then
+    N := AMax;
+  Move(FData[FPos], ABuf^, N);
+  Inc(FPos, N);
+  AWritten := N;
+  if FPos > Length(FData) then
+    Result := sbDone
+  else
+    Result := sbMore;
+end;
+
+function TSqliteBlob.Error: string;
+begin
+  Result := FError;
+end;
+
+procedure TSqliteBlob.Close;
+begin
+  { The bytes are already in FData; nothing to release. }
+end;
+
+type
+  { ONE STREAMED WRITE. Bytes accumulate and Commit is one atomic INSERT; Abort
+    drops them, so the previous bytes are untouched by construction. }
+  TSqliteWriter = class(TBlobWriter)
+  private
+    FStore: IStorage;
+    FKey: string;
+    FMode: Cardinal;
+    FData: string;
+    FDone: Boolean;
+  public
+    constructor Create(const AStore: IStorage; const AKey: string;
+      AMode: Cardinal);
+    function Write(const ABuf: PByte; ALen: Integer;
+      out AError: string): Boolean; override;
+    function Commit(out AError: string): Boolean; override;
+    procedure Abort; override;
+  end;
+
+constructor TSqliteWriter.Create(const AStore: IStorage; const AKey: string;
+  AMode: Cardinal);
+begin
+  inherited Create;
+  FStore := AStore;
+  FKey := AKey;
+  FMode := AMode;
+  FData := '';
+  FDone := False;
+end;
+
+function TSqliteWriter.Write(const ABuf: PByte; ALen: Integer;
+  out AError: string): Boolean;
+var
+  Old: Integer;
+begin
+  AError := '';
+  if FDone then
+  begin
+    AError := 'writer is already finished: ' + FKey;
+    Exit(False);
+  end;
+  if ALen <= 0 then
+    Exit(True);
+  Old := Length(FData);
+  SetLength(FData, Old + ALen);
+  Move(ABuf^, FData[Old + 1], ALen);
+  Result := True;
+end;
+
+function TSqliteWriter.Commit(out AError: string): Boolean;
+begin
+  AError := '';
+  if FDone then
+  begin
+    AError := 'writer is already finished: ' + FKey;
+    Exit(False);
+  end;
+  FDone := True;
+  Result := FStore.WriteAll(FKey, FData, FMode, AError);
+end;
+
+procedure TSqliteWriter.Abort;
+begin
+  FDone := True;
+  FData := '';
+end;
+
+type
+  TSqliteStorage = class(TInterfacedObject, IStorage, IStorageList,
+    IStorageMeta, IStorageLock)
+  private
+    FPath: string;
+    FDb: Psqlite3;
+    FLock: TCriticalSection;
+    FLocks: TStringList;
+    function AllKeys: TStringArray;
+  public
+    constructor Create(const APath: string);
+    destructor Destroy; override;
+    { IStorage }
+    function Capabilities: TStorageCapabilities;
+    function Refuse(const AKey: string): string;
+    function Exists(const AKey: string): Boolean;
+    function SizeOf(const AKey: string; out ASize: Int64;
+      out AError: string): Boolean;
+    function ReadAll(const AKey: string; out AData: string;
+      out AError: string): Boolean;
+    function OpenBlob(const AKey: string): TBlob;
+    function OpenWrite(const AKey: string; AMode: Cardinal): TBlobWriter;
+    function WriteAll(const AKey, AData: string; AMode: Cardinal;
+      out AError: string): Boolean;
+    function Delete(const AKey: string; out AError: string): Boolean;
+    function Rename(const AFrom, ATo: string; out AError: string): Boolean;
+    function EnsureDirectory(const AKey: string; out AError: string): Boolean;
+    function Append(const AKey, AData: string; out AError: string): Boolean;
+    { IStorageList }
+    function List(const APrefix: string; out AKeys: TStringArray;
+      out AError: string): Boolean;
+    function Glob(const APattern: string; out AKeys: TStringArray;
+      out AError: string): Boolean;
+    { IStorageMeta }
+    function Stat(const AKey: string; out AMeta: TStorageMeta;
+      out AError: string): Boolean;
+    { IStorageLock }
+    function Acquire(const AKey: string; AWaitMs: Integer;
+      out AError: string): Boolean;
+    procedure Release(const AKey: string);
+  end;
+
+constructor TSqliteStorage.Create(const APath: string);
+var
+  Rc: cint;
+  P: PAnsiChar;
+begin
+  inherited Create;
+  if APath = '' then
+    raise EStorageError.Create('SqliteStorage: a path is required');
+  FPath := APath;
+  FDb := nil;
+  Rc := sqlite3_open(PAnsiChar(AnsiString(FPath)), @FDb);
+  if Rc <> SQLITE_OK then
+  begin
+    if FDb <> nil then
+      sqlite3_close(FDb);
+    FDb := nil;
+    raise EStorageError.CreateFmt('SqliteStorage: cannot open %s (rc %d)',
+      [FPath, Rc]);
+  end;
+  sqlite3_busy_timeout(FDb, 5000);
+  Rc := sqlite3_exec(FDb, PAnsiChar(AnsiString(SqliteSchema)), nil, nil, @P);
+  if Rc <> SQLITE_OK then
+    raise EStorageError.Create('SqliteStorage: cannot create the schema: ' +
+      SqliteErrText(FDb));
+  FLock := TCriticalSection.Create;
+  FLocks := TStringList.Create;
+  FLocks.CaseSensitive := True;
+  FLocks.Sorted := True;
+end;
+
+destructor TSqliteStorage.Destroy;
+begin
+  FLocks.Free;
+  FLock.Free;
+  if FDb <> nil then
+  begin
+    sqlite3_close(FDb);
+    FDb := nil;
+  end;
+  inherited Destroy;
+end;
+
+function TSqliteStorage.Capabilities: TStorageCapabilities;
+begin
+  Result := SqliteCapabilities;
+end;
+
+function TSqliteStorage.Refuse(const AKey: string): string;
+begin
+  Result := StorageRefuseKey(AKey);
+end;
+
+function TSqliteStorage.Exists(const AKey: string): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  Result := False;
+  if Refuse(AKey) <> '' then
+    Exit;
+  Rc := sqlite3_prepare_v2(FDb,
+    'SELECT 1 FROM files WHERE path = ? AND is_dir = 0', -1, @St, nil);
+  if Rc <> SQLITE_OK then
+    Exit;
+  try
+    SqliteBindText(St, 1, AKey);
+    Result := sqlite3_step(St) = SQLITE_ROW;
+  finally
+    sqlite3_finalize(St);
+  end;
+end;
+
+function TSqliteStorage.SizeOf(const AKey: string; out ASize: Int64;
+  out AError: string): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  ASize := 0;
+  AError := StorageRefuseKey(AKey);
+  if AError <> '' then
+    Exit(False);
+  Rc := sqlite3_prepare_v2(FDb,
+    'SELECT size FROM files WHERE path = ? AND is_dir = 0', -1, @St, nil);
+  if Rc <> SQLITE_OK then
+  begin
+    AError := 'sqlite: ' + SqliteErrText(FDb);
+    Exit(False);
+  end;
+  try
+    SqliteBindText(St, 1, AKey);
+    if sqlite3_step(St) = SQLITE_ROW then
+    begin
+      ASize := sqlite3_column_int64(St, 0);
+      Exit(True);
+    end;
+    AError := ErrNoFile(AKey);
+  finally
+    sqlite3_finalize(St);
+  end;
+end;
+
+function TSqliteStorage.ReadAll(const AKey: string; out AData: string;
+  out AError: string): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+  Sz: Int64;
+begin
+  Result := False;
+  AData := '';
+  AError := StorageRefuseKey(AKey);
+  if AError <> '' then
+    Exit;
+  { THE CAP FIRST: the size is a column, so an over-cap row is refused without
+    reading a byte into memory (decision 5). }
+  if not SizeOf(AKey, Sz, AError) then
+    Exit;
+  if Sz > StorageMaxReadBytes then
+  begin
+    AError := 'file is ' + IntToStr(Sz) + ' bytes, over the ' +
+      IntToStr(StorageMaxReadBytes) + ' byte read limit';
+    Exit;
+  end;
+  Rc := sqlite3_prepare_v2(FDb,
+    'SELECT data FROM files WHERE path = ? AND is_dir = 0', -1, @St, nil);
+  if Rc <> SQLITE_OK then
+  begin
+    AError := 'sqlite: ' + SqliteErrText(FDb);
+    Exit;
+  end;
+  try
+    SqliteBindText(St, 1, AKey);
+    if sqlite3_step(St) <> SQLITE_ROW then
+    begin
+      AError := ErrNoFile(AKey);
+      Exit;
+    end;
+    AData := SqliteColumnBlob(St, 0);
+    Result := True;
+  finally
+    sqlite3_finalize(St);
+  end;
+end;
+
+function TSqliteStorage.OpenBlob(const AKey: string): TBlob;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  Result := nil;
+  if Refuse(AKey) <> '' then
+    Exit;
+  Rc := sqlite3_prepare_v2(FDb,
+    'SELECT data FROM files WHERE path = ? AND is_dir = 0', -1, @St, nil);
+  if Rc <> SQLITE_OK then
+    raise EStorageError.Create('SqliteStorage: OpenBlob: ' + SqliteErrText(FDb));
+  try
+    SqliteBindText(St, 1, AKey);
+    if sqlite3_step(St) = SQLITE_ROW then
+      Result := TSqliteBlob.Create(AKey, SqliteColumnBlob(St, 0), False)
+    else
+      { A MISSING KEY IS NOT AN ERROR HERE: the blob answers on the first
+        Produce (decision 20), the same as the local driver. }
+      Result := TSqliteBlob.Create(AKey, '', True);
+  finally
+    sqlite3_finalize(St);
+  end;
+end;
+
+function TSqliteStorage.OpenWrite(const AKey: string;
+  AMode: Cardinal): TBlobWriter;
+begin
+  Result := nil;
+  if Refuse(AKey) <> '' then
+    Exit;
+  Result := TSqliteWriter.Create(Self as IStorage, AKey, AMode);
+end;
+
+function TSqliteStorage.WriteAll(const AKey, AData: string;
+  AMode: Cardinal; out AError: string): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+  Mode: Cardinal;
+begin
+  Result := False;
+  AError := StorageRefuseKey(AKey);
+  if AError <> '' then
+    Exit;
+  FLock.Acquire;
+  try
+    { The mode is honoured at CREATE only (decision 21): an existing row keeps
+      the mode it already had. }
+    Mode := AMode;
+    Rc := sqlite3_prepare_v2(FDb,
+      'SELECT mode FROM files WHERE path = ? AND is_dir = 0', -1, @St, nil);
+    if Rc = SQLITE_OK then
+    begin
+      try
+        SqliteBindText(St, 1, AKey);
+        if sqlite3_step(St) = SQLITE_ROW then
+          Mode := Cardinal(sqlite3_column_int64(St, 0));
+      finally
+        sqlite3_finalize(St);
+      end;
+    end;
+    if Mode = 0 then
+      Mode := StorageDefaultMode;
+
+    Rc := sqlite3_prepare_v2(FDb,
+      'INSERT INTO files (path, data, size, mtime_ms, mode, is_dir, content_type)' +
+      ' VALUES (?, ?, ?, ?, ?, 0, '''')' +
+      ' ON CONFLICT(path) DO UPDATE SET' +
+      ' data = excluded.data, size = excluded.size,' +
+      ' mtime_ms = excluded.mtime_ms', -1, @St, nil);
+    if Rc <> SQLITE_OK then
+    begin
+      AError := 'sqlite: ' + SqliteErrText(FDb);
+      Exit;
+    end;
+    try
+      SqliteBindText(St, 1, AKey);
+      SqliteBindBlob(St, 2, AData);
+      sqlite3_bind_int64(St, 3, Length(AData));
+      sqlite3_bind_int64(St, 4, SqliteNowMs);
+      sqlite3_bind_int64(St, 5, Mode);
+      if sqlite3_step(St) <> SQLITE_DONE then
+      begin
+        AError := 'write failed: ' + AKey + ' (' + SqliteErrText(FDb) + ')';
+        Exit;
+      end;
+    finally
+      sqlite3_finalize(St);
+    end;
+    Result := True;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TSqliteStorage.Append(const AKey, AData: string;
+  out AError: string): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+  Old, Combined: string;
+  Mode: Cardinal;
+begin
+  Result := False;
+  AError := StorageRefuseKey(AKey);
+  if AError <> '' then
+    Exit;
+  FLock.Acquire;
+  try
+    { READ-CONCAT-WRITE, NOT `data || ?`: SQLite's || truncates a BLOB at its
+      first NUL (verified with a probe). A storage driver round-trips bytes. }
+    Old := '';
+    Mode := 0;
+    Rc := sqlite3_prepare_v2(FDb,
+      'SELECT data, mode FROM files WHERE path = ? AND is_dir = 0', -1, @St, nil);
+    if Rc <> SQLITE_OK then
+    begin
+      AError := 'sqlite: ' + SqliteErrText(FDb);
+      Exit;
+    end;
+    try
+      SqliteBindText(St, 1, AKey);
+      if sqlite3_step(St) = SQLITE_ROW then
+      begin
+        Old := SqliteColumnBlob(St, 0);
+        Mode := Cardinal(sqlite3_column_int64(St, 1));
+      end;
+    finally
+      sqlite3_finalize(St);
+    end;
+    Combined := Old + AData;
+    if Mode = 0 then
+      Mode := StorageDefaultMode;
+    Rc := sqlite3_prepare_v2(FDb,
+      'INSERT INTO files (path, data, size, mtime_ms, mode, is_dir, content_type)' +
+      ' VALUES (?, ?, ?, ?, ?, 0, '''')' +
+      ' ON CONFLICT(path) DO UPDATE SET' +
+      ' data = excluded.data, size = excluded.size, mtime_ms = excluded.mtime_ms',
+      -1, @St, nil);
+    if Rc <> SQLITE_OK then
+    begin
+      AError := 'sqlite: ' + SqliteErrText(FDb);
+      Exit;
+    end;
+    try
+      SqliteBindText(St, 1, AKey);
+      SqliteBindBlob(St, 2, Combined);
+      sqlite3_bind_int64(St, 3, Length(Combined));
+      sqlite3_bind_int64(St, 4, SqliteNowMs);
+      sqlite3_bind_int64(St, 5, Mode);
+      if sqlite3_step(St) <> SQLITE_DONE then
+      begin
+        AError := 'append failed: ' + AKey + ' (' + SqliteErrText(FDb) + ')';
+        Exit;
+      end;
+    finally
+      sqlite3_finalize(St);
+    end;
+    Result := True;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TSqliteStorage.Delete(const AKey: string; out AError: string): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  Result := False;
+  AError := StorageRefuseKey(AKey);
+  if AError <> '' then
+    Exit;
+  FLock.Acquire;
+  try
+    Rc := sqlite3_prepare_v2(FDb, 'DELETE FROM files WHERE path = ?', -1, @St, nil);
+    if Rc <> SQLITE_OK then
+    begin
+      AError := 'sqlite: ' + SqliteErrText(FDb);
+      Exit;
+    end;
+    try
+      SqliteBindText(St, 1, AKey);
+      if sqlite3_step(St) <> SQLITE_DONE then
+      begin
+        AError := 'delete failed: ' + AKey;
+        Exit;
+      end;
+    finally
+      sqlite3_finalize(St);
+    end;
+    if sqlite3_changes(FDb) <= 0 then
+    begin
+      AError := ErrNoFile(AKey);
+      Exit;
+    end;
+    Result := True;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TSqliteStorage.Rename(const AFrom, ATo: string;
+  out AError: string): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  Result := False;
+  AError := StorageRefuseKey(AFrom);
+  if AError = '' then
+    AError := StorageRefuseKey(ATo);
+  if AError <> '' then
+    Exit;
+  FLock.Acquire;
+  try
+    { ONE STATEMENT, therefore atomic where the driver can be (scAtomicRename). }
+    Rc := sqlite3_prepare_v2(FDb,
+      'UPDATE files SET path = ? WHERE path = ?', -1, @St, nil);
+    if Rc <> SQLITE_OK then
+    begin
+      AError := 'sqlite: ' + SqliteErrText(FDb);
+      Exit;
+    end;
+    try
+      SqliteBindText(St, 1, ATo);
+      SqliteBindText(St, 2, AFrom);
+      if sqlite3_step(St) <> SQLITE_DONE then
+      begin
+        AError := 'rename failed: ' + AFrom + ' -> ' + ATo + ' (' +
+          SqliteErrText(FDb) + ')';
+        Exit;
+      end;
+    finally
+      sqlite3_finalize(St);
+    end;
+    if sqlite3_changes(FDb) <= 0 then
+    begin
+      AError := ErrNoFile(AFrom);
+      Exit;
+    end;
+    Result := True;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TSqliteStorage.EnsureDirectory(const AKey: string;
+  out AError: string): Boolean;
+var
+  Key: string;
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  Result := False;
+  Key := AKey;
+  while (Length(Key) > 0) and (Key[Length(Key)] = '/') do
+    Key := Copy(Key, 1, Length(Key) - 1);
+  AError := StorageRefuseKey(Key);
+  if AError <> '' then
+    Exit;
+  FLock.Acquire;
+  try
+    { A DIRECTORY IS A CONVENTION ROW: is_dir = 1. Idempotent by the upsert
+      (v1 decision 12), and no parent rows are invented - a driver with no
+      hierarchy has nothing to invent. }
+    Rc := sqlite3_prepare_v2(FDb,
+      'INSERT INTO files (path, data, size, mtime_ms, mode, is_dir, content_type)' +
+      ' VALUES (?, x'''', 0, ?, ?, 1, '''')' +
+      ' ON CONFLICT(path) DO UPDATE SET is_dir = 1', -1, @St, nil);
+    if Rc <> SQLITE_OK then
+    begin
+      AError := 'sqlite: ' + SqliteErrText(FDb);
+      Exit;
+    end;
+    try
+      SqliteBindText(St, 1, Key);
+      sqlite3_bind_int64(St, 2, SqliteNowMs);
+      sqlite3_bind_int64(St, 3, StorageDefaultMode);
+      if sqlite3_step(St) <> SQLITE_DONE then
+      begin
+        AError := 'cannot create directory: ' + AKey;
+        Exit;
+      end;
+    finally
+      sqlite3_finalize(St);
+    end;
+    Result := True;
+  finally
+    FLock.Release;
+  end;
+end;
+
+function TSqliteStorage.AllKeys: TStringArray;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  Result := nil;
+  Rc := sqlite3_prepare_v2(FDb,
+    'SELECT path FROM files WHERE is_dir = 0 ORDER BY path', -1, @St, nil);
+  if Rc <> SQLITE_OK then
+    Exit;
+  try
+    while sqlite3_step(St) = SQLITE_ROW do
+    begin
+      SetLength(Result, Length(Result) + 1);
+      Result[Length(Result) - 1] := SqliteColumnText(St, 0);
+    end;
+  finally
+    sqlite3_finalize(St);
+  end;
+end;
+
+function TSqliteStorage.List(const APrefix: string; out AKeys: TStringArray;
+  out AError: string): Boolean;
+var
+  All: TStringArray;
+  Pref: string;
+  I: Integer;
+begin
+  Result := False;
+  AKeys := nil;
+  AError := '';
+  if APrefix <> '' then
+    AError := StorageRefuseKey(APrefix);
+  if AError <> '' then
+    Exit;
+  Pref := APrefix;
+  All := AllKeys;
+  for I := 0 to Length(All) - 1 do
+    if (Pref = '') or
+       ((Length(All[I]) > Length(Pref)) and
+        (Copy(All[I], 1, Length(Pref)) = Pref)) then
+    begin
+      SetLength(AKeys, Length(AKeys) + 1);
+      AKeys[Length(AKeys) - 1] := All[I];
+    end;
+  SortKeys(AKeys);
+  Result := True;
+end;
+
+function TSqliteStorage.Glob(const APattern: string; out AKeys: TStringArray;
+  out AError: string): Boolean;
+var
+  All: TStringArray;
+  I: Integer;
+begin
+  Result := False;
+  AKeys := nil;
+  AError := StorageRefuseKey(APattern);
+  if AError <> '' then
+    Exit;
+  All := AllKeys;
+  for I := 0 to Length(All) - 1 do
+    if GlobMatch(APattern, All[I], 1, 1) then
+    begin
+      SetLength(AKeys, Length(AKeys) + 1);
+      AKeys[Length(AKeys) - 1] := All[I];
+    end;
+  SortKeys(AKeys);
+  Result := True;
+end;
+
+function TSqliteStorage.Stat(const AKey: string; out AMeta: TStorageMeta;
+  out AError: string): Boolean;
+var
+  St: Psqlite3_stmt;
+  Rc: cint;
+begin
+  Result := False;
+  AMeta := Default(TStorageMeta);
+  AError := StorageRefuseKey(AKey);
+  if AError <> '' then
+    Exit;
+  Rc := sqlite3_prepare_v2(FDb,
+    'SELECT size, mtime_ms, mode, content_type FROM files WHERE path = ?',
+    -1, @St, nil);
+  if Rc <> SQLITE_OK then
+  begin
+    AError := 'sqlite: ' + SqliteErrText(FDb);
+    Exit;
+  end;
+  try
+    SqliteBindText(St, 1, AKey);
+    if sqlite3_step(St) <> SQLITE_ROW then
+    begin
+      AError := ErrNoFile(AKey);
+      Exit;
+    end;
+    AMeta.Size := sqlite3_column_int64(St, 0);
+    AMeta.MtimeMs := sqlite3_column_int64(St, 1);
+    AMeta.Mode := Cardinal(sqlite3_column_int64(St, 2));
+    { THE DRIVER'S OWN CONTENT TYPE, from the column (decision 22). }
+    AMeta.ContentType := SqliteColumnText(St, 3);
+    Result := True;
+  finally
+    sqlite3_finalize(St);
+  end;
+end;
+
+function TSqliteStorage.Acquire(const AKey: string; AWaitMs: Integer;
+  out AError: string): Boolean;
+begin
+  Result := False;
+  AError := StorageRefuseKey(AKey);
+  if AError <> '' then
+    Exit;
+  if AWaitMs > 0 then
+  begin
+    AError := 'an in-process key lock cannot wait: ' + AKey;
+    Exit;
+  end;
+  if FLocks.IndexOf(AKey) >= 0 then
+  begin
+    AError := 'key is already locked: ' + AKey;
+    Exit;
+  end;
+  FLocks.Add(AKey);
+  Result := True;
+end;
+
+procedure TSqliteStorage.Release(const AKey: string);
+var
+  I: Integer;
+begin
+  I := FLocks.IndexOf(AKey);
+  if I >= 0 then
+    FLocks.Delete(I);
+end;
+
 { ---- the factories ---- }
 
 function LocalStorage(const ARoot: TStorageRoot): IStorage;
@@ -1182,10 +2057,7 @@ end;
 
 function SqliteStorage(const APath: string): IStorage;
 begin
-  { Phase 4 of the TODO: the SQLite driver. Refused by name rather than a nil
-    a caller would crash on. }
-  Result := nil;
-  raise EStorageError.Create('SqliteStorage is not implemented yet: ' + APath);
+  Result := TSqliteStorage.Create(APath);
 end;
 
 end.
