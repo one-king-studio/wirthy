@@ -195,6 +195,14 @@ begin
     Exit;
   Off := 0;
   Guard := 0;
+  { PROGRESS, NOT TOTAL LAPS. This guard used to count EVERY lap - the ones
+    that produced a record AND the ones that only drained the session's output
+    buffer - so encrypting a body past 64 laps failed the session with "TLS
+    write made no progress" even though every lap had made progress. Measured:
+    /big 1 MiB over https answered 200 with 786,253 of 1,048,576 bytes
+    (786,432 = 48 records of 16 KiB + 16 drain laps = the 64th lap). The
+    counter now resets whenever a record is written, so it bounds only a run of
+    laps that genuinely make no progress. }
   while Off < OutSlice.Len do
   begin
     Inc(Guard);
@@ -212,6 +220,7 @@ begin
           if Count <= 0 then
             Exit(True);
           Inc(Off, PtrUInt(Count));
+          Guard := 0;   { a record went out: this is progress }
         end;
       tsWantWrite:
         begin

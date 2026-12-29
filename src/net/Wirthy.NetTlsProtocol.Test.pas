@@ -59,6 +59,28 @@ type
     function IsLongLived: Boolean;
   end;
 
+  { A SERVER-SIDE inner protocol that ANSWERS WITH A LARGE BODY, the shape an
+    HTTP response bigger than one TLS record has (the /big 1 MiB route). On
+    the first plaintext byte it answers, and TakeOutput hands out the whole
+    body in ONE slice - which is what HttpProtocol does (FOutput is one
+    string), and what makes the decorator encrypt it record by record. }
+  TBigBodyProto = class(TInterfacedObject, IConnectionProtocol)
+  private
+    FBody: array of Byte;
+    FSent: Boolean;
+    { Only answer once a byte has ARRIVED: the decorator pulls inner output
+      during the handshake too, so without this the body would be handed out
+      before the request that asks for it. }
+    FAsked: Boolean;
+  public
+    constructor Create(ASize: PtrUInt);
+    function OnData(const AIncoming: TSlice): TProtocolAction;
+    function TakeOutput: TSlice;
+    procedure OnClosed;
+    function TakeUpgrade: IConnectionProtocol;
+    function IsLongLived: Boolean;
+  end;
+
   { The CLIENT side needs to WRITE plaintext: an echo never sends anything, so
     the server's inner protocol would never see a byte. Armed after the
     handshake so the handshake shuttle carries no application data. }
@@ -67,6 +89,7 @@ type
     FArmed: Boolean;
     FSent: Boolean;
     FByte: Byte;
+    FBytes: PtrUInt;
   public
     function OnData(const AIncoming: TSlice): TProtocolAction;
     function TakeOutput: TSlice;
@@ -74,6 +97,8 @@ type
     function TakeUpgrade: IConnectionProtocol;
     function IsLongLived: Boolean;
     property Armed: Boolean read FArmed write FArmed;
+    { How much plaintext arrived back through the decorator. }
+    property BytesSeen: PtrUInt read FBytes;
   end;
 
   TNetTlsProtocolTest = class(TTestCase)
@@ -97,6 +122,13 @@ type
       paPark (that was the bug - a TLS Await route hung for ever) and must
       return it unchanged to the reactor so the connection enters ccWaiting. }
     procedure AnInnerParkIsCarriedThroughTheDecorator;
+    { A BODY LARGER THAN ONE TLS RECORD ARRIVES WHOLE. PushInnerOutput's guard
+      counted TOTAL LAPS rather than laps-without-progress, so encrypting a
+      body past 64 records failed the session with "TLS write made no
+      progress" - measured over HTTPS as /big 1 MiB answering 200 with only
+      786,253 of 1,048,576 bytes (786,432 = 48 x 16 KiB records, then the
+      guard). }
+    procedure ALargeBodyCrossesTheDecoratorWhole;
   end;
 
 implementation
@@ -194,10 +226,56 @@ begin
   Result := False;
 end;
 
+{ ---- TBigBodyProto ------------------------------------------------------ }
+
+constructor TBigBodyProto.Create(ASize: PtrUInt);
+begin
+  inherited Create;
+  SetLength(FBody, ASize);
+  if ASize > 0 then
+    FillChar(FBody[0], ASize, Ord('B'));
+  FSent := False;
+  FAsked := False;
+end;
+
+function TBigBodyProto.OnData(const AIncoming: TSlice): TProtocolAction;
+begin
+  if (AIncoming.Len > 0) and (AIncoming.P <> nil) then
+  begin
+    FAsked := True;
+    Exit(paRespond);
+  end;
+  Result := paContinue;
+end;
+
+function TBigBodyProto.TakeOutput: TSlice;
+begin
+  if (not FAsked) or FSent or (Length(FBody) = 0) then
+    Exit(SliceEmpty);
+  FSent := True;
+  Result := SliceOf(@FBody[0], PtrUInt(Length(FBody)));
+end;
+
+procedure TBigBodyProto.OnClosed;
+begin
+end;
+
+function TBigBodyProto.TakeUpgrade: IConnectionProtocol;
+begin
+  Result := nil;
+end;
+
+function TBigBodyProto.IsLongLived: Boolean;
+begin
+  Result := False;
+end;
+
 { ---- TSenderProto -------------------------------------------------------- }
 
 function TSenderProto.OnData(const AIncoming: TSlice): TProtocolAction;
 begin
+  if (AIncoming.Len > 0) and (AIncoming.P <> nil) then
+    Inc(FBytes, AIncoming.Len);
   Result := paContinue;
 end;
 
@@ -535,6 +613,71 @@ begin
     AssertEquals('the wrapper carries the inner park through',
       Ord(paPark), Ord(Act));
     AssertTrue('and is not in a failed state', Srv.State = tlsWrappedReady);
+  finally
+    Srv.OnClosed;
+    Cli.OnClosed;
+    Srv.Free;
+    Cli.Free;
+  end;
+end;
+
+procedure TNetTlsProtocolTest.ALargeBodyCrossesTheDecoratorWhole;
+const
+  { 1 MiB = 64 TLS records of 16 KiB. PushInnerOutput's guard counted TOTAL
+    laps and failed the session past 64, so a body this size stopped at
+    786,432 bytes (48 records + 16 drain laps) with "TLS write made no
+    progress". }
+  BodySize = 1024 * 1024;
+  { Feed the client in chunks, as a socket does: the session's carry buffer
+    refuses a slice larger than TlsCarryCap (64 KiB), and a 1 MiB body
+    encrypts to more than that. }
+  FeedChunk = 16 * 1024;
+var
+  Srv, Cli: TTlsProtocol;
+  Snd: TSenderProto;
+  S, Chunk: TSlice;
+  I, Off: Integer;
+begin
+  { The client's inner BOTH sends the one byte that triggers the answer and
+    counts the plaintext that comes back, so one fixture does the whole side. }
+  Snd := TSenderProto.Create;
+  Srv := TTlsProtocol.Create(ServerCred, TBigBodyProto.Create(BodySize));
+  Cli := TTlsProtocol.Create(ClientCred, Snd);
+  try
+    AssertTrue('handshake first', DriveHandshake(Srv, Cli));
+    Snd.Armed := True;
+
+    for I := 1 to 4000 do
+    begin
+      S := Cli.TakeOutput;
+      if S.Len > 0 then
+        Srv.OnData(S);
+      if Srv.State = tlsWrappedFailed then
+        Break;
+      S := Srv.TakeOutput;
+      if S.Len > 0 then
+      begin
+        Off := 0;
+        while Off < Integer(S.Len) do
+        begin
+          if Integer(S.Len) - Off > FeedChunk then
+            Chunk := SliceOf(S.P + Off, FeedChunk)
+          else
+            Chunk := SliceOf(S.P + Off, PtrUInt(Integer(S.Len) - Off));
+          Cli.OnData(Chunk);
+          Inc(Off, Integer(Chunk.Len));
+        end;
+      end;
+      Cli.OnData(SliceEmpty);
+      Srv.OnData(SliceEmpty);
+      if Snd.BytesSeen >= BodySize then
+        Break;
+    end;
+
+    AssertTrue('the server session is still healthy (not failed): ' +
+      Srv.LastError, Srv.State = tlsWrappedReady);
+    AssertEquals('the whole body crossed the decorator',
+      PtrUInt(BodySize), Snd.BytesSeen);
   finally
     Srv.OnClosed;
     Cli.OnClosed;
