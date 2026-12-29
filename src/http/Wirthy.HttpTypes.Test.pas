@@ -21,6 +21,10 @@ type
     procedure VerbNameMapsEveryMethod;
     procedure ReasonPhraseIsKnownForTheStatusesWeSend;
     procedure ReasonPhraseFallsBackForAnUnknownStatus;
+    { THE AUTH/MCP CODES. A 401 used to serialise as '401 Unknown' - the status
+      line is Status + ' ' + ReasonPhrase(Status). Auth answers 401/403 and MCP
+      answers 202, so all three must be real phrases. }
+    procedure ReasonPhraseKnowsAuthAndMcpCodes;
     procedure DefaultLimitsAreSane;
     procedure RequestHeaderIsCaseInsensitive;
     procedure RequestHeaderMissingYieldsEmpty;
@@ -70,6 +74,22 @@ procedure THttpTypesTest.ReasonPhraseFallsBackForAnUnknownStatus;
 begin
   { Never an empty reason: a status line needs one. }
   AssertEquals('Unknown', ReasonPhrase(299));
+end;
+
+procedure THttpTypesTest.ReasonPhraseKnowsAuthAndMcpCodes;
+begin
+  { The two Auth answers and the MCP 202. Before this table change a 401 went
+    out as 'HTTP/1.1 401 Unknown'. }
+  AssertEquals('Unauthorized', ReasonPhrase(401));
+  AssertEquals('Forbidden', ReasonPhrase(403));
+  AssertEquals('Accepted', ReasonPhrase(202));
+  { The other common codes, added at the same time. }
+  AssertEquals('Created', ReasonPhrase(201));
+  AssertEquals('No Content', ReasonPhrase(204));
+  AssertEquals('Moved Permanently', ReasonPhrase(301));
+  AssertEquals('Found', ReasonPhrase(302));
+  AssertEquals('Not Modified', ReasonPhrase(304));
+  AssertEquals('Too Many Requests', ReasonPhrase(429));
 end;
 
 procedure THttpTypesTest.DefaultLimitsAreSane;

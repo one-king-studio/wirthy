@@ -238,10 +238,19 @@ function ReasonPhrase(AStatus: Word): string;
 begin
   case AStatus of
     200: Result := 'OK';
+    201: Result := 'Created';
+    202: Result := 'Accepted';
+    204: Result := 'No Content';
+    301: Result := 'Moved Permanently';
+    302: Result := 'Found';
+    304: Result := 'Not Modified';
     400: Result := 'Bad Request';
+    401: Result := 'Unauthorized';
+    403: Result := 'Forbidden';
     404: Result := 'Not Found';
     405: Result := 'Method Not Allowed';
     413: Result := 'Payload Too Large';
+    429: Result := 'Too Many Requests';
     431: Result := 'Request Header Fields Too Large';
     500: Result := 'Internal Server Error';
     501: Result := 'Not Implemented';
