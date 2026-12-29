@@ -21,7 +21,7 @@ uses
   Wirthy.Version.Test, Wirthy.Arena.Test, Wirthy.Slice.Test, Wirthy.Serializable.Test,
   Wirthy.DataFrame.Test, Wirthy.Contract.Test, Wirthy.Contract.Frame.Test,
   Wirthy.Resp.Test, Wirthy.Json.Test, Wirthy.Toml.Test,
-  Wirthy.Hash.Test, Wirthy.Base64.Test, Wirthy.Crypto.Test, Wirthy.PgProtocol.Test, Wirthy.PgAuth.Test,
+  Wirthy.Hash.Test, Wirthy.Base64.Test, Wirthy.Crypto.Test, Wirthy.Jwt.Test, Wirthy.PgProtocol.Test, Wirthy.PgAuth.Test,
   Wirthy.PgQuery.Test, Wirthy.DbPool.Test, Wirthy.PgConn.Test,
   Wirthy.MyProtocol.Test, Wirthy.MyAuth.Test, Wirthy.MyConn.Test,
   Wirthy.MyConnProtocol.Test,

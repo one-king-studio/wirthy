@@ -1,6 +1,6 @@
 # Feature: Jwt (JSON Web Tokens — generate and verify)
 
-**Status:** specced — no code. **See:** [Jwt_v1.SPEC.md](Jwt_v1.SPEC.md) — the design.
+**Status:** implemented — `src/support/Wirthy.Jwt.pas` (12 tests). **See:** [Jwt_v1.SPEC.md](Jwt_v1.SPEC.md) — the design.
 
 ## Overview
 

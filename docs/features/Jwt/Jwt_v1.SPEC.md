@@ -1,7 +1,7 @@
 # Component Specification: Jwt v1
 
 **Related Feature:** [FEATURE.md](FEATURE.md)
-**Status:** specced — no code.
+**Status:** implemented — `src/support/Wirthy.Jwt.pas` (12 tests).
 **Unit:** `src/support/Wirthy.Jwt.pas` (index 1, a leaf; `uses: Wirthy.Crypto,
 Wirthy.Json, Wirthy.Serializable`).
 
