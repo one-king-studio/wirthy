@@ -503,6 +503,7 @@ end;
 function TQueueHost.SubmitReap: Boolean;
 var
   Op: TQueueOp;
+  Job: TQueueWorkJob;
 begin
   { THE REAPER, OFF THE REACTOR THREAD. It is a SQLite write - the same rule
     every other store call obeys - and it used to run inline from the worker's
@@ -517,8 +518,13 @@ begin
   EnsurePool;
   Op := Default(TQueueOp);
   Op.Kind := qoReap;
-  if not FPool.SubmitJob(QueueReapSlot, TQueueWorkJob.Create(FStore, Op)) then
+  Job := TQueueWorkJob.Create(FStore, Op);
+  if not FPool.SubmitJob(QueueReapSlot, Job) then
+  begin
+    { The pool refused: the job is OURS to free - it takes ownership on True. }
+    Job.Free;
     Exit;
+  end;
   FReapInFlight := True;
   Result := True;
 end;
@@ -528,6 +534,7 @@ var
   Outcome: TWorkOutcome;
   Slot, W: Integer;
   Waiter: TQueueWaiter;
+  Job: TQueueWorkJob;
 begin
   if FPool = nil then
     Exit;
@@ -569,10 +576,15 @@ begin
           deadline is the one this slot already has, so the timeout is not
           extended. }
         FSlotGen[Slot] := QueueGenOf(FSlotQueue[Slot]);
-        if not FPool.SubmitJob(Slot, TQueueWorkJob.Create(FStore,
-          BlockPopOp(FSlotQueue[Slot], FSlotVisibility[Slot]))) then
-          { The pool refused: answer "nothing" rather than leave it parked. }
+        Job := TQueueWorkJob.Create(FStore,
+          BlockPopOp(FSlotQueue[Slot], FSlotVisibility[Slot]));
+        if not FPool.SubmitJob(Slot, Job) then
+        begin
+          { The pool refused: the job is OURS to free, and answer "nothing"
+            rather than leave it parked. }
+          Job.Free;
           AnswerWaiter(Slot);
+        end;
         Continue;
       end;
       Waiter.Slot := Slot;
@@ -602,6 +614,7 @@ procedure TQueueHost.WakeWaiterFor(const AQueue: string);
 var
   W: Integer;
   Waiter: TQueueWaiter;
+  Job: TQueueWorkJob;
 begin
   { ONE PUSH, ONE WAITER. COUNT THE PUSH FIRST: a BPOP whose one-shot pop is
     still in flight reads this count and re-submits instead of parking a waiter
@@ -621,10 +634,14 @@ begin
     Exit;
   end;
   FSlotDeadline[Waiter.Slot] := Waiter.DeadlineMs;
-  if not FPool.SubmitJob(Waiter.Slot,
-    TQueueWorkJob.Create(FStore, BlockPopOp(Waiter.Queue,
-      Waiter.VisibilityMs))) then
+  Job := TQueueWorkJob.Create(FStore, BlockPopOp(Waiter.Queue,
+    Waiter.VisibilityMs));
+  if not FPool.SubmitJob(Waiter.Slot, Job) then
+  begin
+    { The pool refused: the job is ours to free. }
+    Job.Free;
     AnswerWaiter(Waiter.Slot);
+  end;
 end;
 
 function TQueueHost.ExpireWaiters: Integer;

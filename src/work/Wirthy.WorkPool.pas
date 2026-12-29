@@ -86,11 +86,16 @@ type
     FBusyMs: Integer;
     { Non-nil for the generic path (SubmitJob); the file path is nil. }
     FJob: TWorkJob;
+    { True once Run has consumed FJob, so the destructor does not free it. }
+    FJobConsumed: Boolean;
   public
     constructor Create(AOwner: TWorkPool; ASlot: Integer;
       const APath: string; ABusyMs: Integer);
     { The generic job constructor: FJob is run and freed by Run. }
     constructor CreateJob(AOwner: TWorkPool; ASlot: Integer; AJob: TWorkJob);
+    { Frees FJob when Run never ran it - an item the pool discarded at Destroy
+      rather than executed. }
+    destructor Destroy; override;
     { Runs on a pool thread. Does the blocking read and the derivation, or the
       job it was given. }
     procedure Run;
@@ -106,6 +111,16 @@ type
     FHighWater: Integer;
     { Jobs submitted but not yet completed. Guards MaxPendingWork. }
     FPending: Integer;
+    { EVERY ITEM THAT HAS BEEN SCHEDULED AND HAS NOT YET FINISHED.
+
+      The executor owns the JOB (the method pointer is its Data), never the
+      item: when the pool is destroyed with work still queued, the executor
+      discards the pointer and nobody frees the item - which is a leak of the
+      item and of the TWorkJob it holds. This list makes that a deliberate
+      free in Destroy instead. Guarded by FLock; an item removes itself at the
+      end of Run, so after Destroy has joined the workers anything still here
+      never ran. }
+    FItems: TList;
     FCompleted: Int64;
     FRefused: Int64;
     { Read files with O_DIRECT, bypassing the page cache. Set before Run. }
@@ -117,6 +132,13 @@ type
       state (board decision #21). }
     FContainer: TServiceContainer;
     procedure PushOutcome(const AOutcome: TWorkOutcome);
+  private
+    { The item has finished: drop it from the outstanding list so Destroy does
+      not free it again. Called from the worker thread. }
+    procedure Forget(AItem: TWorkItem);
+    { Register an item as outstanding, BEFORE it is scheduled (a worker may run
+      it before Schedule returns). }
+    procedure Remember(AItem: TWorkItem);
   public
     constructor Create(AThreads: Integer);
     destructor Destroy; override;
@@ -341,50 +363,63 @@ begin
     Disposed in the finally below, after the work but before the outcome is
     published, so a service Shutdown runs while the result is still local. }
   Sc := nil;
+  Status := 500;
+  Body := '';
+  Note := '';
   try
-    if FOwner.Container <> nil then
-      Sc := FOwner.Container.EnterScope;
+    try
+      if FOwner.Container <> nil then
+        Sc := FOwner.Container.EnterScope;
 
-    { THE GENERIC PATH: a SQLite call, or anything synchronous that must not
-      run on the reactor thread. The job reports its own status and body. }
-    if FJob <> nil then
-    begin
-      try
-        FJob.Run;
-        Status := FJob.Status;
-        Body := FJob.Body;
-      except
-        on E: Exception do
-        begin
-          Status := 500;
-          Body := E.Message;
+      { THE GENERIC PATH: a SQLite call, or anything synchronous that must not
+        run on the reactor thread. The job reports its own status and body. }
+      if FJob <> nil then
+      begin
+        try
+          FJob.Run;
+          Status := FJob.Status;
+          Body := FJob.Body;
+        except
+          on E: Exception do
+          begin
+            Status := 500;
+            Body := E.Message;
+          end;
         end;
+        { Consumed: the destructor must not free it a second time. }
+        FJobConsumed := True;
+        FJob.Free;
+        FJob := nil;
+      end
+      else
+      begin
+        { The blocking part, running on a pool thread where blocking is legal. }
+        if FBusyMs > 0 then
+          Sleep(FBusyMs);
+
+        if FPath = '' then
+        begin
+          { A pure delay: the stand-in for a slow dependency (database,
+            upstream API). No file to derive from, so report the wait rather
+            than 404-ing. }
+          Status := 200;
+          Body := 'slept ' + IntToStr(FBusyMs) + 'ms off-thread'#10;
+        end
+        else
+          Body := DeriveFromFile(FPath, FOwner.Direct, Status, Note);
+        Body := Body + Note;
       end;
-      FJob.Free;
-      FJob := nil;
-      Outcome.Slot := FSlot;
-      Outcome.Status := Status;
-      Outcome.Body := Body;
-      FOwner.PushOutcome(Outcome);
-      Free;
-      Exit;
+    except
+      { The file path has no inner guard: an exception here would leave the
+        worker thread through WorkerStep and KILL IT. One dead worker out of a
+        pool of four silently quarters the offload capacity. Answer the slot
+        with the failure instead. }
+      on E: Exception do
+      begin
+        Status := 500;
+        Body := E.Message;
+      end;
     end;
-
-    { The blocking part, running on a pool thread where blocking is legal. }
-    if FBusyMs > 0 then
-      Sleep(FBusyMs);
-
-    if FPath = '' then
-    begin
-      { A pure delay: the stand-in for a slow dependency (database, upstream
-        API). No file to derive from, so report the wait rather than 404-ing. }
-      Status := 200;
-      Body := 'slept ' + IntToStr(FBusyMs) + 'ms off-thread'#10;
-      Note := '';
-    end
-    else
-      Body := DeriveFromFile(FPath, FOwner.Direct, Status, Note);
-    Body := Body + Note;
   finally
     if Sc <> nil then
     begin
@@ -397,8 +432,19 @@ begin
   Outcome.Status := Status;
   Outcome.Body := Body;
   FOwner.PushOutcome(Outcome);
+  { Unlink before freeing: after this the pool's Destroy must not touch us. }
+  FOwner.Forget(Self);
   { Free ourselves: nobody else owns us. }
   Free;
+end;
+
+destructor TWorkItem.Destroy;
+begin
+  { An item the pool discarded at Destroy never ran its job, so the job is
+    still ours to free. }
+  if (FJob <> nil) and not FJobConsumed then
+    FJob.Free;
+  inherited;
 end;
 
 constructor TWorkPool.Create(AThreads: Integer);
@@ -407,6 +453,7 @@ begin
   if AThreads < 1 then
     AThreads := 1;
   FLock := TCriticalSection.Create;
+  FItems := TList.Create;
   FDoneCount := 0;
   FPending := 0;
   FCompleted := 0;
@@ -425,12 +472,42 @@ begin
 end;
 
 destructor TWorkPool.Destroy;
+var
+  I: Integer;
 begin
+  { Joining the workers first: after this nothing is running, so whatever is
+    still in FItems was queued and never executed. }
   FExecutor.Free;
+  if FItems <> nil then
+  begin
+    for I := 0 to FItems.Count - 1 do
+      TWorkItem(FItems[I]).Free;
+    FItems.Free;
+  end;
   if FWakeFd >= 0 then
     fpClose(FWakeFd);
   FLock.Free;
   inherited;
+end;
+
+procedure TWorkPool.Remember(AItem: TWorkItem);
+begin
+  FLock.Acquire;
+  try
+    FItems.Add(AItem);
+  finally
+    FLock.Release;
+  end;
+end;
+
+procedure TWorkPool.Forget(AItem: TWorkItem);
+begin
+  FLock.Acquire;
+  try
+    FItems.Remove(AItem);
+  finally
+    FLock.Release;
+  end;
 end;
 
 function TWorkPool.WakeFd: Integer;
@@ -459,6 +536,8 @@ begin
   end;
 
   Item := TWorkItem.Create(Self, ASlot, APath, ABusyMs);
+  { Remember BEFORE scheduling: a worker may finish it before Schedule returns. }
+  Remember(Item);
   { TNotify is `procedure of object`, so the item's Run is the work. }
   FExecutor.Schedule(Item.Run, 0);
   Result := True;
@@ -481,6 +560,7 @@ begin
   end;
 
   Item := TWorkItem.CreateJob(Self, ASlot, AJob);
+  Remember(Item);
   FExecutor.Schedule(Item.Run, 0);
   Result := True;
 end;

@@ -23,6 +23,12 @@ type
     procedure Run; override;
   end;
 
+  { A job that RAISES, to prove the pool answers its slot and keeps its worker. }
+  TBoomJob = class(TWorkJob)
+  public
+    procedure Run; override;
+  end;
+
   TWorkPoolTest = class(TTestCase)
   published
     { THE LEAK THIS SUITE EXISTS FOR. `FPending` was incremented on submit and
@@ -30,6 +36,14 @@ type
       pool refused EVERY job for the life of the process - for the queue, for
       the cache's disk mode and for the HTTP offload path at once. }
     procedure APoolAcceptsWorkPastThePendingBoundOnceJobsComplete;
+    { DESTROY WITH WORK STILL QUEUED FREES IT. The executor holds only the
+      method pointer, so an item it never ran used to be leaked, with the
+      TWorkJob it owned. Only heaptrc sees this: every assertion passes. }
+    procedure QueuedWorkIsFreedWhenThePoolIsDestroyed;
+    { A RAISING JOB ANSWERS ITS SLOT AND THE WORKER SURVIVES. The file path has
+      no inner guard, so an exception used to leave the worker thread and kill
+      it - one dead worker of four silently quarters the offload capacity. }
+    procedure ARaisingJobIsAnsweredAndTheWorkerSurvives;
   end;
 
 implementation
@@ -38,6 +52,11 @@ procedure TNullJob.Run;
 begin
   Status := 200;
   Body := '';
+end;
+
+procedure TBoomJob.Run;
+begin
+  raise Exception.Create('boom');
 end;
 
 procedure TWorkPoolTest.APoolAcceptsWorkPastThePendingBoundOnceJobsComplete;
@@ -89,6 +108,66 @@ begin
       Sleep(1);
     end;
     AssertTrue('and the last outcome arrived', Ok);
+  finally
+    Pool.Free;
+  end;
+end;
+
+procedure TWorkPoolTest.QueuedWorkIsFreedWhenThePoolIsDestroyed;
+var
+  Pool: TWorkPool;
+  I: Integer;
+begin
+  { A 1-thread pool with more work than it can finish before the free: the
+    queued items never run, so their TWorkJob must still be freed. Under
+    `make test-leak` a missing free is a heaptrc failure, not a failed
+    assertion - that is the point of this test. }
+  Pool := TWorkPool.Create(1);
+  for I := 1 to 7 do
+    Pool.SubmitJob(I, TNullJob.Create);
+  Pool.Free;
+end;
+
+procedure TWorkPoolTest.ARaisingJobIsAnsweredAndTheWorkerSurvives;
+var
+  Pool: TWorkPool;
+  Out_: TWorkOutcome;
+  I: Integer;
+  Waited: Integer;
+  Ok: Boolean;
+begin
+  Pool := TWorkPool.Create(1);
+  try
+    Pool.SubmitJob(1, TBoomJob.Create);
+    { Wait for the boom's own outcome, so the worker is back in its loop. }
+    Ok := False;
+    for Waited := 1 to 5000 do
+    begin
+      if Pool.Take(Out_) then
+      begin
+        Ok := True;
+        Break;
+      end;
+      Sleep(1);
+    end;
+    AssertTrue('the raising job was answered', Ok);
+    AssertEquals('with a failure status', 500, Out_.Status);
+
+    { The same worker must still be able to run real work. }
+    for I := 1 to 3 do
+      AssertTrue('work accepted after the raise', Pool.SubmitJob(2, TNullJob.Create));
+    Ok := False;
+    for Waited := 1 to 5000 do
+    begin
+      if Pool.Take(Out_) then
+      begin
+        Ok := True;
+        Break;
+      end;
+      Sleep(1);
+    end;
+    AssertTrue('the worker survived and produced an outcome', Ok);
+    AssertEquals('and it is the good job', 200, Out_.Status);
   finally
     Pool.Free;
   end;
