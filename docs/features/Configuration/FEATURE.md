@@ -101,7 +101,7 @@ not an annotation-driven binding framework.
 ### Technical
 
 - Free Pascal 3.3.1, `{$mode delphi}`, `-Sew` (warnings are errors).
-- `src/config` is index 4 in the one-way order: it may use `src/support` and
+- `src/config` is index 5 in the one-way order: it may use `src/support` and
   `src/container` only. It may **not** know that HTTP or the reactor exist —
   the same rule that made the container's scopes generic (`slScoped`, not
   `slRequestScoped`).

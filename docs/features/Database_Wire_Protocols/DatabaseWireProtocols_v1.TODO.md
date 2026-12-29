@@ -86,7 +86,7 @@ queries before the server said yes); and a test helper that double-prefixed
 `md5` on top of `PgMd5Password`'s own prefix.
 
 **A prerequisite that landed first**: base64 moved from `src/net` (index 2) to
-`src/support/Wirthy.Base64.pas` (index 1), because `src/database` is index 14
+`src/support/Wirthy.Base64.pas` (index 1), because `src/database` is index 13
 and the one-way rule forbade the edge. `WsBase64Encode`/`WsBase64Decode`
 remain as thin aliases, so no WebSocket caller changed. **That move found a
 real bug**: the alphabet was a string constant (1-based in FPC) indexed from

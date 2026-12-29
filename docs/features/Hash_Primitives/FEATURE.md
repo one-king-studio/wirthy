@@ -136,7 +136,7 @@ Considerations*), a cipher, a CSPRNG.
   (`Wirthy.NetWebSocketAccept`) today and two protocols now share it. Moving it
   down is a separate step, and `WsBase64Encode`/`WsBase64Decode` would become
   thin aliases so no caller changes. *(It has since moved; see
-  `docs/features/FEATURES.md` `Support_Base64`.)*
+  `docs/features/FEATURES.md` `Base64`.)*
 - **SHA-512** if a protocol names it; the same shape, one more unit or one more
   fold.
 - **Password hashing policy** (salt length, iteration count, rehash-on-login)

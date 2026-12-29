@@ -10,7 +10,7 @@ A **filesystem service** for the framework: the one place that answers "where
 does this live" and "how do I read, write, list and delete it", so no feature
 has to call `fpOpen` itself.
 
-`src/storage` is index 13 — below `database` (which `uses` it for migrations)
+`src/storage` is index 12 — below `database` (which `uses` it for migrations)
 and below `session` (which `uses` it for the store). It is a **driver**: the
 capability is the OS filesystem, and what the framework adds is one contract
 instead of six private copies of the syscall sequence.
@@ -126,7 +126,7 @@ about the three questions**, which is why the copies diverge.
 ### Technical
 
 - Builds with Free Pascal 3.3.1, `{$mode delphi}`; `make check` stays green.
-- `src/storage` sits at index 13 in `wirthy.mk`, `uses: support, log`.
+- `src/storage` sits at index 12 in `wirthy.mk`, `uses: support, log`.
 - This is a **driver** (see `docs/design/batteries-and-drivers.md`): it must
   not reach into `src/http`, `src/net` or `src/session`.
 - No new dependency: `BaseUnix`/`SysUtils` cover the syscalls.

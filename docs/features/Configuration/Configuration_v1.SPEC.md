@@ -8,7 +8,7 @@ Resolve a declared setting from up to four layers, once, at boot. Read it back
 through typed accessors that cannot silently return a wrong-typed default.
 
 The store is a **generic value resolver**. It does not know about the reactor,
-HTTP, or the entrypoint. That is the one-way rule (`src/config` is index 4): the
+HTTP, or the entrypoint. That is the one-way rule (`src/config` is index 5): the
 concrete key names live in `apps/server` and, later, in `Server_Kernel`.
 
 ## Requirements

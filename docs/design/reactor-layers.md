@@ -35,7 +35,7 @@ It is simultaneously:
 - the offload and outbound coordinators
 
 Because that one unit holds the loop, any other application — a cache — must sit at
-`src/server` (index 16) to reach it, which means depending on HTTP. The one-way
+`src/server` (index 18) to reach it, which means depending on HTTP. The one-way
 rule forbids it, correctly.
 
 `docs/design/design-gap-analysis.md` already lists this: *"the reactor is
@@ -79,7 +79,7 @@ move **down** with the loop, not stay in the HTTP adapter.
 
 ## What moves, what stays
 
-| Moves to `TReactorCore` (`src/net`, index 2) | Stays in `TReactor` (`src/server`, index 16) |
+| Moves to `TReactorCore` (`src/net`, index 2) | Stays in `TReactor` (`src/server`, index 18) |
 | --- | --- |
 | `FConns` slot table, free list | `TRequestHandler` / `TResponseHandler` / `TContextHandler` adaptation |
 | `AcceptAll`, `ReleaseSlot`, `CloseConnection` | `ServeRequests`, `Dispatch*`, `BuildResponse*` |

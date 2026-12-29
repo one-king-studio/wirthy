@@ -128,7 +128,7 @@ Three reasons, in ascending order of importance.
 ### Technical
 
 - Free Pascal 3.3.1, `{$mode delphi}`.
-- `src/events` is index 6: it may use `support`, `log` and below — **and no more**.
+- `src/events` is index 7: it may use `support`, `log` and below — **and no more**.
   In particular it may not use `src/cache`, so any framing it shares with RESP
   must live below both.
 - The supervisor is single-threaded; one delivery loop means a slow listener
@@ -146,12 +146,12 @@ None. This is infrastructure, ordered first because other features depend on it.
 | Depends on | Why |
 | --- | --- |
 | `src/support` | slices, arena |
-| `src/log` (index 5) | the bus logs; this is why the order was corrected |
+| `src/log` (index 6) | the bus logs; this is why the order was corrected |
 | `src/net` (index 2) | `TReactorCore` in listener-less mode, `AddExternal`, multiplexer |
-| `src/server` (index 16) | the supervisor must become a reactor and own the bus — a **prerequisite**, see `docs/design/supervisor-as-reactor.md` |
+| `src/server` (index 18) | the supervisor must become a reactor and own the bus — a **prerequisite**, see `docs/design/supervisor-as-reactor.md` |
 
 **Ordering note — RESOLVED.** RESP and the event bus both need length-prefixed,
-binary-safe framing. `src/events` (6) cannot reach `src/cache` (7), so a framer
+binary-safe framing. `src/events` (7) cannot reach `src/cache` (9), so a framer
 living in the cache would have to be duplicated. The `Serialization` feature
 settles this: the **`TSerializable` primitive and the RESP3/JSON codecs live in
 `src/support` (index 1)**, which every consumer can reach, and the RESP *protocol

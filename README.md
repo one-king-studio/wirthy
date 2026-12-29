@@ -107,6 +107,8 @@ binary.
 | **WebSocket** — RFC 6455 framing, reassembly, UTF-8 validation, 17 compliance tests | ✔ |
 | **Clustering** — `SO_REUSEPORT`, supervisor-as-reactor, worker restarts, a SIGCHLD self-pipe | ✔ |
 | **Serialization** — `TSerializable` with RESP3, JSON and TOML codecs | ✔ |
+| **Contract** — the runtime schema of a value: composable, checkable, coercing data | ✔ |
+| **Data frame** — columnar row set with transforms and JSON encoding | ✔ |
 | **Cache** — the RESP server, memory + SQLite disk tier, eviction waterfall, sharding | ✔ |
 | **Cache fill gate** — stampede coalescing (1 producer run vs 64) | ✔ |
 | **Queue** — durable, leased, retrying, dead-lettering, blocking pop | ✔ |

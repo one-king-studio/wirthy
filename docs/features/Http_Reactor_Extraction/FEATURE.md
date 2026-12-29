@@ -76,7 +76,7 @@ parameter) and the three one-line forwarders `CoreOnReadable`,
 - `src/net`: `NetReactorCore`, `IConnectionProtocol`, `NetProtocol` — the seam
   the extraction targets.
 - **Nothing new.** The one-way rule is what makes this possible: `http` is index
-  15 and `net` is index 2, so `src/http` may use the core's types without the
+  17 and `net` is index 2, so `src/http` may use the core's types without the
   core learning HTTP.
 
 ## Out of Scope

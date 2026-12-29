@@ -27,10 +27,10 @@ been read as a build order and it is not one:
   `Storage` (#16) and `Logging` (#13). Following the numbers as written violates
   the one-way rule at step two. The **build order is the core-libraries-first
   split** in `docs/design/batteries-and-drivers.md`: the core framework libraries
-  (cache, queue, cluster, validation) plug into the reactor and ship with us;
-  everything else is a driver. **`log` and `events` are done** and `cache` and
+  (cache, queue, cluster, contract) plug into the reactor and ship with us;
+  everything else is a driver. **`contract` and `events` are done** and `cache` and
   `queue` are done, so the live order is `cache → queue → cluster →
-  database wire protocols (Postgres, then MySQL) → validation → storage →
+  database wire protocols (Postgres, then MySQL) → contract → storage →
   session → auth`. **`Contract` is DONE** (closed 2026-12-28: `src/validation/
   Wirthy.Contract.pas` + `Wirthy.Contract.Frame.pas`, 57 tests, both the
   runtime schema and the frame bridge). It was a **library of its own** —
@@ -87,7 +87,7 @@ connections on one thread at ~2.8 KB/connection, and 82k req/s on a constant
 route. The rest of the network stack shipped alongside it and is `done` on the
 board: `Request_Lifecycle`, `Async_Io_Bridge`, `Tls`, `Tcp_Client`,
 `Http_Protocol`, `WebSocket` — plus, below HTTP, `Async_Core`,
-`Arena_Allocator`, `Support_Slice` and **`Serialization`** (the POD value model
+`Arena_Allocator`, `Slice` and **`Serialization`** (the POD value model
 `TSerializable` with RESP3, JSON and TOML codecs), which is the framing both the
 event bus and the cache are built on.
 

@@ -112,7 +112,7 @@ that is here.
 ## Still open
 
 - **base64** has since moved to `src/support/Wirthy.Base64.pas` (see the
-  `Support_Base64` row in `docs/features/FEATURES.md`), with
+  `Base64` row in `docs/features/FEATURES.md`), with
   `WsBase64Encode`/`WsBase64Decode` kept as thin aliases. **A correction:** the
   reason recorded here originally — "`src/database` (index 14) may not use
   `src/net` (index 2)" — was WRONG. `src/database` is index 13 and the gate

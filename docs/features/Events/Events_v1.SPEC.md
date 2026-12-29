@@ -17,7 +17,7 @@ Three units and one constant.
 - **`CoreMaxExternal` 8 → 256** in `src/net/Wirthy.NetReactorCore.pas`. The supervisor
   watches one fd per worker, and `ResolveWorkerCount` permits 256.
 
-`src/events` is index 6 and may use `async`, `support`, `net`, `container`,
+`src/events` is index 7 and may use `async`, `support`, `net`, `container`,
 `config` and `log` — all of which it needs.
 
 ## Requirements

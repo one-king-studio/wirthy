@@ -43,7 +43,7 @@ this feature's job is to say so early.
 - `Net_Core` / `Http_Protocol` — the seam and its `paUpgrade` handover (done).
 - `Http_Message` — the `Upgrade` request is parsed by the existing HTTP parser
   (done).
-- `Support_Slice` — zero-copy byte views (done).
+- `Slice` — zero-copy byte views (done).
 - For `wss://`: `Tls` (done) — and note the ordering constraint in the SPEC:
   TLS must be established *before* the HTTP upgrade, because the upgrade
   response travels inside the TLS session.
