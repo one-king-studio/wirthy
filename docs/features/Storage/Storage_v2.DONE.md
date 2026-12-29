@@ -1,14 +1,19 @@
-# Implementation Plan: Storage v2
+# Implementation Plan: Storage v2 (DONE)
 
 **Related Specification:** [Storage_v2.SPEC.md](Storage_v2.SPEC.md)
 **Related Feature:** [FEATURE.md](FEATURE.md)
 
 ## Overview
 
+**DONE — 37/37 boxes, `make check` green at 1614 tests.** Two commits:
+`f81dd0c` (the contract + the local driver, 21 tests) and `4603207` (the SQLite
+driver, 7 more). `src/storage` is a real library now: `Wirthy.Storage.pas` plus
+`Wirthy.Storage.Test.pas`, suites `TStorageTest` and `TSqliteStorageTest`.
+
 One contract (`IStorage`) and two drivers in `src/storage` (index 12, `uses:
-support, log, cache`). Phase 1–3 build the contract and the local-filesystem
-driver; Phase 4 adds the SQLite driver; Phase 5 is the example, docs and the
-gate. Every task starts with a failing test.
+support, log, cache`). Phase 1–3 built the contract and the local-filesystem
+driver; Phase 4 added the SQLite driver; Phase 5 the docs and the gate. Every
+task started with a failing test.
 
 ## Implementation Tasks
 
@@ -70,10 +75,14 @@ gate. Every task starts with a failing test.
 - [x] **Test**: `TheExactKeyLockIsPerKey` — a lock on `a` does not block `b`
 - [x] **Implement**: `IStorageLock` (in-process, exact key)
 - [x] **Test**: `CapabilitiesMatchTheDriver` (`ASupportsQueryNamesTheMissingCapability` is covered by `TheExactKeyLockIsPerKey`'s Supports probe)
-- [ ] **Test**: SQLite driver — `ASqliteRoundTrip`, `ASqliteGlob`,
-      `ASqliteStatMetadata`, `ASqliteAbortLeavesThePriorBytes`
-- [ ] **Implement**: `TSqliteStorage` — the `files(path PK, data, size,
-      mtime_ms, mode, is_dir, content_type)` table over `Wirthy.Sqlite`
+- [x] **Test**: SQLite driver — `ASqliteRoundTrip`, `ASqliteGlob`,
+      `ASqliteStatMetadata`, `ASqliteAbortLeavesThePriorBytes`, plus
+      `ASqliteAppendRoundTripsNulBytes`, `ASqliteBlobReadsInChunks`,
+      `ASqliteMissingKeyIsAValue` (7 tests, suite `TSqliteStorageTest`)
+- [x] **Implement**: `TSqliteStorage` — the `files(path PK, data, size,
+      mtime_ms, mode, is_dir, content_type)` table over `Wirthy.Sqlite`;
+      Append is a READ-CONCAT-WRITE because SQLite's `||` truncates a BLOB at
+      its first NUL (probed)
 
 ### Phase 5 — validation and docs
 
@@ -81,7 +90,9 @@ gate. Every task starts with a failing test.
 - [x] `make test` whole suite (1607 tests, 0 failures)
 - [x] `make test-leak` — clean on the storage suite and in the full `make check`
 - [x] `make check` — all gates passed
-- [ ] Update the SPEC on any divergence; rename this file to `Storage_v2.DONE.md`
+- [x] Update the SPEC on any divergence (List returns KEYS; the optional
+      interfaces gained GUIDs; the deviations below)
+- [x] Rename this file to `Storage_v2.DONE.md`
 
 ## Dependencies & Ordering
 
@@ -95,7 +106,7 @@ gate. Every task starts with a failing test.
 src/storage/Wirthy.Storage.pas
 src/storage/Wirthy.Storage.Test.pas
 tests/WirthyTests.pas        (add Wirthy.Storage.Test to uses)
-docs/features/Storage/Storage_v2.TODO.md -> Storage_v2.DONE.md
+docs/features/Storage/Storage_v2.DONE.md   (this file; renamed from TODO)
 docs/features/FEATURES.md    (Storage row -> done)
 ```
 
@@ -121,3 +132,20 @@ docs/features/FEATURES.md    (Storage row -> done)
   (the key is used as the path) — useful in tests; decision 18 did not forbid it.
 - **`IStorageLock.Acquire` with AWaitMs > 0 is refused** (named), as the notes
   above anticipated; v1 is in-process exact-key only.
+- **SQLite `||` truncates a BLOB at its first NUL.** Probed: four zero bytes
+  concatenated onto a blob became a one-byte TEXT value. So `Append` is a
+  read-concat-write under the write lock, not `data || ?`.
+- **`List` returns KEYS, not bare names** (both drivers): the contract's
+  `List(APrefix, out AKeys)` hands an element straight back to `ReadAll`. v1
+  said "names, sorted, with no `.`/`..` entries"; v2's `AKeys` wins, and the
+  SPEC now says so.
+- **One connection, one writer lock** in the SQLite driver (a driver is
+  blocking by contract, so there is no concurrency to pool for); `Wirthy.SqliteDb`
+  owns the pool and is not reused, because its schema is the cache's.
+
+## Completion (4603207)
+
+- `src/storage/Wirthy.Storage.pas` + `Wirthy.Storage.Test.pas`: 28 tests
+  (`TStorageTest` 21, `TSqliteStorageTest` 7), both drivers, all four optional
+  interfaces on both.
+- `make check` all gates passed; 1614 tests, 0 failures; leak gate clean.
