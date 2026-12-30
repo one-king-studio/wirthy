@@ -45,7 +45,8 @@ unit Wirthy.HttpFirewall;
 interface
 
 uses
-  SysUtils, Wirthy.Slice, Wirthy.Storage, Wirthy.HttpRouter;
+  SysUtils, Wirthy.Slice, Wirthy.Storage, Wirthy.HttpTypes, Wirthy.HttpResponse,
+  Wirthy.HttpContext, Wirthy.HttpMiddleware, Wirthy.HttpRouter;
 
 type
   { HOW a request came in — as many conditions as a rule may test. }
@@ -208,6 +209,12 @@ type
     { THE MATCH. No allocation, no sort. }
     function Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
       out ADecision: TFirewallDecision): Boolean;
+    { THE SAME WALK, for the LINK: the decision AND the matched rule's action
+      and mode, in one pass. A second lookup by id would be a linear scan over
+      the set on every request that matched. }
+    function EvaluateRule(const AFacts: TFirewallFacts; ANowMs: Int64;
+      out ADecision: TFirewallDecision; out AAction: TFirewallAction;
+      out AMode: TFirewallMode): Boolean;
   end;
 
 { ---- THE RULE STORE, THE RELOAD AND THE VERSION (Phase 2) ----
@@ -246,6 +253,25 @@ type
       out ARetryAfterMs: Integer; out AError: string): Boolean;
   end;
 
+  { THE PEER ADDRESS SOURCE (decision 2): the app fills a slot-keyed table from
+    the core's OnAccept. A missing slot answers False — and then no peer
+    condition can match, which is the right way round: an unknown peer is not a
+    licence to match a rule that was written about somebody else. }
+  TFirewallPeerLookup = function(ASlot: Integer; out APeer: string): Boolean
+    of object;
+
+  { THE DECISION LOG (decision 20: "counted per rule; logged"). The app's line:
+    the firewall does not own a logger (src/http has none), so it reports. }
+  TFirewallDecisionLog = procedure(const ADecision: TFirewallDecision) of object;
+
+  { THE DELAY SCHEDULER (decision 9): the app parks and resumes. The firewall
+    cannot call TReactor.ResolveParked — src/http may not use src/server. }
+  TFirewallSchedule = procedure(ASlot: Integer; ADelayMs: Integer;
+    const AStatus: Word; const ABody: string) of object;
+
+  { THE LIVE-CONNECTION CLOSE (decision 18). }
+  TFirewallCloseSlot = procedure(ASlot: Integer) of object;
+
 function FirewallConditionKindName(AKind: TFirewallConditionKind): string;
 function FirewallActionKindName(AKind: TFirewallActionKind): string;
 { The store key of one rule, and the reason it may not be one ('' when ok). }
@@ -264,9 +290,11 @@ function FirewallValidateRule(const ARule: TFirewallRule;
   out AError: string): Boolean;
 
 type
-  { THE FIREWALL. One per worker, owned by the app. The middleware link and the
-    actions are Phase 3; this is the authority side — the store, the reload and
-    the version. }
+  { THE FIREWALL. One per worker, owned by the app.
+
+    TWO HALVES, and the split is the performance argument: the AUTHORITY half
+    (the store, the reload, the version) runs once a turn; the LINK half
+    (AsMiddleware) runs once a request and reads only the compiled set. }
   TFirewall = class
   private
     FRouter: TRouter;
@@ -284,17 +312,60 @@ type
     FLastError: string;
     FLoadFailures: Int64;
     FReloads: Int64;
+    { THE LINK'S STATE. LastDecision is read after a request; FPeer is a
+      firewall-owned buffer because faRewrite must hand ANext a header array
+      that outlives this call (decision 17). }
+    FLastDecision: TFirewallDecision;
+    FPeer: string;
+    { faRewrite (decision 17): ARequest is const, so the link copies the record
+      and points Headers at FIREWALL-OWNED storage. The bytes are these two
+      string arrays (one string per header name/value) and the slices are built
+      AFTER all of them are assigned, so a string that moves as it grows cannot
+      leave an earlier slice dangling. Lifetime: until the request completes. }
+    FRewriteHeaders: array of THeader;
+    FRewriteNames: array of string;
+    FRewriteValues: array of string;
+    { THE KNOBS (the SPEC's names for them). }
+    FPeerLookup: TFirewallPeerLookup;
+    FSchedule: TFirewallSchedule;
+    FCloseSlot: TFirewallCloseSlot;
+    FDecisionLog: TFirewallDecisionLog;
+    FTrustedProxies: TStringArray;
+    FAllowList: TStringArray;
+    FAnnounceRule: Boolean;
+    FObserved: Int64;
+    { PER-RULE COUNTS (decision 20). A parallel array rather than a dictionary:
+      the rule ids are few (FirewallMaxRules) and a hit is a linear scan of a
+      short array — no allocation, no hash, no TDictionary absent-key trap. }
+    FHitIds: array of string;
+    FHitCounts: array of Int64;
     function NowMs: Int64;
     function ReadVersion(out AVersion: Int64; out AError: string): Boolean;
     function BumpVersion(out AError: string): Boolean;
     function LoadFromStore(out ARules: TFirewallRuleArray;
       out AVersion: Int64; out AError: string): Boolean;
+    { THE LINK. Builds the facts from a TRequest, evaluates, applies. }
+    function Link(const ARequest: TRequest; var AResponse: TResponse;
+      const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
+    procedure BuildFacts(const ARequest: TRequest; ASlot: Integer;
+      out AFacts: TFirewallFacts);
+    function ClientOf(const ARequest: TRequest; ASlot: Integer): string;
+    function ApplyAction(const AAction: TFirewallAction;
+      const ARequest: TRequest; var AResponse: TResponse;
+      const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
   public
     constructor Create(const ARouter: TRouter; const AStore: IStorage;
       const ARate: IFirewallRateCounter = nil);
     destructor Destroy; override;
 
-    { Evaluate the CURRENT set — the link's half (Phase 3) without the HTTP.
+    { THE MECHANISM. Assign to the app's middleware chain; register it FIRST so
+      it is outermost. Covering /ws is automatic: /ws is a route. }
+    function AsMiddleware: TMiddleware;
+
+    { THE LAST DECISION this link made — for a test or a log. }
+    function LastDecision: TFirewallDecision;
+
+    { Evaluate the CURRENT set — the link's half without the HTTP.
       THE MATCH PATH: it never touches the store. }
     function Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
       out ADecision: TFirewallDecision): Boolean;
@@ -308,14 +379,31 @@ type
       False is never returned — a reload failure keeps the last good set. }
     function OnTurn: Boolean;
 
-    property Rules: TFirewallRuleSet read FRules;
+    { How many times each rule has fired, by id (decision 20: "counted per
+      rule"). Sorted by id so an operator's diff is stable. }
+    function HitCount(const ARuleId: string): Int64;
+    function Hits: TStringArray;
+
+    { ---- the knobs ---- }
+    property PeerLookup: TFirewallPeerLookup read FPeerLookup write FPeerLookup;
+    property Schedule: TFirewallSchedule read FSchedule write FSchedule;
+    property CloseSlot: TFirewallCloseSlot read FCloseSlot write FCloseSlot;
+    property DecisionLog: TFirewallDecisionLog read FDecisionLog
+      write FDecisionLog;
+    property TrustedProxies: TStringArray read FTrustedProxies
+      write FTrustedProxies;
+    property AllowList: TStringArray read FAllowList write FAllowList;
     property PollMs: Integer read FPollMs write FPollMs;
+    property AnnounceRule: Boolean read FAnnounceRule write FAnnounceRule;
     property Clock: TFirewallClockMs read FClock write FClock;
+    property Rules: TFirewallRuleSet read FRules;
     { The reason the last load failed, and how many have failed (decision 13:
       counted and logged with the reason). }
     property LastError: string read FLastError;
     property LoadFailures: Int64 read FLoadFailures;
     property Reloads: Int64 read FReloads;
+    { Observing rules: matched, counted and logged, and NEVER applied. }
+    property Observing: Int64 read FObserved;
   end;
 
 implementation
@@ -1604,6 +1692,36 @@ begin
   Result := False;
 end;
 
+function TFirewallRuleSet.EvaluateRule(const AFacts: TFirewallFacts;
+  ANowMs: Int64; out ADecision: TFirewallDecision; out AAction: TFirewallAction;
+  out AMode: TFirewallMode): Boolean;
+var
+  I: Integer;
+  Parsed: TFirewallParsed;
+begin
+  ADecision.Matched := False;
+  ADecision.RuleId := '';
+  ADecision.Action := faDrop;
+  ADecision.Reason := '';
+  AAction := Default(TFirewallAction);
+  AMode := fmEnforce;
+  Parsed.PeerAddr := 0;
+  Parsed.PeerOk := False;
+  if FNeedsPeer then
+    Parsed := ParseFacts(AFacts);
+  for I := 0 to Length(FRules) - 1 do
+    if CompiledRuleHolds(FRules[I], AFacts, Parsed, ANowMs) then
+    begin
+      ADecision.Matched := True;
+      ADecision.RuleId := FRules[I].Id;
+      ADecision.Action := FRules[I].Action.Kind;
+      AAction := FRules[I].Action;
+      AMode := FRules[I].Mode;
+      Exit(True);
+    end;
+  Result := False;
+end;
+
 { ---- TFirewall: the store, the reload and the version (Phase 2) ----
 
   THE COST MODEL (decision 11). A turn with nothing changed costs one integer
@@ -1635,6 +1753,21 @@ begin
   FLastError := '';
   FLoadFailures := 0;
   FReloads := 0;
+  FLastDecision := Default(TFirewallDecision);
+  FPeer := '';
+  SetLength(FRewriteHeaders, 0);
+  SetLength(FRewriteNames, 0);
+  SetLength(FRewriteValues, 0);
+  FPeerLookup := nil;
+  FSchedule := nil;
+  FCloseSlot := nil;
+  FDecisionLog := nil;
+  SetLength(FTrustedProxies, 0);
+  SetLength(FAllowList, 0);
+  FAnnounceRule := False;
+  FObserved := 0;
+  SetLength(FHitIds, 0);
+  SetLength(FHitCounts, 0);
   { A store that cannot LIST cannot enumerate the rules, and reading only a
     version key would silently enforce NOTHING — the empty-set failure of
     decision 13. Refused as a load failure, so LastError says why. }
@@ -1946,6 +2079,291 @@ begin
     Exit(False);
   end;
   Result := FRules.Evaluate(AFacts, ANowMs, ADecision);
+end;
+
+{ ---- TFirewall: the middleware link and the actions (Phase 3) ----
+
+  THE LINK'S CONTRACT (SPEC decisions 7 and 8):
+
+    drop     Result := False and NOTHING WRITTEN. The dispatcher returns False
+             to the protocol, which closes the slot: the socket goes with no
+             bytes. Returning False AFTER writing a status would lose the bytes.
+    gate     a status + optional body, Result := True. The handler never runs.
+    redirect a 3xx + Location, Result := True.
+    others   the handler runs (they rewrite or park, not answer).
+
+  A RULE THAT FIRED IS ALWAYS COUNTED AND ALWAYS LOGGED — before the socket is
+  closed, because a drop has no second chance to report itself (decision 20).
+  In Observe mode the rule matches and is counted and logged, and NOTHING is
+  applied: the request continues to the handler. }
+
+const
+  { The response header that names the rule which fired. OFF by default
+    (decision 20): a gate that advertises itself is a map of the gate. }
+  FirewallAnnounceHeader = 'X-Firewall-Rule';
+
+procedure TFirewall.BuildFacts(const ARequest: TRequest; ASlot: Integer;
+  out AFacts: TFirewallFacts);
+var
+  I: Integer;
+  HostText: string;
+begin
+  AFacts := Default(TFirewallFacts);
+  { THE PARSER DOES NOT PERCENT-DECODE, so Path and RawPath are the same text
+    today. Both are filled because a rule may match either and the day the
+    parser starts decoding is not the day to change the engine's contract. }
+  AFacts.Path := SliceText(ARequest.Path);
+  AFacts.RawPath := AFacts.Path;
+  AFacts.Method := VerbName(ARequest.Verb);
+  AFacts.Query := SliceText(ARequest.QueryString);
+  HostText := SliceText(RequestHeader(ARequest, 'Host'));
+  AFacts.Host := FirewallNormalizeHost(HostText);
+  AFacts.Peer := ClientOf(ARequest, ASlot);
+  { RouteId is '' — the router answers whether a path matched, not WHICH
+    pattern it matched, and TRouteMatch carries no pattern. Recorded in the
+    TODO; a `route` condition therefore matches nothing until it does. }
+  AFacts.RouteId := '';
+  SetLength(AFacts.Headers, ARequest.HeaderCount);
+  for I := 0 to ARequest.HeaderCount - 1 do
+    AFacts.Headers[I] := SliceText(ARequest.Headers[I].Name) + ': ' +
+      SliceText(ARequest.Headers[I].Value);
+end;
+
+{ WHO THE CLIENT IS (decision 3). The socket peer first; X-Forwarded-For is
+  honoured ONLY from a trusted proxy, and then the client is the first address
+  from the RIGHT that is not itself a trusted proxy — so a client that sends a
+  forged chain cannot promote itself past the real proxy. '' when the app has no
+  peer table for this slot: an unknown peer must not match a rule written about
+  somebody else. }
+function TFirewall.ClientOf(const ARequest: TRequest; ASlot: Integer): string;
+var
+  Forwarded, Item: string;
+  Parts: TStringArray;
+  I, J: Integer;
+  Trimmed: string;
+  function IsTrusted(const AAddr: string): Boolean;
+  var
+    K: Integer;
+  begin
+    for K := 0 to Length(FTrustedProxies) - 1 do
+      if FTrustedProxies[K] = AAddr then
+        Exit(True);
+    Result := False;
+  end;
+begin
+  Result := '';
+  if not Assigned(FPeerLookup) then
+    Exit;
+  if not FPeerLookup(ASlot, FPeer) then
+    Exit('');
+  Result := FPeer;
+  if Length(FTrustedProxies) = 0 then
+    Exit;
+  if not IsTrusted(Result) then
+    Exit;
+  Forwarded := SliceText(RequestHeader(ARequest, 'X-Forwarded-For'));
+  if Forwarded = '' then
+    Exit;
+  Parts := Forwarded.Split([',']);
+  for I := Length(Parts) - 1 downto 0 do
+  begin
+    Trimmed := Trim(Parts[I]);
+    if Trimmed = '' then
+      Continue;
+    Item := Trimmed;
+    { A bounded parse: strip a port and any IPv6 brackets, and refuse a value
+      that is not an address at all rather than trusting it. }
+    if (Item <> '') and (Item[1] = '[') then
+    begin
+      J := Pos(']', Item);
+      if J > 0 then
+        Item := Copy(Item, 2, J - 2);
+    end
+    else
+    begin
+      J := LastDelimiter(':', Item);
+      if (J > 0) and (Pos(':', Item) = J) then
+        Item := Copy(Item, 1, J - 1);
+    end;
+    if (Item = '') or (Length(Item) > 45) then
+      Continue;
+    if not IsTrusted(Item) then
+      Exit(Item);
+  end;
+end;
+
+function TFirewall.ApplyAction(const AAction: TFirewallAction;
+  const ARequest: TRequest; var AResponse: TResponse;
+  const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
+var
+  I, N, Target: Integer;
+  NewReq: TRequest;
+  Found: Boolean;
+begin
+  case AAction.Kind of
+    faDrop:
+      begin
+        { NOTHING WRITTEN, and FALSE (decision 8): the protocol closes the
+          socket with no bytes — indistinguishable from a network fault. }
+        Result := False;
+      end;
+    faGate:
+      begin
+        AResponse.Status := AAction.Status;
+        if AAction.Body <> '' then
+          AResponse.SetBodyText(AAction.Body);
+        Result := True;
+      end;
+    faRedirect:
+      begin
+        AResponse.Status := AAction.Status;
+        AResponse.SetHeader('Location', AAction.Location);
+        Result := True;
+      end;
+    faRewrite:
+      begin
+        { DECISION 17: ARequest is const, so the record is COPIED and its header
+          array points at firewall-owned storage. The slices are built after
+          every string is assigned, so a string that reallocates as it grows
+          cannot leave an earlier slice dangling. Lifetime: until the request
+          completes — which is this call and the chain below it. }
+        N := ARequest.HeaderCount;
+        Found := False;
+        for I := 0 to N - 1 do
+          if SameText(SliceText(ARequest.Headers[I].Name),
+            AAction.HeaderName) then
+            Found := True;
+        if Found then
+          Target := N
+        else
+          Target := N + 1;
+        SetLength(FRewriteNames, Target);
+        SetLength(FRewriteValues, Target);
+        for I := 0 to N - 1 do
+        begin
+          FRewriteNames[I] := SliceText(ARequest.Headers[I].Name);
+          FRewriteValues[I] := SliceText(ARequest.Headers[I].Value);
+        end;
+        if Found then
+        begin
+          { Replace EVERY existing copy: two of the same name is a smuggling
+            shape, and leaving one behind would let the handler read the old
+            value. }
+          for I := 0 to N - 1 do
+            if SameText(FRewriteNames[I], AAction.HeaderName) then
+              FRewriteValues[I] := AAction.HeaderValue;
+        end
+        else
+        begin
+          FRewriteNames[N] := AAction.HeaderName;
+          FRewriteValues[N] := AAction.HeaderValue;
+        end;
+        SetLength(FRewriteHeaders, Target);
+        for I := 0 to Target - 1 do
+        begin
+          FRewriteHeaders[I].Name.P := PByte(PChar(FRewriteNames[I]));
+          FRewriteHeaders[I].Name.Len := PtrUInt(Length(FRewriteNames[I]));
+          FRewriteHeaders[I].Value.P := PByte(PChar(FRewriteValues[I]));
+          FRewriteHeaders[I].Value.Len := PtrUInt(Length(FRewriteValues[I]));
+        end;
+        NewReq := ARequest;
+        NewReq.Headers := @FRewriteHeaders[0];
+        NewReq.HeaderCount := Target;
+        Result := ANext(NewReq, AResponse, ACtx);
+      end;
+  else
+    { delay, rate-limit and close-open are Phase 3's later bullets. FAIL CLOSED
+      WITH A REASON rather than letting the request through: a rule that fired
+      and was ignored is a gate that silently opened, which is the one failure
+      this feature must never have. }
+    begin
+      AResponse.Status := Status503ServiceUnavailable;
+      AResponse.SetBodyText('firewall: action ' +
+        FirewallActionKindName(AAction.Kind) + ' is not implemented yet');
+      Result := True;
+    end;
+  end;
+end;
+
+function TFirewall.Link(const ARequest: TRequest; var AResponse: TResponse;
+  const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
+var
+  Facts: TFirewallFacts;
+  D: TFirewallDecision;
+  Action: TFirewallAction;
+  RuleMode: TFirewallMode;
+  Now: Int64;
+  I: Integer;
+begin
+  { THE MATCH PATH: FRules only. No store read, no store reference. }
+  if (FRules = nil) or (FRules.Count = 0) then
+    Exit(ANext(ARequest, AResponse, ACtx));
+  BuildFacts(ARequest, ACtx.Slot, Facts);
+  Now := NowMs;
+  if not FRules.EvaluateRule(Facts, Now, D, Action, RuleMode) then
+  begin
+    FLastDecision := D;
+    Exit(ANext(ARequest, AResponse, ACtx));
+  end;
+  FLastDecision := D;
+
+  { COUNTED PER RULE, AND LOGGED — BEFORE the action runs, because a drop has
+    no second chance to report itself (decision 20). }
+  I := 0;
+  while (I < Length(FHitIds)) and (FHitIds[I] <> D.RuleId) do
+    Inc(I);
+  if I = Length(FHitIds) then
+  begin
+    SetLength(FHitIds, I + 1);
+    SetLength(FHitCounts, I + 1);
+    FHitIds[I] := D.RuleId;
+    FHitCounts[I] := 0;
+  end;
+  Inc(FHitCounts[I]);
+  if Assigned(FDecisionLog) then
+    FDecisionLog(D);
+
+  { OBSERVE MODE: counted, logged, and NOTHING applied (decision 7). }
+  if RuleMode = fmObserve then
+  begin
+    Inc(FObserved);
+    Exit(ANext(ARequest, AResponse, ACtx));
+  end;
+
+  { The rule that fired came out of the compiled set; EvaluateRule handed back
+    its ACTION and MODE in the same walk, so there is nothing to look up. }
+  D.Action := Action.Kind;
+  Result := ApplyAction(Action, ARequest, AResponse, ACtx, ANext);
+end;
+
+function TFirewall.AsMiddleware: TMiddleware;
+begin
+  Result := Link;
+end;
+
+function TFirewall.LastDecision: TFirewallDecision;
+begin
+  Result := FLastDecision;
+end;
+
+function TFirewall.HitCount(const ARuleId: string): Int64;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 0 to Length(FHitIds) - 1 do
+    if FHitIds[I] = ARuleId then
+      Exit(FHitCounts[I]);
+end;
+
+function TFirewall.Hits: TStringArray;
+var
+  I: Integer;
+begin
+  Result := nil;
+  SetLength(Result, Length(FHitIds));
+  for I := 0 to Length(FHitIds) - 1 do
+    Result[I] := FHitIds[I] + '=' + IntToStr(FHitCounts[I]);
 end;
 
 end.

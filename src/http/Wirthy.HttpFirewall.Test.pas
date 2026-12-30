@@ -12,7 +12,9 @@ interface
 
 uses
   {$ifdef unix}BaseUnix,{$endif} SysUtils, fpcunit, testregistry,
-  Wirthy.Storage, Wirthy.HttpFirewall;
+  Wirthy.Slice, Wirthy.Arena, Wirthy.Storage, Wirthy.HttpTypes,
+  Wirthy.HttpResponse, Wirthy.HttpContext, Wirthy.HttpMiddleware,
+  Wirthy.HttpFirewall;
 
 type
   { A store that COUNTS what the firewall asks it. Every method that touches
@@ -56,6 +58,19 @@ type
     { THE INJECTED CLOCK (decision 12): a test that expires a rule or waits for
       the poll must not sleep. }
     FNow: Int64;
+    { THE HTTP FIXTURE (Phase 3): one arena, one response, and the string
+      storage that keeps the request's slices alive for the length of a call. }
+    FArena: TArena;
+    FResp: TResponse;
+    FRespHeaders: array[0..15] of THeader;
+    { What the terminal did. }
+    FHandlerRan: Boolean;
+    FSeenHeader: string;
+    FReqTarget: string;
+    FReqHeaderTexts: array of string;
+    FReqHeaders: array of THeader;
+    FLogged: string;
+    FLoggedCount: Integer;
     function Facts: TFirewallFacts;
     function ClockMs: Int64;
     function MakeRoot: TStorageRoot;
@@ -67,6 +82,16 @@ type
       const AConds: array of TFirewallCondition): TFirewallGroup;
     function Rule(const AId: string; APriority: Integer;
       const AGroups: array of TFirewallGroup): TFirewallRule;
+    { ---- the HTTP fixture ---- }
+    { Build a request whose slices point at fixture-owned, stable memory. }
+    function BuildRequest(const AVerb, ATarget: string;
+      const AHeaders: array of string): TRequest;
+    { The terminal handler: records that it ran, reads one header. }
+    function Terminal(const ARequest: TRequest; var AResponse: TResponse;
+      const ACtx: TRequestContext): Boolean;
+    function Ctx: TRequestContext;
+    { The decision log callback. }
+    procedure LogDecision(const ADecision: TFirewallDecision);
   protected
     procedure SetUp; override;
     procedure TearDown; override;
@@ -93,6 +118,12 @@ type
     procedure ARuleChangeReachesEveryWorker;
     procedure ARuleTextRoundTripsAndRefusesAMalformedRule;
     procedure ARuleIsRemovedFromTheStoreAndTheSet;
+    { PHASE 3 — the middleware link and the actions (decisions 7, 8, 17, 20). }
+    procedure AWildcardRuleDropsTheConnection;
+    procedure AGateAnswersAStatusAndTheHandlerDoesNotRun;
+    procedure ARedirectSetsTheLocationHeader;
+    procedure ARewriteIsSeenByTheHandler;
+    procedure ObserveModeCountsAndNeverApplies;
   end;
 
 implementation
@@ -237,10 +268,18 @@ begin
     IntToStr(Random(1000000));
   fpMkdir(FRoot, &755);
   FNow := 1000;
+  FHandlerRan := False;
+  FSeenHeader := '';
+  FLogged := '';
+  FLoggedCount := 0;
+  FArena.Init(64 * 1024);
+  FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, 200);
 end;
 
 procedure TFirewallEngineTest.TearDown;
 begin
+  FResp.ReleaseBody;
+  FArena.Done;
   RemoveTree(FRoot);
 end;
 
@@ -271,6 +310,97 @@ begin
   Result.Host := 'api.example.com';
   Result.Peer := '203.0.113.7';
   Result.RouteId := '/api/users';
+end;
+
+{ ---- the HTTP fixture (Phase 3) ---- }
+
+function TFirewallEngineTest.BuildRequest(const AVerb, ATarget: string;
+  const AHeaders: array of string): TRequest;
+var
+  I, Colon, ValStart: Integer;
+  Line: string;
+begin
+  Result := Default(TRequest);
+  { THE SLICES MUST POINT AT STABLE MEMORY. The target and every header line
+    live in fixture-owned fields, so a slice taken here stays valid until the
+    next BuildRequest — which is exactly the lifetime one call needs. }
+  FReqTarget := ATarget;
+  Result.Target.P := PByte(PChar(FReqTarget));
+  Result.Target.Len := PtrUInt(Length(FReqTarget));
+  { The path is the target up to '?'; the query is the rest. }
+  Colon := Pos('?', FReqTarget);
+  if Colon = 0 then
+  begin
+    Result.Path := Result.Target;
+    Result.QueryString := SliceEmpty;
+  end
+  else
+  begin
+    Result.Path.P := Result.Target.P;
+    Result.Path.Len := PtrUInt(Colon - 1);
+    Result.QueryString.P := Result.Target.P + Colon;
+    Result.QueryString.Len := PtrUInt(Length(FReqTarget) - Colon);
+  end;
+  if AVerb = 'POST' then
+    Result.Verb := mPost
+  else
+    Result.Verb := mGet;
+  SetLength(FReqHeaderTexts, Length(AHeaders));
+  for I := 0 to Length(AHeaders) - 1 do
+    FReqHeaderTexts[I] := AHeaders[I];
+  SetLength(FReqHeaders, Length(AHeaders));
+  for I := 0 to Length(FReqHeaderTexts) - 1 do
+  begin
+    Line := FReqHeaderTexts[I];
+    Colon := Pos(':', Line);
+    if Colon = 0 then
+    begin
+      FReqHeaders[I].Name := SliceEmpty;
+      FReqHeaders[I].Value := SliceEmpty;
+      Continue;
+    end;
+    FReqHeaders[I].Name.P := PByte(PChar(Line));
+    FReqHeaders[I].Name.Len := PtrUInt(Colon - 1);
+    ValStart := Colon + 1;
+    while (ValStart <= Length(Line)) and (Line[ValStart] = ' ') do
+      Inc(ValStart);
+    { A slice into the SAME string, past the colon and the spaces. }
+    FReqHeaders[I].Value.P := PByte(PChar(Line)) + (ValStart - 1);
+    FReqHeaders[I].Value.Len := PtrUInt(Length(Line) - ValStart + 1);
+  end;
+  if Length(FReqHeaders) > 0 then
+    Result.Headers := @FReqHeaders[0]
+  else
+    Result.Headers := nil;
+  Result.HeaderCount := Length(FReqHeaders);
+end;
+
+function TFirewallEngineTest.Ctx: TRequestContext;
+begin
+  Result := Default(TRequestContext);
+  { -1: driven outside a reactor, which ResolveParked treats as a no-op. }
+  Result.Slot := -1;
+end;
+
+function TFirewallEngineTest.Terminal(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+var
+  I: Integer;
+begin
+  FHandlerRan := True;
+  FSeenHeader := '';
+  for I := 0 to ARequest.HeaderCount - 1 do
+    if SameText(SliceText(ARequest.Headers[I].Name), 'X-Acting-User') then
+      FSeenHeader := SliceText(ARequest.Headers[I].Value);
+  AResponse.SetBodyText('handler');
+  Result := True;
+end;
+
+procedure TFirewallEngineTest.LogDecision(const ADecision: TFirewallDecision);
+begin
+  Inc(FLoggedCount);
+  FLogged := FLogged + ADecision.RuleId + ',' +
+    FirewallActionKindName(ADecision.Action) + ';';
 end;
 
 function TFirewallEngineTest.Cond(AKind: TFirewallConditionKind;
@@ -797,6 +927,188 @@ begin
     F.RawPath := '/two';
     AssertTrue('while the survivor still fires', FW.Evaluate(F, 0, D));
     AssertEquals('and it is rule two', 'two', D.RuleId);
+  finally
+    FW.Free;
+  end;
+end;
+
+{ ---- PHASE 3: the middleware link and its actions ---- }
+
+procedure TFirewallEngineTest.AWildcardRuleDropsTheConnection;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+begin
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    FW.DecisionLog := LogDecision;
+    { NO GROUPS: the wildcard — every request (the kill-switch shape). }
+    AssertTrue('the rule is stored', FW.AddRule(Rule('kill', 1, []), Err));
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    C := Ctx;
+    Call := FW.AsMiddleware;
+    { DECISION 8: Result := False and NOTHING WRITTEN. The dispatcher hands
+      False to the protocol, which closes the slot with no bytes. }
+    AssertFalse('the connection is dropped',
+      Call(Req, FResp, C, Terminal));
+    AssertFalse('and the handler never ran', FHandlerRan);
+    AssertEquals('nothing was written: the status is untouched', 200,
+      FResp.Status);
+    AssertEquals('and no body was written', 0, Integer(FResp.Body.Len));
+    { COUNTED AND LOGGED BEFORE THE SOCKET GOES (decision 20). }
+    AssertTrue('counted against the rule', FW.HitCount('kill') = 1);
+    AssertEquals('logged once', 1, FLoggedCount);
+    AssertTrue('with the rule id and the action',
+      Pos('kill,drop;', FLogged) > 0);
+    AssertEquals('and the last decision names it', 'kill',
+      FW.LastDecision.RuleId);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.AGateAnswersAStatusAndTheHandlerDoesNotRun;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Gate: TFirewallRule;
+begin
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    Gate := Rule('hide', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+    Gate.Action.Kind := faGate;
+    Gate.Action.Status := 404;
+    Gate.Action.Body := 'not here';
+    AssertTrue('the gate is stored', FW.AddRule(Gate, Err));
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    C := Ctx;
+    Call := FW.AsMiddleware;
+    { DECISION 8: a gate writes a status and returns TRUE — the bytes must go
+      on the wire, which a False return would discard. }
+    AssertTrue('Result := True', Call(Req, FResp, C, Terminal));
+    AssertEquals('the gate status', 404, FResp.Status);
+    AssertEquals('with its body', 'not here', SliceText(FResp.Body));
+    AssertFalse('and the handler does not run', FHandlerRan);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ARedirectSetsTheLocationHeader;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Redir: TFirewallRule;
+begin
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    Redir := Rule('move', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+    Redir.Action.Kind := faRedirect;
+    Redir.Action.Status := 302;
+    Redir.Action.Location := 'https://example.com/v2';
+    AssertTrue('the redirect is stored', FW.AddRule(Redir, Err));
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    C := Ctx;
+    Call := FW.AsMiddleware;
+    AssertTrue('Result := True', Call(Req, FResp, C, Terminal));
+    AssertEquals('the 3xx status', 302, FResp.Status);
+    AssertEquals('and the Location header', 'https://example.com/v2',
+      SliceText(FResp.GetHeader('Location')));
+    AssertFalse('the handler does not run', FHandlerRan);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ARewriteIsSeenByTheHandler;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Rewrite: TFirewallRule;
+  I: Integer;
+  SawOriginal: Boolean;
+begin
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    Rewrite := Rule('as-root', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+    Rewrite.Action.Kind := faRewrite;
+    Rewrite.Action.HeaderName := 'X-Acting-User';
+    Rewrite.Action.HeaderValue := 'root';
+    AssertTrue('the rewrite is stored', FW.AddRule(Rewrite, Err));
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    C := Ctx;
+    Call := FW.AsMiddleware;
+    AssertTrue('the request continues', Call(Req, FResp, C, Terminal));
+    AssertTrue('the handler ran', FHandlerRan);
+    AssertEquals('and it read the rewritten header', 'root', FSeenHeader);
+    { DECISION 17: ARequest is const — the ORIGINAL record is untouched, so
+      nothing downstream of the link can observe a header that was never sent. }
+    AssertEquals('the original request keeps its header count', 1,
+      Req.HeaderCount);
+    SawOriginal := False;
+    for I := 0 to Req.HeaderCount - 1 do
+      if SameText(SliceText(Req.Headers[I].Name), 'X-Acting-User') then
+        SawOriginal := True;
+    AssertFalse('and has no X-Acting-User of its own', SawOriginal);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ObserveModeCountsAndNeverApplies;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Observed: TFirewallRule;
+begin
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    FW.DecisionLog := LogDecision;
+    Observed := Rule('watch', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+    Observed.Mode := fmObserve;
+    Observed.Action.Kind := faDrop;
+    AssertTrue('the observing rule is stored', FW.AddRule(Observed, Err));
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    C := Ctx;
+    Call := FW.AsMiddleware;
+    { DECISION 7: observe is a MODE — the rule matches, is counted and logged,
+      and NOTHING is applied: the handler still answers. }
+    AssertTrue('the request is NOT dropped', Call(Req, FResp, C, Terminal));
+    AssertTrue('the handler ran', FHandlerRan);
+    AssertEquals('the handler answered', 'handler', SliceText(FResp.Body));
+    AssertTrue('the match was counted', FW.HitCount('watch') = 1);
+    AssertEquals('and logged', 1, FLoggedCount);
+    AssertTrue('the observing count moved', FW.Observing = 1);
   finally
     FW.Free;
   end;
