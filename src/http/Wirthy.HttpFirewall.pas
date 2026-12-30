@@ -238,6 +238,10 @@ const
     the previous one stays; the poll is one store read per PollMs per worker. }
   FirewallMaxRules = 1024;
   FirewallDefaultPollMs = 1000;
+  { A delay is a PARK, not a sleep: past this the link gates with a 503
+    instead (decision 9). A rule that parks for a minute is a connection held
+    open for a minute. }
+  FirewallMaxDelayMs = 10000;
 
 type
   { THE INJECTED CLOCK (decision 12) — the TCacheStore convention: a test that
@@ -2245,6 +2249,36 @@ begin
       begin
         AResponse.Status := AAction.Status;
         AResponse.SetHeader('Location', AAction.Location);
+        Result := True;
+      end;
+    faDelay:
+      begin
+        { DECISION 9: a delay PARKS the connection, it never blocks the loop.
+          Past FirewallMaxDelayMs it gates instead (503) — a rule that parks
+          for a minute is a connection held open for a minute. }
+        if AAction.DelayMs > FirewallMaxDelayMs then
+        begin
+          AResponse.Status := Status503ServiceUnavailable;
+          AResponse.SetBodyText('firewall: delay is over FirewallMaxDelayMs');
+          Exit(True);
+        end;
+        { The firewall cannot reach the reactor (src/http may not use
+          src/server), so the APP resumes through its own Schedule callback. }
+        AResponse.Await := True;
+        if not Assigned(FSchedule) then
+        begin
+          { NO SCHEDULER: nobody would ever resume this connection, so parking
+            it would hold a slot until the read timeout. Fail closed with a
+            reason instead of a hang. }
+          AResponse.Await := False;
+          AResponse.Status := Status503ServiceUnavailable;
+          AResponse.SetBodyText('firewall: a delay rule needs a Schedule callback');
+          Exit(True);
+        end;
+        if AAction.Status = 0 then
+          FSchedule(ACtx.Slot, AAction.DelayMs, Status200OK, AAction.Body)
+        else
+          FSchedule(ACtx.Slot, AAction.DelayMs, AAction.Status, AAction.Body);
         Result := True;
       end;
     faRewrite:

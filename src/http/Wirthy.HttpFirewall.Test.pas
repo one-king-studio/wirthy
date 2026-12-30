@@ -14,7 +14,7 @@ uses
   {$ifdef unix}BaseUnix,{$endif} SysUtils, fpcunit, testregistry,
   Wirthy.Slice, Wirthy.Arena, Wirthy.Storage, Wirthy.HttpTypes,
   Wirthy.HttpResponse, Wirthy.HttpContext, Wirthy.HttpMiddleware,
-  Wirthy.HttpFirewall;
+  Wirthy.HttpWebSocketUpgrade, Wirthy.HttpFirewall;
 
 type
   { A store that COUNTS what the firewall asks it. Every method that touches
@@ -74,7 +74,15 @@ type
     { The app's slot-keyed peer table (decision 2), as the fixture fills it. }
     FPeerSlot: Integer;
     FPeerAddr: string;
+    { The app's scheduler (decision 9): what the delay action asked for. }
+    FSchedSlot: Integer;
+    FSchedDelayMs: Integer;
+    FSchedStatus: Word;
+    FSchedBody: string;
+    FSchedCalls: Integer;
     function PeerAt(ASlot: Integer; out APeer: string): Boolean;
+    procedure Schedule(ASlot: Integer; ADelayMs: Integer;
+      const AStatus: Word; const ABody: string);
     function Facts: TFirewallFacts;
     function ClockMs: Int64;
     function MakeRoot: TStorageRoot;
@@ -131,6 +139,8 @@ type
     procedure ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead;
     procedure TheKillSwitchGatesEverythingExceptTheAllowList;
     procedure APeerRuleMatchesTheSlotKeyedAddress;
+    procedure ADelayParksAndResumesThroughTheCallback;
+    procedure TheSameLinkGuardsWsAndTheApi;
   end;
 
 implementation
@@ -1287,6 +1297,131 @@ begin
     AssertTrue('without a peer table nothing matches',
       Call(Req, FResp, C, Terminal));
     AssertTrue('and the handler runs', FHandlerRan);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.Schedule(ASlot: Integer; ADelayMs: Integer;
+  const AStatus: Word; const ABody: string);
+begin
+  Inc(FSchedCalls);
+  FSchedSlot := ASlot;
+  FSchedDelayMs := ADelayMs;
+  FSchedStatus := AStatus;
+  FSchedBody := ABody;
+end;
+
+procedure TFirewallEngineTest.ADelayParksAndResumesThroughTheCallback;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Delay: TFirewallRule;
+begin
+  { DECISION 9: a delay PARKS the connection — TResponse.Await plus the app's
+    Schedule callback. The handler does not run now; it runs when the resume
+    comes back through ResolveParked. And a delay past the cap gates instead. }
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    Delay := Rule('slow-down', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+    Delay.Action.Kind := faDelay;
+    Delay.Action.DelayMs := 250;
+    Delay.Action.Status := 429;
+    Delay.Action.Body := 'slow down';
+    AssertTrue('the delay is stored', FW.AddRule(Delay, Err));
+    FW.Schedule := Schedule;
+
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    C := Ctx;
+    C.Slot := 11;
+    Call := FW.AsMiddleware;
+    AssertTrue('the request is parked, not answered by the handler',
+      Call(Req, FResp, C, Terminal));
+    AssertFalse('the handler does NOT run now', FHandlerRan);
+    AssertTrue('the response asks to be parked', FResp.Await);
+    AssertEquals('the app was asked to schedule it once', 1, FSchedCalls);
+    AssertEquals('on this slot', 11, FSchedSlot);
+    AssertEquals('for the rule delay', 250, FSchedDelayMs);
+    AssertEquals('with the rule status', 429, FSchedStatus);
+    AssertEquals('and its body', 'slow down', FSchedBody);
+
+    { PAST THE CAP: 503 instead of a park — a rule that parks for a minute is a
+      connection held open for a minute. }
+    Delay.Action.DelayMs := FirewallMaxDelayMs + 1;
+    AssertTrue('the over-cap delay is replaced',
+      FW.AddRule(Delay, Err));
+    FResp.Await := False;
+    FHandlerRan := False;
+    FSchedCalls := 0;
+    AssertTrue('it gates instead of parking', Call(Req, FResp, C, Terminal));
+    AssertEquals('with a 503', 503, FResp.Status);
+    AssertFalse('it does NOT ask the app to schedule', FSchedCalls > 0);
+    AssertFalse('and the handler did not run', FHandlerRan);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.TheSameLinkGuardsWsAndTheApi;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Ws: TFirewallRule;
+  Api: TFirewallRule;
+  Check: TWsUpgradeCheck;
+begin
+  { THE LINK IS OUTERMOST, SO IT RUNS BEFORE ANY 101: /ws is a route like any
+    other, and the upgrade decision happens in the protocol only AFTER the
+    handler answers 101. A rule that gates /ws therefore gates it before the
+    handshake — the same rule, the same link, no special case. }
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    Ws := Rule('no-ws', 1, [Group(gmAll,
+      [Cond(fcPathPrefix, '/ws'), Cond(fcHeader, 'Upgrade=websocket')])]);
+    AssertTrue('the ws rule is stored', FW.AddRule(Ws, Err));
+    Api := Rule('no-api', 2, [Group(gmAll,
+      [Cond(fcPathPrefix, '/api')])]);
+    AssertTrue('the api rule is stored', FW.AddRule(Api, Err));
+    Call := FW.AsMiddleware;
+
+    Req := BuildRequest('GET', '/ws', ['Host: api.example.com',
+      'Upgrade: websocket', 'Connection: Upgrade',
+      'Sec-WebSocket-Version: 13',
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==']);
+    Req.VersionMajor := 1;
+    Req.VersionMinor := 1;
+    { SANITY: this really is a valid handshake, so a refusal can only come from
+      the firewall and not from a malformed fixture. }
+    Check := WsCheckUpgrade(Req);
+    AssertTrue('the fixture is a valid upgrade: ' + Check.Reason, Check.Ok);
+
+    C := Ctx;
+    { THE GATED WILDCARD: Result := False and nothing written — not even a 101,
+      so no bytes reach the sink and the connection closes before the switch. }
+    AssertFalse('the ws upgrade is gated before any 101',
+      Call(Req, FResp, C, Terminal));
+    AssertFalse('the handler never ran, so no 101 was built', FHandlerRan);
+    AssertEquals('and nothing was written', 200, FResp.Status);
+
+    { THE API PATH: the same link, a different rule, no special case. }
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    C := Ctx;
+    AssertFalse('the api is gated by the same link',
+      Call(Req, FResp, C, Terminal));
+    AssertEquals('and the last decision names the api rule', 'no-api',
+      FW.LastDecision.RuleId);
   finally
     FW.Free;
   end;
