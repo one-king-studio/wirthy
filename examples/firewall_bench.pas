@@ -134,6 +134,7 @@ type
     procedure Scaling;
     procedure SortOverhead;
     procedure ConditionCost;
+    procedure Compiled;
   end;
 
 procedure TBench.Scaling;
@@ -322,6 +323,89 @@ begin
   RunOne(fcScope, 'write');
   WriteLn;
 end;
+procedure TBench.Compiled;
+var
+  F: TFirewallFacts;
+  D: TFirewallDecision;
+  S: TFirewallRuleSet;
+  Rules: TFirewallRuleArray;
+  I, K: Integer;
+  T0, T1: Int64;
+  Ref, Comp: Double;
+
+  procedure One(const AKind: TFirewallConditionKind; const AValue: string);
+  var
+    K2: Integer;
+    T2, T3: Int64;
+    R: Double;
+    C: Double;
+  begin
+    SetLength(Rules, 1);
+    Rules[0] := Rule('r', 1, [Group([Cond(AKind, AValue)])]);
+    S := TFirewallRuleSet.Create(Rules);
+    try
+      { reference: FirewallEvaluate (sorts + allocates per call) }
+      FirewallEvaluate(Rules, F, 0, D);
+      T2 := NowNs;
+      for K2 := 1 to GIters do
+        FirewallEvaluate(Rules, F, 0, D);
+      T3 := NowNs;
+      R := (T3 - T2) / GIters;
+      { compiled: TFirewallRuleSet.Evaluate (no sort, no allocation) }
+      S.Evaluate(F, 0, D);
+      T2 := NowNs;
+      for K2 := 1 to GIters do
+        S.Evaluate(F, 0, D);
+      T3 := NowNs;
+      C := (T3 - T2) / GIters;
+      WriteLn(Format('  %-12s %-22s ref %8.1f ns   compiled %8.1f ns   %5.2fx',
+        [GetEnumName(TypeInfo(TFirewallConditionKind), Ord(AKind)), AValue,
+         R, C, R / C]));
+    finally
+      S.Free;
+    end;
+  end;
+
+begin
+  WriteLn('COMPILED RULE SET vs the reference path (TFirewallRuleSet, sort once +');
+  WriteLn('parsed conditions, no allocation) — one rule, then a 100-rule scan');
+  WriteLn('----------------------------------------------------------------------');
+  F := MakeFacts;
+  One(fcPeerCidr, '203.0.113.0/24');
+  One(fcHeader, 'Accept=*/*');
+  One(fcQueryParam, 'page=2');
+  One(fcHost, 'api.example.com');
+  One(fcPathGlob, '/api/*/42');
+  One(fcPathPrefix, '/api/');
+  One(fcMethod, 'POST');
+  One(fcPeer, '203.0.113.7');
+
+  { the scan: 100 rules, no match — the shape the compiled path must fix }
+  SetLength(Rules, 100);
+  for I := 0 to 99 do
+    Rules[I] := Rule('m' + IntToStr(I), I, [Group([Cond(fcPathPrefix, '/never/' + IntToStr(I))])]);
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    FirewallEvaluate(Rules, F, 0, D);
+    T0 := NowNs;
+    for K := 1 to 20000 do
+      FirewallEvaluate(Rules, F, 0, D);
+    T1 := NowNs;
+    Ref := (T1 - T0) / 20000;
+    S.Evaluate(F, 0, D);
+    T0 := NowNs;
+    for K := 1 to 20000 do
+      S.Evaluate(F, 0, D);
+    T1 := NowNs;
+    Comp := (T1 - T0) / 20000;
+    WriteLn(Format('  100 rules, no match: ref %8.1f ns   compiled %8.1f ns   %5.2fx',
+      [Ref, Comp, Ref / Comp]));
+  finally
+    S.Free;
+  end;
+  WriteLn;
+end;
+
 
 var
   B: TBench;
@@ -337,6 +421,7 @@ begin
     B.Scaling;
     B.SortOverhead;
     B.ConditionCost;
+    B.Compiled;
   finally
     B.Free;
   end;

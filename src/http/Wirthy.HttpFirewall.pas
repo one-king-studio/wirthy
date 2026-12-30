@@ -125,6 +125,69 @@ function FirewallEvaluate(const ARules: TFirewallRuleArray;
   kept. Exposed for a test. }
 function FirewallNormalizeHost(const AHost: string): string;
 
+{ ---- THE COMPILED RULE SET (docs/research/firewall-rule-cost.md) ----
+
+  A RULE SET COMPILED ONCE AT LOAD. FirewallEvaluate is the reference path: it
+  takes the caller's TFirewallRuleArray and rebuilds a priority sort on every
+  call (an O(N^2) insertion sort, 25 ms at 6,000 rules with reversed
+  priorities). TFirewallRuleSet is what the middleware must use:
+
+    - SORTED ONCE at construction, so the walk is a plain loop over an ordered
+      array, with no allocation and no sort per evaluation (decision 5);
+    - EVERY CONDITION PRE-PARSED at construction: a CIDR becomes (net, mask),
+      a host and a header name are lowercased, a param becomes its name/value;
+    - NO ALLOCATION on the match path: no SetLength, no Split, no string
+      concatenation (the decision's Reason is NOT built — read RuleId).
+
+  The match path never allocates, so a set may be reused for the life of the
+  process. The rule array it was built from may be freed afterwards. }
+type
+  { ONE CONDITION, parsed. }
+  TFirewallCompiledCondition = record
+    Kind: TFirewallConditionKind;
+    Negate: Boolean;
+    { fcPeer / fcMethod / fcRoute / fcPrincipal / fcScope / fcPathPrefix }
+    Value: string;
+    { fcHost / fcHeader: the wanted text, lowercased }
+    Lower: string;
+    { fcHeader / fcQueryParam: the lowercased name, and the wanted value }
+    Name: string;
+    { fcPeerCidr: the parsed range. CidrOk is False for a malformed pattern,
+      and such a condition simply never matches (fail closed, never open). }
+    CidrNet: LongWord;
+    CidrMask: LongWord;
+    CidrOk: Boolean;
+  end;
+
+  TFirewallCompiledGroup = record
+    Mode: TFirewallGroupMode;
+    Conditions: array of TFirewallCompiledCondition;
+  end;
+
+  TFirewallCompiledRule = record
+    Id: string;
+    Action: TFirewallAction;
+    Mode: TFirewallMode;
+    ExpiresAtMs: Int64;
+    Groups: array of TFirewallCompiledGroup;
+  end;
+
+  { THE COMPILED SET. Immutable after Create. }
+  TFirewallRuleSet = class
+  private
+    FRules: array of TFirewallCompiledRule;
+    function GetCount: Integer;
+  public
+    { Compile ARules: sort by priority (ties by insertion order) and parse
+      every condition. A malformed CIDR is not an exception: CidrOk is False
+      and that condition simply never matches (fail closed, never open). }
+    constructor Create(const ARules: TFirewallRuleArray);
+    function Count: Integer;
+    { THE MATCH. No allocation, no sort. }
+    function Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
+      out ADecision: TFirewallDecision): Boolean;
+  end;
+
 implementation
 
 const
@@ -431,6 +494,386 @@ begin
       ADecision.Reason := 'rule ' + ARules[Order[I]].Id;
       Exit(True);
     end;
+end;
+
+
+{ ---- the compiled rule set ---- }
+
+{ Parse "1.2.3.0/24" (or a bare address, /32) into (net, mask) ONCE. }
+function ParseCidr(const ACidr: string; out ANet, AMask: LongWord): Boolean;
+var
+  Slash, N: Integer;
+  Base: string;
+begin
+  Result := False;
+  ANet := 0;
+  AMask := 0;
+  Slash := Pos('/', ACidr);
+  if Slash = 0 then
+  begin
+    Base := ACidr;
+    N := 32;
+  end
+  else
+  begin
+    Base := Copy(ACidr, 1, Slash - 1);
+    if not TryStrToInt(Copy(ACidr, Slash + 1, Length(ACidr) - Slash), N) then
+      Exit;
+  end;
+  if (N < 0) or (N > 32) then
+    Exit;
+  if not ParseIPv4(Base, ANet) then
+    Exit;
+  if N = 0 then
+    AMask := 0
+  else
+    AMask := LongWord($FFFFFFFF) shl (32 - N);
+  ANet := ANet and AMask;
+  Result := True;
+end;
+
+{ Parse "name=value" into its two halves, once, at compile time. }
+procedure SplitNameValue(const AText: string; out AName, AValue: string);
+var
+  P: Integer;
+begin
+  P := Pos('=', AText);
+  if P = 0 then
+  begin
+    AName := AText;
+    AValue := '';
+  end
+  else
+  begin
+    AName := Copy(AText, 1, P - 1);
+    AValue := Copy(AText, P + 1, Length(AText));
+  end;
+end;
+
+{ Case-fold one ASCII byte (no Locale call per byte). }
+function FoldByte(C: Char): Char; inline;
+begin
+  if C in ['A'..'Z'] then
+    Result := Chr(Ord(C) + 32)
+  else
+    Result := C;
+end;
+
+{ AHost equals ALower (already lowercase, port-stripped), without allocating. }
+function HostEqLower(const AHost, ALower: string): Boolean;
+var
+  I, Stop: Integer;
+  C: Char;
+begin
+  if AHost = '' then
+    Exit(False);
+  Stop := Length(AHost);
+  if AHost[1] = '[' then
+  begin
+    I := Pos(']', AHost);
+    if I > 0 then
+      Stop := I;
+  end
+  else
+  begin
+    I := Pos(':', AHost);
+    if I > 0 then
+      Stop := I - 1;
+  end;
+  if Stop <> Length(ALower) then
+    Exit(False);
+  for I := 1 to Stop do
+  begin
+    C := FoldByte(AHost[I]);
+    if C <> ALower[I] then
+      Exit(False);
+  end;
+  Result := True;
+end;
+
+{ The first ALen chars of AText equal APrefix, without Copy. }
+function PrefixEq(const AText, APrefix: string): Boolean;
+var
+  I: Integer;
+begin
+  if Length(AText) < Length(APrefix) then
+    Exit(False);
+  for I := 1 to Length(APrefix) do
+    if AText[I] <> APrefix[I] then
+      Exit(False);
+  Result := True;
+end;
+
+{ A header "Name: value" with a lowercased name and the wanted value — no
+  lowercase, no Copy, no Split. ANameLower = '' is never built; AValue = ''
+  means "any header of that name". }
+function HeaderMatchNoAlloc(const AHeaders: TStringArray;
+  const ANameLower, AValue: string): Boolean;
+var
+  I, P, J, VFrom, VTo: Integer;
+  Ok: Boolean;
+begin
+  for I := 0 to Length(AHeaders) - 1 do
+  begin
+    P := Pos(':', AHeaders[I]);
+    if P = 0 then
+      Continue;
+    if P - 1 <> Length(ANameLower) then
+      Continue;
+    Ok := True;
+    for J := 1 to P - 1 do
+      if FoldByte(AHeaders[I][J]) <> ANameLower[J] then
+      begin
+        Ok := False;
+        Break;
+      end;
+    if not Ok then
+      Continue;
+    VFrom := P + 1;
+    while (VFrom <= Length(AHeaders[I])) and
+      (AHeaders[I][VFrom] in [' ', #9]) do
+      Inc(VFrom);
+    VTo := Length(AHeaders[I]);
+    while (VTo >= VFrom) and (AHeaders[I][VTo] in [' ', #9]) do
+      Dec(VTo);
+    if AValue = '' then
+      Exit(VTo < VFrom);
+    if (VTo - VFrom + 1) = Length(AValue) then
+      Exit(CompareByte(AHeaders[I][VFrom], AValue[1], Length(AValue)) = 0);
+  end;
+  Result := False;
+end;
+
+{ A query "a=1&b=2" against one name=value, scanned in place. }
+function QueryParamMatchesNoAlloc(const AQuery, AName, AValue: string): Boolean;
+var
+  I, J, SegStart, SegEnd, Eq: Integer;
+begin
+  if AQuery = '' then
+    Exit(False);
+  SegStart := 1;
+  for I := 1 to Length(AQuery) + 1 do
+  begin
+    if (I > Length(AQuery)) or (AQuery[I] = '&') then
+    begin
+      SegEnd := I - 1;
+      Eq := 0;
+      for J := SegStart to SegEnd do
+        if AQuery[J] = '=' then
+        begin
+          Eq := J;
+          Break;
+        end;
+      if (Eq > 0) and ((Eq - SegStart) = Length(AName)) and
+        (CompareByte(AQuery[SegStart], AName[1], Length(AName)) = 0) then
+      begin
+        if AValue = '' then
+          Exit(True);
+        if ((SegEnd - Eq) = Length(AValue)) and
+          (CompareByte(AQuery[Eq + 1], AValue[1], Length(AValue)) = 0) then
+          Exit(True);
+      end;
+      SegStart := I + 1;
+    end;
+  end;
+  Result := False;
+end;
+
+function CompileCondition(const ACond: TFirewallCondition): TFirewallCompiledCondition;
+var
+  N, V: string;
+begin
+  Result := Default(TFirewallCompiledCondition);
+  Result.Kind := ACond.Kind;
+  Result.Negate := ACond.Negate;
+  Result.Value := ACond.Value;
+  Result.Lower := '';
+  Result.Name := '';
+  case ACond.Kind of
+    fcHost:
+      Result.Lower := FirewallNormalizeHost(ACond.Value);
+    fcHeader:
+      begin
+        SplitNameValue(ACond.Value, N, V);
+        Result.Name := LowerCase(N);
+        Result.Lower := V;
+      end;
+    fcQueryParam:
+      begin
+        SplitNameValue(ACond.Value, N, V);
+        Result.Name := N;
+        Result.Lower := V;
+      end;
+    fcPeerCidr:
+      Result.CidrOk := ParseCidr(ACond.Value, Result.CidrNet, Result.CidrMask);
+  else
+    { the rest compare as-is }
+  end;
+end;
+
+{ One compiled condition against the facts. NO allocation. }
+function CompiledConditionHolds(const ACond: TFirewallCompiledCondition;
+  const AFacts: TFirewallFacts): Boolean;
+var
+  R: Boolean;
+  I: Integer;
+  PeerAddr: LongWord;
+begin
+  R := False;
+  case ACond.Kind of
+    fcPeer:
+      R := (AFacts.Peer <> '') and (AFacts.Peer = ACond.Value);
+    fcPeerCidr:
+      if ACond.CidrOk then
+        R := ParseIPv4(AFacts.Peer, PeerAddr) and
+          ((PeerAddr and ACond.CidrMask) = ACond.CidrNet);
+    fcHost:
+      R := HostEqLower(AFacts.Host, ACond.Lower);
+    fcMethod:
+      R := SameText(AFacts.Method, ACond.Value);
+    fcPathPrefix:
+      R := PrefixEq(AFacts.Path, ACond.Value);
+    fcPathGlob:
+      R := GlobMatch(ACond.Value, AFacts.Path, 1, 1);
+    fcRoute:
+      R := (AFacts.RouteId <> '') and (AFacts.RouteId = ACond.Value);
+    fcQueryParam:
+      R := QueryParamMatchesNoAlloc(AFacts.Query, ACond.Name, ACond.Lower);
+    fcHeader:
+      R := HeaderMatchNoAlloc(AFacts.Headers, ACond.Name, ACond.Lower);
+    fcPrincipal:
+      R := (AFacts.PrincipalSubject <> '') and
+        (AFacts.PrincipalSubject = ACond.Value);
+    fcScope:
+      for I := 0 to Length(AFacts.PrincipalScopes) - 1 do
+        if AFacts.PrincipalScopes[I] = ACond.Value then
+        begin
+          R := True;
+          Break;
+        end;
+    fcRouteParam, fcTimeWindow, fcReputation:
+      R := False;
+  end;
+  if ACond.Negate then
+    R := not R;
+  Result := R;
+end;
+
+{ One compiled rule. Same semantics as FirewallRuleHolds (ANY-of groups, a
+  group ALL-of or ANY-of, expiry inline) but over compiled conditions. }
+function CompiledRuleHolds(const ARule: TFirewallCompiledRule;
+  const AFacts: TFirewallFacts; ANowMs: Int64): Boolean;
+var
+  G, C: Integer;
+  GroupHolds: Boolean;
+begin
+  if (ARule.ExpiresAtMs > 0) and (ANowMs >= ARule.ExpiresAtMs) then
+    Exit(False);
+  if Length(ARule.Groups) = 0 then
+    Exit(True);
+  for G := 0 to Length(ARule.Groups) - 1 do
+  begin
+    if Length(ARule.Groups[G].Conditions) = 0 then
+      Continue;
+    GroupHolds := ARule.Groups[G].Mode = gmAll;
+    for C := 0 to Length(ARule.Groups[G].Conditions) - 1 do
+    begin
+      if ARule.Groups[G].Mode = gmAll then
+      begin
+        if not CompiledConditionHolds(ARule.Groups[G].Conditions[C], AFacts) then
+        begin
+          GroupHolds := False;
+          Break;
+        end;
+      end
+      else if CompiledConditionHolds(ARule.Groups[G].Conditions[C], AFacts) then
+      begin
+        GroupHolds := True;
+        Break;
+      end;
+    end;
+    if GroupHolds then
+      Exit(True);
+  end;
+  Result := False;
+end;
+
+constructor TFirewallRuleSet.Create(const ARules: TFirewallRuleArray);
+var
+  Order: array of Integer;
+  I, J, T, G, C: Integer;
+  R: TFirewallCompiledRule;
+  X: TFirewallRule;
+begin
+  inherited Create;
+  { SORT ONCE (decision 5): priority, ties by insertion order. }
+  SetLength(Order, Length(ARules));
+  for I := 0 to Length(Order) - 1 do
+    Order[I] := I;
+  for I := 1 to Length(Order) - 1 do
+  begin
+    T := Order[I];
+    J := I - 1;
+    while (J >= 0) and (ARules[Order[J]].Priority > ARules[T].Priority) do
+    begin
+      Order[J + 1] := Order[J];
+      Dec(J);
+    end;
+    Order[J + 1] := T;
+  end;
+  { COMPILE EVERY CONDITION ONCE. }
+  SetLength(FRules, Length(ARules));
+  for I := 0 to Length(Order) - 1 do
+  begin
+    X := ARules[Order[I]];
+    R := Default(TFirewallCompiledRule);
+    R.Id := X.Id;
+    R.Action := X.Action;
+    R.Mode := X.Mode;
+    R.ExpiresAtMs := X.ExpiresAtMs;
+    SetLength(R.Groups, Length(X.Groups));
+    for G := 0 to Length(X.Groups) - 1 do
+    begin
+      R.Groups[G].Mode := X.Groups[G].Mode;
+      SetLength(R.Groups[G].Conditions, Length(X.Groups[G].Conditions));
+      for C := 0 to Length(X.Groups[G].Conditions) - 1 do
+        R.Groups[G].Conditions[C] :=
+          CompileCondition(X.Groups[G].Conditions[C]);
+    end;
+    FRules[I] := R;
+  end;
+end;
+
+function TFirewallRuleSet.GetCount: Integer;
+begin
+  Result := Length(FRules);
+end;
+
+function TFirewallRuleSet.Count: Integer;
+begin
+  Result := Length(FRules);
+end;
+
+function TFirewallRuleSet.Evaluate(const AFacts: TFirewallFacts;
+  ANowMs: Int64; out ADecision: TFirewallDecision): Boolean;
+var
+  I: Integer;
+begin
+  ADecision.Matched := False;
+  ADecision.RuleId := '';
+  ADecision.Action := faDrop;
+  { NO Reason string is built here — read RuleId (decision 20's header is the
+    optional announcement; this path must not allocate). }
+  ADecision.Reason := '';
+  for I := 0 to Length(FRules) - 1 do
+    if CompiledRuleHolds(FRules[I], AFacts, ANowMs) then
+    begin
+      ADecision.Matched := True;
+      ADecision.RuleId := FRules[I].Id;
+      ADecision.Action := FRules[I].Action.Kind;
+      Exit(True);
+    end;
+  Result := False;
 end;
 
 end.

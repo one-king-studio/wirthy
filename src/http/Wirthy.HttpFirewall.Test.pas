@@ -33,6 +33,13 @@ type
     procedure ATemporaryRuleExpiresWithoutAWriter;
     procedure ANoGroupRuleMatchesEverything;
     procedure NoRuleMatchesAnswersUnmatched;
+    { THE COMPILED SET — same answers as the reference path, and no allocation
+      on the match path. }
+    procedure TheCompiledSetAgreesWithTheReferencePath;
+    procedure TheCompiledSetDoesNotAllocateOnTheMatchPath;
+    procedure TheCompiledSetSortsOnceAtLoad;
+    procedure TheCompiledSetParsesACidrOnce;
+    procedure TheCompiledSetMatchesQueryParamsAndHeaders;
   end;
 
 implementation
@@ -204,6 +211,155 @@ begin
   AssertFalse('no rule matches', FirewallEvaluate(Rules, Facts, 0, D));
   AssertFalse('and the decision says so', D.Matched);
   AssertEquals('with no rule id', '', D.RuleId);
+end;
+
+
+procedure TFirewallEngineTest.TheCompiledSetAgreesWithTheReferencePath;
+var
+  Rules: TFirewallRuleArray;
+  S: TFirewallRuleSet;
+  D1, D2: TFirewallDecision;
+  F: TFirewallFacts;
+  B1, B2: Boolean;
+begin
+  SetLength(Rules, 2);
+  Rules[0] := Rule('miss', 1, [Group(gmAll, [Cond(fcPathPrefix, '/nope')])]);
+  Rules[1] := Rule('hit', 2, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+  F := Facts;
+  B1 := FirewallEvaluate(Rules, F, 0, D1);
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    B2 := S.Evaluate(F, 0, D2);
+    AssertEquals('same decision (matched)', B1, B2);
+    AssertEquals('same rule id', D1.RuleId, D2.RuleId);
+    AssertEquals('same action', Ord(D1.Action), Ord(D2.Action));
+    AssertEquals('two compiled rules', 2, S.Count);
+  finally
+    S.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.TheCompiledSetDoesNotAllocateOnTheMatchPath;
+var
+  Rules: TFirewallRuleArray;
+  S: TFirewallRuleSet;
+  D: TFirewallDecision;
+  F: TFirewallFacts;
+  Before, After: THeapStatus;
+  I: Integer;
+begin
+  { ASSERTED BY MEASUREMENT (the LogCore idiom): a run of evaluations must
+    leave the heap exactly where it was. TotalAllocated is the runtime's own
+    counter, so this catches a string built, a Split, or an array resized
+    anywhere on the match path. }
+  SetLength(Rules, 3);
+  Rules[0] := Rule('a', 1, [Group(gmAll, [Cond(fcPeerCidr, '203.0.113.0/24')])]);
+  Rules[1] := Rule('b', 2, [Group(gmAll, [Cond(fcHeader, 'Accept=*/*')])]);
+  Rules[2] := Rule('c', 3, [Group(gmAll, [Cond(fcQueryParam, 'page=2')])]);
+  F := Facts;
+  F.Query := 'page=2&limit=10';
+  SetLength(F.Headers, 1);
+  F.Headers[0] := 'Accept: */*';
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    { one warm-up so any first-call effect is out of the measurement }
+    S.Evaluate(F, 0, D);
+    Before := GetHeapStatus;
+    for I := 1 to 1000 do
+      S.Evaluate(F, 0, D);
+    After := GetHeapStatus;
+    AssertEquals('the match path must not allocate',
+      0, After.TotalAllocated - Before.TotalAllocated);
+    AssertTrue('and the first rule matched', D.Matched);
+    AssertEquals('rule a', 'a', D.RuleId);
+  finally
+    S.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.TheCompiledSetSortsOnceAtLoad;
+var
+  Rules: TFirewallRuleArray;
+  S: TFirewallRuleSet;
+  D: TFirewallDecision;
+  F: TFirewallFacts;
+begin
+  { insertion order is scramble: priority 10 first, 1 second — the compiled
+    set must answer the priority-1 rule, and it is sorted at Create, not per
+    call (the allocation test above is what proves the "not per call" half) }
+  SetLength(Rules, 2);
+  Rules[0] := Rule('low', 10, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+  Rules[1] := Rule('high', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+  F := Facts;
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    AssertTrue('a rule matches', S.Evaluate(F, 0, D));
+    AssertEquals('the lower priority number wins', 'high', D.RuleId);
+  finally
+    S.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.TheCompiledSetParsesACidrOnce;
+var
+  Rules: TFirewallRuleArray;
+  S: TFirewallRuleSet;
+  D: TFirewallDecision;
+  F, Other: TFirewallFacts;
+begin
+  SetLength(Rules, 1);
+  Rules[0] := Rule('cidr', 1, [Group(gmAll, [Cond(fcPeerCidr, '203.0.113.0/24')])]);
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    F := Facts;
+    AssertTrue('the range matches', S.Evaluate(F, 0, D));
+    Other := Facts;
+    Other.Peer := '203.0.114.7';
+    D := Default(TFirewallDecision);
+    AssertFalse('a neighbour does not', S.Evaluate(Other, 0, D));
+    { a malformed pattern fails closed (never matches), not raises }
+    Rules[0] := Rule('bad', 1, [Group(gmAll, [Cond(fcPeerCidr, 'not-a-cidr')])]);
+    S.Free;
+    S := TFirewallRuleSet.Create(Rules);
+    AssertFalse('a malformed CIDR never matches', S.Evaluate(F, 0, D));
+  finally
+    S.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.TheCompiledSetMatchesQueryParamsAndHeaders;
+var
+  Rules: TFirewallRuleArray;
+  S: TFirewallRuleSet;
+  D: TFirewallDecision;
+  F: TFirewallFacts;
+begin
+  SetLength(Rules, 1);
+  Rules[0] := Rule('q', 1, [Group(gmAll, [Cond(fcQueryParam, 'page=2')])]);
+  F := Facts;
+  F.Query := 'limit=10&page=2&x=1';
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    AssertTrue('a query param in the middle matches', S.Evaluate(F, 0, D));
+    F.Query := 'page=3&limit=10';
+    AssertFalse('a different value does not', S.Evaluate(F, 0, D));
+  finally
+    S.Free;
+  end;
+
+  SetLength(Rules, 1);
+  Rules[0] := Rule('h', 1, [Group(gmAll, [Cond(fcHeader, 'accept=*/*')])]);
+  F := Facts;
+  SetLength(F.Headers, 2);
+  F.Headers[0] := 'Content-Type: application/json';
+  F.Headers[1] := 'Accept: */*';
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    AssertTrue('a header matches case-insensitively on the name',
+      S.Evaluate(F, 0, D));
+  finally
+    S.Free;
+  end;
 end;
 
 initialization
