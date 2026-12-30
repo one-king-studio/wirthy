@@ -117,8 +117,9 @@ without a build.
       router's 404 unchanged.
 - [ ] **Live reload**: adding, changing or removing a rule in the store takes
       effect on the next turn, **in every worker**, with no restart.
-- [ ] **Rate limiting is cluster-wide**: one shared `MAP_SHARED` counter table
-      created before the fork, so N workers enforce ONE limit, not N× it.
+- [ ] **Rate limiting is global**: the counter is one cache key in a dedicated
+      single cache worker (`INCR` + `PEXPIRE` in its store), so N web workers
+      enforce ONE limit, not N× it.
 - [ ] **Per-rule expiry**: a rule with `ExpiresAtMs` stops matching when its
       deadline passes, with no writer involved.
 - [ ] **Observe/shadow**: a rule can be loaded in observe mode — it counts and
@@ -194,11 +195,13 @@ without a build.
 - [`Auth`](../Auth/FEATURE.md) — the middleware seam and the `TPrincipal` a
   principal rule reads (an optional condition; the firewall does not verify).
 - [`Storage`](../Storage/FEATURE.md) — the durable rule store.
-- [`Cluster`](../Cluster/FEATURE.md) — the pre-fork hook a shared rate table is
-  created in (one `MAP_SHARED` block inherited by every worker).
-- [`Cache`](../Cache/FEATURE.md) — the `TCacheStore`/`TCacheBudget` shape the
-  shared counter copies; **not** the rate store itself (each worker owns its own
-  heap).
+- [`Cache`](../Cache/FEATURE.md) — **the rate-limit counter's home**: one
+  dedicated cache worker (`CacheOwnerOf` returns 0 for a worker count of 1, so
+  it owns the whole keyspace and its `INCR` is the global count). Its worker
+  count is its own dial, independent of the web workers.
+- A **non-blocking RESP client** — a prerequisite this feature needs and the
+  tree does not have yet (`Wirthy.Resp` is the codec; the socket is
+  `TTcpConnect` + an `IOutboundCall`).
 - `src/http` — `TMiddleware`, `TRequest`, `TResponse`, `TRouter`.
 - `src/work` — the offload for a blocking rule-store read.
 
@@ -217,10 +220,9 @@ without a build.
   **Mitigation:** a drop is counted and logged with the rule id before the
   socket closes.
 - **Risk:** a per-worker rate limit would enforce N× the limit across N
-  workers. **Mitigation:** the counters live in one `MAP_SHARED` block created
-  **before the fork** (decision 10), stepped with an interlocked add — the same
-  shape the cache budget already uses — so the limit is the same in every
-  worker. A table that fills fails **open**.
+  workers. **Mitigation:** the counters live in ONE dedicated cache worker
+  (decision 10): it owns the whole keyspace, so its `INCR` is the global count.
+  An unreachable cache or a full store fails **open**.
 - **Risk:** a delay parks a connection and starves the loop if unbounded.
   **Mitigation:** a delay is capped (`FirewallMaxDelayMs`) and counted; past
   the cap the request is gated instead.
@@ -237,8 +239,9 @@ without a build.
 
 ## Future Considerations
 
-- **A rate table larger than shared memory**: beyond the pre-fork block's slot
-  count, a shared tier (the RESP cache server) is the next step.
+- **Leased token buckets**: one cache round trip per lease instead of one per
+  request (a block of tokens held locally), so the common path avoids the
+  outbound call. v1 counts per request.
 - **A geographic/ASN lookup** — a pluggable provider beside `IFirewallReputation`.
 - **A live rule editor** — the store is the authority; an admin route is a
   thin app on top, not part of this library.

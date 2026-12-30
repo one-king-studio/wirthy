@@ -29,7 +29,7 @@ router's 404, unchanged.
 | 7 | **Actions are a closed set**: `drop`, `gate`, `redirect`, `delay`, `rate-limit`, `rewrite` | Each has a different shape and is testable from a `TRequest` value. `observe` is a **mode** (a rule that counts, enforces nothing), not an action |
 | 8 | **`drop` = `Result := False`, nothing written. `gate` = write a status, `Result := True`** | The dispatcher returns `False` to the protocol → `paClose` → `CloseSlot`: the socket goes with no bytes. Return `False` after writing a status and the bytes are never sent |
 | 9 | **`delay` parks the connection; it never blocks the loop** | `TResponse.Await` + an app-supplied scheduler callback (the firewall cannot call `TReactor.ResolveParked` — `src/http` cannot use `src/server`). Capped at `FirewallMaxDelayMs`; past the cap it gates instead (503) |
-| 10 | **A rate-limit counter is a slot in a SHARED memory-mapped table, created before the fork** | The limit must be constant across every worker. `TCacheStore` cannot give that: each worker owns its own heap (Cache SPEC 7/15 — what is shared is only the budget counter), and there is no RESP client to talk to a cache server. So the table is a `MAP_SHARED` block made **before the fork** and inherited by every worker — the `TCacheBudget` shape — with the count stepped by `InterLockedExchangeAdd64` / `InterLockedCompareExchange64` (both bound, probed). A single-worker deployment makes its own block: same code path |
+| 10 | **Rate-limit counters (and the routing whitelist) live in ONE dedicated cache worker** | The limit must be constant across every web worker. That is exactly what a **single-worker** cache gives: `CacheOwnerOf` returns 0 for a worker count of 1 (`Wirthy.CacheStore.pas:627`), so that one worker owns the **whole keyspace** and its `INCR` **is** the global count — the "each worker owns its own heap" rule (Cache SPEC 7/15) is a *multi-worker* caveat and does not apply here. The cache's worker count is its own dial (`TCacheClusterSupervisor.Create(APort, AWorkers)`), **independent of the web workers**, and for the routing + firewall cache the value is **1**. A counter is a cache key: `IncrBy` inside the store (atomic, TTL preserved) with the window's deadline. **Prerequisite:** no RESP client exists in the tree yet — a non-blocking one over `TTcpConnect` + the `Wirthy.Resp` codec is the first task of this feature; the check is an **outbound call** the reactor drives (a rate-limit rule parks that request for one round trip), and leasing a block of tokens is the optimisation named for later |
 | 11 | **Live reload: a shared version counter for in-family writers AND a polled version key for out-of-family writers** | See "How a rule change reaches every worker" below. Plus per-rule **expiry evaluated inline**, so a temporary rule lapses with no writer at all |
 | 12 | **A rule may carry `ExpiresAtMs`; expiry is checked in the match** | An agent's block is *temporary* by construction — nobody has to remember to remove it. Monotonic ms, injected clock for tests (the `TCacheStore` convention) |
 | 13 | **A load failure keeps the LAST GOOD rule set** | An empty rule set silently opens everything; a corrupt store must not do that. The failure is counted and logged with the reason, and the old set keeps enforcing |
@@ -147,37 +147,34 @@ type
     function Score(const APeer: string; out AScore: Integer): Boolean;
   end;
 
-  { THE SHARED RATE TABLE (decision 10). ONE MAP_SHARED block created BEFORE
-    the fork — the TCacheBudget shape — so every worker steps the same counter
-    and the limit is the same in every worker. A single-worker deployment makes
-    its own: the same code path with nobody else to notice.
+  { THE RATE COUNTER (decision 10). A counter is ONE CACHE KEY in the dedicated
+    cache worker — `INCR` inside its store is atomic and its `PEXPIRE` is the
+    window — so the count is global because that worker owns the whole keyspace
+    (`CacheOwnerOf` returns 0 for a worker count of 1). No shared memory: the
+    web workers are N separate processes and the cache worker is a different
+    count of them entirely.
 
-    Each slot is a count plus a deadline, stepped with an interlocked add. The
-    slot is keyed by a caller-supplied hash of the rate limit's identity (the
-    rule id + the peer, or whatever the action names) — the firewall owns the
-    keying, this object owns the memory. }
-  TFirewallRateTable = class
-  public
-    constructor Create(ASlots: Integer);
-    destructor Destroy; override;
-    { Count one hit against AKey within AWindowMs. Returns the count AFTER this
-      hit; AExceeded is True when it is past ALimit. A full table answers
-      AFull = True with the request allowed (rate limiting fails OPEN). }
-    function Step(const AKey: Int64; ALimit, AWindowMs: Integer;
-      out ACount: Integer; out AFull: Boolean): Boolean;
-    { Milliseconds until the current window for AKey expires, 0 when unknown —
-      the source of Retry-After when the action does not name one. }
-    function RetryAfterMs(const AKey: Int64): Integer;
-    property Slots: Integer read FSlots;
+    The interface, not the wire: v1's implementation is a non-blocking RESP
+    client the reactor drives (a `IOutboundCall`), and a test double is trivial.
+    A full store (the cache's `-OOM` refusal) fails OPEN — the request is
+    allowed and the refusal is counted. }
+  IFirewallRateCounter = interface
+    ['{3A9F7C21-5E84-4D6B-9B02-7C1E5A8D3F64}']
+    { Count one hit for AKey within AWindowMs against ALimit. True when the
+      count is allowed; False when it is over — ARetryAfterMs is then the
+      window's remainder for the Retry-After header. A transport failure or a
+      full store answers True (fail open) with AError set. }
+    function Hit(const AKey: string; ALimit, AWindowMs: Integer;
+      out ARetryAfterMs: Integer; out AError: string): Boolean;
   end;
 
-  { THE FIREWALL. One per worker, owned by the app. ARate is nil for a single
-    worker (it makes its own table); a supervisor passes the one it created
-    before the fork. }
+  { THE FIREWALL. One per worker, owned by the app. ARate is the counter over
+    the dedicated cache worker (decision 10); nil means rate-limit rules are
+    refused at load with a reason rather than silently allowing. }
   TFirewall = class
   public
     constructor Create(const ARouter: TRouter; const AStore: IStorage;
-      const ARate: TFirewallRateTable = nil);
+      const ARate: IFirewallRateCounter = nil);
     destructor Destroy; override;
 
     { THE MECHANISM. Assign to the app's middleware chain; register it FIRST so
@@ -213,10 +210,9 @@ const
   FirewallMaxDelayMs = 10000;
   FirewallMaxRules = 1024;
   FirewallDefaultPollMs = 1000;
-  { The shared rate table's slot count. A bound, not a suggestion: a table
-    that fills fails OPEN (decision 10), and 4096 slots is 64 KiB of shared
-    memory — the same order as TCacheBudget's one page. }
-  FirewallMaxRateKeys = 4096;
+  { The prefix the rate-limit keys take in the cache worker's keyspace, so a
+    KEYS/SCAN or an operator can tell them from application data. }
+  FirewallRateKeyPrefix = 'fw:';
 ```
 
 ## How a rule change reaches every worker (decision 11)
@@ -265,7 +261,7 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
 | `gate` | status + optional body, `Result := True` | 404 (a false front), 403, 429, 451, 503 |
 | `redirect` | 3xx + `Location` | 301 / 302 / 307 / 308 |
 | `delay` | `TResponse.Await`, resumed by the app scheduler | capped at `FirewallMaxDelayMs`; past the cap → 503 |
-| `rate-limit` | 429 + `Retry-After` | one slot in the shared table (decision 10): an atomic step per request, a `WindowMs` deadline, and **the same limit in every worker** |
+| `rate-limit` | 429 + `Retry-After` | one key in the dedicated cache worker (decision 10): `INCR` + `PEXPIRE` in its store, so the count is **global** — the limit is the same in every web worker |
 | `rewrite` | a NEW `TRequest` passed to `ANext` | sets/changes one header; the record is `const`, so the link builds a copy |
 | `close-open` | closes matching **live** connections | via `CloseSlot`; the app enumerates its peer table |
 
@@ -281,7 +277,7 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
 | A rule set over `FirewallMaxRules` | refused; the previous set stays |
 | The store is unreadable | the last good set keeps enforcing; counted and logged |
 | No rule matches | `ANext` runs — the request is answered by the router as today |
-| The rate table is full (every slot in use) | the request is **allowed** and the table is reported full — rate limiting fails **open**, never closed; the slot count is a config bound (`FirewallMaxRateKeys`) |
+| The cache worker is unreachable, or its store refuses the write (`-OOM`) | the request is **allowed** and the failure is counted — rate limiting fails **open**, never closed |
 | A delay past the cap | 503 instead of a park |
 
 ## Testing requirements
@@ -306,9 +302,11 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
       the range except the login path.
 - [ ] `AHostRuleMatchesTheHostHeaderOnly` — the port is stripped and the name
       is compared case-insensitively.
-- [ ] `ARateLimitIsTheSameInEveryWorker` — an integration test: two workers on
-      one shared table; N requests spread across both are counted once, not
-      twice.
+- [ ] `ARateLimitIsTheSameInEveryWorker` — an integration test: two web
+      workers against ONE cache worker; N requests spread across both are
+      counted once, not twice (the count is a cache key, not a worker-local int).
+- [ ] `ARateLimitFailsOpenWhenTheCacheIsUnreachable` — a refused connection
+      allows the request and counts the failure.
 - [ ] `ACidrRuleMatchesTheRangeAndNotTheNeighbour`.
 - [ ] `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead` — the header from
       an untrusted peer is ignored.
@@ -347,9 +345,9 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
   rules is the app's, behind `Auth`.
 - **The proxy header is attacker-controlled input** unless the peer is a
   trusted proxy (decision 3), and parsing it is bounded.
-- **Rate limiting fails open** (a full table allows), and the table is a
-  pre-fork `MAP_SHARED` block so the limit is the same in every worker
-  (decision 10).
+- **Rate limiting fails open** (an unreachable cache or a full store allows),
+  and the counter is one key in the dedicated single cache worker, so the limit
+  is the same in every web worker (decision 10).
 
 ## Success criteria
 
