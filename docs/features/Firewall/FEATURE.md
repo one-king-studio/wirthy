@@ -120,6 +120,11 @@ without a build.
 - [ ] **Rate limiting is global**: the counter is one cache key in a dedicated
       single cache worker (`INCR` + `PEXPIRE` in its store), so N web workers
       enforce ONE limit, not N× it.
+- [ ] **One cache worker, many tenants**: the firewall's counters (`fw:`) and
+      routing whitelist (`rt:`) share that worker's keyspace with the
+      auth/session validity grants (`auth:`) and the config cache (`cfg:`),
+      kept apart by key prefix — a key written by one tenant is never servable
+      by another.
 - [ ] **Per-rule expiry**: a rule with `ExpiresAtMs` stops matching when its
       deadline passes, with no writer involved.
 - [ ] **Observe/shadow**: a rule can be loaded in observe mode — it counts and
@@ -198,7 +203,9 @@ without a build.
 - [`Cache`](../Cache/FEATURE.md) — **the rate-limit counter's home**: one
   dedicated cache worker (`CacheOwnerOf` returns 0 for a worker count of 1, so
   it owns the whole keyspace and its `INCR` is the global count). Its worker
-  count is its own dial, independent of the web workers.
+  count is its own dial, independent of the web workers. **Shared**: the auth
+  validity cache and the config cache live in the same keyspace, tenanted by
+  key prefix (SPEC decision 21).
 - A **non-blocking RESP client** — a prerequisite this feature needs and the
   tree does not have yet (`Wirthy.Resp` is the codec; the socket is
   `TTcpConnect` + an `IOutboundCall`).

@@ -40,6 +40,7 @@ router's 404, unchanged.
 | 18 | **A rule can close an ALREADY-OPEN connection (and a WebSocket)** | The gate ran at the 101; a live socket needs a push. The app supplies a close callback (`TFirewallCloseSlot`); `TReactorCore.Close(ASlot)` is public but `TReactor` does not expose it, so **`TReactor.CloseSlot(ASlot)` is the one small `src/server` addition this needs** |
 | 19 | **A kill switch is a rule, not a flag** | `TAllowList` + a single persisted rule: every path except the allow list gets a gate. Persisted like any other rule so every worker sees it, and it expires like any other rule |
 | 20 | **Every decision is a value: `TFirewallDecision`** | `RuleId`, `Action`, `Reason`, `Matched`. Counted per rule; logged; an optional response header names the rule that fired (off by default — a gate that advertises itself is a map) |
+| 21 | **That one cache worker is SHARED: firewall counters, the routing whitelist, the auth/session validity cache and the config cache are all tenants of it, kept apart by key prefix** | The single-worker cache owns the whole keyspace (decision 10) — so it is the natural home for every small hot thing the web workers need to agree on, not a firewall-only server. **Tenancy is by key prefix**, and it is load-bearing: `apps/server/WirthyServer.lpr:738` already had to namespace per route (`cache:body:`) because an un-prefixed key written by one tenant is servable by another (one route answered another's bytes as the wrong Content-Type). Prefixes: `fw:` rate-limit counters, `rt:` route whitelist entries, `auth:` validity grants, `cfg:` resolved config. A **shared** cache means the budget is shared too: a tenant that fills it evicts its neighbours (the waterfall is `allkeys-lru`), so a tenant that must survive eviction says so rather than assuming, and the auth allow-list already fails **closed** on a miss by design (Auth decision 13) — an eviction is a 401, never a reopened door |
 
 ## Contracts
 
@@ -210,9 +211,17 @@ const
   FirewallMaxDelayMs = 10000;
   FirewallMaxRules = 1024;
   FirewallDefaultPollMs = 1000;
-  { The prefix the rate-limit keys take in the cache worker's keyspace, so a
-    KEYS/SCAN or an operator can tell them from application data. }
-  FirewallRateKeyPrefix = 'fw:';
+
+  { THE TENANTS OF THE ONE CACHE WORKER (decision 21). Each is a key prefix in
+    the SAME keyspace — the single worker owns it all — so an operator scanning
+    it can tell a rate counter from a session grant from a route entry. The
+    prefixes are contract, not decoration: `apps/server/WirthyServer.lpr:738`
+    already had to namespace per route because an un-prefixed key written by
+    one tenant is servable by another. }
+  FirewallRateKeyPrefix = 'fw:';     { rate-limit counters (this feature) }
+  FirewallRouteKeyPrefix = 'rt:';    { the routing whitelist (this feature) }
+  AuthValidityKeyPrefix = 'auth:';   { the auth/session validity grants }
+  ConfigCacheKeyPrefix = 'cfg:';     { resolved configuration }
 ```
 
 ## How a rule change reaches every worker (decision 11)

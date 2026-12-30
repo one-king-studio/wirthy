@@ -167,6 +167,16 @@ route as the alternative. Either way, a handler reads it through `PrincipalOf`.
 reactor thread — `TCacheStore` is reactor-thread-only by construction and its
 CLOCK IS INJECTED, so a test can expire a grant without sleeping.
 
+**The store may be the one shared cache worker.** Firewall decision 21 makes a
+single dedicated cache worker the shared home for the small hot things every
+web worker must agree on — firewall rate counters (`fw:`), the routing
+whitelist (`rt:`), **these validity grants (`auth:`)**, and the config cache
+(`cfg:`). Tenancy is by key prefix, and `AuthValidityKeyPrefix = 'auth:'` is
+the one this layer owns. Two consequences that are already true here: a shared
+budget means a noisy tenant can evict a grant (the `allkeys-lru` waterfall
+reaches every prefix), and this layer already fails **closed** on a miss — an
+eviction is a 401, never a reopened door (decision 13).
+
 ```
 issue:   Issue(digest, grant)  ->  store (truth), then cache
 validate: IsLive(digest)       ->  cache hit  -> verdict
