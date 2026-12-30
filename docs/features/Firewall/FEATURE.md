@@ -120,11 +120,11 @@ without a build.
 - [ ] **Rate limiting is global**: the counter is one cache key in a dedicated
       single cache worker (`INCR` + `PEXPIRE` in its store), so N web workers
       enforce ONE limit, not N× it.
-- [ ] **One cache worker, many tenants**: the firewall's counters (`fw:`) and
-      routing whitelist (`rt:`) share that worker's keyspace with the
-      auth/session validity grants (`auth:`) and the config cache (`cfg:`),
-      kept apart by key prefix — a key written by one tenant is never servable
-      by another.
+- [ ] **One cache worker, many tenants**: the firewall's counters (`fw:`) share
+      that worker's keyspace with the auth/session validity grants (`auth:`) and
+      the config cache (`cfg:`), kept apart by key prefix — a key written by one
+      tenant is never servable by another. (There is no routing-whitelist tenant:
+      the whitelist is the router's own match — decision 4.)
 - [ ] **Per-rule expiry**: a rule with `ExpiresAtMs` stops matching when its
       deadline passes, with no writer involved.
 - [ ] **Observe/shadow**: a rule can be loaded in observe mode — it counts and
@@ -206,9 +206,12 @@ without a build.
   count is its own dial, independent of the web workers. **Shared**: the auth
   validity cache and the config cache live in the same keyspace, tenanted by
   key prefix (SPEC decision 21).
-- A **non-blocking RESP client** — a prerequisite this feature needs and the
-  tree does not have yet (`Wirthy.Resp` is the codec; the socket is
-  `TTcpConnect` + an `IOutboundCall`).
+- A **non-blocking RESP client** — a *cluster-phase* dependency, not a v1 one:
+  v1's rate counter is an in-process `TCacheStore` behind `IFirewallRateCounter`
+  (SPEC decision 22), correct for the single cache worker. When the cache runs
+  as its own process, the client (`Wirthy.Resp` is the codec; the socket is
+  `TTcpConnect` + an `IOutboundCall`) replaces the implementation behind the
+  same interface.
 - `src/http` — `TMiddleware`, `TRequest`, `TResponse`, `TRouter`.
 - `src/work` — the offload for a blocking rule-store read.
 
