@@ -465,6 +465,16 @@ type
     procedure Run;
     procedure Stop;
 
+    { CLOSE A LIVE SLOT (the firewall's `close-open` action, decision 18). The
+      core's close is the funnel — unwatch, close the fd, HTTP's per-slot
+      cleanup, pooled buffers back, slot on the free list — so this is a
+      one-line exposure rather than a second close path. Idempotent: a slot
+      that is already free is a no-op in the core, so a rule that closes a
+      connection that has just gone is harmless.
+
+      MUST BE CALLED ON THE REACTOR THREAD. From a worker, Post it there. }
+    procedure CloseSlot(ASlot: Integer);
+
     { ANSWER A PARKED SLOT. The application's half of TResponse.Await: the
       handler set Await and returned, the connection parked, and this stows the
       outcome and resumes the protocol - which serialises it through its own
@@ -1886,6 +1896,16 @@ begin
   { Idempotent in the core: a slot already free is a no-op. CoreOnClose fires
     FOnConn(False), so it must not be fired again here. }
   FCore.Close(ASlot);
+end;
+
+procedure TReactor.CloseSlot(ASlot: Integer);
+begin
+  { ONE FUNNEL, NOT TWO (decision 18). CloseConnection already IS the core's
+    close: unwatch, close the fd, CoreOnClose (HTTP's per-slot cleanup), the
+    pooled buffers back, the slot on the free list. Exposing it under the name
+    the firewall's callback wants is the whole addition - a second close path
+    here would be a double free waiting for the first caller who used both. }
+  CloseConnection(ASlot);
 end;
 
 

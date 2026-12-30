@@ -80,9 +80,13 @@ type
     FSchedStatus: Word;
     FSchedBody: string;
     FSchedCalls: Integer;
+    { The app's close callback (decision 18). }
+    FClosedSlot: Integer;
+    FCloseCalls: Integer;
     function PeerAt(ASlot: Integer; out APeer: string): Boolean;
     procedure Schedule(ASlot: Integer; ADelayMs: Integer;
       const AStatus: Word; const ABody: string);
+    procedure CloseSlot(ASlot: Integer);
     function Facts: TFirewallFacts;
     function ClockMs: Int64;
     function MakeRoot: TStorageRoot;
@@ -141,6 +145,7 @@ type
     procedure APeerRuleMatchesTheSlotKeyedAddress;
     procedure ADelayParksAndResumesThroughTheCallback;
     procedure TheSameLinkGuardsWsAndTheApi;
+    procedure ACloseOpenRuleClosesTheMatchingLiveConnection;
   end;
 
 implementation
@@ -1422,6 +1427,70 @@ begin
       Call(Req, FResp, C, Terminal));
     AssertEquals('and the last decision names the api rule', 'no-api',
       FW.LastDecision.RuleId);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.CloseSlot(ASlot: Integer);
+begin
+  Inc(FCloseCalls);
+  FClosedSlot := ASlot;
+end;
+
+procedure TFirewallEngineTest.ACloseOpenRuleClosesTheMatchingLiveConnection;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Close: TFirewallRule;
+begin
+  { DECISION 18: a rule can close an ALREADY-OPEN connection. The gate ran at
+    the 101; this is the push. src/http may not know a reactor exists, so the
+    app supplies the callback and this is the firewall's half of it. }
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    Close := Rule('kill-live', 1, [Group(gmAll,
+      [Cond(fcPathGlob, '/ws/*')])]);
+    Close.Action.Kind := faCloseOpen;
+    AssertTrue('the close-open rule is stored', FW.AddRule(Close, Err));
+    FW.CloseSlot := CloseSlot;
+
+    Req := BuildRequest('GET', '/ws/room1', ['Host: api.example.com']);
+    C := Ctx;
+    C.Slot := 42;
+    Call := FW.AsMiddleware;
+    { THE CURRENT REQUEST IS DROPPED: the slot is gone, so Result := False and
+      nothing written — writing a status would be bytes into a closed fd. }
+    AssertFalse('the connection is closed', Call(Req, FResp, C, Terminal));
+    AssertFalse('the handler did not run', FHandlerRan);
+    AssertEquals('the app was asked to close the slot', 42, FClosedSlot);
+    AssertEquals('exactly once', 1, FCloseCalls);
+    AssertEquals('and nothing was written', 200, FResp.Status);
+
+    { A SLOT THE RULE DOES NOT MATCH IS NOT CLOSED. }
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    FCloseCalls := 0;
+    FHandlerRan := False;
+    AssertTrue('a non-matching path continues',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('the handler ran', FHandlerRan);
+    AssertEquals('and nothing was closed', 0, FCloseCalls);
+
+    { NO CALLBACK ASSIGNED: a rule that fired and did nothing would be a gate
+      that silently opened, so it fails closed with a reason instead. }
+    FW.CloseSlot := nil;
+    Req := BuildRequest('GET', '/ws/room1', ['Host: api.example.com']);
+    FHandlerRan := False;
+    AssertTrue('with no callback the rule does not silently pass',
+      Call(Req, FResp, C, Terminal));
+    AssertEquals('it answers 503', 503, FResp.Status);
+    AssertFalse('and the handler does not run', FHandlerRan);
   finally
     FW.Free;
   end;

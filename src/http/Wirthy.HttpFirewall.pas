@@ -2281,6 +2281,26 @@ begin
           FSchedule(ACtx.Slot, AAction.DelayMs, AAction.Status, AAction.Body);
         Result := True;
       end;
+    faCloseOpen:
+      begin
+        { DECISION 18: a live connection — an upgraded WebSocket a gate let
+          through, or any socket already open. The gate ran at the 101; this is
+          the push. The app owns the slot table (src/http may not know a
+          reactor exists), so it is the app's CloseSlot that closes it. }
+        if not Assigned(FCloseSlot) then
+        begin
+          { NO CALLBACK: nobody can close anything, and answering 200 would be
+            a rule that fired and did nothing. Fail closed with a reason. }
+          AResponse.Status := Status503ServiceUnavailable;
+          AResponse.SetBodyText('firewall: a close-open rule needs a CloseSlot callback');
+          Exit(True);
+        end;
+        FCloseSlot(ACtx.Slot);
+        { THE CURRENT REQUEST IS DROPPED TOO: the slot is gone, so there is no
+          connection left to answer — writing a status would be bytes into a
+          closed fd. }
+        Result := False;
+      end;
     faRewrite:
       begin
         { DECISION 17: ARequest is const, so the record is COPIED and its header
