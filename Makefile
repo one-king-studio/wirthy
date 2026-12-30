@@ -266,8 +266,9 @@ transform-bench: $(RELEASE_BIN)/transform-bench
 # docs/research/firewall-rule-cost.md.
 $(RELEASE_BIN)/firewall-bench: $(EXAMPLES)/firewall_bench.pas $(LIB_SRCS)
 > @mkdir -p $(RELEASE_BIN) $(RELUNITS)
-> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+> $(FPC) $(FPCARGS) $(RELEASE) $(SQLITE_LDFLAGS) -Fu$(SRC)/async -Fu$(SRC)/support \
 >     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/log -Fu$(SRC)/config \
+>     -Fu$(SRC)/storage \
 >     -Fu$(SRC)/http \
 >     -FU$(RELUNITS) -FE$(RELEASE_BIN) \
 >     -o$@ $(EXAMPLES)/firewall_bench.pas
