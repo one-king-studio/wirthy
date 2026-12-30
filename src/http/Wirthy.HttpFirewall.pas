@@ -176,6 +176,11 @@ type
   TFirewallRuleSet = class
   private
     FRules: array of TFirewallCompiledRule;
+    { True when ANY compiled condition is fcPeerCidr — the only fact that costs
+      a parse. A set without a CIDR rule must not pay ParseIPv4 per evaluate:
+      measured, an unconditional parse cost ~340 ns and turned a 35 ns
+      fcPeer match into 375 ns. }
+    FNeedsPeer: Boolean;
     function GetCount: Integer;
   public
     { Compile ARules: sort by priority (ties by insertion order) and parse
@@ -711,13 +716,29 @@ begin
   end;
 end;
 
+{ THE REQUEST SIDE, PARSED ONCE PER EVALUATE (not once per rule). The peer is
+  the only fact that costs a parse — ParseIPv4 — so a rule set with fifty
+  CIDR rules used to parse the same address fifty times. }
+type
+  TFirewallParsed = record
+    PeerAddr: LongWord;
+    PeerOk: Boolean;
+  end;
+
+function ParseFacts(const AFacts: TFirewallFacts): TFirewallParsed;
+begin
+  Result.PeerAddr := 0;
+  Result.PeerOk := False;
+  if AFacts.Peer <> '' then
+    Result.PeerOk := ParseIPv4(AFacts.Peer, Result.PeerAddr);
+end;
+
 { One compiled condition against the facts. NO allocation. }
 function CompiledConditionHolds(const ACond: TFirewallCompiledCondition;
-  const AFacts: TFirewallFacts): Boolean;
+  const AFacts: TFirewallFacts; const AParsed: TFirewallParsed): Boolean;
 var
   R: Boolean;
   I: Integer;
-  PeerAddr: LongWord;
 begin
   R := False;
   case ACond.Kind of
@@ -725,8 +746,8 @@ begin
       R := (AFacts.Peer <> '') and (AFacts.Peer = ACond.Value);
     fcPeerCidr:
       if ACond.CidrOk then
-        R := ParseIPv4(AFacts.Peer, PeerAddr) and
-          ((PeerAddr and ACond.CidrMask) = ACond.CidrNet);
+        R := AParsed.PeerOk and
+          ((AParsed.PeerAddr and ACond.CidrMask) = ACond.CidrNet);
     fcHost:
       R := HostEqLower(AFacts.Host, ACond.Lower);
     fcMethod:
@@ -762,7 +783,8 @@ end;
 { One compiled rule. Same semantics as FirewallRuleHolds (ANY-of groups, a
   group ALL-of or ANY-of, expiry inline) but over compiled conditions. }
 function CompiledRuleHolds(const ARule: TFirewallCompiledRule;
-  const AFacts: TFirewallFacts; ANowMs: Int64): Boolean;
+  const AFacts: TFirewallFacts; const AParsed: TFirewallParsed;
+  ANowMs: Int64): Boolean;
 var
   G, C: Integer;
   GroupHolds: Boolean;
@@ -780,13 +802,15 @@ begin
     begin
       if ARule.Groups[G].Mode = gmAll then
       begin
-        if not CompiledConditionHolds(ARule.Groups[G].Conditions[C], AFacts) then
+        if not CompiledConditionHolds(ARule.Groups[G].Conditions[C], AFacts,
+          AParsed) then
         begin
           GroupHolds := False;
           Break;
         end;
       end
-      else if CompiledConditionHolds(ARule.Groups[G].Conditions[C], AFacts) then
+      else if CompiledConditionHolds(ARule.Groups[G].Conditions[C], AFacts,
+        AParsed) then
       begin
         GroupHolds := True;
         Break;
@@ -822,6 +846,7 @@ begin
     Order[J + 1] := T;
   end;
   { COMPILE EVERY CONDITION ONCE. }
+  FNeedsPeer := False;
   SetLength(FRules, Length(ARules));
   for I := 0 to Length(Order) - 1 do
   begin
@@ -837,8 +862,12 @@ begin
       R.Groups[G].Mode := X.Groups[G].Mode;
       SetLength(R.Groups[G].Conditions, Length(X.Groups[G].Conditions));
       for C := 0 to Length(X.Groups[G].Conditions) - 1 do
+      begin
         R.Groups[G].Conditions[C] :=
           CompileCondition(X.Groups[G].Conditions[C]);
+        if R.Groups[G].Conditions[C].Kind = fcPeerCidr then
+          FNeedsPeer := True;
+      end;
     end;
     FRules[I] := R;
   end;
@@ -858,6 +887,7 @@ function TFirewallRuleSet.Evaluate(const AFacts: TFirewallFacts;
   ANowMs: Int64; out ADecision: TFirewallDecision): Boolean;
 var
   I: Integer;
+  Parsed: TFirewallParsed;
 begin
   ADecision.Matched := False;
   ADecision.RuleId := '';
@@ -865,8 +895,14 @@ begin
   { NO Reason string is built here — read RuleId (decision 20's header is the
     optional announcement; this path must not allocate). }
   ADecision.Reason := '';
+  { THE REQUEST SIDE IS PARSED ONCE for the whole walk, not once per rule —
+    and ONLY when a rule actually needs it (FNeedsPeer). }
+  Parsed.PeerAddr := 0;
+  Parsed.PeerOk := False;
+  if FNeedsPeer then
+    Parsed := ParseFacts(AFacts);
   for I := 0 to Length(FRules) - 1 do
-    if CompiledRuleHolds(FRules[I], AFacts, ANowMs) then
+    if CompiledRuleHolds(FRules[I], AFacts, Parsed, ANowMs) then
     begin
       ADecision.Matched := True;
       ADecision.RuleId := FRules[I].Id;
