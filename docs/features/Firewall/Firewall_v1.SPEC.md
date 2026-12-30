@@ -25,11 +25,11 @@ router's 404, unchanged.
 | 3 | **`X-Forwarded-For` is honoured ONLY from a trusted proxy** | There is no proxy awareness in the tree. Behind a reverse proxy every socket peer is the proxy; trusting the header from any peer is trivially spoofable. The list is configured; the client is the first address from the right that is not trusted |
 | 4 | **Default: open for declared routes; a rule narrows** | A path the router claims is allowed; a rule guards it. An unmatched path is the router's 404. This is a deny-shaped restriction layer — deliberately NOT Auth's closed-by-default (SP-1) |
 | 5 | **Rules are ordered: first match wins; explicit priority, then insertion order** | Deterministic and explainable: the id in the answer is the id of the rule that fired, and reordering is data, not code |
-| 6 | **All conditions of a rule must hold (AND); a rule may have one or many** | A single-dimension rule is the degenerate case; a combination is the common one. Conditions are data, never a callback |
+| 6 | **A rule is a small boolean: groups of conditions combined ANY-of, each group ALL-of or ANY-of, each condition negatable** | `peer 1.2.3.0/24 OR host api.example.com` needs OR, and `peer 1.2.3.0/24 AND NOT path /login` is the carve-out a block needs — negation means an exception is a condition, not a second action. One level of grouping covers every real rule; a nested tree is deferred. Conditions are data, never a callback |
 | 7 | **Actions are a closed set**: `drop`, `gate`, `redirect`, `delay`, `rate-limit`, `rewrite` | Each has a different shape and is testable from a `TRequest` value. `observe` is a **mode** (a rule that counts, enforces nothing), not an action |
 | 8 | **`drop` = `Result := False`, nothing written. `gate` = write a status, `Result := True`** | The dispatcher returns `False` to the protocol → `paClose` → `CloseSlot`: the socket goes with no bytes. Return `False` after writing a status and the bytes are never sent |
 | 9 | **`delay` parks the connection; it never blocks the loop** | `TResponse.Await` + an app-supplied scheduler callback (the firewall cannot call `TReactor.ResolveParked` — `src/http` cannot use `src/server`). Capped at `FirewallMaxDelayMs`; past the cap it gates instead (503) |
-| 10 | **A rate-limit counter is a `TCacheStore.IncrBy` with a deadline** | The counter primitive already exists (atomic inside the store, TTL preserved). **Per-worker in v1** — N workers enforce N× the limit; a shared tier (the RESP cache server) is named as the upgrade path |
+| 10 | **A rate-limit counter is a slot in a SHARED memory-mapped table, created before the fork** | The limit must be constant across every worker. `TCacheStore` cannot give that: each worker owns its own heap (Cache SPEC 7/15 — what is shared is only the budget counter), and there is no RESP client to talk to a cache server. So the table is a `MAP_SHARED` block made **before the fork** and inherited by every worker — the `TCacheBudget` shape — with the count stepped by `InterLockedExchangeAdd64` / `InterLockedCompareExchange64` (both bound, probed). A single-worker deployment makes its own block: same code path |
 | 11 | **Live reload: a shared version counter for in-family writers AND a polled version key for out-of-family writers** | See "How a rule change reaches every worker" below. Plus per-rule **expiry evaluated inline**, so a temporary rule lapses with no writer at all |
 | 12 | **A rule may carry `ExpiresAtMs`; expiry is checked in the match** | An agent's block is *temporary* by construction — nobody has to remember to remove it. Monotonic ms, injected clock for tests (the `TCacheStore` convention) |
 | 13 | **A load failure keeps the LAST GOOD rule set** | An empty rule set silently opens everything; a corrupt store must not do that. The failure is counted and logged with the reason, and the old set keeps enforcing |
@@ -54,27 +54,40 @@ type
     RawPath: string;           { as it arrived: a rule may match either }
     Method: string;
     Query: string;             { without the '?' }
+    Host: string;              { the Host header, lowercase, port stripped }
     Peer: string;              { the client address }
     Headers: TStringArray;     { "Name: value", one per header }
     RouteId: string;           { the matched route pattern, '' when none }
     Principal: TPrincipal;     { from Auth's link when it is in front }
   end;
 
-  { WHAT A RULE CAN LOOK AT. One kind per condition; all must hold. }
+  { WHAT A RULE CAN LOOK AT. One kind per condition. }
   TFirewallConditionKind = (
-    fcAny, fcPeer, fcPeerCidr, fcMethod, fcPathPrefix, fcPathGlob,
+    fcPeer, fcPeerCidr, fcHost, fcMethod, fcPathPrefix, fcPathGlob,
     fcRoute, fcQueryParam, fcRouteParam, fcHeader, fcPrincipal, fcScope,
     fcTimeWindow, fcReputation);
 
+  { ONE TEST OVER THE FACTS. Negate inverts it, so an exception is a condition
+    ("peer 1.2.3.0/24 AND NOT path /login") rather than a second action. }
   TFirewallCondition = record
     Kind: TFirewallConditionKind;
-    { One open string per kind, parsed by the kind: an IP, a CIDR, a pattern,
-      "name=value" for a parameter or header, a subject or scope, a window
-      "22:00-06:00". }
+    { One open string per kind, parsed by the kind: an IP, a CIDR, a host
+      name, a pattern, "name=value" for a parameter or header, a subject or
+      scope, a window "22:00-06:00". }
     Value: string;
+    Negate: Boolean;           { NOT this condition }
   end;
 
-  { WHAT FIRES when every condition of a rule holds. }
+  { A GROUP IS ALL-OF OR ANY-OF, never both. One level: a rule holds GROUPS,
+    and a group holds CONDITIONS. }
+  TFirewallGroupMode = (gmAll, gmAny);
+
+  TFirewallGroup = record
+    Mode: TFirewallGroupMode;
+    Conditions: array of TFirewallCondition;
+  end;
+
+  { WHAT FIRES when a rule holds (any of its groups, per the group's Mode). }
   TFirewallActionKind = (
     faDrop, faGate, faRedirect, faDelay, faRateLimit, faRewrite, faCloseOpen);
 
@@ -93,11 +106,15 @@ type
 
   TFirewallMode = (fmEnforce, fmObserve);
 
-  { ONE RULE. }
+  { ONE RULE. The rule holds when ANY of its GROUPS holds; a group holds
+    according to its own Mode (gmAll = every condition, gmAny = one of them).
+    No groups means the rule matches every request — the kill-switch shape.
+    One level of grouping is enough for every real rule: "a country OR a host",
+    "this range AND NOT this path". A nested tree is deferred (decision 6). }
   TFirewallRule = record
     Id: string;                { unique; the id that is logged and counted }
     Priority: Integer;         { lower runs first; ties by insertion order }
-    Conditions: array of TFirewallCondition;   { AND; empty = matches all }
+    Groups: array of TFirewallGroup;
     Action: TFirewallAction;
     Mode: TFirewallMode;
     ExpiresAtMs: Int64;        { 0 = never; MONOTONIC ms, injected clock }
@@ -130,10 +147,37 @@ type
     function Score(const APeer: string; out AScore: Integer): Boolean;
   end;
 
-  { THE FIREWALL. One per worker, owned by the app. }
+  { THE SHARED RATE TABLE (decision 10). ONE MAP_SHARED block created BEFORE
+    the fork — the TCacheBudget shape — so every worker steps the same counter
+    and the limit is the same in every worker. A single-worker deployment makes
+    its own: the same code path with nobody else to notice.
+
+    Each slot is a count plus a deadline, stepped with an interlocked add. The
+    slot is keyed by a caller-supplied hash of the rate limit's identity (the
+    rule id + the peer, or whatever the action names) — the firewall owns the
+    keying, this object owns the memory. }
+  TFirewallRateTable = class
+  public
+    constructor Create(ASlots: Integer);
+    destructor Destroy; override;
+    { Count one hit against AKey within AWindowMs. Returns the count AFTER this
+      hit; AExceeded is True when it is past ALimit. A full table answers
+      AFull = True with the request allowed (rate limiting fails OPEN). }
+    function Step(const AKey: Int64; ALimit, AWindowMs: Integer;
+      out ACount: Integer; out AFull: Boolean): Boolean;
+    { Milliseconds until the current window for AKey expires, 0 when unknown —
+      the source of Retry-After when the action does not name one. }
+    function RetryAfterMs(const AKey: Int64): Integer;
+    property Slots: Integer read FSlots;
+  end;
+
+  { THE FIREWALL. One per worker, owned by the app. ARate is nil for a single
+    worker (it makes its own table); a supervisor passes the one it created
+    before the fork. }
   TFirewall = class
   public
-    constructor Create(const ARouter: TRouter; const AStore: IStorage);
+    constructor Create(const ARouter: TRouter; const AStore: IStorage;
+      const ARate: TFirewallRateTable = nil);
     destructor Destroy; override;
 
     { THE MECHANISM. Assign to the app's middleware chain; register it FIRST so
@@ -169,6 +213,10 @@ const
   FirewallMaxDelayMs = 10000;
   FirewallMaxRules = 1024;
   FirewallDefaultPollMs = 1000;
+  { The shared rate table's slot count. A bound, not a suggestion: a table
+    that fills fails OPEN (decision 10), and 4096 slots is 64 KiB of shared
+    memory — the same order as TCacheBudget's one page. }
+  FirewallMaxRateKeys = 4096;
 ```
 
 ## How a rule change reaches every worker (decision 11)
@@ -217,7 +265,7 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
 | `gate` | status + optional body, `Result := True` | 404 (a false front), 403, 429, 451, 503 |
 | `redirect` | 3xx + `Location` | 301 / 302 / 307 / 308 |
 | `delay` | `TResponse.Await`, resumed by the app scheduler | capped at `FirewallMaxDelayMs`; past the cap → 503 |
-| `rate-limit` | 429 + `Retry-After` | a `TCacheStore.IncrBy` counter with a `WindowMs` deadline; per worker |
+| `rate-limit` | 429 + `Retry-After` | one slot in the shared table (decision 10): an atomic step per request, a `WindowMs` deadline, and **the same limit in every worker** |
 | `rewrite` | a NEW `TRequest` passed to `ANext` | sets/changes one header; the record is `const`, so the link builds a copy |
 | `close-open` | closes matching **live** connections | via `CloseSlot`; the app enumerates its peer table |
 
@@ -233,7 +281,7 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
 | A rule set over `FirewallMaxRules` | refused; the previous set stays |
 | The store is unreadable | the last good set keeps enforcing; counted and logged |
 | No rule matches | `ANext` runs — the request is answered by the router as today |
-| `RateLimit` store full (`-OOM`, evictable) | the counter is best-effort: the request is **allowed** and a count is reported — rate limiting fails **open**, like a cache |
+| The rate table is full (every slot in use) | the request is **allowed** and the table is reported full — rate limiting fails **open**, never closed; the slot count is a config bound (`FirewallMaxRateKeys`) |
 | A delay past the cap | 503 instead of a park |
 
 ## Testing requirements
@@ -252,6 +300,15 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
 - [ ] `FirstMatchWinsAndPriorityIsHonoured`.
 - [ ] `AllConditionsOfARuleMustHold` — one false condition and the rule does
       not fire.
+- [ ] `AnyConditionInAnAnyGroupIsEnough` — an ANY group fires on one match,
+      and an ALL group still needs every one.
+- [ ] `ANegatedConditionIsTheException` — `peer /24 AND NOT path /login` blocks
+      the range except the login path.
+- [ ] `AHostRuleMatchesTheHostHeaderOnly` — the port is stripped and the name
+      is compared case-insensitively.
+- [ ] `ARateLimitIsTheSameInEveryWorker` — an integration test: two workers on
+      one shared table; N requests spread across both are counted once, not
+      twice.
 - [ ] `ACidrRuleMatchesTheRangeAndNotTheNeighbour`.
 - [ ] `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead` — the header from
       an untrusted peer is ignored.
@@ -290,8 +347,9 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
   rules is the app's, behind `Auth`.
 - **The proxy header is attacker-controlled input** unless the peer is a
   trusted proxy (decision 3), and parsing it is bounded.
-- **Rate limiting fails open** (a full cache allows), and the per-worker
-  multiplication is stated rather than hidden (decision 10).
+- **Rate limiting fails open** (a full table allows), and the table is a
+  pre-fork `MAP_SHARED` block so the limit is the same in every worker
+  (decision 10).
 
 ## Success criteria
 

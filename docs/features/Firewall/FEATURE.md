@@ -101,10 +101,15 @@ without a build.
 - [ ] **Actions**: `drop` (connection closed, no bytes written), `gate`
       (a status — 404/403/429/451/503 — with an optional body),
       `redirect` (3xx + `Location`), `delay` (the answer is held for a bounded
-      time), `rate-limit` (429 + `Retry-After`), `observe` (count only).
-- [ ] **Rule dimensions** (combinable — all conditions of a rule must hold):
-      peer IP / CIDR, method, route pattern, query parameter, route parameter,
-      header name/value, principal subject/scope, time-of-day window.
+      time), `rate-limit` (429 + `Retry-After`, **the same limit in every
+      worker**), `rewrite` (a new `TRequest` passed on), `close-open` (closes a
+      matching live connection), `observe` (count only).
+- [ ] **Rule dimensions**, combinable with **AND, OR and NOT** (a rule holds
+      when *any* of its groups holds; a group is all-of or any-of; any single
+      condition can be negated): peer IP / CIDR, **host** (the `Host` header,
+      port stripped, case-insensitive), method, route pattern, query
+      parameter, route parameter, header name/value, principal subject/scope,
+      time-of-day window, reputation.
 - [ ] **A trusted-proxy list**: `X-Forwarded-For` is honoured **only** when
       the socket peer is on the configured list; otherwise the socket peer is
       the client address.
@@ -112,6 +117,8 @@ without a build.
       router's 404 unchanged.
 - [ ] **Live reload**: adding, changing or removing a rule in the store takes
       effect on the next turn, **in every worker**, with no restart.
+- [ ] **Rate limiting is cluster-wide**: one shared `MAP_SHARED` counter table
+      created before the fork, so N workers enforce ONE limit, not N× it.
 - [ ] **Per-rule expiry**: a rule with `ExpiresAtMs` stops matching when its
       deadline passes, with no writer involved.
 - [ ] **Observe/shadow**: a rule can be loaded in observe mode — it counts and
@@ -187,8 +194,11 @@ without a build.
 - [`Auth`](../Auth/FEATURE.md) — the middleware seam and the `TPrincipal` a
   principal rule reads (an optional condition; the firewall does not verify).
 - [`Storage`](../Storage/FEATURE.md) — the durable rule store.
-- [`Cache`](../Cache/FEATURE.md) — rate-limit counters (`IncrBy` with a
-  deadline) and the rule snapshot.
+- [`Cluster`](../Cluster/FEATURE.md) — the pre-fork hook a shared rate table is
+  created in (one `MAP_SHARED` block inherited by every worker).
+- [`Cache`](../Cache/FEATURE.md) — the `TCacheStore`/`TCacheBudget` shape the
+  shared counter copies; **not** the rate store itself (each worker owns its own
+  heap).
 - `src/http` — `TMiddleware`, `TRequest`, `TResponse`, `TRouter`.
 - `src/work` — the offload for a blocking rule-store read.
 
@@ -206,9 +216,11 @@ without a build.
 - **Risk:** a drop looks like a network fault and is invisible in the logs.
   **Mitigation:** a drop is counted and logged with the rule id before the
   socket closes.
-- **Risk:** a rate-limit counter in a per-worker cache enforces N× the limit
-  across N workers. **Mitigation:** the SPEC says so; a shared cache server is
-  the upgrade path.
+- **Risk:** a per-worker rate limit would enforce N× the limit across N
+  workers. **Mitigation:** the counters live in one `MAP_SHARED` block created
+  **before the fork** (decision 10), stepped with an interlocked add — the same
+  shape the cache budget already uses — so the limit is the same in every
+  worker. A table that fills fails **open**.
 - **Risk:** a delay parks a connection and starves the loop if unbounded.
   **Mitigation:** a delay is capped (`FirewallMaxDelayMs`) and counted; past
   the cap the request is gated instead.
@@ -225,8 +237,8 @@ without a build.
 
 ## Future Considerations
 
-- **A shared rate-limit tier**: counters in the RESP cache server so N workers
-  enforce one limit (the per-worker limitation is named in decision 10).
+- **A rate table larger than shared memory**: beyond the pre-fork block's slot
+  count, a shared tier (the RESP cache server) is the next step.
 - **A geographic/ASN lookup** — a pluggable provider beside `IFirewallReputation`.
 - **A live rule editor** — the store is the authority; an admin route is a
   thin app on top, not part of this library.
@@ -239,14 +251,13 @@ without a build.
 
 **ICE score:** Impact 8 (the only way to close an attack surface without a
 recompile; an agent can act), Confidence 8 (the seam exists — `TMiddleware`,
-`TRouter`, `TCacheStore.IncrBy`, `IStorage` — and the peer-address gap has a
-no-core-change answer), Ease 5 (a rule engine, a reload path, and a delay
-scheduler; several moving parts).
+`TRouter`, the `TCacheBudget` shared-memory shape, `IStorage` — and the
+peer-address gap has a no-core-change answer), Ease 5 (a rule engine, a reload
+path, and a delay scheduler; several moving parts).
 
 **Why `src/http` and not a new ladder slot.** The gate is a middleware link
 over `TRequest`; there is no HTTP-free form of it (a rule over "method" or
 "route" is HTTP vocabulary). A separate `src/firewall` library would sit one
 slot below `src/http`, force the adapter into a second unit, and shift every
-ladder index above it in 30+ documents for no pay-off. The rule store and the
-rate-limit counter, which *are* HTTP-free, already live in `storage` and
-`cache`.
+ladder index above it in 30+ documents for no pay-off. The rule store already
+lives in `storage`, and the shared-counter shape (`TCacheBudget`) in `cache`.
