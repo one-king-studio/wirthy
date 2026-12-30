@@ -1,10 +1,22 @@
 unit Wirthy.HttpFirewall;
-{ THE FIREWALL'S PURE RULE ENGINE — facts in, decision out (docs/features/Firewall).
+{ THE FIREWALL — the pure rule engine and its rule store (docs/features/Firewall).
 
   NO HTTP, NO SOCKET, NO REACTOR IN THIS FILE YET. The rule vocabulary is
   evaluated over a TFirewallFacts value so a rule can be tested without a
   server; the middleware link that builds the facts from a TRequest and applies
   the decision is the next phase (Firewall_v1.TODO.md, Phase 3).
+
+  THREE LAYERS, in the order a request meets them:
+
+    TFirewallFacts -> FirewallEvaluate  (the REFERENCE path: readable, allocates,
+                                         rebuilds a priority sort per call — it
+                                         stays as the definition and the
+                                         differential oracle)
+                   -> TFirewallRuleSet  (compiled once at load: sorted, every
+                                         condition pre-parsed, no allocation on
+                                         the match path. The link uses THIS one)
+                   -> TFirewall        (the authority: the IStorage rule store,
+                                         the reload, the version, the poll)
 
   A RULE IS A SMALL BOOLEAN (SPEC decision 6): the rule holds when ANY of its
   groups holds; a group is ALL-of (gmAll) or ANY-of (gmAny); any single
@@ -17,6 +29,11 @@ unit Wirthy.HttpFirewall;
   EXPIRY IS INLINE (SPEC decision 12): a rule whose ExpiresAtMs has passed does
   not match, with no writer involved — an agent's block lapses by itself.
 
+  THE STORE IS THE AUTHORITY (decision 14): rules live in IStorage (one key per
+  rule) and are compiled into a TFirewallRuleSet, which the match path uses and
+  which NEVER reads the store. A load failure keeps the LAST GOOD set (decision
+  13) — an empty set would silently open everything.
+
   Deviation from the SPEC's contract block, recorded in the TODO: the facts
   carry the principal as plain strings (PrincipalSubject / PrincipalScopes)
   rather than a TPrincipal record, because Wirthy.Auth does not exist yet
@@ -28,7 +45,7 @@ unit Wirthy.HttpFirewall;
 interface
 
 uses
-  SysUtils, Wirthy.Slice;
+  SysUtils, Wirthy.Slice, Wirthy.Storage, Wirthy.HttpRouter;
 
 type
   { HOW a request came in — as many conditions as a rule may test. }
@@ -191,6 +208,114 @@ type
     { THE MATCH. No allocation, no sort. }
     function Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
       out ADecision: TFirewallDecision): Boolean;
+  end;
+
+{ ---- THE RULE STORE, THE RELOAD AND THE VERSION (Phase 2) ----
+
+  THE STORE IS THE AUTHORITY (decision 14); the compiled set is the fast path
+  and is NEVER read on the match path. A change reaches a worker by ONE integer
+  compare per turn: an in-family writer bumps a shared counter, so the next turn
+  obeys; an out-of-family writer bumps the store's version key, so the poll
+  (PollMs) picks it up.
+
+  LAYOUT: one key per rule under FirewallRuleKeyPrefix, holding the rule in a
+  small line-oriented text form, plus ONE version key holding an Int64. A rule's
+  key is the prefix and the rule id, so the id is a key SEGMENT: an id with a
+  '/' or '..' in it is refused rather than allowed to walk out of the prefix. }
+
+const
+  FirewallRuleKeyPrefix = 'firewall/rules';
+  FirewallVersionKey = 'firewall/version';
+
+  { THE BOUNDS (the SPEC's contract block). A set over MaxRules is refused and
+    the previous one stays; the poll is one store read per PollMs per worker. }
+  FirewallMaxRules = 1024;
+  FirewallDefaultPollMs = 1000;
+
+type
+  { THE INJECTED CLOCK (decision 12) — the TCacheStore convention: a test that
+    expires a rule or waits for a poll must not sleep. }
+  TFirewallClockMs = function: Int64 of object;
+
+  { THE RATE COUNTER SEAM (decisions 10 and 22). Declared here because the
+    firewall's constructor names it; the v1 implementation over an in-process
+    TCacheStore is Phase 4. }
+  IFirewallRateCounter = interface
+    ['{3A9F7C21-5E84-4D6B-9B02-7C1E5A8D3F64}']
+    function Hit(const AKey: string; ALimit, AWindowMs: Integer;
+      out ARetryAfterMs: Integer; out AError: string): Boolean;
+  end;
+
+function FirewallConditionKindName(AKind: TFirewallConditionKind): string;
+function FirewallActionKindName(AKind: TFirewallActionKind): string;
+{ The store key of one rule, and the reason it may not be one ('' when ok). }
+function FirewallRuleKey(const AId: string): string;
+function FirewallRuleIdRefusal(const AId: string): string;
+{ THE TEXT FORM: one rule to text, and text back. FromText refuses a malformed
+  rule with the reason — an unknown kind or action is a refusal, never a silent
+  "matches nothing" (decision 13). }
+function FirewallRuleToText(const ARule: TFirewallRule): string;
+function FirewallRuleFromText(const AText: string; out ARule: TFirewallRule;
+  out AError: string): Boolean;
+{ Everything a load must refuse: the id, the action's required fields, the
+  action's status range, and each condition's pattern (a CIDR, a name=value,
+  a window). }
+function FirewallValidateRule(const ARule: TFirewallRule;
+  out AError: string): Boolean;
+
+type
+  { THE FIREWALL. One per worker, owned by the app. The middleware link and the
+    actions are Phase 3; this is the authority side — the store, the reload and
+    the version. }
+  TFirewall = class
+  private
+    FRouter: TRouter;
+    FStore: IStorage;
+    FList: IStorageList;
+    FRate: IFirewallRateCounter;
+    FRules: TFirewallRuleSet;
+    { The version THIS set was loaded at, and the last poll's clock. Both are
+      the whole cost of a turn that changes nothing: one compare, and a store
+      read only once per PollMs. }
+    FVersion: Int64;
+    FLastPollMs: Int64;
+    FPollMs: Integer;
+    FClock: TFirewallClockMs;
+    FLastError: string;
+    FLoadFailures: Int64;
+    FReloads: Int64;
+    function NowMs: Int64;
+    function ReadVersion(out AVersion: Int64; out AError: string): Boolean;
+    function BumpVersion(out AError: string): Boolean;
+    function LoadFromStore(out ARules: TFirewallRuleArray;
+      out AVersion: Int64; out AError: string): Boolean;
+  public
+    constructor Create(const ARouter: TRouter; const AStore: IStorage;
+      const ARate: IFirewallRateCounter = nil);
+    destructor Destroy; override;
+
+    { Evaluate the CURRENT set — the link's half (Phase 3) without the HTTP.
+      THE MATCH PATH: it never touches the store. }
+    function Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
+      out ADecision: TFirewallDecision): Boolean;
+
+    { ---- rule management (the store is the authority; these write it) ---- }
+    function AddRule(const ARule: TFirewallRule; out AError: string): Boolean;
+    function RemoveRule(const ARuleId: string; out AError: string): Boolean;
+    { Reload from the store now. False KEEPS THE LAST GOOD SET (decision 13). }
+    function Reload(out AError: string): Boolean;
+    { Once per turn: compare the version, poll when due, re-read when it moved.
+      False is never returned — a reload failure keeps the last good set. }
+    function OnTurn: Boolean;
+
+    property Rules: TFirewallRuleSet read FRules;
+    property PollMs: Integer read FPollMs write FPollMs;
+    property Clock: TFirewallClockMs read FClock write FClock;
+    { The reason the last load failed, and how many have failed (decision 13:
+      counted and logged with the reason). }
+    property LastError: string read FLastError;
+    property LoadFailures: Int64 read FLoadFailures;
+    property Reloads: Int64 read FReloads;
   end;
 
 implementation
@@ -883,6 +1008,573 @@ begin
   Result := Length(FRules);
 end;
 
+{ ---- THE RULE TEXT FORM (Phase 2) ----
+
+  LINE-ORIENTED, ONE FIELD PER LINE, because it is a configuration file an
+  operator reads and edits by hand and the diffs must be readable. Every VALUE
+  is escaped (backslash, CR, LF) so a gate body with a newline in it round-trips
+  and a malformed line is a refusal rather than a silent partial rule.
+
+  The names are the SPEC's own (docs/features/Firewall/Firewall_v1.SPEC.md, the
+  action table), so a rule in the store reads the same as a rule in the doc. }
+
+function FirewallConditionKindName(AKind: TFirewallConditionKind): string;
+begin
+  case AKind of
+    fcPeer: Result := 'peer';
+    fcPeerCidr: Result := 'peer-cidr';
+    fcHost: Result := 'host';
+    fcMethod: Result := 'method';
+    fcPathPrefix: Result := 'path-prefix';
+    fcPathGlob: Result := 'path-glob';
+    fcRoute: Result := 'route';
+    fcQueryParam: Result := 'query-param';
+    fcRouteParam: Result := 'route-param';
+    fcHeader: Result := 'header';
+    fcPrincipal: Result := 'principal';
+    fcScope: Result := 'scope';
+    fcTimeWindow: Result := 'time-window';
+    fcReputation: Result := 'reputation';
+  end;
+end;
+
+function ConditionKindOfName(const AName: string;
+  out AKind: TFirewallConditionKind): Boolean;
+var
+  K: TFirewallConditionKind;
+begin
+  Result := True;
+  for K := Low(TFirewallConditionKind) to High(TFirewallConditionKind) do
+    if FirewallConditionKindName(K) = AName then
+    begin
+      AKind := K;
+      Exit;
+    end;
+  Result := False;
+end;
+
+function FirewallActionKindName(AKind: TFirewallActionKind): string;
+begin
+  case AKind of
+    faDrop: Result := 'drop';
+    faGate: Result := 'gate';
+    faRedirect: Result := 'redirect';
+    faDelay: Result := 'delay';
+    faRateLimit: Result := 'rate-limit';
+    faRewrite: Result := 'rewrite';
+    faCloseOpen: Result := 'close-open';
+  end;
+end;
+
+function ActionKindOfName(const AName: string;
+  out AKind: TFirewallActionKind): Boolean;
+var
+  K: TFirewallActionKind;
+begin
+  Result := True;
+  for K := Low(TFirewallActionKind) to High(TFirewallActionKind) do
+    if FirewallActionKindName(K) = AName then
+    begin
+      AKind := K;
+      Exit;
+    end;
+  Result := False;
+end;
+
+{ ONE FIELD. The escaping is the whole reason a multiline gate body survives:
+  '\' becomes '\\', a LF becomes '\n', a CR becomes '\r'. Nothing else is
+  touched, so a path, a header or a CIDR is written exactly as it is read. }
+function EscapeField(const AText: string): string;
+var
+  I: Integer;
+  C: Char;
+begin
+  Result := '';
+  for I := 1 to Length(AText) do
+  begin
+    C := AText[I];
+    case C of
+      '\': Result := Result + '\\';
+      #10: Result := Result + '\n';
+      #13: Result := Result + '\r';
+    else
+      Result := Result + C;
+    end;
+  end;
+end;
+
+function UnescapeField(const AText: string; out AOut: string;
+  out AError: string): Boolean;
+var
+  I: Integer;
+  C: Char;
+begin
+  Result := False;
+  AOut := '';
+  AError := '';
+  I := 1;
+  while I <= Length(AText) do
+  begin
+    C := AText[I];
+    if C <> '\' then
+    begin
+      AOut := AOut + C;
+      Inc(I);
+      Continue;
+    end;
+    if I = Length(AText) then
+    begin
+      { A trailing backslash is a truncated escape: refuse, never guess. }
+      AError := 'dangling escape in a rule field';
+      Exit;
+    end;
+    Inc(I);
+    case AText[I] of
+      '\': AOut := AOut + '\';
+      'n': AOut := AOut + #10;
+      'r': AOut := AOut + #13;
+    else
+      begin
+        AError := 'unknown escape \' + AText[I] + ' in a rule field';
+        Exit;
+      end;
+    end;
+    Inc(I);
+  end;
+  Result := True;
+end;
+
+function FirewallRuleToText(const ARule: TFirewallRule): string;
+var
+  G, C: Integer;
+  Cond: TFirewallCondition;
+begin
+  Result := '';
+  Result := Result + 'id=' + EscapeField(ARule.Id) + #10;
+  Result := Result + 'priority=' + IntToStr(ARule.Priority) + #10;
+  if ARule.Mode = fmObserve then
+    Result := Result + 'mode=observe' + #10
+  else
+    Result := Result + 'mode=enforce' + #10;
+  Result := Result + 'expires=' + IntToStr(ARule.ExpiresAtMs) + #10;
+  Result := Result + 'action=' + FirewallActionKindName(ARule.Action.Kind) + #10;
+  Result := Result + 'status=' + IntToStr(ARule.Action.Status) + #10;
+  Result := Result + 'body=' + EscapeField(ARule.Action.Body) + #10;
+  Result := Result + 'location=' + EscapeField(ARule.Action.Location) + #10;
+  Result := Result + 'delay-ms=' + IntToStr(ARule.Action.DelayMs) + #10;
+  Result := Result + 'limit=' + IntToStr(ARule.Action.Limit) + #10;
+  Result := Result + 'window-ms=' + IntToStr(ARule.Action.WindowMs) + #10;
+  Result := Result + 'retry-after=' + IntToStr(ARule.Action.RetryAfterSec) + #10;
+  Result := Result + 'header-name=' + EscapeField(ARule.Action.HeaderName) + #10;
+  Result := Result + 'header-value=' + EscapeField(ARule.Action.HeaderValue) + #10;
+  for G := 0 to Length(ARule.Groups) - 1 do
+  begin
+    if ARule.Groups[G].Mode = gmAny then
+      Result := Result + 'group=any' + #10
+    else
+      Result := Result + 'group=all' + #10;
+    for C := 0 to Length(ARule.Groups[G].Conditions) - 1 do
+    begin
+      Cond := ARule.Groups[G].Conditions[C];
+      Result := Result + 'cond=' + FirewallConditionKindName(Cond.Kind);
+      if Cond.Negate then
+        Result := Result + '|not|'
+      else
+        Result := Result + '|is|';
+      Result := Result + EscapeField(Cond.Value) + #10;
+    end;
+  end;
+end;
+
+function FirewallRuleFromText(const AText: string; out ARule: TFirewallRule;
+  out AError: string): Boolean;
+var
+  I, J, LineNo: Integer;
+  Line, Key, Val, S: string;
+  VInt: Integer;
+  K: TFirewallConditionKind;
+  AK: TFirewallActionKind;
+  Group: TFirewallGroup;
+  Cond: TFirewallCondition;
+  HasGroup: Boolean;
+begin
+  Result := False;
+  AError := '';
+  ARule := Default(TFirewallRule);
+  ARule.Mode := fmEnforce;
+  ARule.Action.Kind := faDrop;
+  SetLength(ARule.Groups, 0);
+  Group := Default(TFirewallGroup);
+  Group.Mode := gmAll;
+  SetLength(Group.Conditions, 0);
+  HasGroup := False;
+  LineNo := 0;
+  I := 1;
+  while I <= Length(AText) do
+  begin
+    J := I;
+    while (J <= Length(AText)) and (AText[J] <> #10) do
+      Inc(J);
+    Line := Copy(AText, I, J - I);
+    if (Length(Line) > 0) and (Line[Length(Line)] = #13) then
+      Line := Copy(Line, 1, Length(Line) - 1);
+    I := J + 1;
+    Inc(LineNo);
+    if Trim(Line) = '' then
+      Continue;
+    if Pos('=', Line) = 0 then
+    begin
+      AError := 'rule text line ' + IntToStr(LineNo) + ': no "="';
+      Exit;
+    end;
+    Key := Copy(Line, 1, Pos('=', Line) - 1);
+    Val := Copy(Line, Pos('=', Line) + 1, Length(Line));
+    if Key = 'id' then
+    begin
+      if not UnescapeField(Val, S, AError) then
+        Exit;
+      ARule.Id := S;
+    end
+    else if Key = 'priority' then
+    begin
+      if not TryStrToInt(Val, ARule.Priority) then
+      begin
+        AError := 'rule text: priority is not a number';
+        Exit;
+      end;
+    end
+    else if Key = 'mode' then
+    begin
+      if Val = 'enforce' then
+        ARule.Mode := fmEnforce
+      else if Val = 'observe' then
+        ARule.Mode := fmObserve
+      else
+      begin
+        AError := 'rule text: unknown mode "' + Val + '"';
+        Exit;
+      end;
+    end
+    else if Key = 'expires' then
+    begin
+      if not TryStrToInt64(Val, ARule.ExpiresAtMs) then
+      begin
+        AError := 'rule text: expires is not an integer';
+        Exit;
+      end;
+    end
+    else if Key = 'action' then
+    begin
+      if not ActionKindOfName(Val, AK) then
+      begin
+        AError := 'rule text: unknown action "' + Val + '"';
+        Exit;
+      end;
+      ARule.Action.Kind := AK;
+    end
+    else if Key = 'status' then
+    begin
+      if not TryStrToInt(Val, VInt) then
+      begin
+        AError := 'rule text: status is not a number';
+        Exit;
+      end;
+      ARule.Action.Status := Word(VInt);
+    end
+    else if Key = 'body' then
+    begin
+      if not UnescapeField(Val, S, AError) then
+        Exit;
+      ARule.Action.Body := S;
+    end
+    else if Key = 'location' then
+    begin
+      if not UnescapeField(Val, S, AError) then
+        Exit;
+      ARule.Action.Location := S;
+    end
+    else if Key = 'delay-ms' then
+    begin
+      if not TryStrToInt(Val, ARule.Action.DelayMs) then
+      begin
+        AError := 'rule text: delay-ms is not a number';
+        Exit;
+      end;
+    end
+    else if Key = 'limit' then
+    begin
+      if not TryStrToInt(Val, ARule.Action.Limit) then
+      begin
+        AError := 'rule text: limit is not a number';
+        Exit;
+      end;
+    end
+    else if Key = 'window-ms' then
+    begin
+      if not TryStrToInt(Val, ARule.Action.WindowMs) then
+      begin
+        AError := 'rule text: window-ms is not a number';
+        Exit;
+      end;
+    end
+    else if Key = 'retry-after' then
+    begin
+      if not TryStrToInt(Val, ARule.Action.RetryAfterSec) then
+      begin
+        AError := 'rule text: retry-after is not a number';
+        Exit;
+      end;
+    end
+    else if Key = 'header-name' then
+    begin
+      if not UnescapeField(Val, S, AError) then
+        Exit;
+      ARule.Action.HeaderName := S;
+    end
+    else if Key = 'header-value' then
+    begin
+      if not UnescapeField(Val, S, AError) then
+        Exit;
+      ARule.Action.HeaderValue := S;
+    end
+    else if Key = 'group' then
+    begin
+      { A new group closes the previous one. }
+      if HasGroup then
+      begin
+        SetLength(ARule.Groups, Length(ARule.Groups) + 1);
+        ARule.Groups[Length(ARule.Groups) - 1] := Group;
+        Group := Default(TFirewallGroup);
+        SetLength(Group.Conditions, 0);
+      end;
+      HasGroup := True;
+      if Val = 'all' then
+        Group.Mode := gmAll
+      else if Val = 'any' then
+        Group.Mode := gmAny
+      else
+      begin
+        AError := 'rule text: unknown group mode "' + Val + '"';
+        Exit;
+      end;
+    end
+    else if Key = 'cond' then
+    begin
+      if not HasGroup then
+      begin
+        AError := 'rule text: a condition before any group';
+        Exit;
+      end;
+      { "kind|is|value" or "kind|not|value": the VALUE is the rest of the line,
+        so a value containing '|' is not truncated. }
+      Cond := Default(TFirewallCondition);
+      begin
+        J := Pos('|', Val);
+        if J = 0 then
+        begin
+          AError := 'rule text: a condition needs kind|is|value';
+          Exit;
+        end;
+        S := Copy(Val, 1, J - 1);
+        Val := Copy(Val, J + 1, Length(Val));
+        if not ConditionKindOfName(S, K) then
+        begin
+          AError := 'rule text: unknown condition kind "' + S + '"';
+          Exit;
+        end;
+        Cond.Kind := K;
+        J := Pos('|', Val);
+        if J = 0 then
+        begin
+          AError := 'rule text: a condition needs kind|is|value';
+          Exit;
+        end;
+        S := Copy(Val, 1, J - 1);
+        if S = 'not' then
+          Cond.Negate := True
+        else if S = 'is' then
+          Cond.Negate := False
+        else
+        begin
+          AError := 'rule text: the condition polarity must be is or not';
+          Exit;
+        end;
+        if not UnescapeField(Copy(Val, J + 1, Length(Val)), S, AError) then
+          Exit;
+        Cond.Value := S;
+      end;
+      SetLength(Group.Conditions, Length(Group.Conditions) + 1);
+      Group.Conditions[Length(Group.Conditions) - 1] := Cond;
+    end
+    else
+    begin
+      AError := 'rule text: unknown field "' + Key + '"';
+      Exit;
+    end;
+  end;
+  if HasGroup then
+  begin
+    SetLength(ARule.Groups, Length(ARule.Groups) + 1);
+    ARule.Groups[Length(ARule.Groups) - 1] := Group;
+  end;
+  Result := True;
+end;
+
+{ "name=value" for a header or a query parameter, and a "HH:MM-HH:MM" window —
+  the two patterns a rule's value can be malformed in. }
+function TimeOfDayOk(const AText: string; out AMinutes: Integer): Boolean;
+var
+  H, M: Integer;
+begin
+  Result := False;
+  AMinutes := 0;
+  if (Length(AText) <> 5) or (AText[3] <> ':') then
+    Exit;
+  if not TryStrToInt(Copy(AText, 1, 2), H) then
+    Exit;
+  if not TryStrToInt(Copy(AText, 4, 2), M) then
+    Exit;
+  if (H < 0) or (H > 23) or (M < 0) or (M > 59) then
+    Exit;
+  AMinutes := H * 60 + M;
+  Result := True;
+end;
+
+function TimeWindowOk(const AWindow: string): Boolean;
+var
+  Dash, A, B: Integer;
+begin
+  Result := False;
+  Dash := Pos('-', AWindow);
+  if Dash = 0 then
+    Exit;
+  if not TimeOfDayOk(Copy(AWindow, 1, Dash - 1), A) then
+    Exit;
+  if not TimeOfDayOk(Copy(AWindow, Dash + 1, Length(AWindow) - Dash), B) then
+    Exit;
+  Result := True;
+end;
+
+function FirewallRuleIdRefusal(const AId: string): string;
+begin
+  Result := '';
+  if AId = '' then
+    Exit('the rule id is empty');
+  if Pos('/', AId) > 0 then
+    Exit('the rule id contains "/": it would leave the rules prefix: ' + AId);
+  if Pos('..', AId) > 0 then
+    Exit('the rule id contains "..": ' + AId);
+  if Pos(#10, AId) > 0 then
+    Exit('the rule id contains a newline: ' + AId);
+  if Pos(#0, AId) > 0 then
+    Exit('the rule id contains a NUL byte');
+end;
+
+function FirewallRuleKey(const AId: string): string;
+begin
+  Result := FirewallRuleKeyPrefix + '/' + AId + '.rule';
+end;
+
+function FirewallValidateRule(const ARule: TFirewallRule;
+  out AError: string): Boolean;
+var
+  G, C: Integer;
+  R: string;
+  Net, Mask: LongWord;
+begin
+  Result := False;
+  AError := '';
+  R := FirewallRuleIdRefusal(ARule.Id);
+  if R <> '' then
+  begin
+    AError := R;
+    Exit;
+  end;
+  { THE ACTION'S OWN REQUIREMENTS. A gate with no status answers nothing; a
+    redirect with no Location is not a redirect. Refused at load, with the id. }
+  case ARule.Action.Kind of
+    faDrop, faCloseOpen:
+      ;
+    faGate:
+      if (ARule.Action.Status < 100) or (ARule.Action.Status > 599) then
+      begin
+        AError := 'rule ' + ARule.Id + ': a gate needs a status in 100..599';
+        Exit;
+      end;
+    faRedirect:
+      begin
+        if (ARule.Action.Status < 300) or (ARule.Action.Status > 399) then
+        begin
+          AError := 'rule ' + ARule.Id + ': a redirect needs a 3xx status';
+          Exit;
+        end;
+        if ARule.Action.Location = '' then
+        begin
+          AError := 'rule ' + ARule.Id + ': a redirect needs a Location';
+          Exit;
+        end;
+      end;
+    faDelay:
+      if ARule.Action.DelayMs <= 0 then
+      begin
+        AError := 'rule ' + ARule.Id + ': a delay needs a positive DelayMs';
+        Exit;
+      end;
+    faRateLimit:
+      if (ARule.Action.Limit <= 0) or (ARule.Action.WindowMs <= 0) then
+      begin
+        AError := 'rule ' + ARule.Id +
+          ': a rate-limit needs a positive Limit and WindowMs';
+        Exit;
+      end;
+    faRewrite:
+      if ARule.Action.HeaderName = '' then
+      begin
+        AError := 'rule ' + ARule.Id + ': a rewrite needs a HeaderName';
+        Exit;
+      end;
+  end;
+  for G := 0 to Length(ARule.Groups) - 1 do
+    for C := 0 to Length(ARule.Groups[G].Conditions) - 1 do
+    begin
+      if ARule.Groups[G].Conditions[C].Value = '' then
+      begin
+        AError := 'rule ' + ARule.Id + ': condition ' + IntToStr(G) + '.' +
+          IntToStr(C) + ' has no value';
+        Exit;
+      end;
+      case ARule.Groups[G].Conditions[C].Kind of
+        fcPeerCidr:
+          if not ParseCidr(ARule.Groups[G].Conditions[C].Value, Net, Mask) then
+          begin
+            AError := 'rule ' + ARule.Id + ': condition ' + IntToStr(G) + '.' +
+              IntToStr(C) + ' is not a CIDR: ' +
+              ARule.Groups[G].Conditions[C].Value;
+            Exit;
+          end;
+        fcHeader, fcQueryParam:
+          if Pos('=', ARule.Groups[G].Conditions[C].Value) = 0 then
+          begin
+            AError := 'rule ' + ARule.Id + ': condition ' + IntToStr(G) + '.' +
+              IntToStr(C) + ' needs name=value: ' +
+              ARule.Groups[G].Conditions[C].Value;
+            Exit;
+          end;
+        fcTimeWindow:
+          if not TimeWindowOk(ARule.Groups[G].Conditions[C].Value) then
+          begin
+            AError := 'rule ' + ARule.Id + ': condition ' + IntToStr(G) + '.' +
+              IntToStr(C) + ' is not a HH:MM-HH:MM window: ' +
+              ARule.Groups[G].Conditions[C].Value;
+            Exit;
+          end;
+      else
+        ;
+      end;
+    end;
+  Result := True;
+end;
+
 function TFirewallRuleSet.Evaluate(const AFacts: TFirewallFacts;
   ANowMs: Int64; out ADecision: TFirewallDecision): Boolean;
 var
@@ -910,6 +1602,350 @@ begin
       Exit(True);
     end;
   Result := False;
+end;
+
+{ ---- TFirewall: the store, the reload and the version (Phase 2) ----
+
+  THE COST MODEL (decision 11). A turn with nothing changed costs one integer
+  compare in the caller (FVersion vs the shared counter) — and here one store
+  read per PollMs and nothing else. The match path touches the store NEVER: it
+  reads the already-compiled FRules, which is why FList/FStore appear in no
+  method Evaluate can reach.
+
+  A FAILED LOAD IS NOT AN EMPTY SET (decision 13). Reload builds a brand-new
+  TFirewallRuleSet and swaps it in only on success, so a corrupt store leaves
+  the previous set enforcing. The reason is kept in LastError and counted in
+  LoadFailures, which is what "counted and logged" means at this layer — the
+  app's log line reads them. }
+
+constructor TFirewall.Create(const ARouter: TRouter; const AStore: IStorage;
+  const ARate: IFirewallRateCounter);
+var
+  Err: string;
+begin
+  inherited Create;
+  FRouter := ARouter;
+  FStore := AStore;
+  FRate := ARate;
+  FRules := nil;
+  FVersion := 0;
+  FLastPollMs := 0;
+  FPollMs := FirewallDefaultPollMs;
+  FClock := nil;
+  FLastError := '';
+  FLoadFailures := 0;
+  FReloads := 0;
+  { A store that cannot LIST cannot enumerate the rules, and reading only a
+    version key would silently enforce NOTHING — the empty-set failure of
+    decision 13. Refused as a load failure, so LastError says why. }
+  FList := nil;
+  if (FStore <> nil) and not Supports(FStore, IStorageList, FList) then
+  begin
+    FList := nil;
+    FLastError := 'the store does not support listing: rules cannot be loaded';
+    Inc(FLoadFailures);
+    { An empty compiled set: a firewall with no rules allows every request —
+      which is the router's own behaviour, unchanged (decision 4). }
+    FRules := TFirewallRuleSet.Create(nil);
+    Exit;
+  end;
+  { THE FIRST LOAD. Failure is recorded, never raised: the object is still
+    usable and the app may reload once the store is fixed. }
+  if FStore <> nil then
+  begin
+    if not Reload(Err) then
+      FLastError := Err;
+  end
+  else
+  begin
+    FRules := TFirewallRuleSet.Create(nil);
+    FLastError := 'no store: the rule set is empty';
+  end;
+  FLastPollMs := NowMs;
+end;
+
+destructor TFirewall.Destroy;
+begin
+  FRules.Free;
+  FRules := nil;
+  FList := nil;
+  FRate := nil;
+  FStore := nil;
+  inherited Destroy;
+end;
+
+function TFirewall.NowMs: Int64;
+begin
+  if Assigned(FClock) then
+    Result := FClock()
+  else
+    Result := Int64(GetTickCount64);
+end;
+
+function TFirewall.ReadVersion(out AVersion: Int64; out AError: string): Boolean;
+var
+  Data: string;
+begin
+  Result := False;
+  AVersion := 0;
+  AError := '';
+  if FStore = nil then
+  begin
+    AError := 'no store';
+    Exit;
+  end;
+  if not FStore.Exists(FirewallVersionKey) then
+  begin
+    { NO VERSION KEY YET is version 0, not a failure: a fresh store has no
+      rules and loading it is a no-op. }
+    Exit(True);
+  end;
+  if not FStore.ReadAll(FirewallVersionKey, Data, AError) then
+    Exit;
+  if not TryStrToInt64(Trim(Data), AVersion) then
+  begin
+    AError := 'the version key is not an integer';
+    Exit;
+  end;
+  Result := True;
+end;
+
+function TFirewall.BumpVersion(out AError: string): Boolean;
+var
+  V: Int64;
+begin
+  Result := False;
+  AError := '';
+  if not ReadVersion(V, AError) then
+    Exit;
+  { ONE ATOMIC-ENOUGH WRITE. Not shared memory: the writer may be another
+    process, so the authority is the store (decision 14). Two writers racing
+    here can lose one bump — the loser's rule write still lands, and the next
+    poll sees a version that moved. The id-keyed rules are the truth. }
+  Result := FStore.WriteAll(FirewallVersionKey, IntToStr(V + 1),
+    StorageDefaultMode, AError);
+end;
+
+{ Build a compiled set from the store. ARules is the raw array; a caller that
+  only wants the set calls Reload. Every refusal carries the rule's key so an
+  operator can find the file. }
+function TFirewall.LoadFromStore(out ARules: TFirewallRuleArray;
+  out AVersion: Int64; out AError: string): Boolean;
+var
+  Keys: TStringArray;
+  I: Integer;
+  Data, RuleId: string;
+  R: TFirewallRule;
+  J: Integer;
+begin
+  Result := False;
+  AError := '';
+  AVersion := 0;
+  SetLength(ARules, 0);
+  if FList = nil then
+  begin
+    AError := 'the store does not support listing: rules cannot be loaded';
+    Exit;
+  end;
+  if not ReadVersion(AVersion, AError) then
+    Exit;
+  if not FList.List(FirewallRuleKeyPrefix, Keys, AError) then
+  begin
+    { A MISSING DIRECTORY IS AN EMPTY RULE SET, not an error: a firewall that
+      has never been given a rule has none to enforce, and the router's own
+      behaviour is the answer (decision 4). Any other refusal is a failure. }
+    if Pos('not a directory', AError) > 0 then
+    begin
+      AError := '';
+      Result := True;
+      Exit;
+    end;
+    Exit;
+  end;
+  if Length(Keys) > FirewallMaxRules then
+  begin
+    AError := 'the rule set has ' + IntToStr(Length(Keys)) +
+      ' rules, over FirewallMaxRules (' + IntToStr(FirewallMaxRules) + ')';
+    Exit;
+  end;
+  SetLength(ARules, Length(Keys));
+  for I := 0 to Length(Keys) - 1 do
+  begin
+    if not FStore.ReadAll(Keys[I], Data, AError) then
+    begin
+      AError := 'cannot read ' + Keys[I] + ': ' + AError;
+      Exit;
+    end;
+    if not FirewallRuleFromText(Data, R, AError) then
+    begin
+      AError := Keys[I] + ': ' + AError;
+      Exit;
+    end;
+    if not FirewallValidateRule(R, AError) then
+    begin
+      AError := Keys[I] + ': ' + AError;
+      Exit;
+    end;
+    { THE KEY IS THE ID. A rule whose stored id disagrees with its own filename
+      is a hand-edit mistake: the id is what gets logged and counted, so a
+      mismatch would report a rule that does not exist. Refused, and both sides
+      are named. }
+    RuleId := FirewallRuleKey(R.Id);
+    if RuleId <> Keys[I] then
+    begin
+      AError := Keys[I] + ': the stored id "' + R.Id +
+        '" belongs at ' + RuleId;
+      Exit;
+    end;
+    { A DUPLICATE ID would make the decision's RuleId ambiguous. }
+    for J := 0 to I - 1 do
+      if ARules[J].Id = R.Id then
+      begin
+        AError := Keys[I] + ': duplicate rule id "' + R.Id + '"';
+        Exit;
+      end;
+    ARules[I] := R;
+  end;
+  { THE SET IS BUILT FROM THE STORE, SO THE VERSION READ BEFORE IT IS THE ONE
+    IT REPRESENTS. A writer that moved in between bumps again, so the next poll
+    sees the difference and re-reads: no window in which a stale set looks
+    current. }
+  Result := True;
+end;
+
+function TFirewall.Reload(out AError: string): Boolean;
+var
+  Rules: TFirewallRuleArray;
+  V: Int64;
+  NewSet: TFirewallRuleSet;
+begin
+  Result := False;
+  AError := '';
+  if not LoadFromStore(Rules, V, AError) then
+  begin
+    { DECISION 13: the LAST GOOD SET KEEPS ENFORCING. Nothing is swapped. }
+    FLastError := AError;
+    Inc(FLoadFailures);
+    Exit;
+  end;
+  NewSet := TFirewallRuleSet.Create(Rules);
+  FRules.Free;
+  FRules := NewSet;
+  FVersion := V;
+  FLastError := '';
+  Inc(FReloads);
+  FLastPollMs := NowMs;
+  Result := True;
+end;
+
+function TFirewall.OnTurn: Boolean;
+var
+  Err: string;
+  V: Int64;
+begin
+  { FALSE IS NEVER RETURNED (the contract): a reload failure keeps the last
+    good set, and a turn must not stop the loop. }
+  Result := True;
+  if FStore = nil then
+    Exit;
+  { THE POLL TIMER. Not every turn reads the store: one read per PollMs, which
+    is what bounds the cost of an out-of-family writer's change. A clock that
+    went BACKWARDS invalidates the stamp — which is how a test's injected clock
+    (assigned after Create) starts clean instead of waiting out a poll interval
+    measured on the real one. }
+  if (FPollMs > 0) and (NowMs >= FLastPollMs) and
+    (NowMs - FLastPollMs < FPollMs) then
+    Exit;
+  FLastPollMs := NowMs;
+  if not ReadVersion(V, Err) then
+  begin
+    FLastError := Err;
+    Inc(FLoadFailures);
+    Exit;
+  end;
+  if V = FVersion then
+    Exit;
+  if not Reload(Err) then
+    FLastError := Err;
+end;
+
+function TFirewall.AddRule(const ARule: TFirewallRule;
+  out AError: string): Boolean;
+var
+  Err: string;
+begin
+  Result := False;
+  AError := '';
+  if FStore = nil then
+  begin
+    AError := 'no store: a rule cannot be persisted';
+    Exit;
+  end;
+  if not FirewallValidateRule(ARule, AError) then
+    Exit;
+  { THE DRIVER DOES NOT MAKE PARENT DIRECTORIES: EnsureDirectory first, or the
+    first rule a firewall is ever given fails with "cannot open for write". }
+  if not FStore.EnsureDirectory(FirewallRuleKeyPrefix, AError) then
+  begin
+    AError := 'cannot create the rules directory: ' + AError;
+    Exit;
+  end;
+  if not FStore.WriteAll(FirewallRuleKey(ARule.Id), FirewallRuleToText(ARule),
+    StorageDefaultMode, AError) then
+  begin
+    AError := 'cannot write the rule ' + ARule.Id + ': ' + AError;
+    Exit;
+  end;
+  { THE STORE IS THE AUTHORITY, so the write lands first and the version bump
+    is what makes every worker look. A bump failure is not a rule failure: the
+    rule IS stored, so the answer is True and the reason rides in AError. }
+  if not BumpVersion(Err) then
+    AError := 'rule stored, but the version bump failed: ' + Err;
+  if not Reload(Err) then
+    AError := 'rule stored, but the reload failed: ' + Err;
+  Result := True;
+end;
+
+function TFirewall.RemoveRule(const ARuleId: string;
+  out AError: string): Boolean;
+var
+  Err: string;
+begin
+  Result := False;
+  AError := '';
+  if FStore = nil then
+  begin
+    AError := 'no store: a rule cannot be removed';
+    Exit;
+  end;
+  if FirewallRuleIdRefusal(ARuleId) <> '' then
+  begin
+    AError := FirewallRuleIdRefusal(ARuleId);
+    Exit;
+  end;
+  if not FStore.Delete(FirewallRuleKey(ARuleId), AError) then
+  begin
+    AError := 'cannot delete the rule ' + ARuleId + ': ' + AError;
+    Exit;
+  end;
+  if not BumpVersion(Err) then
+    AError := 'rule removed, but the version bump failed: ' + Err;
+  if not Reload(Err) then
+    AError := 'rule removed, but the reload failed: ' + Err;
+  Result := True;
+end;
+
+function TFirewall.Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
+  out ADecision: TFirewallDecision): Boolean;
+begin
+  { THE MATCH PATH. FRules only — no store read, no store reference, no
+    allocation beyond what the compiled set itself does (which is none). }
+  if FRules = nil then
+  begin
+    ADecision := Default(TFirewallDecision);
+    Exit(False);
+  end;
+  Result := FRules.Evaluate(AFacts, ANowMs, ADecision);
 end;
 
 end.

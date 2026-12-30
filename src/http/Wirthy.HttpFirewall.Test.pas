@@ -11,18 +11,65 @@ unit Wirthy.HttpFirewall.Test;
 interface
 
 uses
-  SysUtils, fpcunit, testregistry, Wirthy.HttpFirewall;
+  {$ifdef unix}BaseUnix,{$endif} SysUtils, fpcunit, testregistry,
+  Wirthy.Storage, Wirthy.HttpFirewall;
 
 type
+  { A store that COUNTS what the firewall asks it. Every method that touches
+    the store bumps Calls, so "the store is never read in the match path" is a
+    measurement rather than an inspection. It implements IStorageList because a
+    firewall that cannot list its keys cannot load a rule set at all. }
+  TCountingStore = class(TInterfacedObject, IStorage, IStorageList)
+  private
+    FInner: IStorage;
+    FList: IStorageList;
+    FCalls: Integer;
+  public
+    constructor Create(const AInner: IStorage);
+    { IStorage }
+    function Capabilities: TStorageCapabilities;
+    function Refuse(const AKey: string): string;
+    function Exists(const AKey: string): Boolean;
+    function SizeOf(const AKey: string; out ASize: Int64;
+      out AError: string): Boolean;
+    function ReadAll(const AKey: string; out AData: string;
+      out AError: string): Boolean;
+    function OpenBlob(const AKey: string): TBlob;
+    function OpenWrite(const AKey: string; AMode: Cardinal): TBlobWriter;
+    function WriteAll(const AKey, AData: string; AMode: Cardinal;
+      out AError: string): Boolean;
+    function Delete(const AKey: string; out AError: string): Boolean;
+    function Rename(const AFrom, ATo: string; out AError: string): Boolean;
+    function EnsureDirectory(const AKey: string; out AError: string): Boolean;
+    function Append(const AKey, AData: string; out AError: string): Boolean;
+    { IStorageList }
+    function List(const APrefix: string; out AKeys: TStringArray;
+      out AError: string): Boolean;
+    function Glob(const APattern: string; out AKeys: TStringArray;
+      out AError: string): Boolean;
+    property Calls: Integer read FCalls;
+  end;
+
   TFirewallEngineTest = class(TTestCase)
   private
+    FRoot: string;
+    { THE INJECTED CLOCK (decision 12): a test that expires a rule or waits for
+      the poll must not sleep. }
+    FNow: Int64;
     function Facts: TFirewallFacts;
+    function ClockMs: Int64;
+    function MakeRoot: TStorageRoot;
+    procedure RemoveTree(const APath: string);
+    function DropRule(const AId, APrefix: string): TFirewallRule;
     function Cond(AKind: TFirewallConditionKind; const AValue: string;
       ANegate: Boolean = False): TFirewallCondition;
     function Group(AMode: TFirewallGroupMode;
       const AConds: array of TFirewallCondition): TFirewallGroup;
     function Rule(const AId: string; APriority: Integer;
       const AGroups: array of TFirewallGroup): TFirewallRule;
+  protected
+    procedure SetUp; override;
+    procedure TearDown; override;
   published
     procedure FirstMatchWinsAndPriorityIsHonoured;
     procedure AllConditionsOfARuleMustHold;
@@ -40,9 +87,180 @@ type
     procedure TheCompiledSetSortsOnceAtLoad;
     procedure TheCompiledSetParsesACidrOnce;
     procedure TheCompiledSetMatchesQueryParamsAndHeaders;
+    { PHASE 2 — the rule store, the reload and the version (decision 11/13). }
+    procedure AReloadFailureKeepsTheLastGoodSet;
+    procedure TheStoreIsNotReadOnTheMatchPath;
+    procedure ARuleChangeReachesEveryWorker;
+    procedure ARuleTextRoundTripsAndRefusesAMalformedRule;
+    procedure ARuleIsRemovedFromTheStoreAndTheSet;
   end;
 
 implementation
+
+{ ---- TCountingStore ----
+
+  The whole point is FCalls: a store that is asked something, even for a key it
+  does not have, is a store read. Exists is counted too — a Get on the version
+  key is a store read (decision 14: "the store is never read in the match path"). }
+
+constructor TCountingStore.Create(const AInner: IStorage);
+begin
+  inherited Create;
+  FInner := AInner;
+  FList := nil;
+  FCalls := 0;
+  if FInner <> nil then
+    Supports(FInner, IStorageList, FList);
+end;
+
+function TCountingStore.Capabilities: TStorageCapabilities;
+begin
+  Inc(FCalls);
+  Result := FInner.Capabilities;
+end;
+
+function TCountingStore.Refuse(const AKey: string): string;
+begin
+  { NOT counted: a pure key check with no I/O (StorageRefuseKey). }
+  Result := FInner.Refuse(AKey);
+end;
+
+function TCountingStore.Exists(const AKey: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FInner.Exists(AKey);
+end;
+
+function TCountingStore.SizeOf(const AKey: string; out ASize: Int64;
+  out AError: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FInner.SizeOf(AKey, ASize, AError);
+end;
+
+function TCountingStore.ReadAll(const AKey: string; out AData: string;
+  out AError: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FInner.ReadAll(AKey, AData, AError);
+end;
+
+function TCountingStore.OpenBlob(const AKey: string): TBlob;
+begin
+  Inc(FCalls);
+  Result := FInner.OpenBlob(AKey);
+end;
+
+function TCountingStore.OpenWrite(const AKey: string;
+  AMode: Cardinal): TBlobWriter;
+begin
+  Inc(FCalls);
+  Result := FInner.OpenWrite(AKey, AMode);
+end;
+
+function TCountingStore.WriteAll(const AKey, AData: string; AMode: Cardinal;
+  out AError: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FInner.WriteAll(AKey, AData, AMode, AError);
+end;
+
+function TCountingStore.Delete(const AKey: string; out AError: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FInner.Delete(AKey, AError);
+end;
+
+function TCountingStore.Rename(const AFrom, ATo: string;
+  out AError: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FInner.Rename(AFrom, ATo, AError);
+end;
+
+function TCountingStore.EnsureDirectory(const AKey: string;
+  out AError: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FInner.EnsureDirectory(AKey, AError);
+end;
+
+function TCountingStore.Append(const AKey, AData: string;
+  out AError: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FInner.Append(AKey, AData, AError);
+end;
+
+function TCountingStore.List(const APrefix: string; out AKeys: TStringArray;
+  out AError: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FList.List(APrefix, AKeys, AError);
+end;
+
+function TCountingStore.Glob(const APattern: string; out AKeys: TStringArray;
+  out AError: string): Boolean;
+begin
+  Inc(FCalls);
+  Result := FList.Glob(APattern, AKeys, AError);
+end;
+
+{ ---- the fixture ---- }
+
+procedure TFirewallEngineTest.RemoveTree(const APath: string);
+var
+  R: TSearchRec;
+  Full: string;
+begin
+  if FindFirst(APath + '/*', faAnyFile, R) = 0 then
+  begin
+    repeat
+      if (R.Name <> '.') and (R.Name <> '..') then
+      begin
+        Full := APath + '/' + R.Name;
+        if (R.Attr and faDirectory) <> 0 then
+          RemoveTree(Full)
+        else
+          fpUnlink(Full);
+      end;
+    until FindNext(R) <> 0;
+    FindClose(R);
+  end;
+  fpRmdir(APath);
+end;
+
+procedure TFirewallEngineTest.SetUp;
+begin
+  FRoot := IncludeTrailingPathDelimiter(GetTempDir(False)) +
+    'wirthy-firewall-' + IntToStr(GetProcessID) + '-' +
+    IntToStr(Random(1000000));
+  fpMkdir(FRoot, &755);
+  FNow := 1000;
+end;
+
+procedure TFirewallEngineTest.TearDown;
+begin
+  RemoveTree(FRoot);
+end;
+
+function TFirewallEngineTest.MakeRoot: TStorageRoot;
+begin
+  Result.Path := FRoot;
+  Result.AllowNoRoot := False;
+end;
+
+function TFirewallEngineTest.ClockMs: Int64;
+begin
+  { THE INJECTED CLOCK. Nothing here sleeps: a poll interval is advanced by
+    moving FNow. }
+  Result := FNow;
+end;
+
+function TFirewallEngineTest.DropRule(const AId, APrefix: string): TFirewallRule;
+begin
+  Result := Rule(AId, 1, [Group(gmAll, [Cond(fcPathPrefix, APrefix)])]);
+end;
 
 function TFirewallEngineTest.Facts: TFirewallFacts;
 begin
@@ -359,6 +577,228 @@ begin
       S.Evaluate(F, 0, D));
   finally
     S.Free;
+  end;
+end;
+
+{ ---- PHASE 2: the store, the reload and the version ---- }
+
+procedure TFirewallEngineTest.AReloadFailureKeepsTheLastGoodSet;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  D: TFirewallDecision;
+  F: TFirewallFacts;
+  Before: Integer;
+begin
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    AssertTrue('a good rule is added', FW.AddRule(DropRule('block-api', '/api'),
+      Err));
+    F := Facts;
+    AssertTrue('the good set matches', FW.Evaluate(F, 0, D));
+    AssertEquals('and it is the rule we added', 'block-api', D.RuleId);
+    Before := FW.Rules.Count;
+
+    { THE CORRUPT STORE. A rule the loader cannot read — not a valid rule at
+      all — must not turn the firewall into an empty set (decision 13: an
+      empty set silently opens everything). }
+    AssertTrue('corrupt bytes land in the store',
+      Store.WriteAll(FirewallRuleKey('evil'), 'this is not a rule' + #10 +
+        'no equals sign here', 0, Err));
+
+    AssertFalse('the reload is refused', FW.Reload(Err));
+    AssertTrue('with a reason', Err <> '');
+    AssertEquals('the last good set still enforces', Before, FW.Rules.Count);
+    { THE POINT OF THE TEST: the previous rule still fires. An empty set would
+      answer "no match" and let the request through. }
+    AssertTrue('the previous rule still matches', FW.Evaluate(F, 0, D));
+    AssertEquals('still block-api', 'block-api', D.RuleId);
+    AssertTrue('and the failure is counted', FW.LoadFailures >= 1);
+    AssertTrue('and the reason is kept', FW.LastError <> '');
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.TheStoreIsNotReadOnTheMatchPath;
+var
+  Inner: IStorage;
+  Counting: TCountingStore;
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  D: TFirewallDecision;
+  F: TFirewallFacts;
+  Before: Integer;
+  I: Integer;
+begin
+  Inner := LocalStorage(MakeRoot);
+  Counting := TCountingStore.Create(Inner);
+  Store := Counting;
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    AssertTrue('a rule is loaded', FW.AddRule(DropRule('block-api', '/api'),
+      Err));
+    F := Facts;
+    AssertTrue('the rule matches', FW.Evaluate(F, 0, D));
+
+    { MEASURED, not inspected: a hundred decisions must ask the store NOTHING.
+      The reload happened above; the match path must not touch it again. }
+    Before := Counting.Calls;
+    for I := 1 to 100 do
+      FW.Evaluate(F, 0, D);
+    AssertEquals('the match path performs zero store calls',
+      Before, Counting.Calls);
+    AssertTrue('and it still decided', D.Matched);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ARuleChangeReachesEveryWorker;
+var
+  Store: IStorage;
+  A, B: TFirewall;
+  Err: string;
+  D: TFirewallDecision;
+  F: TFirewallFacts;
+begin
+  { TWO WORKERS OVER ONE SHARED STORE (decision 11): a rule added in one is
+    obeyed by the other, within one PollMs. Each has its own compiled set; the
+    store is the authority. }
+  Store := LocalStorage(MakeRoot);
+  A := TFirewall.Create(nil, Store);
+  try
+    A.Clock := ClockMs;
+    B := TFirewall.Create(nil, Store);
+    try
+      B.Clock := ClockMs;
+      B.PollMs := 1000;
+      { The clock starts at 1000; nothing has changed, so a turn is a no-op. }
+      B.OnTurn;
+
+      AssertTrue('worker A adds a rule', A.AddRule(DropRule('block-api', '/api'),
+        Err));
+
+      F := Facts;
+      { B's own set is still empty — it has not polled yet. }
+      AssertFalse('B does not know it yet', B.Evaluate(F, 0, D));
+
+      { ADVANCE THE CLOCK PAST PollMs and take a turn: the poll reads the
+        version key, sees it moved, and reloads. }
+      FNow := FNow + 1001;
+      AssertTrue('a turn is always True', B.OnTurn);
+      AssertTrue('B obeys within one poll interval', B.Evaluate(F, 1000, D));
+      AssertEquals('with the rule A added', 'block-api', D.RuleId);
+    finally
+      B.Free;
+    end;
+  finally
+    A.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ARuleTextRoundTripsAndRefusesAMalformedRule;
+var
+  R, Got: TFirewallRule;
+  Text, Err: string;
+  Bad: TFirewallRule;
+begin
+  { A BODY WITH A NEWLINE IN IT must survive the text form, or a gate body
+    would be silently truncated at the first line — the escaping is the point. }
+  R := Rule('gate-api', 5,
+    [Group(gmAll, [Cond(fcPathPrefix, '/api'), Cond(fcMethod, 'GET')])]);
+  R.Action.Kind := faGate;
+  R.Action.Status := 404;
+  R.Action.Body := 'not found' + #10 + 'sorry';
+  R.Mode := fmObserve;
+  R.ExpiresAtMs := 123456;
+  Text := FirewallRuleToText(R);
+  AssertTrue('the text round-trips', FirewallRuleFromText(Text, Got, Err));
+  AssertEquals('id', R.Id, Got.Id);
+  AssertEquals('priority', R.Priority, Got.Priority);
+  AssertEquals('mode', Ord(R.Mode), Ord(Got.Mode));
+  AssertEquals('expiry', R.ExpiresAtMs, Got.ExpiresAtMs);
+  AssertEquals('action', Ord(R.Action.Kind), Ord(Got.Action.Kind));
+  AssertEquals('status', R.Action.Status, Got.Action.Status);
+  AssertEquals('body', R.Action.Body, Got.Action.Body);
+  AssertEquals('two conditions', 2, Length(Got.Groups[0].Conditions));
+  AssertEquals('the first kind', Ord(fcPathPrefix),
+    Ord(Got.Groups[0].Conditions[0].Kind));
+  AssertEquals('the second value', 'GET', Got.Groups[0].Conditions[1].Value);
+
+  { A MALFORMED RULE IS REFUSED WITH A REASON, never parsed into something that
+    happens to match nothing. }
+  AssertFalse('an unknown action is refused',
+    FirewallRuleFromText('id=x' + #10 + 'action=nonsense', Bad, Err));
+  AssertTrue('naming it', Pos('nonsense', Err) > 0);
+  AssertFalse('an unknown condition kind is refused',
+    FirewallRuleFromText('id=x' + #10 + 'group=all' + #10 + 'cond=bogus|is|y',
+      Bad, Err));
+  AssertTrue('naming it', Pos('bogus', Err) > 0);
+  AssertFalse('a line without = is refused',
+    FirewallRuleFromText('this is garbage', Bad, Err));
+
+  { THE VALIDATOR'S OWN REFUSALS: an id that would leave the prefix, a gate
+    with no status, a malformed CIDR, a header condition with no name=value. }
+  Bad := Rule('a/b', 1, []);
+  AssertFalse('a "/" in the id is refused', FirewallValidateRule(Bad, Err));
+  Bad := Rule('ok', 1, []);
+  Bad.Action.Kind := faGate;
+  Bad.Action.Status := 0;
+  AssertFalse('a gate with no status is refused', FirewallValidateRule(Bad, Err));
+  Bad := Rule('ok', 1, [Group(gmAll, [Cond(fcPeerCidr, 'not-a-cidr')])]);
+  AssertFalse('a malformed CIDR is refused', FirewallValidateRule(Bad, Err));
+  Bad := Rule('ok', 1, [Group(gmAll, [Cond(fcHeader, 'no-equals')])]);
+  AssertFalse('a header without name=value is refused',
+    FirewallValidateRule(Bad, Err));
+  AssertTrue('and the good one passes', FirewallValidateRule(R, Err));
+end;
+
+procedure TFirewallEngineTest.ARuleIsRemovedFromTheStoreAndTheSet;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  D: TFirewallDecision;
+  F: TFirewallFacts;
+begin
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    AssertTrue('added', FW.AddRule(DropRule('one', '/api'), Err));
+    AssertTrue('added', FW.AddRule(DropRule('two', '/two'), Err));
+    AssertEquals('two rules', 2, FW.Rules.Count);
+    F := Facts;
+    AssertTrue('one matches', FW.Evaluate(F, 0, D));
+
+    AssertTrue('removed', FW.RemoveRule('one', Err));
+    AssertEquals('one rule left', 1, FW.Rules.Count);
+    AssertFalse('the store key is gone', Store.Exists(FirewallRuleKey('one')));
+    AssertFalse('and the removed rule no longer fires', FW.Evaluate(F, 0, D));
+
+    { A missing rule is a refusal with a reason, not a silent success. }
+    AssertFalse('removing it twice is refused', FW.RemoveRule('one', Err));
+    AssertTrue('with a reason', Err <> '');
+
+    { A FRESH WORKER OVER THE SAME STORE sees exactly the surviving rule — the
+      store really is the authority. }
+    FW.Free;
+    FW := TFirewall.Create(nil, Store);
+    FW.Clock := ClockMs;
+    AssertEquals('the survivor is what the store holds', 1, FW.Rules.Count);
+    AssertFalse('and no rule matches the removed path', FW.Evaluate(F, 0, D));
+    F.Path := '/two';
+    F.RawPath := '/two';
+    AssertTrue('while the survivor still fires', FW.Evaluate(F, 0, D));
+    AssertEquals('and it is rule two', 'two', D.RuleId);
+  finally
+    FW.Free;
   end;
 end;
 
