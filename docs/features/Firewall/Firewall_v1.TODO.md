@@ -20,38 +20,42 @@ test.
 - [x] Rows in `docs/features/FEATURES.md` (Application layer) and `ROADMAP.md`
 - [x] **No `wirthy.mk` change**: the link lives in `src/http` (decision 1) —
       there is no new library root to register
-- [ ] Create `src/http/Wirthy.HttpFirewall.pas`, and register
+- [x] Create `src/http/Wirthy.HttpFirewall.pas`, and register
       `Wirthy.HttpFirewall.Test` in the `uses` clause of `tests/WirthyTests.pas`
-      — FPC does not auto-link test units
+      — FPC does not auto-link test units (suite `TFirewallEngineTest`, 9 tests)
 
 ### Phase 1 — the pure rule engine (no HTTP)
 
-- [ ] **Define** in the interface section only: `TFirewallFacts`,
+- [x] **Define** in the interface section only: `TFirewallFacts`,
       `TFirewallConditionKind`, `TFirewallCondition`, `TFirewallGroupMode`,
       `TFirewallGroup`, `TFirewallActionKind`, `TFirewallAction`,
       `TFirewallMode`, `TFirewallRule`, `TFirewallDecision`, the constants
-- [ ] **Test**: `FirstMatchWinsAndPriorityIsHonoured` — two rules both match;
+- [x] **Test**: `FirstMatchWinsAndPriorityIsHonoured` — two rules both match;
       the lower priority wins, ties by insertion order
-- [ ] **Implement**: the decision function over `TFirewallFacts` — lowest
+- [x] **Implement**: the decision function over `TFirewallFacts` — lowest
       priority first, first match wins
-- [ ] **Test**: `AllConditionsOfARuleMustHold` (a `gmAll` group),
+- [x] **Test**: `AllConditionsOfARuleMustHold` (a `gmAll` group),
       `AnyConditionInAnAnyGroupIsEnough` (a `gmAny` group)
-- [ ] **Implement**: group evaluation — ANY-of groups, ALL-of/ANY-of within
-- [ ] **Test**: `ANegatedConditionIsTheException` — `peer /24 AND NOT path
+- [x] **Implement**: group evaluation — ANY-of groups, ALL-of/ANY-of within
+- [x] **Test**: `ANegatedConditionIsTheException` — `peer /24 AND NOT path
       /login` blocks the range except the login path
-- [ ] **Implement**: `TFirewallCondition.Negate`
-- [ ] **Test**: `AHostRuleMatchesTheHostHeaderOnly` — port stripped,
+- [x] **Implement**: `TFirewallCondition.Negate`
+- [x] **Test**: `AHostRuleMatchesTheHostHeaderOnly` — port stripped,
       case-insensitive
-- [ ] **Implement**: `fcHost`, `fcMethod`, `fcPathPrefix`, `fcPathGlob`
-- [ ] **Test**: `ACidrRuleMatchesTheRangeAndNotTheNeighbour` — IPv4 CIDR;
+- [x] **Implement**: `fcHost`, `fcMethod`, `fcPathPrefix`, `fcPathGlob`
+- [x] **Test**: `ACidrRuleMatchesTheRangeAndNotTheNeighbour` — IPv4 CIDR;
       an IPv6 literal parsed, not crashed
-- [ ] **Implement**: `fcPeer`, `fcPeerCidr` (a bounded parser)
-- [ ] **Test**: `ATemporaryRuleExpiresWithoutAWriter` — the injected clock past
+- [x] **Implement**: `fcPeer`, `fcPeerCidr` (a bounded parser)
+- [x] **Test**: `ATemporaryRuleExpiresWithoutAWriter` — the injected clock past
       `ExpiresAtMs` and the rule no longer matches
-- [ ] **Implement**: the expiry check inline in the match (decision 12)
-- [ ] **Implement**: `fcRoute`, `fcQueryParam`, `fcRouteParam`, `fcHeader`,
-      `fcPrincipal`, `fcScope`, `fcTimeWindow`, `fcReputation` (one kind at a
-      time, a test each)
+- [x] **Implement**: the expiry check inline in the match (decision 12)
+- [~] **Implement**: `fcRoute`, `fcQueryParam`, `fcRouteParam`, `fcHeader`,
+      `fcPrincipal`, `fcScope`, `fcTimeWindow`, `fcReputation` — **PARTIAL in
+      `4fafcf2`**: route, query param, header, principal and scope are in (the
+      facts carry them); `fcRouteParam`, `fcTimeWindow` and `fcReputation`
+      parse but answer `False` because their inputs (the route params, a clock,
+      the provider) are not on `TFirewallFacts` yet — that is the next Phase 1
+      bullet
 
 ### Phase 2 — the rule store, the reload and the version
 
