@@ -141,10 +141,30 @@ only when someone asks for it.
 4. **Parse the request side once** (peer → LongWord, query → parsed, headers
    → lowercased names) into the facts, not once per rule.
 
-Expected: `fcPeerCidr` 935 → ~50-100 ns; `fcHeader` 439 → ~150; `fcQueryParam`
-385 → ~150; no-match scan stays ~50 ns/rule *minus* the per-rule allocations,
-so a realistic compiled set is **2-3x faster per rule** and the sort's 4-24%
-(and its O(N²) worst case) is gone entirely.
+**APPLIED (`66d074a`)** — `TFirewallRuleSet` compiles a rule array once at
+load (sorted, every condition pre-parsed, in-place matching). Measured with
+`make firewall-bench`, the COMPILED arm:
+
+| condition | reference | compiled | gain |
+| --- | ---: | ---: | ---: |
+| `fcPeerCidr` | 931 ns | 390 ns | 2.39x |
+| `fcHeader` | 432 | 66 | **6.58x** |
+| `fcQueryParam` | 400 | 51 | **7.85x** |
+| `fcHost` | 281 | 69 | 4.08x |
+| `fcPathGlob` | 190 | 75 | 2.54x |
+| `fcPathPrefix` | 165 | 40 | 4.08x |
+| `fcMethod` | 143 | 41 | 3.50x |
+| `fcPeer` | 137 | 35 | 3.89x |
+| **100 rules, no match** | **4,988** | **938** | **5.32x** |
+
+The sort's 4-24% (and its O(N²) worst case) is gone entirely, and the match
+path allocates nothing — asserted by `GetHeapStatus` over 1,000 evaluations
+(`TheCompiledSetDoesNotAllocateOnTheMatchPath`).
+
+The one remaining parse on the path is `fcPeerCidr`'s `ParseIPv4` of the
+peer (390 ns, against 40-75 ns for the others) — the request side is still
+parsed per rule. Parsing the peer once into the facts is item 4 above and is
+the next gain if CIDR rules matter.
 
 **Maybe (an index — a "flat lookup" over the rule set):**
 
@@ -167,10 +187,16 @@ once). **No state machine is warranted.**
 
 ## What this means for the TODO
 
-A new phase — **Phase 1.5, compile the rule set** — sits before Phase 3 (the
-middleware link, which should consume the compiled form, not the raw
-`TFirewallRuleArray`). The bench (`examples/firewall_bench.pas`,
-`make firewall-bench`) is the guard: run it before and after.
+**Phase 1.5, compile the rule set — DONE (`66d074a`).** `TFirewallRuleSet` is
+what Phase 3's middleware link must consume, not the raw `TFirewallRuleArray`.
+The reference `FirewallEvaluate` stays as the readable definition and the
+differential oracle (a test asserts the two agree). The bench
+(`examples/firewall_bench.pas`, `make firewall-bench`) is the guard: run it
+before and after any change to the match path.
+
+Still open from the list above: parsing the request side once into the facts
+(item 4), and the discriminator index (item 5) if a deployment has enough
+rules for the scan to show.
 
 ## Reproduce
 

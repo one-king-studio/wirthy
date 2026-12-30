@@ -57,6 +57,34 @@ test.
       the provider) are not on `TFirewallFacts` yet — that is the next Phase 1
       bullet
 
+### Phase 1.5 — compile the rule set (DONE, `66d074a`)
+
+The measurements in `docs/research/firewall-rule-cost.md` (`make firewall-bench`)
+found the per-call sort (O(N^2) with reversed priorities: 25 ms at 6,000 rules)
+and the per-evaluation condition parsers (`fcPeerCidr` 935 ns, `fcHeader` 439,
+`fcQueryParam` 385). `TFirewallRuleSet` fixes both — sort once at load,
+pre-parse every condition, no allocation on the match path.
+
+- [x] **Implement**: `TFirewallRuleSet` — sorted at Create, every condition
+      pre-parsed (CIDR to net/mask, host and header name lowercased, query
+      param split), in-place matching (`HeaderMatchNoAlloc`,
+      `QueryParamMatchesNoAlloc`, `PrefixEq`, `HostEqLower`), no `Split`, no
+      `SetLength`, no `Reason` string on the match path
+- [x] **Test**: `TheCompiledSetAgreesWithTheReferencePath` (the differential
+      oracle), `TheCompiledSetDoesNotAllocateOnTheMatchPath` (`GetHeapStatus`
+      over 1,000 evaluations), `TheCompiledSetSortsOnceAtLoad`,
+      `TheCompiledSetParsesACidrOnce` (a malformed CIDR fails closed),
+      `TheCompiledSetMatchesQueryParamsAndHeaders`
+- [x] **Bench**: the COMPILED arm in `examples/firewall_bench.pas` — 2.4–7.9x
+      per condition, 5.32x on a 100-rule no-match scan (4,988 -> 938 ns)
+- [ ] **Still open**: parse the request side once into the facts (the peer is
+      still `ParseIPv4`'d per rule — `fcPeerCidr` 390 ns is the one slow one),
+      and a discriminator index (bucket by method / first segment / peer /24)
+      if a deployment has enough rules for the scan to show
+- [ ] **Phase 3 must consume `TFirewallRuleSet`**, not the raw
+      `TFirewallRuleArray`; `FirewallEvaluate` stays as the reference and the
+      differential oracle
+
 ### Phase 2 — the rule store, the reload and the version
 
 - [ ] **Test**: `AReloadFailureKeepsTheLastGoodSet` — a corrupt store does not
