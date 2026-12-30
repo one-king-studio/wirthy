@@ -258,6 +258,21 @@ code and these are what it settled on.
 - **`TFirewall`'s constructor does not raise** on an unreadable store: the
   failure is recorded in `LastError`/`LoadFailures` and the set is empty, so a
   caller can retry.
+- **`TFirewall.DecisionLog`**, **`HitCount`**, **`Hits`**, **`Observing`** —
+  decision 20's "counted per rule; logged". `src/http` owns no logger, so the
+  firewall keeps the per-rule counts (a parallel array: the ids are few and a
+  hit is a short linear scan) and hands the decision to an app callback, called
+  **before** the action runs so a drop can still report itself.
+- **`TFirewallRuleSet.EvaluateRule`** — the same walk as `Evaluate`, also
+  handing back the matched rule's `Action` and `Mode`. The link needs both, and
+  a second lookup by id would be a linear scan on every matched request.
+- **`TFirewallFacts.RouteId` is always `''` through the link.** `TRouter.Match`
+  answers whether a path matched, not which pattern, and `TRouteMatch` carries
+  no pattern. An `fcRoute` condition matches nothing from a real request until
+  the router exposes the matched pattern.
+- **An unimplemented action fails CLOSED with a 503 and a reason** (`delay`,
+  `rate-limit`, `close-open`): a rule that fired and was ignored is a gate that
+  silently opened, which is the one failure this feature must not have.
 
 ## How a rule change reaches every worker (decision 11)
 

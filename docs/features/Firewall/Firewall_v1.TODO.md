@@ -122,34 +122,54 @@ pre-parse every condition, no allocation on the match path.
       `LoadFailures` / `Reloads` / `LastError` (decision 13's "counted and
       logged")
 
-### Phase 3 — the middleware link and the actions
+### Phase 3 — the middleware link and the actions (IN PROGRESS)
 
-- [ ] **Test**: `AWildcardRuleDropsTheConnection` — `Result := False`, **no
+**Landed** (`AsMiddleware`, `LastDecision`, the per-rule counter and
+`DecisionLog`, `drop`/`gate`/`redirect`/`rewrite`; 5 tests, suite 24):
+
+- [x] **Test**: `AWildcardRuleDropsTheConnection` — `Result := False`, **no
       bytes** on the sink, counted and logged with the rule id
-- [ ] **Test**: `AGateAnswersAStatusAndTheHandlerDoesNotRun` — 404 with a body,
+- [x] **Test**: `AGateAnswersAStatusAndTheHandlerDoesNotRun` — 404 with a body,
       `Result := True`
-- [ ] **Test**: `ARedirectSetsTheLocationHeader`
-- [ ] **Implement**: `AsMiddleware`, `LastDecision`, and the `drop` / `gate` /
+- [x] **Test**: `ARedirectSetsTheLocationHeader`
+- [x] **Implement**: `AsMiddleware`, `LastDecision`, and the `drop` / `gate` /
       `redirect` actions
-- [ ] **Test**: `ARewriteIsSeenByTheHandler` — the handler reads the changed
+- [x] **Test**: `ARewriteIsSeenByTheHandler` — the handler reads the changed
       header; the original `TRequest` is untouched
-- [ ] **Implement**: `faRewrite` — copy the record, point `Headers` at
+- [x] **Implement**: `faRewrite` — copy the record, point `Headers` at
       firewall-owned storage, call `ANext(NewReq, …)` (decision 17)
+- [x] **Test**: `ObserveModeCountsAndNeverApplies`
+- [x] **Implement**: the per-rule counter (`HitCount` / `Hits`) and the
+      `DecisionLog` callback — decision 20's "counted per rule; logged",
+      reported before the action runs so a drop can still be seen
+- [x] **Implement**: `TFirewallRuleSet.EvaluateRule` — the same walk as
+      `Evaluate`, but it also hands the link the matched rule's `Action` and
+      `Mode`. A second lookup by id would be a linear scan per matched request
+- [x] **Implement**: `TFirewallFacts` built from a `TRequest` (`BuildFacts`),
+      and the peer resolution (`ClientOf`) with the trusted-proxy rule
+- [ ] **Implement**: `faDelay` — `TResponse.Await` + the app `Schedule`
+      callback (decision 9). **NOT DONE**: the action currently answers a
+      fail-closed 503 with a reason rather than letting the request through
 - [ ] **Test**: `ADelayParksAndResumesThroughTheCallback` — the handler runs
       after the resume; a delay over `FirewallMaxDelayMs` is a 503
-- [ ] **Implement**: `faDelay` — `TResponse.Await` + the app `Schedule`
-      callback (decision 9)
-- [ ] **Test**: `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead`
-- [ ] **Implement**: `TrustedProxies` — the client is the first address from
-      the right that is not trusted (decision 3)
-- [ ] **Test**: `ObserveModeCountsAndNeverApplies`
-- [ ] **Test**: `TheKillSwitchGatesEverythingExceptTheAllowList`
-- [ ] **Test**: `TheSameLinkGuardsWsAndTheApi` — a `/ws` upgrade is gated before
-      any 101
-- [ ] **Test**: `ACloseOpenRuleClosesTheMatchingLiveConnection` (via the
-      callback)
+- [ ] **Test**: `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead` — the
+      code is written (`ClientOf`); what is missing is the test
 - [ ] **Implement**: `faCloseOpen` — the app `CloseSlot` callback; **and the one
       `src/server` addition**: `TReactor.CloseSlot(ASlot)` (decision 18)
+- [ ] **Test**: `ACloseOpenRuleClosesTheMatchingLiveConnection` (via the
+      callback)
+- [ ] **Test**: `TheKillSwitchGatesEverythingExceptTheAllowList` — `AllowList`
+      is declared and stored; the exemption in the link is NOT written
+- [ ] **Test**: `TheSameLinkGuardsWsAndTheApi` — a `/ws` upgrade is gated before
+      any 101
+- [ ] **Implement**: `AllowList` — a kill-switch rule must not gate the paths
+      the app has allow-listed (decision 19)
+
+**Recorded divergence — `TFirewallFacts.RouteId` is always `''`.** `TRouter.Match`
+answers *whether* a path matched, not *which* pattern, and `TRouteMatch` carries
+no pattern field. So an `fcRoute` condition matches nothing through the link
+until the router exposes the matched pattern. The engine's `fcRoute` still works
+(a test sets `RouteId` directly).
 
 ### Phase 4 — the rate limiter (in-process, v1)
 
