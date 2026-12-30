@@ -147,11 +147,13 @@ pre-parse every condition, no allocation on the match path.
       `Mode`. A second lookup by id would be a linear scan per matched request
 - [x] **Implement**: `TFirewallFacts` built from a `TRequest` (`BuildFacts`),
       and the peer resolution (`ClientOf`) with the trusted-proxy rule
-- [ ] **Implement**: `faDelay` — `TResponse.Await` + the app `Schedule`
-      callback (decision 9). **NOT DONE**: the action currently answers a
-      fail-closed 503 with a reason rather than letting the request through
-- [ ] **Test**: `ADelayParksAndResumesThroughTheCallback` — the handler runs
-      after the resume; a delay over `FirewallMaxDelayMs` is a 503
+- [x] **Implement**: `faDelay` — `TResponse.Await` + the app `Schedule`
+      callback (decision 9). Past `FirewallMaxDelayMs` it gates with a 503
+      instead of parking; with no `Schedule` assigned it fails closed with a
+      reason rather than parking a connection nobody will resume
+- [x] **Test**: `ADelayParksAndResumesThroughTheCallback` — the request is
+      parked (Await set, the handler has NOT run), the scheduler is called with
+      the rule's delay/status/body, and an over-cap delay is a 503 with no park
 - [x] **Test**: `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead` — the
       header from an untrusted peer is ignored; behind a trusted proxy the
       client is the first address from the right that is not itself trusted,
@@ -168,9 +170,10 @@ pre-parse every condition, no allocation on the match path.
       `src/server` addition**: `TReactor.CloseSlot(ASlot)` (decision 18)
 - [ ] **Test**: `ACloseOpenRuleClosesTheMatchingLiveConnection` (via the
       callback)
-- [ ] **Test**: `TheSameLinkGuardsWsAndTheApi` — a `/ws` upgrade is gated before
-      any 101 (the link runs before the handler, so this should already hold;
-      the test is what proves it)
+- [x] **Test**: `TheSameLinkGuardsWsAndTheApi` — a `/ws` upgrade is gated before
+      any 101. The fixture is checked with `WsCheckUpgrade` first, so a refusal
+      can only come from the firewall; the drop wrote nothing and the handler
+      never ran; the same link gated the API path too
 
 **Recorded divergence — `TFirewallFacts.RouteId` is always `''`.** `TRouter.Match`
 answers *whether* a path matched, not *which* pattern, and `TRouteMatch` carries
