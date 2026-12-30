@@ -77,10 +77,12 @@ pre-parse every condition, no allocation on the match path.
       `TheCompiledSetMatchesQueryParamsAndHeaders`
 - [x] **Bench**: the COMPILED arm in `examples/firewall_bench.pas` — 2.4–7.9x
       per condition, 5.32x on a 100-rule no-match scan (4,988 -> 938 ns)
-- [ ] **Still open**: parse the request side once into the facts (the peer is
-      still `ParseIPv4`'d per rule — `fcPeerCidr` 390 ns is the one slow one),
-      and a discriminator index (bucket by method / first segment / peer /24)
-      if a deployment has enough rules for the scan to show
+- [x] **Parse the request side once** (`81992e7`): `TFirewallParsed` carries
+      the peer's LongWord down the walk; `FNeedsPeer` keeps `ParseIPv4` off a
+      set with no CIDR rule (unconditional it cost ~340 ns and turned a 34 ns
+      `fcPeer` into 375 ns — the bench caught it)
+- [ ] **Still open**: a discriminator index (bucket by method / first segment
+      / peer /24) if a deployment has enough rules for the scan to show
 - [ ] **Phase 3 must consume `TFirewallRuleSet`**, not the raw
       `TFirewallRuleArray`; `FirewallEvaluate` stays as the reference and the
       differential oracle

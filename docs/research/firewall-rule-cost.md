@@ -161,10 +161,16 @@ The sort's 4-24% (and its O(N²) worst case) is gone entirely, and the match
 path allocates nothing — asserted by `GetHeapStatus` over 1,000 evaluations
 (`TheCompiledSetDoesNotAllocateOnTheMatchPath`).
 
-The one remaining parse on the path is `fcPeerCidr`'s `ParseIPv4` of the
-peer (390 ns, against 40-75 ns for the others) — the request side is still
-parsed per rule. Parsing the peer once into the facts is item 4 above and is
-the next gain if CIDR rules matter.
+**APPLIED (`81992e7`)** — the request side is now parsed ONCE per Evaluate, not
+once per rule: `TFirewallParsed` carries the peer's LongWord down the walk.
+
+The first cut parsed it unconditionally and the bench caught the cost at once:
+every non-CIDR condition went 35-75 ns → 380-420 ns, because `ParseIPv4` ran
+even for a set with no CIDR rule. `TFirewallRuleSet.FNeedsPeer` (set at
+compile when any condition is `fcPeerCidr`) keeps the parse off the sets that
+do not use it. After the fix: `fcHeader` 61 ns, `fcQueryParam` 47, `fcHost`
+59, `fcPathPrefix` 37, `fcMethod` 38, `fcPeer` 34, 100 rules no match 905 ns —
+and `fcPeerCidr` 387 ns (its own remaining cost is the mask compare).
 
 **Maybe (an index — a "flat lookup" over the rule set):**
 
