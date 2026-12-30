@@ -122,10 +122,12 @@ pre-parse every condition, no allocation on the match path.
       `LoadFailures` / `Reloads` / `LastError` (decision 13's "counted and
       logged")
 
-### Phase 3 — the middleware link and the actions (IN PROGRESS)
+### Phase 3 — the middleware link and the actions (DONE)
 
-**Landed** (`AsMiddleware`, `LastDecision`, the per-rule counter and
-`DecisionLog`, `drop`/`gate`/`redirect`/`rewrite`; 5 tests, suite 24):
+Every bullet is ticked below: the link, all seven actions (`drop`, `gate`,
+`redirect`, `rewrite`, `delay`, `close-open`, and `rate-limit` is Phase 4),
+the allow list, the trusted-proxy rule, the peer table and the per-rule
+counter with its decision log. 12 tests, suite 30.
 
 - [x] **Test**: `AWildcardRuleDropsTheConnection` — `Result := False`, **no
       bytes** on the sink, counted and logged with the rule id
@@ -166,10 +168,15 @@ pre-parse every condition, no allocation on the match path.
       be a bypass
 - [x] **Test**: `APeerRuleMatchesTheSlotKeyedAddress` — the app's `PeerLookup`
       is consulted; a missing slot and a nil lookup both answer no match
-- [ ] **Implement**: `faCloseOpen` — the app `CloseSlot` callback; **and the one
-      `src/server` addition**: `TReactor.CloseSlot(ASlot)` (decision 18)
-- [ ] **Test**: `ACloseOpenRuleClosesTheMatchingLiveConnection` (via the
-      callback)
+- [x] **Implement**: `faCloseOpen` — the app `CloseSlot` callback; **and the one
+      `src/server` addition**: `TReactor.CloseSlot(ASlot)` (decision 18). The
+      reactor's method is a one-line exposure of the ONE close funnel
+      (`CloseConnection` → `FCore.Close`), not a second close path; the current
+      request is dropped too (`Result := False`, nothing written), and with no
+      callback assigned the rule fails closed with a 503 rather than passing
+- [x] **Test**: `ACloseOpenRuleClosesTheMatchingLiveConnection` (via the
+      callback) — the slot is closed exactly once, a non-matching path is not
+      closed, and a nil callback answers 503 instead of silently passing
 - [x] **Test**: `TheSameLinkGuardsWsAndTheApi` — a `/ws` upgrade is gated before
       any 101. The fixture is checked with `WsCheckUpgrade` first, so a refusal
       can only come from the firewall; the drop wrote nothing and the handler
