@@ -256,6 +256,25 @@ $(RELEASE_BIN)/transform-bench: $(EXAMPLES)/transform_bench.pas $(LIB_SRCS)
 transform-bench: $(RELEASE_BIN)/transform-bench
 > @$(RELEASE_BIN)/transform-bench 200000
 
+# WHAT A FIREWALL DECISION COSTS, and whether a compiler or an FSA would pay.
+# Three arms on the pure rule engine: rule-count scaling (match at the first,
+# middle, last rule and no match), the per-call sort/allocation inside
+# FirewallEvaluate against the same walk pre-sorted, and the per-condition-kind
+# price. The short answer: the condition work is 30-900 ns, but FirewallEvaluate
+# rebuilds a priority sort with an O(n^2) insertion sort EVERY CALL - 1000
+# rules = 50 us/eval, and reversed priorities = 666 us/eval. See
+# docs/research/firewall-rule-cost.md.
+$(RELEASE_BIN)/firewall-bench: $(EXAMPLES)/firewall_bench.pas $(LIB_SRCS)
+> @mkdir -p $(RELEASE_BIN) $(RELUNITS)
+> $(FPC) $(FPCARGS) $(RELEASE) -Fu$(SRC)/async -Fu$(SRC)/support \
+>     -Fu$(SRC)/net -Fu$(SRC)/container -Fu$(SRC)/log -Fu$(SRC)/config \
+>     -Fu$(SRC)/http \
+>     -FU$(RELUNITS) -FE$(RELEASE_BIN) \
+>     -o$@ $(EXAMPLES)/firewall_bench.pas
+
+firewall-bench: $(RELEASE_BIN)/firewall-bench
+> @$(RELEASE_BIN)/firewall-bench 200000
+
 # WHAT A DATA FRAME COSTS ON A WIDE, LARGE TABLE. The layout argument is settled
 # above; this prices the chosen layout (boxed columns) at scale: 64 columns x
 # 200,000 rows = 12.8M cells, in ops/s and bytes/row (arena AND RSS).

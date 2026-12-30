@@ -1,0 +1,180 @@
+# What a firewall decision costs — and whether a compiler or an FSA would pay
+
+**Measured** on the pure rule engine (`src/http/Wirthy.HttpFirewall.pas`,
+`4fafcf2`), Linux x86-64, FPC 3.3.1, `-O2 -CX -XX`, `examples/firewall_bench.pas`
+(`make firewall-bench`). Clock: `clock_gettime(CLOCK_MONOTONIC)`.
+
+The question the operator asked: **do we need to compile the rule set — to a
+state machine or a compiled form — to get a flat lookup and near-flat
+evaluation?**
+
+The short answer: **yes to a compiled rule set, no to an FSA.** The two costs
+that grow with rule count are the **per-call priority sort** and the
+**per-evaluation condition parsing**, and both disappear by compiling the set
+once at load. The path glob is already cheap; a state machine for it would
+buy nothing.
+
+## Arms
+
+The bench has three arms over the same facts:
+
+1. **SCALING** — `FirewallEvaluate` with N rules, the match at the first, the
+   middle, the last rule, and no match at all. `FirewallEvaluate` is O(N)
+   anyway (first match wins ⇒ a rule that misses costs its conditions); what
+   the arms show is the shape and the per-rule price.
+2. **SORT** — `FirewallEvaluate` (which rebuilds a priority sort on a fresh
+   array **every call**) against the same walk over the same rules walked in a
+   plain loop with no sort and no allocation.
+3. **CONDITION** — one rule, one condition, one of each kind.
+
+## 1. Scaling (ns per evaluation)
+
+| rules | match #1 | match mid | match last | no match |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 160 | 158 | 163 | 129 |
+| 10 | 182 | 431 | 604 | 568 |
+| 100 | 369 | 2,715 | 4,984 | 4,936 |
+| 1,000 | 2,110 | 26,157 | 50,225 | 50,161 |
+| 10,000 | 20,975 | 264,317 | 511,208 | 508,100 |
+
+Two readings:
+
+- **The scan is linear at ~50 ns per rule** — 4,936 ns for 100 rules, 50,161
+  for 1,000, 508,100 for 10,000. That is the cost of evaluating a rule's
+  conditions. It is the floor any compiled form must beat; it does not change
+  shape with N, so "flat evaluation" means "no per-rule allocation, cheap
+  conditions", not "an index" — for *matching*.
+- **`match #1` grows linearly too, and that is the sort, not the match.** At
+  10,000 rules the first rule matches after 21 µs — the sort over 10,000
+  indices costs ~21 µs before the match even starts. With no sort it would be
+  one rule's conditions (~50-150 ns).
+
+## 2. The priority sort is rebuilt on every call — and is O(N²) in the worst case
+
+`FirewallEvaluate` sorts the rule indices with an insertion sort **inside the
+call** (and allocates a fresh `Order` array each time):
+
+| rules | Evaluate (ns) | pre-sorted (ns) | overhead |
+| ---: | ---: | ---: | ---: |
+| 10 | 639 | 485 | **24%** |
+| 100 | 5,056 | 4,784 | 5% |
+| 1,000 | 52,789 | 47,743 | 10% |
+| 10,000 | 527,182 | 506,619 | 4% |
+
+That is the **best case**: the bench builds the rules with priorities in
+insertion order, so the insertion sort is O(N) with one comparison per rule.
+With priorities in **reverse** order — a normal thing for an operator's rule
+file to be — the insertion sort is O(N²):
+
+| rules | reversed priorities |
+| ---: | ---: |
+| 100 | 10 µs |
+| 1,000 | 666 µs |
+| 3,000 | 5.76 ms |
+| 6,000 | 25.0 ms |
+
+A 6,000-rule set with descending priorities takes **25 ms per request**. That
+is a denial-of-service by configuration, not a performance nit.
+
+**Fix:** sort once when the rule set is loaded/compiled, keep the array in
+priority order, and walk it directly. Removes the per-call `SetLength(Order)`
+and the sort — flat, and O(N) only in the linear scan that matching actually
+needs.
+
+## 3. The conditions: parsing and allocation on every evaluation
+
+One rule, one condition (ns per evaluation, `firewall-bench`):
+
+| condition | value | ns | matches |
+| --- | --- | ---: | --- |
+| `fcPeer` | `203.0.113.7` | 142 | yes |
+| `fcPeerCidr` | `203.0.113.0/24` | **935** | yes |
+| `fcPeerCidr` | `203.0.113.0/32` | 907 | no |
+| `fcHost` | `api.example.com` | 276 | yes |
+| `fcMethod` | `POST` | 144 | yes |
+| `fcPathPrefix` | `/api/` | 172 | yes |
+| `fcPathGlob` | `/api/*/42` | 180 | yes |
+| `fcRoute` | `/api/users/:id` | 145 | yes |
+| `fcQueryParam` | `page=2` | **385** | yes |
+| `fcHeader` | `Accept=*/*` | **439** | yes |
+| `fcPrincipal` | `user-42` | 142 | yes |
+| `fcScope` | `write` | 145 | yes |
+
+The pattern: the cheap conditions are **string compares** (140-180 ns, and
+that includes `FirewallEvaluate`'s ~105 ns fixed wrapper). The expensive ones
+are the ones that **parse or allocate per call**:
+
+- **`fcPeerCidr` — 935 ns**: `ParseIPv4` runs on the peer *and* on the CIDR on
+  every evaluation. The CIDR is static — it should be parsed ONCE at compile —
+  and the peer parses once per request, not once per rule.
+- **`fcHeader` — 439 ns**: `HeaderMatches` lowercases the name and compares
+  with `Pos`/`Copy` per evaluation. Pre-lowercase the name at compile.
+- **`fcQueryParam` — 385 ns**: `NameValueMatches` calls `Split(['&'])` on the
+  query string **per evaluation** — an allocation.
+- **`fcHost` — 276 ns**: `FirewallNormalizeHost` runs on both sides per
+  evaluation.
+
+**Fix:** a compiled condition carries its parsed form (a CIDR becomes
+(net, mask) LongWords; a host becomes a lowercase string; a header name is
+lowercased; a query/route param becomes a name; a glob is the pattern). The
+request side is parsed once into the facts, not once per rule.
+
+## 4. Where the fixed overhead is
+
+`FirewallConditionHolds` alone: **31.7 ns**. Through `FirewallEvaluate` with
+one rule: **136.7 ns**. The ~105 ns difference is the per-call wrapper —
+`Default(TFirewallDecision)`, the `Order` allocation and fill, the sort, and
+`ADecision.Reason := 'rule ' + Id` (string concatenation per match). A
+compiled set removes the allocation and sort; the `Reason` string can be built
+only when someone asks for it.
+
+## What to do — and what not to
+
+**Do (the compiled rule set — "compile once at load"):**
+
+1. **Sort once** at load and walk the ordered array directly — kills the
+   per-call sort and its O(N²) worst case.
+2. **Pre-parse every condition** at load: CIDR → (net, mask); host → lowercase;
+   header name → lowercase; query/route param → the name.
+3. **No allocation per evaluation** — no `SetLength(Order)`, no `Split`, no
+   concatenated `Reason` string on the match path.
+4. **Parse the request side once** (peer → LongWord, query → parsed, headers
+   → lowercased names) into the facts, not once per rule.
+
+Expected: `fcPeerCidr` 935 → ~50-100 ns; `fcHeader` 439 → ~150; `fcQueryParam`
+385 → ~150; no-match scan stays ~50 ns/rule *minus* the per-rule allocations,
+so a realistic compiled set is **2-3x faster per rule** and the sort's 4-24%
+(and its O(N²) worst case) is gone entirely.
+
+**Maybe (an index — a "flat lookup" over the rule set):**
+
+Matching is O(N) because first-match-wins means every non-matching rule is
+walked. If a rule set is large (hundreds+), a **cheap discriminator index**
+helps: bucket rules by a cheap fact (the method, the first path segment, or
+the peer's /24) and walk only the bucket. That is the shape the router already
+uses (a trie, 104 ns flat to 10k routes) and it is an *index over rules*, not
+a change to the rule model. Only worth building if a real deployment has
+enough rules to make the scan show up.
+
+**No (an FSA / DFA):**
+
+An FSA would compile the *path globs* into a state machine. But `fcPathGlob`
+is already 112-180 ns — the same as a plain prefix compare — so the glob is not
+where the cost is. A DFA over exact-match conditions is a hash lookup the
+discriminator index already gives you. The expensive parts are condition
+*parsing* (fixed by pre-parsing) and the per-call *sort* (fixed by sorting
+once). **No state machine is warranted.**
+
+## What this means for the TODO
+
+A new phase — **Phase 1.5, compile the rule set** — sits before Phase 3 (the
+middleware link, which should consume the compiled form, not the raw
+`TFirewallRuleArray`). The bench (`examples/firewall_bench.pas`,
+`make firewall-bench`) is the guard: run it before and after.
+
+## Reproduce
+
+```
+make firewall-bench                 # the three arms, defaults 200k evals
+build/release/bin/firewall-bench 200000
+```
