@@ -1,0 +1,158 @@
+# Implementation Plan: Firewall v1
+
+**Related Specification:** [Firewall_v1.SPEC.md](Firewall_v1.SPEC.md)
+**Related Feature:** [FEATURE.md](FEATURE.md)
+
+## Overview
+
+One middleware link in `src/http`, driven by rules that reload at runtime.
+**Phase 1–2** build the pure rule engine (facts → rule → decision, no HTTP at
+all, testable from values); **Phase 3** wraps it in the `TMiddleware` link and
+its actions; **Phase 4** the rule store, the reload and the shared cache
+counter; **Phase 5** validation and the gate. Every task starts with a failing
+test.
+
+## Implementation Tasks
+
+### Phase 0 — the artifact chain and the file
+
+- [x] `FEATURE.md`, `Firewall_v1.SPEC.md`, this file (22 decisions)
+- [x] Rows in `docs/features/FEATURES.md` (Application layer) and `ROADMAP.md`
+- [x] **No `wirthy.mk` change**: the link lives in `src/http` (decision 1) —
+      there is no new library root to register
+- [ ] Create `src/http/Wirthy.HttpFirewall.pas`, and register
+      `Wirthy.HttpFirewall.Test` in the `uses` clause of `tests/WirthyTests.pas`
+      — FPC does not auto-link test units
+
+### Phase 1 — the pure rule engine (no HTTP)
+
+- [ ] **Define** in the interface section only: `TFirewallFacts`,
+      `TFirewallConditionKind`, `TFirewallCondition`, `TFirewallGroupMode`,
+      `TFirewallGroup`, `TFirewallActionKind`, `TFirewallAction`,
+      `TFirewallMode`, `TFirewallRule`, `TFirewallDecision`, the constants
+- [ ] **Test**: `FirstMatchWinsAndPriorityIsHonoured` — two rules both match;
+      the lower priority wins, ties by insertion order
+- [ ] **Implement**: the decision function over `TFirewallFacts` — lowest
+      priority first, first match wins
+- [ ] **Test**: `AllConditionsOfARuleMustHold` (a `gmAll` group),
+      `AnyConditionInAnAnyGroupIsEnough` (a `gmAny` group)
+- [ ] **Implement**: group evaluation — ANY-of groups, ALL-of/ANY-of within
+- [ ] **Test**: `ANegatedConditionIsTheException` — `peer /24 AND NOT path
+      /login` blocks the range except the login path
+- [ ] **Implement**: `TFirewallCondition.Negate`
+- [ ] **Test**: `AHostRuleMatchesTheHostHeaderOnly` — port stripped,
+      case-insensitive
+- [ ] **Implement**: `fcHost`, `fcMethod`, `fcPathPrefix`, `fcPathGlob`
+- [ ] **Test**: `ACidrRuleMatchesTheRangeAndNotTheNeighbour` — IPv4 CIDR;
+      an IPv6 literal parsed, not crashed
+- [ ] **Implement**: `fcPeer`, `fcPeerCidr` (a bounded parser)
+- [ ] **Test**: `ATemporaryRuleExpiresWithoutAWriter` — the injected clock past
+      `ExpiresAtMs` and the rule no longer matches
+- [ ] **Implement**: the expiry check inline in the match (decision 12)
+- [ ] **Implement**: `fcRoute`, `fcQueryParam`, `fcRouteParam`, `fcHeader`,
+      `fcPrincipal`, `fcScope`, `fcTimeWindow`, `fcReputation` (one kind at a
+      time, a test each)
+
+### Phase 2 — the rule store, the reload and the version
+
+- [ ] **Test**: `AReloadFailureKeepsTheLastGoodSet` — a corrupt store does not
+      open the gate
+- [ ] **Implement**: the rule set loaded from `IStorage` (a key per rule, a
+      small text/JSON form), validated on load — an unknown kind or a malformed
+      pattern refuses the set and keeps the previous one (decision 13)
+- [ ] **Test**: `TheStoreIsNotReadOnTheMatchPath` — a counting store, one
+      request, zero reads
+- [ ] **Implement**: `Reload`, the version compare in `OnTurn` (decision 11)
+- [ ] **Test**: `ARuleChangeReachesEveryWorker` — two reactors, one shared
+      store, a rule added in one, the other obeys within `PollMs`
+- [ ] **Implement**: `AddRule` / `RemoveRule` (write the store, bump the
+      version) and the `PollMs` poll
+
+### Phase 3 — the middleware link and the actions
+
+- [ ] **Test**: `AWildcardRuleDropsTheConnection` — `Result := False`, **no
+      bytes** on the sink, counted and logged with the rule id
+- [ ] **Test**: `AGateAnswersAStatusAndTheHandlerDoesNotRun` — 404 with a body,
+      `Result := True`
+- [ ] **Test**: `ARedirectSetsTheLocationHeader`
+- [ ] **Implement**: `AsMiddleware`, `LastDecision`, and the `drop` / `gate` /
+      `redirect` actions
+- [ ] **Test**: `ARewriteIsSeenByTheHandler` — the handler reads the changed
+      header; the original `TRequest` is untouched
+- [ ] **Implement**: `faRewrite` — copy the record, point `Headers` at
+      firewall-owned storage, call `ANext(NewReq, …)` (decision 17)
+- [ ] **Test**: `ADelayParksAndResumesThroughTheCallback` — the handler runs
+      after the resume; a delay over `FirewallMaxDelayMs` is a 503
+- [ ] **Implement**: `faDelay` — `TResponse.Await` + the app `Schedule`
+      callback (decision 9)
+- [ ] **Test**: `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead`
+- [ ] **Implement**: `TrustedProxies` — the client is the first address from
+      the right that is not trusted (decision 3)
+- [ ] **Test**: `ObserveModeCountsAndNeverApplies`
+- [ ] **Test**: `TheKillSwitchGatesEverythingExceptTheAllowList`
+- [ ] **Test**: `TheSameLinkGuardsWsAndTheApi` — a `/ws` upgrade is gated before
+      any 101
+- [ ] **Test**: `ACloseOpenRuleClosesTheMatchingLiveConnection` (via the
+      callback)
+- [ ] **Implement**: `faCloseOpen` — the app `CloseSlot` callback; **and the one
+      `src/server` addition**: `TReactor.CloseSlot(ASlot)` (decision 18)
+
+### Phase 4 — the rate limiter (in-process, v1)
+
+- [ ] **Test**: `ARateLimitAnswers429WithRetryAfter` — over the limit ⇒ 429;
+      under ⇒ the handler runs; the window expires and the next request passes
+- [ ] **Implement**: the v1 counter — an `IFirewallRateCounter` over an
+      in-process `TCacheStore` (`IncrBy` + `SetDeadline`), **not** the
+      RESP client (decision 22)
+- [ ] **Test**: `ARateLimitFailsOpenWhenTheCounterRefuses` — a full store allows
+      the request and counts the failure
+- [ ] **Test**: `ARateLimitIsTheSameInEveryWorker` — an integration test, the
+      one that only becomes true with the RESP client; mark it and name it
+- [ ] **Implement** (cluster phase, deferred): the non-blocking RESP client over
+      `TTcpConnect` + `IOutboundCall`, replacing the in-process counter behind
+      the same interface
+
+### Phase 5 — the peer address, the example, validation
+
+- [ ] **Test**: `APeerRuleMatchesTheSlotKeyedAddress` — the app's `PeerLookup`
+      is consulted and a missing slot answers `''` (no rule matches)
+- [ ] **Implement**: `PeerLookup` — the app fills a slot-keyed table from the
+      core's `OnAccept` with `fpGetPeerName` (decision 2); no `src/net` change
+- [ ] An example: a route guarded by a `drop` rule, a `gate` rule and a
+      rate-limit rule, with a rule added at runtime
+- [ ] `make test SUITE=Wirthy.HttpFirewall.Test` (green)
+- [ ] `make test` whole suite
+- [ ] `make test-leak` — no rule set, counter, park or middleware link survives
+- [ ] `make check` — `TestArchitecture` green (`src/http` never uses `src/server`)
+- [ ] Update the SPEC on any divergence; rename this file to `Firewall_v1.DONE.md`
+
+## Dependencies & Ordering
+
+- Phase 1 before 3 — the engine is pure; the link is a wrapper over it
+- Phase 2 before 4 — the reload carries the rate-limit rules too
+- Phase 3 before 5 — the peer lookup feeds a condition the link evaluates
+- **Not blocking**: the RESP client (Phase 4's last task) — decision 22 ships v1
+  over an in-process `TCacheStore`
+
+## Files to Create/Modify
+
+```
+src/http/Wirthy.HttpFirewall.pas
+src/http/Wirthy.HttpFirewall.Test.pas
+src/server/Wirthy.ServerHttpReactor.pas   (TReactor.CloseSlot(ASlot) — decision 18)
+tests/WirthyTests.pas                     (add Wirthy.HttpFirewall.Test to uses)
+docs/features/Firewall/Firewall_v1.TODO.md -> Firewall_v1.DONE.md
+docs/features/FEATURES.md                 (Firewall row -> done)
+```
+
+## Notes & Considerations
+
+- `ARequest` is `const` — a rewrite copies the record and passes the copy to
+  `ANext`; the original stays valid for the rest of the chain.
+- A drop is `Result := False` with **nothing written**; a gate is a status plus
+  `Result := True`. Returning `False` after writing a status sends nothing.
+- `TReactor.CloseSlot(ASlot)` is the one `src/server` addition decision 18
+  names; the app's `CloseSlot` callback receives it as `TFirewallCloseSlot`.
+- The rate counter in v1 is per-process; the cluster-wide number arrives with
+  the RESP client and needs no contract change.
+- Record any deviation from the SPEC here.
