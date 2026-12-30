@@ -71,6 +71,10 @@ type
     FReqHeaders: array of THeader;
     FLogged: string;
     FLoggedCount: Integer;
+    { The app's slot-keyed peer table (decision 2), as the fixture fills it. }
+    FPeerSlot: Integer;
+    FPeerAddr: string;
+    function PeerAt(ASlot: Integer; out APeer: string): Boolean;
     function Facts: TFirewallFacts;
     function ClockMs: Int64;
     function MakeRoot: TStorageRoot;
@@ -124,6 +128,9 @@ type
     procedure ARedirectSetsTheLocationHeader;
     procedure ARewriteIsSeenByTheHandler;
     procedure ObserveModeCountsAndNeverApplies;
+    procedure ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead;
+    procedure TheKillSwitchGatesEverythingExceptTheAllowList;
+    procedure APeerRuleMatchesTheSlotKeyedAddress;
   end;
 
 implementation
@@ -1109,6 +1116,177 @@ begin
     AssertTrue('the match was counted', FW.HitCount('watch') = 1);
     AssertEquals('and logged', 1, FLoggedCount);
     AssertTrue('the observing count moved', FW.Observing = 1);
+  finally
+    FW.Free;
+  end;
+end;
+
+{ ---- the fixture's peer table ---- }
+
+function TFirewallEngineTest.PeerAt(ASlot: Integer; out APeer: string): Boolean;
+begin
+  APeer := '';
+  if ASlot <> FPeerSlot then
+    Exit(False);
+  APeer := FPeerAddr;
+  Result := True;
+end;
+
+procedure TFirewallEngineTest.ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Blocked: TFirewallRule;
+begin
+  { DECISION 3: the socket peer is the client; X-Forwarded-For is honoured only
+    from a configured trusted proxy, and then the client is the first address
+    from the RIGHT that is not itself trusted. }
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    FW.PeerLookup := PeerAt;
+    { A rule that drops one address in the range. }
+    Blocked := Rule('no-203', 1, [Group(gmAll,
+      [Cond(fcPeerCidr, '203.0.113.0/24')])]);
+    AssertTrue('the rule is stored', FW.AddRule(Blocked, Err));
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com',
+      'X-Forwarded-For: 203.0.113.7']);
+    C := Ctx;
+    C.Slot := 7;
+    FPeerSlot := 7;
+
+    { THE PEER IS NOT A TRUSTED PROXY: the header is attacker-controlled input
+      and is IGNORED — the rule is about the socket peer, which is not in the
+      blocked range. }
+    FPeerAddr := '198.51.100.9';
+    Call := FW.AsMiddleware;
+    AssertTrue('the untrusted peer is not blocked',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('the handler ran', FHandlerRan);
+
+    { THE SAME HEADER FROM A TRUSTED PROXY IS READ: the client is the rightmost
+      address that is not itself a proxy — here 203.0.113.7 — so the rule
+      fires. }
+    FW.TrustedProxies := ['198.51.100.9'];
+    FHandlerRan := False;
+    AssertFalse('the client behind the trusted proxy is blocked',
+      Call(Req, FResp, C, Terminal));
+    AssertFalse('and the handler did not run', FHandlerRan);
+
+    { A FORGED CHAIN: the attacker prepends an innocent address, but the client
+      is taken from the RIGHT, so the real client still decides. }
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com',
+      'X-Forwarded-For: 198.51.100.1, 203.0.113.7']);
+    FHandlerRan := False;
+    AssertFalse('a forged left-hand entry does not promote the client',
+      Call(Req, FResp, C, Terminal));
+    AssertFalse('and the handler did not run', FHandlerRan);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.TheKillSwitchGatesEverythingExceptTheAllowList;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Switch: TFirewallRule;
+begin
+  { DECISION 19: a kill switch is a RULE, not a flag. A gate with no groups
+    matches every request; the allow list is what the switch must leave
+    reachable. }
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    Switch := Rule('kill-switch', 1, []);
+    Switch.Action.Kind := faGate;
+    Switch.Action.Status := 503;
+    Switch.Action.Body := 'maintenance';
+    AssertTrue('the switch is stored', FW.AddRule(Switch, Err));
+    FW.AllowList := ['/health', '/metrics'];
+
+    C := Ctx;
+    Call := FW.AsMiddleware;
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    AssertTrue('everything else is gated', Call(Req, FResp, C, Terminal));
+    AssertEquals('with the switch status', 503, FResp.Status);
+    AssertFalse('and the handler does not run', FHandlerRan);
+
+    Req := BuildRequest('GET', '/health', ['Host: api.example.com']);
+    FHandlerRan := False;
+    AssertTrue('the allow-listed path still answers',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('the handler ran', FHandlerRan);
+    AssertEquals('and the firewall did not gate it', 'handler',
+      SliceText(FResp.Body));
+
+    { THE BOUNDARY: an allow-listed '/health' must not exempt '/healthz'. }
+    Req := BuildRequest('GET', '/healthz', ['Host: api.example.com']);
+    FHandlerRan := False;
+    AssertTrue('a path that only shares a prefix is still gated',
+      Call(Req, FResp, C, Terminal));
+    AssertEquals('with the switch status', 503, FResp.Status);
+    AssertFalse('and the handler does not run', FHandlerRan);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.APeerRuleMatchesTheSlotKeyedAddress;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  ByPeer: TFirewallRule;
+begin
+  { DECISION 2: the peer comes from the app's slot-keyed table. A slot the app
+    has no row for answers '' — and no peer condition can match an empty
+    address, which is the right way round: an unknown peer must not match a
+    rule written about somebody else. }
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    FW.PeerLookup := PeerAt;
+    ByPeer := Rule('one-address', 1,
+      [Group(gmAll, [Cond(fcPeer, '203.0.113.7')])]);
+    AssertTrue('the rule is stored', FW.AddRule(ByPeer, Err));
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    C := Ctx;
+    C.Slot := 3;
+    Call := FW.AsMiddleware;
+
+    FPeerSlot := 3;
+    FPeerAddr := '203.0.113.7';
+    AssertFalse('the matching peer is blocked',
+      Call(Req, FResp, C, Terminal));
+
+    { THE SLOT IS NOT IN THE TABLE: no peer, and therefore no match. }
+    FPeerSlot := 99;
+    FHandlerRan := False;
+    AssertTrue('an unknown slot matches no peer rule',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('so the handler runs', FHandlerRan);
+
+    { NO PEER LOOKUP ASSIGNED AT ALL: same answer, and no crash. }
+    FW.PeerLookup := nil;
+    FHandlerRan := False;
+    AssertTrue('without a peer table nothing matches',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('and the handler runs', FHandlerRan);
   finally
     FW.Free;
   end;

@@ -152,18 +152,25 @@ pre-parse every condition, no allocation on the match path.
       fail-closed 503 with a reason rather than letting the request through
 - [ ] **Test**: `ADelayParksAndResumesThroughTheCallback` — the handler runs
       after the resume; a delay over `FirewallMaxDelayMs` is a 503
-- [ ] **Test**: `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead` — the
-      code is written (`ClientOf`); what is missing is the test
+- [x] **Test**: `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead` — the
+      header from an untrusted peer is ignored; behind a trusted proxy the
+      client is the first address from the right that is not itself trusted,
+      so a forged left-hand entry does not promote the client
+- [x] **Test**: `TheKillSwitchGatesEverythingExceptTheAllowList` — a gate with
+      no groups gates everything; an allow-listed path still answers; a path
+      that only shares a prefix (`/healthz` for `/health`) is still gated
+- [x] **Implement**: `AllowList` — the exemption the kill-switch rule consults
+      (decision 19). Applied to a GATING action only: exempting a drop would
+      be a bypass
+- [x] **Test**: `APeerRuleMatchesTheSlotKeyedAddress` — the app's `PeerLookup`
+      is consulted; a missing slot and a nil lookup both answer no match
 - [ ] **Implement**: `faCloseOpen` — the app `CloseSlot` callback; **and the one
       `src/server` addition**: `TReactor.CloseSlot(ASlot)` (decision 18)
 - [ ] **Test**: `ACloseOpenRuleClosesTheMatchingLiveConnection` (via the
       callback)
-- [ ] **Test**: `TheKillSwitchGatesEverythingExceptTheAllowList` — `AllowList`
-      is declared and stored; the exemption in the link is NOT written
 - [ ] **Test**: `TheSameLinkGuardsWsAndTheApi` — a `/ws` upgrade is gated before
-      any 101
-- [ ] **Implement**: `AllowList` — a kill-switch rule must not gate the paths
-      the app has allow-listed (decision 19)
+      any 101 (the link runs before the handler, so this should already hold;
+      the test is what proves it)
 
 **Recorded divergence — `TFirewallFacts.RouteId` is always `''`.** `TRouter.Match`
 answers *whether* a path matched, not *which* pattern, and `TRouteMatch` carries

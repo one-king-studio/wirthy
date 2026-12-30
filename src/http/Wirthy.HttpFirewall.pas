@@ -350,6 +350,7 @@ type
     procedure BuildFacts(const ARequest: TRequest; ASlot: Integer;
       out AFacts: TFirewallFacts);
     function ClientOf(const ARequest: TRequest; ASlot: Integer): string;
+    function IsAllowListed(const APath: string): Boolean;
     function ApplyAction(const AAction: TFirewallAction;
       const ARequest: TRequest; var AResponse: TResponse;
       const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
@@ -2192,6 +2193,32 @@ begin
   end;
 end;
 
+{ IS THIS PATH EXEMPT FROM THE GATE? (decision 19). A kill switch is a rule,
+  not a flag: the allow list is the exemption the kill-switch rule consults, so
+  the paths an operator must still reach survive the switch. }
+
+function TFirewall.IsAllowListed(const APath: string): Boolean;
+var
+  I: Integer;
+  P: string;
+begin
+  for I := 0 to Length(FAllowList) - 1 do
+  begin
+    P := FAllowList[I];
+    if P = '' then
+      Continue;
+    if APath = P then
+      Exit(True);
+    { A PREFIX ONLY ON A SEGMENT BOUNDARY: an allow-listed '/health' must not
+      exempt '/healthz'. }
+    if (Length(P) > 0) and (P[Length(P)] <> '/') then
+      P := P + '/';
+    if (Length(APath) >= Length(P)) and (Copy(APath, 1, Length(P)) = P) then
+      Exit(True);
+  end;
+  Result := False;
+end;
+
 function TFirewall.ApplyAction(const AAction: TFirewallAction;
   const ARequest: TRequest; var AResponse: TResponse;
   const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
@@ -2329,6 +2356,13 @@ begin
     Inc(FObserved);
     Exit(ANext(ARequest, AResponse, ACtx));
   end;
+
+  { THE ALLOW LIST (decision 19): the kill switch is a rule that gates
+    everything, and the allow list is what it must leave reachable. Checked
+    for a GATING action only — a drop or a rewrite was never meant to be
+    exempted, and exempting a drop would be a bypass. }
+  if (Action.Kind = faGate) and IsAllowListed(Facts.Path) then
+    Exit(ANext(ARequest, AResponse, ACtx));
 
   { The rule that fired came out of the compiled set; EvaluateRule handed back
     its ACTION and MODE in the same walk, so there is nothing to look up. }
