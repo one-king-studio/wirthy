@@ -215,6 +215,14 @@ const
   FirewallMaxRules = 1024;
   FirewallDefaultPollMs = 1000;
 
+  { THE RULE STORE (decision 14) — the `IStorage` keyspace, NOT the cache's.
+    One key per rule, so `List` enumerates the set and a writer touches exactly
+    one file; the version key beside them is what the poll reads. The id is a
+    key SEGMENT, so an id containing `/`, `..`, a newline or a NUL is refused at
+    validation rather than allowed to walk out of the prefix. }
+  FirewallRuleKeyPrefix = 'firewall/rules';   { + '/<id>.rule' }
+  FirewallVersionKey = 'firewall/version';    { one Int64, bumped on a write }
+
   { THE TENANTS OF THE ONE CACHE WORKER (decision 21). Each is a key prefix in
     the SAME keyspace — the single worker owns it all — so an operator scanning
     it can tell a rate counter from a session grant from a route entry. The
@@ -225,6 +233,31 @@ const
   AuthValidityKeyPrefix = 'auth:';   { the auth/session validity grants }
   ConfigCacheKeyPrefix = 'cfg:';     { resolved configuration }
 ```
+
+### Recorded divergences from the contract block above
+
+Added while implementing Phase 2; the contracts above were written before the
+code and these are what it settled on.
+
+- **`TFirewall.Clock`** — the injected monotonic clock (decision 12's "injected
+  clock for tests", the `TCacheStore` convention). Without it a test of expiry or
+  of the poll interval has to sleep.
+- **`TFirewall.Rules`**, **`LoadFailures`**, **`Reloads`**, **`LastError`** —
+  read-only accessors: the compiled set for a test, and the decision-13 "counted
+  and logged" counters with the reason the last load failed. The app's log line
+  reads them; `src/http` has no logger of its own.
+- **The rule text form** (`FirewallRuleToText` / `FirewallRuleFromText`) is
+  line-oriented `key=value` with sequence values backslash-escaped, so a gate
+  body containing a newline round-trips. `FirewallValidateRule` refuses a rule
+  at load with its id and position; `FirewallRuleFromText` refuses an unknown
+  field, an unknown kind or action, a bad polarity or a dangling escape.
+- **A missing rules directory is an empty rule set, not a failure** — an
+  unused firewall has no rules and the router answers as it always did
+  (decision 4). Any *other* listing refusal fails the load and keeps the last
+  good set.
+- **`TFirewall`'s constructor does not raise** on an unreadable store: the
+  failure is recorded in `LastError`/`LoadFailures` and the set is empty, so a
+  caller can retry.
 
 ## How a rule change reaches every worker (decision 11)
 

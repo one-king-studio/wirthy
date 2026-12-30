@@ -87,20 +87,40 @@ pre-parse every condition, no allocation on the match path.
       `TFirewallRuleArray`; `FirewallEvaluate` stays as the reference and the
       differential oracle
 
-### Phase 2 — the rule store, the reload and the version
+### Phase 2 — the rule store, the reload and the version (DONE)
 
-- [ ] **Test**: `AReloadFailureKeepsTheLastGoodSet` — a corrupt store does not
+- [x] **Test**: `AReloadFailureKeepsTheLastGoodSet` — a corrupt store does not
       open the gate
-- [ ] **Implement**: the rule set loaded from `IStorage` (a key per rule, a
+- [x] **Implement**: the rule set loaded from `IStorage` (a key per rule, a
       small text/JSON form), validated on load — an unknown kind or a malformed
       pattern refuses the set and keeps the previous one (decision 13)
-- [ ] **Test**: `TheStoreIsNotReadOnTheMatchPath` — a counting store, one
-      request, zero reads
-- [ ] **Implement**: `Reload`, the version compare in `OnTurn` (decision 11)
-- [ ] **Test**: `ARuleChangeReachesEveryWorker` — two reactors, one shared
+- [x] **Test**: `TheStoreIsNotReadOnTheMatchPath` — a counting store, one
+      request, zero reads (measured: 0 store calls over 100 evaluations)
+- [x] **Implement**: `Reload`, the version compare in `OnTurn` (decision 11)
+- [x] **Test**: `ARuleChangeReachesEveryWorker` — two reactors, one shared
       store, a rule added in one, the other obeys within `PollMs`
-- [ ] **Implement**: `AddRule` / `RemoveRule` (write the store, bump the
+- [x] **Implement**: `AddRule` / `RemoveRule` (write the store, bump the
       version) and the `PollMs` poll
+- [x] **Test**: `ARuleTextRoundTripsAndRefusesAMalformedRule`,
+      `ARuleIsRemovedFromTheStoreAndTheSet` (5 tests in this phase)
+- [ ] **NOT DONE — the shared `MAP_SHARED` version counter.** Only the polled
+      store version key exists. The counter is the in-family optimisation: it
+      needs a block created before the fork, which is `apps/server`'s to own
+      (`TReactor`/the supervisor), so it belongs with the integration wiring
+      rather than in `src/http`. Until it lands, every writer is out-of-family
+      and `PollMs` bounds staleness for all of them — correct, just slower to
+      notice (one poll interval rather than the next turn)
+- [ ] **NOT DONE — `TFirewall.AsMiddleware` and the knobs.** `TFirewall` here
+      has the authority side only (`Rules`, `Reload`, `OnTurn`, `AddRule`,
+      `RemoveRule`, `Evaluate`); `LastDecision`, `PeerLookup`, `Schedule`,
+      `CloseSlot`, `Reputation`, `TrustedProxies`, `AllowList`, `AnnounceRule`
+      and `AsMiddleware` are Phase 3
+- [ ] **Recorded divergences** (also in the SPEC): the store's rule keys are
+      `firewall/rules/<id>.rule` with `firewall/version` beside them — the SPEC
+      named the cache-tenant prefix `fw:` but never the *storage* keyspace; and
+      `TFirewall` gained `Clock` (the injected clock, decision 12) and counters
+      `LoadFailures` / `Reloads` / `LastError` (decision 13's "counted and
+      logged")
 
 ### Phase 3 — the middleware link and the actions
 
