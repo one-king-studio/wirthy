@@ -12,6 +12,44 @@ its actions; **Phase 4** the rule store, the reload and the shared cache
 counter; **Phase 5** validation and the gate. Every task starts with a failing
 test.
 
+## What was built
+
+| Unit | What it is |
+| --- | --- |
+| `src/http/Wirthy.HttpFirewall.pas` | the whole feature: the reference engine, the compiled rule set, the store/reload/version, the middleware link and its seven actions, the v1 rate counter |
+| `src/http/Wirthy.HttpFirewall.Test.pas` | suite `TFirewallEngineTest` — **33 tests** |
+| `src/server/Wirthy.ServerHttpReactor.pas` | `TReactor.CloseSlot(ASlot)` — the one `src/server` addition (decision 18) |
+| `src/server/Wirthy.ServerSettings.pas` | `TReactorSettings.Middleware` — the chain had no way to a deployment until `a88de4d` |
+| `apps/server/WirthyServer.lpr` | `--firewall DIR`: the gate on the real request path, with the peer lookup and the turn poll |
+| `scripts/firewall_example.sh` | the example: gate + rate limit + drop, and a rule **added at runtime** |
+| `scripts/fw_rules.sh` | the rule fixtures the benchmark and the smoke gate both use |
+| `scripts/boot_smoke.sh` | a firewall step: `/probe` 403 with its body, `/health` 200 |
+| `scripts/bench_all.sh` | the `--firewall` phase: what the gate costs over HTTP |
+
+**Green:** `make check` (whole suite, leak gate, architecture gate, isolation
+gates, boot smoke). `make firewall-bench` is the guard on the match path.
+
+## What is NOT built, and why
+
+These are the only open items, and each is deferred for a stated reason
+rather than forgotten:
+
+- **The shared `MAP_SHARED` version counter** (decision 11's in-family half).
+  It needs a block created before the fork, which is `apps/server`'s to own.
+  Today every writer is out-of-family and `PollMs` bounds staleness — correct,
+  just one poll interval slower.
+- **The non-blocking RESP client** (cluster phase). `TFirewallCacheRateCounter`
+  is v1's in-process counter; the RESP client replaces it behind the same
+  `IFirewallRateCounter`. `ARateLimitIsTheSameInEveryWorker` only becomes true
+  with it.
+- **A discriminator index** (bucket by method / first segment / peer /24). The
+  HTTP bench puts a 10-rule scan at ≈ -8 to -10% of `/health` throughput —
+  the point at which this starts to be worth building, not yet.
+- **`fcRouteParam`, `fcTimeWindow`, `fcReputation`** parse but answer `False`:
+  their inputs are not on `TFirewallFacts` yet.
+- **`TFirewallFacts.RouteId` is always `''`** — `TRouteMatch` carries no
+  matched pattern, so an `fcRoute` condition cannot fire from a real request.
+
 ## Implementation Tasks
 
 ### Phase 0 — the artifact chain and the file
@@ -82,10 +120,13 @@ pre-parse every condition, no allocation on the match path.
       set with no CIDR rule (unconditional it cost ~340 ns and turned a 34 ns
       `fcPeer` into 375 ns — the bench caught it)
 - [ ] **Still open**: a discriminator index (bucket by method / first segment
-      / peer /24) if a deployment has enough rules for the scan to show
-- [ ] **Phase 3 must consume `TFirewallRuleSet`**, not the raw
-      `TFirewallRuleArray`; `FirewallEvaluate` stays as the reference and the
-      differential oracle
+      / peer /24) if a deployment has enough rules for the scan to show. The
+      HTTP bench puts a 10-rule scan at ~-8 to -10% of /health throughput
+      (`docs/research/firewall-rule-cost.md`), which is the point at which this
+      starts to be worth building — not yet, for a typical rule set
+- [x] **Phase 3 consumes `TFirewallRuleSet`**, not the raw `TFirewallRuleArray`
+      (`TFirewall.Evaluate` delegates to `FRules`); `FirewallEvaluate` stays as
+      the reference and the differential oracle
 
 ### Phase 2 — the rule store, the reload and the version (DONE)
 
@@ -110,12 +151,11 @@ pre-parse every condition, no allocation on the match path.
       rather than in `src/http`. Until it lands, every writer is out-of-family
       and `PollMs` bounds staleness for all of them — correct, just slower to
       notice (one poll interval rather than the next turn)
-- [ ] **NOT DONE — `TFirewall.AsMiddleware` and the knobs.** `TFirewall` here
-      has the authority side only (`Rules`, `Reload`, `OnTurn`, `AddRule`,
-      `RemoveRule`, `Evaluate`); `LastDecision`, `PeerLookup`, `Schedule`,
-      `CloseSlot`, `Reputation`, `TrustedProxies`, `AllowList`, `AnnounceRule`
-      and `AsMiddleware` are Phase 3
-- [ ] **Recorded divergences** (also in the SPEC): the store's rule keys are
+- [x] **`TFirewall.AsMiddleware` and the knobs** — landed in Phase 3
+      (`768cf64`, `887a1ae`, `405fedf`, `f62725d`): `LastDecision`, `PeerLookup`,
+      `Schedule`, `CloseSlot`, `DecisionLog`, `TrustedProxies`, `AllowList`,
+      `AnnounceRule`, `HitCount`/`Hits`, `Observing`
+- [x] **Recorded divergences** (also in the SPEC): the store's rule keys are
       `firewall/rules/<id>.rule` with `firewall/version` beside them — the SPEC
       named the cache-tenant prefix `fw:` but never the *storage* keyspace; and
       `TFirewall` gained `Clock` (the injected clock, decision 12) and counters
@@ -212,17 +252,25 @@ until the router exposes the matched pattern. The engine's `fcRoute` still works
 
 ### Phase 5 — the peer address, the example, validation
 
-- [ ] **Test**: `APeerRuleMatchesTheSlotKeyedAddress` — the app's `PeerLookup`
+- [x] **Test**: `APeerRuleMatchesTheSlotKeyedAddress` — the app's `PeerLookup`
       is consulted and a missing slot answers `''` (no rule matches)
-- [ ] **Implement**: `PeerLookup` — the app fills a slot-keyed table from the
-      core's `OnAccept` with `fpGetPeerName` (decision 2); no `src/net` change
-- [ ] An example: a route guarded by a `drop` rule, a `gate` rule and a
-      rate-limit rule, with a rule added at runtime
-- [ ] `make test SUITE=Wirthy.HttpFirewall.Test` (green)
-- [ ] `make test` whole suite
-- [ ] `make test-leak` — no rule set, counter, park or middleware link survives
-- [ ] `make check` — `TestArchitecture` green (`src/http` never uses `src/server`)
-- [ ] Update the SPEC on any divergence; rename this file to `Firewall_v1.DONE.md`
+- [x] **Implement**: `PeerLookup` — the app asks the kernel for the socket peer
+      by fd (`fpGetPeerName` on `TReactor.Conn(ASlot)^.Fd`) rather than filling
+      a table from `OnAccept`: bounded, nothing to free, no `src/net` change
+      (decision 2)
+- [x] An example: `scripts/firewall_example.sh` — a gate, a rate limit and a
+      drop against the real binary, with the drop rule ADDED AT RUNTIME (file
+      written + version bumped, obeyed within one poll interval)
+- [x] `make test SUITE=Wirthy.HttpFirewall.Test` (green — 33 tests)
+- [x] `make test` whole suite (green)
+- [x] `make test-leak` — no rule set, counter, park or middleware link survives
+- [x] `make check` — `TestArchitecture` green (`src/http` never uses `src/server`)
+- [x] The gate on the real request path: `--firewall DIR`, carried through
+      `TReactorSettings.Middleware` (`a88de4d`, `d2cbe10`), locked in by a
+      `boot_smoke.sh` step (`7a32943`)
+- [x] The cost measured over HTTP: the `--firewall` phase in
+      `scripts/bench_all.sh` (`b3f2f72`, note `dad4ed7`)
+- [x] Update the SPEC on any divergence — see its *Recorded divergences*
 
 ## Dependencies & Ordering
 
@@ -238,8 +286,14 @@ until the router exposes the matched pattern. The engine's `fcRoute` still works
 src/http/Wirthy.HttpFirewall.pas
 src/http/Wirthy.HttpFirewall.Test.pas
 src/server/Wirthy.ServerHttpReactor.pas   (TReactor.CloseSlot(ASlot) — decision 18)
+src/server/Wirthy.ServerSettings.pas      (Middleware — the chain had no way to a deployment)
+apps/server/WirthyServer.lpr              (--firewall DIR, the peer lookup, the turn poll)
+scripts/firewall_example.sh               (the example: gate, rate limit, drop, runtime add)
+scripts/fw_rules.sh                       (the rule fixtures)
+scripts/boot_smoke.sh                     (the firewall step)
+scripts/bench_all.sh                      (the --firewall phase)
 tests/WirthyTests.pas                     (add Wirthy.HttpFirewall.Test to uses)
-docs/features/Firewall/Firewall_v1.TODO.md -> Firewall_v1.DONE.md
+docs/features/Firewall/Firewall_v1.DONE.md
 docs/features/FEATURES.md                 (Firewall row -> done)
 ```
 
