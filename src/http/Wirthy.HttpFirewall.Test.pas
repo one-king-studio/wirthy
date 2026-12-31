@@ -145,6 +145,9 @@ type
     procedure AReloadFailureKeepsTheLastGoodSet;
     procedure TheStoreIsNotReadOnTheMatchPath;
     procedure ARuleChangeReachesEveryWorker;
+    { THE IN-FAMILY COUNTER (decision 11): a bump reaches a worker on its NEXT
+      TURN, with no poll interval to wait out. }
+    procedure ASharedVersionBumpReachesAWorkerOnItsNextTurn;
     procedure ARuleTextRoundTripsAndRefusesAMalformedRule;
     procedure ARuleIsRemovedFromTheStoreAndTheSet;
     { PHASE 3 — the middleware link and the actions (decisions 7, 8, 17, 20). }
@@ -893,6 +896,65 @@ begin
     end;
   finally
     A.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ASharedVersionBumpReachesAWorkerOnItsNextTurn;
+var
+  Store: IStorage;
+  Shared: TFirewallSharedVersion;
+  A, B: TFirewall;
+  Err: string;
+  D: TFirewallDecision;
+  F: TFirewallFacts;
+  Before: Int64;
+begin
+  { DECISION 11's IN-FAMILY HALF: one MAP_SHARED Int64 created before the fork.
+    A worker that holds it obeys a change on its NEXT TURN — no PollMs to wait
+    out, which is the whole point of the counter beside the poll. }
+  Store := LocalStorage(MakeRoot);
+  Shared := TFirewallSharedVersion.Create;
+  try
+    A := TFirewall.Create(nil, Store);
+    try
+      A.Clock := ClockMs;
+      A.SharedVersion := Shared;
+      B := TFirewall.Create(nil, Store);
+      try
+        B.Clock := ClockMs;
+        B.SharedVersion := Shared;
+        { A LONG poll interval, so the poll CANNOT be what delivers the change:
+          if this test passes, the shared counter is what did it. }
+        B.PollMs := 60000;
+        AssertTrue('a turn is a no-op with nothing changed', B.OnTurn);
+
+        AssertTrue('worker A adds a rule',
+          A.AddRule(DropRule('block-api', '/api'), Err));
+
+        F := Facts;
+        { NO CLOCK ADVANCE: the poll would still be 59 s away, so the bump is
+          the only thing that can have told B. }
+        AssertTrue('B takes a turn', B.OnTurn);
+        AssertTrue('B obeys on its NEXT TURN, without waiting out PollMs',
+          B.Evaluate(F, 1000, D));
+        AssertEquals('with the rule A added', 'block-api', D.RuleId);
+
+        { A SECOND TURN WITH NOTHING NEW IS A NO-OP: the counter is not re-read
+          into a reload every turn, which would be a store read per turn. The
+          count is taken AFTER the sync turn — B's constructor did one load of
+          its own, so the absolute number is 2, and what this asserts is that a
+          quiet turn does not add to it. }
+        Before := B.Reloads;
+        AssertTrue('a quiet turn is still True', B.OnTurn);
+        AssertEquals('and no extra reload happened', Before, B.Reloads);
+      finally
+        B.Free;
+      end;
+    finally
+      A.Free;
+    end;
+  finally
+    Shared.Free;
   end;
 end;
 

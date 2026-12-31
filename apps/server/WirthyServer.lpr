@@ -189,6 +189,11 @@ type
       so the app owns it: the counter is a TCacheStore, and the store must
       outlive every rule that counts into it. }
     FFirewallRate: IFirewallRateCounter;
+    { THE SHARED VERSION COUNTER (decision 11's in-family half). ONE Int64 in a
+      MAP_SHARED block created HERE, before the fork, so every worker inherits
+      the same page. A worker that holds it obeys a rule change on its NEXT
+      TURN instead of the next poll. }
+    FFirewallShared: TFirewallSharedVersion;
     { How long the /cached-slow producer takes: real work, not a sleep - a file
       read plus a byte scan through DeriveFromFile. 0 means the configured file
       is not used and the producer is a fixed-size scan. }
@@ -558,6 +563,7 @@ begin
   FreeAndNil(FContainer);
   { THE FIREWALL BEFORE THE ROUTER: the firewall holds a reference to it. }
   FreeAndNil(FFirewall);
+  FreeAndNil(FFirewallShared);
   FreeAndNil(FChain);
   FreeAndNil(FRouter);
   inherited;
@@ -1141,6 +1147,12 @@ begin
     a delay resumes (decision 9). Both are the app's because src/http may not
     know a reactor exists. }
   FFirewall.PeerLookup := FirewallPeer;
+  { THE SHARED COUNTER, created BEFORE THE FORK (this runs in the parent, and
+    each worker's child inherits the mapping). Built here rather than in the
+    worker because a block made after the fork would be a private page — the
+    exact bug decision 11 names. }
+  FFirewallShared := TFirewallSharedVersion.Create;
+  FFirewall.SharedVersion := FFirewallShared;
   { THE CHAIN, AND THE LINK REGISTERED FIRST: a firewall is the outermost link,
     so a request is gated before anything else runs. }
   FChain := TMiddlewareChain.Create;

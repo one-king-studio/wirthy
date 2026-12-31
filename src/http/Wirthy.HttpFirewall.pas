@@ -45,6 +45,7 @@ unit Wirthy.HttpFirewall;
 interface
 
 uses
+  {$ifdef unix}BaseUnix,{$endif}
   SysUtils, Wirthy.Slice, Wirthy.Storage, Wirthy.CacheStore, Wirthy.HttpTypes,
   Wirthy.HttpResponse, Wirthy.HttpContext, Wirthy.HttpMiddleware,
   Wirthy.HttpRouter;
@@ -309,6 +310,31 @@ type
     expires a rule or waits for a poll must not sleep. }
   TFirewallClockMs = function: Int64 of object;
 
+  { THE SHARED VERSION COUNTER — decision 11's IN-FAMILY half. ONE Int64 in an
+    anonymous MAP_SHARED block created BEFORE the fork (the TCacheBudget shape),
+    so every worker's child inherits the same page. A writer bumps it with one
+    interlocked add and every worker's OnTurn sees the change on its NEXT TURN —
+    no poll interval, no store read.
+
+    ITS LIMIT, and why the poll still exists: the block lives only in the process
+    that created it and the children forked after it. An EXTERNAL agent (another
+    parent, another lifetime) cannot map it, so it writes the store's version key
+    and the poll picks that up. Both mechanisms, because the agent may be either.
+
+    This class does NOT own the rules: it is one number. The store stays the
+    authority (decision 14); the counter only says "look now". }
+  TFirewallSharedVersion = class
+  private
+    FBlock: Pointer;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    { The current value. A plain read: one Int64, aligned. }
+    function Value: Int64;
+    { ONE INTERLOCKED ADD. Safe from any worker in the fork family. }
+    procedure Bump;
+  end;
+
   { AN OPTIONAL REPUTATION PROVIDER (decision 16). The library ships no data
     file and no GeoIP dependency: the app supplies the score, and an address
     the provider cannot answer for is simply unknown. }
@@ -408,6 +434,15 @@ type
       read only once per PollMs. }
     FVersion: Int64;
     FLastPollMs: Int64;
+    { THE IN-FAMILY COUNTER (decision 11). Nil costs one Assigned test per
+      turn: an app that does not share one falls back to the poll alone. NOT
+      owned — the app creates it before the fork and every child shares it. }
+    FShared: TFirewallSharedVersion;
+    { WHAT THIS WORKER LAST SAW in the shared block. Compared with the block's
+      own value, NOT with FVersion: the block counts BUMPS and is not the
+      store's version key — they start at different numbers and only the block's
+      own delta means "somebody wrote". }
+    FSharedSeen: Int64;
     FPollMs: Integer;
     FClock: TFirewallClockMs;
     FLastError: string;
@@ -502,6 +537,9 @@ type
       write FTrustedProxies;
     property AllowList: TStringArray read FAllowList write FAllowList;
     property PollMs: Integer read FPollMs write FPollMs;
+    { THE SHARED COUNTER, assigned by the app BEFORE the fork. Nil means the
+      poll is the only mechanism (correct, just one PollMs slower to notice). }
+    property SharedVersion: TFirewallSharedVersion read FShared write FShared;
     property AnnounceRule: Boolean read FAnnounceRule write FAnnounceRule;
     property Clock: TFirewallClockMs read FClock write FClock;
     property Rules: TFirewallRuleSet read FRules;
@@ -2098,6 +2136,50 @@ begin
   Result := True;
 end;
 
+{ ---- TFirewallSharedVersion ---- }
+
+constructor TFirewallSharedVersion.Create;
+begin
+  inherited Create;
+  {$ifdef unix}
+  FBlock := fpmmap(nil, 4096, PROT_READ or PROT_WRITE,
+    MAP_SHARED or MAP_ANONYMOUS, -1, 0);
+  if FBlock = MAP_FAILED then
+    raise Exception.Create('TFirewallSharedVersion: mmap failed: errno ' +
+      IntToStr(fpgeterrno));
+  {$else}
+  GetMem(FBlock, SizeOf(Int64));
+  {$endif}
+  { The mmap is already zeroed; the heap fallback is not. }
+  PInt64(FBlock)^ := 0;
+end;
+
+destructor TFirewallSharedVersion.Destroy;
+begin
+  if FBlock <> nil then
+  begin
+    {$ifdef unix}
+    fpMunmap(FBlock, 4096);
+    {$else}
+    FreeMem(FBlock);
+    {$endif}
+    FBlock := nil;
+  end;
+  inherited Destroy;
+end;
+
+function TFirewallSharedVersion.Value: Int64;
+begin
+  Result := PInt64(FBlock)^;
+end;
+
+procedure TFirewallSharedVersion.Bump;
+begin
+  { INTERLOCKED: two workers racing here must not lose one bump. The return
+    value is the value BEFORE the add and is not needed. }
+  InterLockedExchangeAdd64(PInt64(FBlock)^, 1);
+end;
+
 function TFirewall.BumpVersion(out AError: string): Boolean;
 var
   V: Int64;
@@ -2112,6 +2194,12 @@ begin
     poll sees a version that moved. The id-keyed rules are the truth. }
   Result := FStore.WriteAll(FirewallVersionKey, IntToStr(V + 1),
     StorageDefaultMode, AError);
+  { AND THE SHARED BUMP, when there is one: that is what makes an IN-FAMILY
+    writer (AddRule, an embedded monitor) reach every worker on its NEXT TURN
+    rather than the next poll. The store write is the authority; the bump is
+    only "look now". }
+  if Result and (FShared <> nil) then
+    FShared.Bump;
 end;
 
 { Build a compiled set from the store. ARules is the raw array; a caller that
@@ -2247,11 +2335,25 @@ begin
   Result := True;
   if FStore = nil then
     Exit;
-  { THE POLL TIMER. Not every turn reads the store: one read per PollMs, which
-    is what bounds the cost of an out-of-family writer's change. A clock that
-    went BACKWARDS invalidates the stamp — which is how a test's injected clock
-    (assigned after Create) starts clean instead of waiting out a poll interval
-    measured on the real one. }
+  { THE IN-FAMILY COUNTER FIRST (decision 11): one compare, and it answers on
+    THIS turn rather than the next poll. An in-process writer (AddRule, an
+    embedded monitor) bumps it, so every worker in the fork family obeys
+    immediately. }
+  if FShared <> nil then
+  begin
+    if FShared.Value <> FSharedSeen then
+    begin
+      FSharedSeen := FShared.Value;
+      if not Reload(Err) then
+        FLastError := Err;
+    end;
+    Exit;
+  end;
+  { THE OUT-OF-FAMILY POLL. Not every turn reads the store: one read per
+    PollMs, which bounds the cost of a writer this process cannot map. A clock
+    that went BACKWARDS invalidates the stamp — which is how a test's injected
+    clock (assigned after Create) starts clean instead of waiting out a poll
+    interval measured on the real one. }
   if (FPollMs > 0) and (NowMs >= FLastPollMs) and
     (NowMs - FLastPollMs < FPollMs) then
     Exit;
