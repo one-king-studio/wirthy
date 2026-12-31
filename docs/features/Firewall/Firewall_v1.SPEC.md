@@ -266,10 +266,17 @@ code and these are what it settled on.
 - **`TFirewallRuleSet.EvaluateRule`** — the same walk as `Evaluate`, also
   handing back the matched rule's `Action` and `Mode`. The link needs both, and
   a second lookup by id would be a linear scan on every matched request.
-- **`TFirewallFacts.RouteId` is always `''` through the link.** `TRouter.Match`
-  answers whether a path matched, not which pattern, and `TRouteMatch` carries
-  no pattern. An `fcRoute` condition matches nothing from a real request until
-  the router exposes the matched pattern.
+- **`TFirewallFacts.RouteId` is the matched route pattern**, from
+  `TRouteMatch.Pattern` (`02dcd25`, `e35d6f7`). The link is outermost, so the
+  router has not run when the facts are built — this is a second `TRouter.Match`
+  (104 ns, flat to 10k routes), paid only when a rule carries an `fcRoute`
+  condition (`TFirewallRuleSet.NeedsRoute`, the same gate `FNeedsPeer` is for
+  the CIDR parse). An unanswered match is `''`, including the 405 case where
+  the path matched but no method did.
+- **`TRouteMatch.Pattern`** — a slice into the router's own pattern string, so a
+  match stays a plain copy. `TRouteNode.Patterns` is per **method**, not per
+  node: `/a/:x` GET and `/a/:y` POST reach the same param kid, so a node-level
+  pattern would answer the wrong one.
 - **An action whose callback is not assigned fails CLOSED with a 503 and a
   reason** — a rule that fired and was ignored is a gate that silently opened,
   which is the one failure this feature must not have. All seven action kinds

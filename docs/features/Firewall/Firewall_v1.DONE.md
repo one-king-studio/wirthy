@@ -47,8 +47,6 @@ rather than forgotten:
   the point at which this starts to be worth building, not yet.
 - **`fcRouteParam`, `fcTimeWindow`, `fcReputation`** parse but answer `False`:
   their inputs are not on `TFirewallFacts` yet.
-- **`TFirewallFacts.RouteId` is always `''`** — `TRouteMatch` carries no
-  matched pattern, so an `fcRoute` condition cannot fire from a real request.
 
 ## Implementation Tasks
 
@@ -222,11 +220,14 @@ counter with its decision log. 12 tests, suite 30.
       can only come from the firewall; the drop wrote nothing and the handler
       never ran; the same link gated the API path too
 
-**Recorded divergence — `TFirewallFacts.RouteId` is always `''`.** `TRouter.Match`
-answers *whether* a path matched, not *which* pattern, and `TRouteMatch` carries
-no pattern field. So an `fcRoute` condition matches nothing through the link
-until the router exposes the matched pattern. The engine's `fcRoute` still works
-(a test sets `RouteId` directly).
+**`TFirewallFacts.RouteId` now comes from the router** (`02dcd25`, `e35d6f7`).
+`TRouteMatch.Pattern` reports the registered pattern that matched, and the link
+fills `RouteId` from it — so an `fcRoute` condition fires from a real request.
+The link is outermost, so the router has not run when the facts are built: this
+is a second `TRouter.Match` (104 ns, flat to 10k routes), paid only when a rule
+carries an `fcRoute` condition (`FRules.NeedsRoute`, the same gate `FNeedsPeer`
+is for the CIDR parse). An unanswered match is `''` — including the 405 case,
+where the path matched but no method did.
 
 ### Phase 4 — the rate limiter (in-process, v1) (DONE but the RESP client)
 
