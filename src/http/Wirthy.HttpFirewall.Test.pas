@@ -947,6 +947,25 @@ begin
         Before := B.Reloads;
         AssertTrue('a quiet turn is still True', B.OnTurn);
         AssertEquals('and no extra reload happened', Before, B.Reloads);
+
+        { THE POLL STILL RUNS WITH A SHARED COUNTER ASSIGNED. Decision 11 says
+          BOTH mechanisms, because the agent may be either: an out-of-family
+          writer (another process) cannot map the block, so it writes the
+          store's version key and ONLY the poll can notice. A first version
+          exited OnTurn after the counter branch and disabled the poll
+          entirely — this is the assertion that catches that. }
+        B.PollMs := 1000;
+        { An OUT-OF-FAMILY write: the store changes and the shared block does
+          NOT — exactly what another process can do. }
+        AssertTrue('a rule is written to the store directly',
+          Store.WriteAll(FirewallRuleKey('outside'), FirewallRuleToText(
+            DropRule('outside', '/zzz')), 0, Err));
+        AssertTrue('and the version key is bumped',
+          Store.WriteAll(FirewallVersionKey, '99', 0, Err));
+        FNow := FNow + 2000;
+        AssertTrue('a turn after PollMs', B.OnTurn);
+        AssertTrue('the poll noticed the out-of-family write',
+          B.Reloads > Before);
       finally
         B.Free;
       end;

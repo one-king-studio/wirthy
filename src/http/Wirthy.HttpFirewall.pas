@@ -2346,8 +2346,13 @@ begin
       FSharedSeen := FShared.Value;
       if not Reload(Err) then
         FLastError := Err;
+      { ALREADY RELOADED THIS TURN — nothing for the poll to do until its
+        timer comes round again. NOT an unconditional Exit: an app that holds a
+        shared counter must STILL poll, or an out-of-family writer (which
+        cannot map the block) would never be noticed. Decision 11 says both,
+        because the agent may be either. }
+      Exit;
     end;
-    Exit;
   end;
   { THE OUT-OF-FAMILY POLL. Not every turn reads the store: one read per
     PollMs, which bounds the cost of a writer this process cannot map. A clock
