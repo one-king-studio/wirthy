@@ -157,6 +157,11 @@ type
     { The router match is a SECOND match (the link is outermost), so a rule set
       with no `route` condition must not pay it. }
     procedure TheRouteMatchIsNotPaidWithoutARouteCondition;
+    { A ROUTE PARAM condition ("id=42") against the params the match bound. }
+    procedure ARouteParamConditionMatchesTheBoundParam;
+    { A TIME WINDOW ("22:00-06:00") against a minute of the day: a window that
+      WRAPS midnight, one that does not, and no clock at all. }
+    procedure ATimeWindowConditionMatchesTheMinuteOfDay;
   end;
 
 implementation
@@ -1791,6 +1796,131 @@ begin
     end;
   finally
     R.Free;
+  end;
+end;
+
+{ ---- the route-param and time-window conditions ---- }
+
+procedure TFirewallEngineTest.ARouteParamConditionMatchesTheBoundParam;
+var
+  Store: IStorage;
+  R: TRouter;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  ByParam: TFirewallRule;
+begin
+  { A ROUTE PARAM condition names a bound parameter and its value. The params
+    come from the router match the link asks for, so this exercises the whole
+    path: pattern -> params -> facts -> condition. }
+  Store := LocalStorage(MakeRoot);
+  R := TRouter.Create;
+  try
+    R.Get('/users/:id', Terminal);
+    R.Compile;
+    FW := TFirewall.Create(R, Store);
+    try
+      FW.Clock := ClockMs;
+      ByParam := Rule('no-user-42', 1,
+        [Group(gmAll, [Cond(fcRouteParam, 'id=42')])]);
+      AssertTrue('the rule is stored', FW.AddRule(ByParam, Err));
+      Call := FW.AsMiddleware;
+      C := Ctx;
+
+      { THE BOUND PARAM MATCHES: /users/42 binds id=42. }
+      Req := BuildRequest('GET', '/users/42', ['Host: api.example.com']);
+      FHandlerRan := False;
+      AssertFalse('a rule on id=42 drops /users/42',
+        Call(Req, FResp, C, Terminal));
+      AssertFalse('the handler did not run', FHandlerRan);
+
+      { A DIFFERENT VALUE IS NOT THE SAME PARAM. }
+      FHandlerRan := False;
+      Req := BuildRequest('GET', '/users/7', ['Host: api.example.com']);
+      AssertTrue('a rule on id=42 leaves /users/7 alone',
+        Call(Req, FResp, C, Terminal));
+      AssertTrue('and the handler runs', FHandlerRan);
+
+      { NO ROUTE MATCH AT ALL: no params, so no param condition can hold. }
+      FHandlerRan := False;
+      Req := BuildRequest('GET', '/health', ['Host: api.example.com']);
+      AssertTrue('an unrouted path has no params to match',
+        Call(Req, FResp, C, Terminal));
+      AssertTrue('and the handler runs', FHandlerRan);
+    finally
+      FW.Free;
+    end;
+  finally
+    R.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ATimeWindowConditionMatchesTheMinuteOfDay;
+var
+  Rules: TFirewallRuleArray;
+  S: TFirewallRuleSet;
+  D: TFirewallDecision;
+  F: TFirewallFacts;
+  Night: TFirewallRule;
+begin
+  { THE WINDOW IS A WINDOW OF THE DAY, tested on the facts with an injected
+    minute — the engine takes the value, so nothing here has to mock a clock.
+    "22:00-06:00" (1320-360) WRAPS midnight: it covers 22:00..23:59 AND
+    00:00..05:59. A plain range test would make that window empty. }
+  Night := Rule('night', 1,
+    [Group(gmAll, [Cond(fcTimeWindow, '22:00-06:00')])]);
+  SetLength(Rules, 1);
+  Rules[0] := Night;
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    F := Facts;
+    F.TimeOfDayMinutes := 23 * 60;         { 23:00 — inside }
+    AssertTrue('23:00 is inside 22:00-06:00', S.Evaluate(F, 0, D));
+    F.TimeOfDayMinutes := 3 * 60;          { 03:00 — inside the wrapped half }
+    AssertTrue('03:00 is inside the wrapped half', S.Evaluate(F, 0, D));
+    F.TimeOfDayMinutes := 12 * 60;         { 12:00 — outside }
+    AssertFalse('12:00 is outside', S.Evaluate(F, 0, D));
+    F.TimeOfDayMinutes := 6 * 60;          { 06:00 — the END, excluded }
+    AssertFalse('06:00 is the end of the window, excluded',
+      S.Evaluate(F, 0, D));
+  finally
+    S.Free;
+  end;
+
+  { A WINDOW THAT DOES NOT WRAP: end-EXCLUSIVE, so a business-hours block does
+    not include the closing minute. }
+  SetLength(Rules, 1);
+  Rules[0] := Rule('day', 1,
+    [Group(gmAll, [Cond(fcTimeWindow, '09:00-17:00')])]);
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    F := Facts;
+    F.TimeOfDayMinutes := 9 * 60;
+    AssertTrue('09:00 is inside 09:00-17:00', S.Evaluate(F, 0, D));
+    F.TimeOfDayMinutes := 16 * 60 + 59;
+    AssertTrue('16:59 is inside', S.Evaluate(F, 0, D));
+    F.TimeOfDayMinutes := 17 * 60;
+    AssertFalse('17:00 is excluded', S.Evaluate(F, 0, D));
+    F.TimeOfDayMinutes := 8 * 60 + 59;
+    AssertFalse('08:59 is outside', S.Evaluate(F, 0, D));
+  finally
+    S.Free;
+  end;
+
+  { NO CLOCK: -1 means unknown, and a window must NOT match rather than guess.
+    A rule that can only be answered by a clock which is not there has no
+    business firing. }
+  SetLength(Rules, 1);
+  Rules[0] := Night;
+  S := TFirewallRuleSet.Create(Rules);
+  try
+    F := Facts;
+    F.TimeOfDayMinutes := -1;
+    AssertFalse('with no clock a window never matches', S.Evaluate(F, 0, D));
+  finally
+    S.Free;
   end;
 end;
 

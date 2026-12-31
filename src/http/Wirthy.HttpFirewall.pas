@@ -60,6 +60,15 @@ type
     Peer: string;              { the client address }
     Headers: TStringArray;     { "Name: value", one per header }
     RouteId: string;           { the matched route pattern, '' when none }
+    { THE BOUND ROUTE PARAMETERS, "name=value" one per entry — the same shape as
+      Headers, and for the same reason: a rule names a parameter by name and
+      compares its value ("id=42"), and a flat array needs no allocator on the
+      match path. Empty when the path matched no pattern. }
+    RouteParams: TStringArray;
+    { MINUTES SINCE MIDNIGHT, 0..1439, for fcTimeWindow ("22:00-06:00"). -1 means
+      "unknown" and a window condition then never matches — a rule that can only
+      be answered by a clock must not guess one. The link always fills it. }
+    TimeOfDayMinutes: Integer;
     PrincipalSubject: string;  { from Auth's link when it is in front }
     PrincipalScopes: TStringArray;
   end;
@@ -176,6 +185,12 @@ type
     CidrNet: LongWord;
     CidrMask: LongWord;
     CidrOk: Boolean;
+    { fcTimeWindow: the parsed window, in minutes since midnight. Parsed ONCE
+      here so the match path needs no Copy — the same reason the CIDR is parsed
+      at compile. WindowOk is False for a malformed window (never matches). }
+    WindowFrom: Integer;
+    WindowTo: Integer;
+    WindowOk: Boolean;
   end;
 
   TFirewallCompiledGroup = record
@@ -206,6 +221,9 @@ type
       no route condition must not pay it: this is the same gate FNeedsPeer is,
       for the same reason. }
     FNeedsRoute: Boolean;
+    { True when a rule carries fcTimeWindow: the link must read the clock. A
+      set without one must not pay a wall-clock call per request. }
+    FNeedsClock: Boolean;
     function GetCount: Integer;
   public
     { Compile ARules: sort by priority (ties by insertion order) and parse
@@ -217,6 +235,9 @@ type
       router which pattern matched. Read by the link; false for every rule set
       that does not name a route. }
     property NeedsRoute: Boolean read FNeedsRoute;
+    { True when a rule carries an fcTimeWindow condition, so the link must fill
+      TFirewallFacts.TimeOfDayMinutes. }
+    property NeedsClock: Boolean read FNeedsClock;
     { THE MATCH. No allocation, no sort. }
     function Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
       out ADecision: TFirewallDecision): Boolean;
@@ -581,6 +602,53 @@ begin
   Result := (APos > Length(APattern)) and (TPos > Length(AText));
 end;
 
+{ "HH:MM" to minutes since midnight. Used by both the compile-time window
+  parse and the readable reference matcher. }
+function TimeOfDayOk(const AText: string; out AMinutes: Integer): Boolean;
+var
+  H, M: Integer;
+begin
+  Result := False;
+  AMinutes := 0;
+  if (Length(AText) <> 5) or (AText[3] <> ':') then
+    Exit;
+  if not TryStrToInt(Copy(AText, 1, 2), H) then
+    Exit;
+  if not TryStrToInt(Copy(AText, 4, 2), M) then
+    Exit;
+  if (H < 0) or (H > 23) or (M < 0) or (M > 59) then
+    Exit;
+  AMinutes := H * 60 + M;
+  Result := True;
+end;
+{ THE WALL CLOCK, as minutes since midnight (0..1439). Read only when a rule
+  carries an fcTimeWindow condition, and only from the link — the engine itself
+  takes the value on the facts, so a test asserts a window with an injected
+  number and nothing has to mock a clock. }
+function FirewallLocalMinutesOfDay: Integer;
+var
+  T: TSystemTime;
+begin
+  GetLocalTime(T);
+  Result := Integer(T.Hour) * 60 + Integer(T.Minute);
+end;
+
+{ "name=value" against the bound route parameters. The readable definition —
+  the compiled set has an allocation-free twin (RouteParamMatchesNoAlloc) and
+  the differential test asserts the two agree. }
+function RouteParamMatches(const AParams: TStringArray;
+  const ANameValue: string): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if ANameValue = '' then
+    Exit;
+  for I := 0 to Length(AParams) - 1 do
+    if AParams[I] = ANameValue then
+      Exit(True);
+end;
+
 { "name=value" against a query string or a header array. }
 function NameValueMatches(const ANameValue, AQuery: string): Boolean;
 var
@@ -655,8 +723,7 @@ begin
     fcQueryParam:
       R := NameValueMatches(ACond.Value, AFacts.Query);
     fcRouteParam:
-      { route parameters are not on the facts yet — Phase 1's later bullet }
-      R := False;
+      R := RouteParamMatches(AFacts.RouteParams, ACond.Value);
     fcHeader:
       R := HeaderMatches(AFacts.Headers, ACond.Value);
     fcPrincipal:
@@ -915,6 +982,58 @@ begin
   Result := False;
 end;
 
+{ A route parameter, "name=value", against the bound params. The same scan as
+  the query one: a linear walk, no Split, no allocation. }
+function RouteParamMatchesNoAlloc(const AParams: TStringArray;
+  const AName, AValue: string): Boolean;
+var
+  I, Eq: Integer;
+begin
+  for I := 0 to Length(AParams) - 1 do
+  begin
+    Eq := Pos('=', AParams[I]);
+    if Eq = 0 then
+      Continue;
+    if (Eq - 1) = Length(AName) then
+      if CompareByte(AParams[I][1], AName[1], Length(AName)) = 0 then
+      begin
+        if AValue = '' then
+          Exit(True);
+        if (Length(AParams[I]) - Eq) = Length(AValue) then
+          if CompareByte(AParams[I][Eq + 1], AValue[1], Length(AValue)) = 0 then
+            Exit(True);
+      end;
+  end;
+  Result := False;
+end;
+
+{ A TIME WINDOW, "22:00-06:00", against a minute of the day. A window that
+  WRAPS midnight (start > end) is the common case for a night block, so it is
+  the half-open test `m >= A or m < B` rather than a plain range. A window that
+  does not wrap is `m >= A and m < B` — end-EXCLUSIVE, so "09:00-17:00" does not
+  include 17:00 exactly, which is what an operator writing a business-hours
+  block means. }
+function TimeWindowMatches(const AWindow: string; AMinutes: Integer): Boolean;
+var
+  Dash, A, B: Integer;
+begin
+  Result := False;
+  if AMinutes < 0 then
+    Exit;                     { no clock: never match, never guess }
+  Dash := Pos('-', AWindow);
+  if Dash = 0 then
+    Exit;
+  if not TimeOfDayOk(Copy(AWindow, 1, Dash - 1), A) then
+    Exit;
+  if not TimeOfDayOk(Copy(AWindow, Dash + 1, Length(AWindow) - Dash), B) then
+    Exit;
+  if A <= B then
+    Result := (AMinutes >= A) and (AMinutes < B)
+  else
+    { WRAPS MIDNIGHT: 22:00-06:00 covers 22:00..23:59 and 00:00..05:59. }
+    Result := (AMinutes >= A) or (AMinutes < B);
+end;
+
 { A query "a=1&b=2" against one name=value, scanned in place. }
 function QueryParamMatchesNoAlloc(const AQuery, AName, AValue: string): Boolean;
 var
@@ -953,6 +1072,7 @@ end;
 function CompileCondition(const ACond: TFirewallCondition): TFirewallCompiledCondition;
 var
   N, V: string;
+  Dash: Integer;
 begin
   Result := Default(TFirewallCompiledCondition);
   Result.Kind := ACond.Kind;
@@ -974,6 +1094,25 @@ begin
         SplitNameValue(ACond.Value, N, V);
         Result.Name := N;
         Result.Lower := V;
+      end;
+    fcRouteParam:
+      begin
+        { "name=value" against the bound params: the name as written, the value
+          compared exactly — a route param is an identifier, not a header. }
+        SplitNameValue(ACond.Value, N, V);
+        Result.Name := N;
+        Result.Lower := V;
+      end;
+    fcTimeWindow:
+      begin
+        { THE WINDOW IS PARSED AT COMPILE, like the CIDR: the match path then
+          needs two integer compares and no Copy. }
+        Dash := Pos('-', ACond.Value);
+        if (Dash > 0) and
+           TimeOfDayOk(Copy(ACond.Value, 1, Dash - 1), Result.WindowFrom) and
+           TimeOfDayOk(Copy(ACond.Value, Dash + 1, Length(ACond.Value) - Dash),
+             Result.WindowTo) then
+          Result.WindowOk := True;
       end;
     fcPeerCidr:
       Result.CidrOk := ParseCidr(ACond.Value, Result.CidrNet, Result.CidrMask);
@@ -1038,7 +1177,28 @@ begin
           R := True;
           Break;
         end;
-    fcRouteParam, fcTimeWindow, fcReputation:
+    fcRouteParam:
+      R := RouteParamMatchesNoAlloc(AFacts.RouteParams, ACond.Name,
+        ACond.Lower);
+    fcTimeWindow:
+      { THE WINDOW IS PRE-PARSED: two integer compares, no Copy, and a window
+        that wraps midnight is the half-open `>= from or < to`.
+
+        NO CLOCK MEANS NO MATCH: TimeOfDayMinutes < 0 is "unknown", and a rule
+        that can only be answered by a clock which is not there must not fire
+        — the same fail-closed shape a malformed window takes. Without this
+        guard a -1 minute is BELOW every WindowFrom, so a wrapping window
+        (`>= 1320 or < 360`) would MATCH a request that has no clock at all. }
+      if ACond.WindowOk and (AFacts.TimeOfDayMinutes >= 0) then
+      begin
+        if ACond.WindowFrom <= ACond.WindowTo then
+          R := (AFacts.TimeOfDayMinutes >= ACond.WindowFrom) and
+            (AFacts.TimeOfDayMinutes < ACond.WindowTo)
+        else
+          R := (AFacts.TimeOfDayMinutes >= ACond.WindowFrom) or
+            (AFacts.TimeOfDayMinutes < ACond.WindowTo);
+      end;
+    fcReputation:
       R := False;
   end;
   if ACond.Negate then
@@ -1114,6 +1274,7 @@ begin
   { COMPILE EVERY CONDITION ONCE. }
   FNeedsPeer := False;
   FNeedsRoute := False;
+  FNeedsClock := False;
   SetLength(FRules, Length(ARules));
   for I := 0 to Length(Order) - 1 do
   begin
@@ -1136,6 +1297,11 @@ begin
           FNeedsPeer := True;
         if R.Groups[G].Conditions[C].Kind = fcRoute then
           FNeedsRoute := True;
+        { A ROUTE PARAM also needs the router match: the params come from it. }
+        if R.Groups[G].Conditions[C].Kind = fcRouteParam then
+          FNeedsRoute := True;
+        if R.Groups[G].Conditions[C].Kind = fcTimeWindow then
+          FNeedsClock := True;
       end;
     end;
     FRules[I] := R;
@@ -1566,24 +1732,6 @@ end;
 
 { "name=value" for a header or a query parameter, and a "HH:MM-HH:MM" window —
   the two patterns a rule's value can be malformed in. }
-function TimeOfDayOk(const AText: string; out AMinutes: Integer): Boolean;
-var
-  H, M: Integer;
-begin
-  Result := False;
-  AMinutes := 0;
-  if (Length(AText) <> 5) or (AText[3] <> ':') then
-    Exit;
-  if not TryStrToInt(Copy(AText, 1, 2), H) then
-    Exit;
-  if not TryStrToInt(Copy(AText, 4, 2), M) then
-    Exit;
-  if (H < 0) or (H > 23) or (M < 0) or (M > 59) then
-    Exit;
-  AMinutes := H * 60 + M;
-  Result := True;
-end;
-
 function TimeWindowOk(const AWindow: string): Boolean;
 var
   Dash, A, B: Integer;
@@ -2183,6 +2331,7 @@ procedure TFirewall.BuildFacts(const ARequest: TRequest; ASlot: Integer;
 var
   I: Integer;
   HostText: string;
+  M: TRouteMatch;
 begin
   AFacts := Default(TFirewallFacts);
   { THE PARSER DOES NOT PERCENT-DECODE, so Path and RawPath are the same text
@@ -2205,9 +2354,25 @@ begin
     but no method did, exactly as TRouteMatch reports it. A rule keyed on a
     route must not fire for a request the router will reject anyway. }
   AFacts.RouteId := '';
+  SetLength(AFacts.RouteParams, 0);
   if (FRouter <> nil) and (FRules <> nil) and FRules.NeedsRoute then
-    AFacts.RouteId := SliceText(FRouter.Match(ARequest.Path,
-      ARequest.Verb).Pattern);
+  begin
+    { ONE MATCH, TWO FACTS: the pattern AND the bound params come out of the
+      same TRouteMatch, so a route-param rule does not pay a second one. }
+    M := FRouter.Match(ARequest.Path, ARequest.Verb);
+    AFacts.RouteId := SliceText(M.Pattern);
+    SetLength(AFacts.RouteParams, M.Params.Count);
+    for I := 0 to M.Params.Count - 1 do
+      AFacts.RouteParams[I] := SliceText(M.Params.Items[I].Name) + '=' +
+        SliceText(M.Params.Items[I].Value);
+  end;
+  { THE CLOCK, for fcTimeWindow. -1 is "unknown" and a window then never
+    matches: a rule that can only be answered by a clock must not guess one.
+    Read ONLY when a rule carries a window — a wall-clock call per request for
+    a rule set that has none would be a tax with no purpose. }
+  AFacts.TimeOfDayMinutes := -1;
+  if (FRules <> nil) and FRules.NeedsClock then
+    AFacts.TimeOfDayMinutes := FirewallLocalMinutesOfDay;
   SetLength(AFacts.Headers, ARequest.HeaderCount);
   for I := 0 to ARequest.HeaderCount - 1 do
     AFacts.Headers[I] := SliceText(ARequest.Headers[I].Name) + ': ' +
