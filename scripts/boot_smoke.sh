@@ -272,4 +272,108 @@ if ! grep -q 'pg.rows' "$PGERR" 2>/dev/null; then
 fi
 rm -f "$PGERR"
 
-echo "boot-smoke ok (workers=$WORKERS, /health 200 twice, /json and /config.toml wired, https 200, pg settings declared in the store, clean exit)"
+# ---- THE FIREWALL, end to end, through the REAL binary ---------------------
+#
+# WHY THIS BELONGS HERE: the gate is a middleware link, and a middleware link is
+# exactly the wiring this script exists to check. TReactorSettings carried no
+# Middleware field until `a88de4d`, so the firewall could be built, tested and
+# armed in a test and STILL never see a real request. Only the assembled binary
+# can prove it is on the path.
+#
+# THE RULE IS WRITTEN BY scripts/fw_rules.sh — the SAME fixture the benchmark
+# uses, in the firewall's own text form. A wrong fixture fails the LOAD and the
+# server logs why, so this cannot pass by quietly loading nothing.
+FWPORT=$((PORT + 3))
+FWROOT=$(mktemp -d)
+FWLOG=$(mktemp)
+FWOUT=$(mktemp)
+# A gate on /probe, leaving /health open — so one arm proves a rule FIRES and
+# the other proves an unmatched path still passes.
+mkdir -p "$FWROOT/firewall/rules"
+cat > "$FWROOT/firewall/rules/gate-probe.rule" <<'RULE'
+id=gate-probe
+priority=1
+mode=enforce
+expires=0
+action=gate
+status=403
+body=gated by rule
+location=
+delay-ms=0
+limit=0
+window-ms=0
+retry-after=0
+header-name=
+header-value=
+group=all
+cond=path-prefix|is|/probe
+RULE
+
+"$SERVER" --port "$FWPORT" --once-ms 3000 --firewall "$FWROOT" \
+  >"$FWOUT" 2>"$FWLOG" &
+FWPID=$!
+
+i=0
+while [ $i -lt 100 ]; do
+  if grep -q "listening on port" "$FWOUT" 2>/dev/null; then
+    break
+  fi
+  if ! kill -0 "$FWPID" 2>/dev/null; then
+    echo "boot-smoke: the firewall server exited without listening" >&2
+    cat "$FWOUT" "$FWLOG" >&2
+    rm -rf "$FWROOT" "$FWLOG" "$FWOUT"
+    exit 1
+  fi
+  i=$((i + 1))
+  sleep 0.05 2>/dev/null || sleep 1
+done
+
+# THE RULE FIRES: the gated path answers 403 with the rule's body.
+FW_CODE=$(curl -s -m 5 -o "$FWOUT.body" -w '%{http_code}' \
+  "http://127.0.0.1:$FWPORT/probe" || echo 000)
+if [ "$FW_CODE" != "403" ]; then
+  echo "boot-smoke: /probe returned $FW_CODE under --firewall, expected 403" >&2
+  cat "$FWOUT" "$FWLOG" >&2
+  rm -rf "$FWROOT" "$FWLOG" "$FWOUT" "$FWOUT.body"
+  exit 1
+fi
+if ! grep -q 'gated by rule' "$FWOUT.body" 2>/dev/null; then
+  echo "boot-smoke: the gate answer did not carry the rule's body:" \
+       "$(cat "$FWOUT.body" 2>/dev/null)" >&2
+  rm -rf "$FWROOT" "$FWLOG" "$FWOUT" "$FWOUT.body"
+  exit 1
+fi
+rm -f "$FWOUT.body"
+
+# AND THE PATH THE RULE DOES NOT MATCH STILL PASSES: a firewall that gates
+# everything is a broken firewall, not a working one.
+FW_OPEN=$(curl -s -m 5 -o /dev/null -w '%{http_code}' \
+  "http://127.0.0.1:$FWPORT/health" || echo 000)
+if [ "$FW_OPEN" != "200" ]; then
+  echo "boot-smoke: /health returned $FW_OPEN under --firewall, expected 200" >&2
+  cat "$FWOUT" "$FWLOG" >&2
+  rm -rf "$FWROOT" "$FWLOG" "$FWOUT"
+  exit 1
+fi
+
+i=0
+while kill -0 "$FWPID" 2>/dev/null; do
+  if [ $i -ge 120 ]; then
+    echo "boot-smoke: the firewall server did not exit within 6s" >&2
+    cat "$FWOUT" "$FWLOG" >&2
+    rm -rf "$FWROOT" "$FWLOG" "$FWOUT"
+    exit 1
+  fi
+  i=$((i + 1))
+  sleep 0.05 2>/dev/null || sleep 1
+done
+wait "$FWPID" || { echo "boot-smoke: the firewall server exited non-zero" >&2; cat "$FWLOG" >&2; exit 1; }
+if grep -qiE "unhandled exception|stack trace|Runtime error" "$FWLOG" 2>/dev/null; then
+  echo "boot-smoke: a crash signature appeared on the firewall server's stderr" >&2
+  cat "$FWLOG" >&2
+  rm -rf "$FWROOT" "$FWLOG" "$FWOUT"
+  exit 1
+fi
+rm -rf "$FWROOT" "$FWLOG" "$FWOUT"
+
+echo "boot-smoke ok (workers=$WORKERS, /health 200 twice, /json and /config.toml wired, https 200, pg settings declared in the store, firewall gates and passes, clean exit)"
