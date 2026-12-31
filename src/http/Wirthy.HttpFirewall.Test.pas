@@ -121,6 +121,9 @@ type
       const AConds: array of TFirewallCondition): TFirewallGroup;
     function Rule(const AId: string; APriority: Integer;
       const AGroups: array of TFirewallGroup): TFirewallRule;
+    { A condition value that MATCHES the fixture request, for whichever kind —
+      used by NeedsFactGatesCoverEveryKind to prove each kind fires. }
+    function ValueFor(AKind: TFirewallConditionKind): string;
     { ---- the HTTP fixture ---- }
     { Build a request whose slices point at fixture-owned, stable memory. }
     function BuildRequest(const AVerb, ATarget: string;
@@ -187,6 +190,12 @@ type
     { The router match is a SECOND match (the link is outermost), so a rule set
       with no `route` condition must not pay it. }
     procedure TheRouteMatchIsNotPaidWithoutARouteCondition;
+    { EVERY CONDITION KIND MUST HAVE A FACT GATE. A kind listed nowhere reads
+      '' and the rule silently stops matching — so this walks the enum: each
+      kind either fires through the link (its fact was filled) or, for the two
+      the link cannot answer, is expected NOT to. The guard is a new kind
+      added to the enum without a gate. }
+    procedure NeedsFactGatesCoverEveryKind;
     { A ROUTE PARAM condition ("id=42") against the params the match bound. }
     procedure ARouteParamConditionMatchesTheBoundParam;
     { A TIME WINDOW ("22:00-06:00") against a minute of the day: a window that
@@ -493,6 +502,26 @@ begin
   Inc(FLoggedCount);
   FLogged := FLogged + ADecision.RuleId + ',' +
     FirewallActionKindName(ADecision.Action) + ';';
+end;
+
+function TFirewallEngineTest.ValueFor(AKind: TFirewallConditionKind): string;
+begin
+  case AKind of
+    fcPeer: Result := '203.0.113.7';
+    fcPeerCidr: Result := '203.0.113.0/24';
+    fcHost: Result := 'api.example.com';
+    fcMethod: Result := 'GET';
+    fcPathPrefix: Result := '/api';
+    fcPathGlob: Result := '/api/*/42';
+    fcRoute: Result := '/api/users/:id';
+    fcQueryParam: Result := 'page=2';
+    fcRouteParam: Result := 'id=42';
+    fcHeader: Result := 'Accept=*/*';
+    fcPrincipal: Result := 'user-42';
+    fcScope: Result := 'read';
+    fcTimeWindow: Result := '00:00-23:59';
+    fcReputation: Result := '10';
+  end;
 end;
 
 function TFirewallEngineTest.Cond(AKind: TFirewallConditionKind;
@@ -2001,6 +2030,92 @@ begin
 end;
 
 { ---- the route-param and time-window conditions ---- }
+
+procedure TFirewallEngineTest.NeedsFactGatesCoverEveryKind;
+var
+  Store: IStorage;
+  R: TRouter;
+  FW: TFirewall;
+  Err: string;
+  K: TFirewallConditionKind;
+  Cond0: TFirewallCondition;
+  RL: TFirewallRule;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Fired: Boolean;
+  Kinds: TStringArray;
+  Rep: TFakeReputation;
+begin
+  { EVERY CONDITION KIND THE LINK CAN ANSWER MUST ACTUALLY ANSWER. The fact
+    gates in BuildFacts fill a fact only when a rule reads it, and a kind left
+    off that list reads '' and its rule silently stops matching — no error,
+    no warning, just a rule that never fires. This walks the enum. }
+  Kinds := ['peer', 'peer-cidr', 'host', 'method', 'path-prefix', 'path-glob',
+    'route', 'query-param', 'route-param', 'header', 'principal', 'scope',
+    'time-window', 'reputation'];
+  Store := LocalStorage(MakeRoot);
+  R := TRouter.Create;
+  try
+    R.Get('/api/users/:id', Terminal);
+    R.Compile;
+    for K := Low(TFirewallConditionKind) to High(TFirewallConditionKind) do
+    begin
+      { fcPrincipal and fcScope have no input in this fixture (Wirthy.Auth does
+        not exist) — assert they do NOT fire rather than pretending. }
+      FW := TFirewall.Create(R, Store);
+      try
+        FW.Clock := ClockMs;
+        FW.PeerLookup := PeerAt;
+        C := Ctx;
+        C.Slot := 5;
+        FPeerSlot := 5;
+        FPeerAddr := '203.0.113.7';
+        { THE TARGET CARRIES A QUERY: fcQueryParam reads the query string, so a
+          request without one cannot exercise that kind. BuildRequest splits at
+          the '?', so the path stays /api/users/42. }
+        Req := BuildRequest('GET', '/api/users/42?page=2',
+          ['Host: api.example.com', 'Accept: */*']);
+        { the facts this fixture can supply }
+        FW.AllowList := nil;
+        { fcReputation reads a score from the app's provider. A FRESH provider
+          per iteration: FW holds an interface reference and FW.Free releases
+          it, so one object reused across iterations would be a use-after-free. }
+        Rep := TFakeReputation.Create;
+        Rep.Peer := '203.0.113.7';
+        Rep.Value := 60;
+        Rep.Known := True;
+        FW.Reputation := Rep;
+        Cond0 := Cond(K, ValueFor(K));
+        RL := Rule('k', 1, [Group(gmAll, [Cond0])]);
+        RL.Action.Kind := faGate;
+        RL.Action.Status := 403;
+        AssertTrue('rule stored for ' + Kinds[Ord(K)], FW.AddRule(RL, Err));
+        Call := FW.AsMiddleware;
+        { A FRESH RESPONSE PER ITERATION. FResp is the fixture's one record
+          and its status survives a call that wrote nothing, so reading
+          FResp.Status read the PREVIOUS kind's 403 — which is how
+          fcPrincipal appeared to fire. FHandlerRan is the unambiguous
+          signal: the handler runs iff no rule fired. }
+        FResp.ReleaseBody;
+        FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, 200);
+        FHandlerRan := False;
+        Call(Req, FResp, C, Terminal);
+        Fired := not FHandlerRan;
+        case K of
+          fcPrincipal, fcScope:
+            AssertFalse('kind ' + Kinds[Ord(K)] + ' has no fact yet', Fired);
+        else
+          AssertTrue('kind ' + Kinds[Ord(K)] + ' fires through the link', Fired);
+        end;
+      finally
+        FW.Free;
+      end;
+    end;
+  finally
+    R.Free;
+  end;
+end;
 
 procedure TFirewallEngineTest.ARouteParamConditionMatchesTheBoundParam;
 var

@@ -241,6 +241,21 @@ type
       a score. A provider call per request for a rule set that has none would
       be a tax with no purpose. }
     FNeedsReputation: Boolean;
+    { THE FACTS A RULE SET ACTUALLY READS. Measured: the HTTP `scan` arm cost
+      -13.3% of /health while the 10-rule walk itself is 117 ns (1%), so the
+      money is in BuildFacts — a SliceText per fact, a Trim+LowerCase for the
+      host, and a SliceText plus a concat PER HEADER. A rule set that never
+      looks at a header must not build an array of them.
+
+      The gate is per FACT, and every condition kind must be listed here when
+      it starts reading one — a fact left out reads '' and a rule silently
+      stops matching, which is why NeedsFactGatesCoverEveryKind asserts the
+      list against the enum. }
+    FNeedsPath: Boolean;        { fcPathPrefix, fcPathGlob }
+    FNeedsQuery: Boolean;       { fcQueryParam }
+    FNeedsHost: Boolean;        { fcHost }
+    FNeedsHeaders: Boolean;     { fcHeader }
+    FNeedsPeerFact: Boolean;    { fcPeer, fcPeerCidr (the STRING, not the parse) }
     function GetCount: Integer;
   public
     { Compile ARules: sort by priority (ties by insertion order) and parse
@@ -258,6 +273,12 @@ type
     { True when a rule carries an fcReputation condition, so the link must ask
       the provider for a score. }
     property NeedsReputation: Boolean read FNeedsReputation;
+    { Which FACTS the set reads, so BuildFacts fills only those. }
+    property NeedsPath: Boolean read FNeedsPath;
+    property NeedsQuery: Boolean read FNeedsQuery;
+    property NeedsHost: Boolean read FNeedsHost;
+    property NeedsHeaders: Boolean read FNeedsHeaders;
+    property NeedsPeerFact: Boolean read FNeedsPeerFact;
     { THE MATCH. No allocation, no sort. }
     function Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
       out ADecision: TFirewallDecision): Boolean;
@@ -1371,6 +1392,11 @@ begin
   FNeedsRoute := False;
   FNeedsClock := False;
   FNeedsReputation := False;
+  FNeedsPath := False;
+  FNeedsQuery := False;
+  FNeedsHost := False;
+  FNeedsHeaders := False;
+  FNeedsPeerFact := False;
   SetLength(FRules, Length(ARules));
   for I := 0 to Length(Order) - 1 do
   begin
@@ -1380,6 +1406,14 @@ begin
     R.Action := X.Action;
     R.Mode := X.Mode;
     R.ExpiresAtMs := X.ExpiresAtMs;
+    { A RATE-LIMIT ACTION READS THE COUNTER KEY: the peer, or the path when
+      there is no peer. Gated on the action as well as the condition kinds —
+      an action that fires with an unfilled fact would key every request on ''. }
+    if X.Action.Kind = faRateLimit then
+    begin
+      FNeedsPeerFact := True;
+      FNeedsPath := True;
+    end;
     SetLength(R.Groups, Length(X.Groups));
     for G := 0 to Length(X.Groups) - 1 do
     begin
@@ -1400,6 +1434,16 @@ begin
           FNeedsClock := True;
         if R.Groups[G].Conditions[C].Kind = fcReputation then
           FNeedsReputation := True;
+        { WHICH FACT each kind reads — see the gate comment on the fields. }
+        case R.Groups[G].Conditions[C].Kind of
+          fcPathPrefix, fcPathGlob: FNeedsPath := True;
+          fcQueryParam: FNeedsQuery := True;
+          fcHost: FNeedsHost := True;
+          fcHeader: FNeedsHeaders := True;
+          fcPeer, fcPeerCidr: FNeedsPeerFact := True;
+        else
+          ;
+        end;
       end;
     end;
     FRules[I] := R;
@@ -2502,16 +2546,38 @@ var
   M: TRouteMatch;
 begin
   AFacts := Default(TFirewallFacts);
-  { THE PARSER DOES NOT PERCENT-DECODE, so Path and RawPath are the same text
-    today. Both are filled because a rule may match either and the day the
-    parser starts decoding is not the day to change the engine's contract. }
-  AFacts.Path := SliceText(ARequest.Path);
-  AFacts.RawPath := AFacts.Path;
+  { EACH FACT IS BUILT ONLY WHEN A RULE READS IT. Measured: the HTTP `scan` arm
+    cost -13.3% of /health while the 10-rule walk is 117 ns (1%), so the money
+    is HERE — a SliceText per fact, a Trim+LowerCase for the host, and a
+    SliceText plus a concat PER HEADER. The gates are on the rule set
+    (NeedsPath / NeedsQuery / ...), set at compile from the condition kinds.
+
+    A gated-off fact is '' / empty, which is what it would have been for a
+    request that carried none — no condition can match on it, and none asks. }
+  { THE ALLOW LIST READS THE PATH TOO (decision 19) and it is firewall state,
+    not a rule: a group-less kill switch carries no path condition, so
+    NeedsPath would be false while the gate still has to ask whether the path
+    is exempt. An allow-listed path must still be reachable. }
+  if (FRules = nil) or FRules.NeedsPath or (Length(FAllowList) > 0) then
+  begin
+    { THE PARSER DOES NOT PERCENT-DECODE, so Path and RawPath are the same text
+      today. Both are filled because a rule may match either and the day the
+      parser starts decoding is not the day to change the engine's contract. }
+    AFacts.Path := SliceText(ARequest.Path);
+    AFacts.RawPath := AFacts.Path;
+  end;
   AFacts.Method := VerbName(ARequest.Verb);
-  AFacts.Query := SliceText(ARequest.QueryString);
-  HostText := SliceText(RequestHeader(ARequest, 'Host'));
-  AFacts.Host := FirewallNormalizeHost(HostText);
-  AFacts.Peer := ClientOf(ARequest, ASlot);
+  if (FRules = nil) or FRules.NeedsQuery then
+    AFacts.Query := SliceText(ARequest.QueryString);
+  if (FRules <> nil) and FRules.NeedsHost then
+  begin
+    HostText := SliceText(RequestHeader(ARequest, 'Host'));
+    AFacts.Host := FirewallNormalizeHost(HostText);
+  end;
+  { THE PEER IS ALSO THE REPUTATION KEY, so a reputation rule needs the string
+    even when no peer condition exists. }
+  if (FRules = nil) or FRules.NeedsPeerFact or FRules.NeedsReputation then
+    AFacts.Peer := ClientOf(ARequest, ASlot);
   { THE MATCHED ROUTE PATTERN, from the app's router. The LINK is outermost, so
     the router has not run yet when the facts are built — this is a second
     TRouter.Match (104 ns, flat to 10k routes) and it is paid ONLY when a rule
@@ -2550,10 +2616,13 @@ begin
   if (FRules <> nil) and FRules.NeedsReputation and Assigned(FReputation) then
     AFacts.ReputationKnown := FReputation.Score(AFacts.Peer,
       AFacts.ReputationScore);
-  SetLength(AFacts.Headers, ARequest.HeaderCount);
-  for I := 0 to ARequest.HeaderCount - 1 do
-    AFacts.Headers[I] := SliceText(ARequest.Headers[I].Name) + ': ' +
-      SliceText(ARequest.Headers[I].Value);
+  if (FRules <> nil) and FRules.NeedsHeaders then
+  begin
+    SetLength(AFacts.Headers, ARequest.HeaderCount);
+    for I := 0 to ARequest.HeaderCount - 1 do
+      AFacts.Headers[I] := SliceText(ARequest.Headers[I].Name) + ': ' +
+        SliceText(ARequest.Headers[I].Value);
+  end;
 end;
 
 { WHO THE CLIENT IS (decision 3). The socket peer first; X-Forwarded-For is
