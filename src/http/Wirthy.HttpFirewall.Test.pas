@@ -1817,6 +1817,22 @@ begin
         FW.AddRule(Rule('by-route', 2,
           [Group(gmAll, [Cond(fcRoute, '/users/:id')])]), Err));
       AssertTrue('and then it does', FW.Rules.NeedsRoute);
+
+      { THE OTHER TWO GATES, the same claim for the clock and the provider:
+        a rule set must not pay a fact no rule asks for. }
+      AssertFalse('a set with no window does not read the clock',
+        FW.Rules.NeedsClock);
+      AssertTrue('a window rule is stored',
+        FW.AddRule(Rule('by-window', 3,
+          [Group(gmAll, [Cond(fcTimeWindow, '22:00-06:00')])]), Err));
+      AssertTrue('and then it does', FW.Rules.NeedsClock);
+
+      AssertFalse('a set with no reputation rule does not ask the provider',
+        FW.Rules.NeedsReputation);
+      AssertTrue('a reputation rule is stored',
+        FW.AddRule(Rule('by-rep', 4,
+          [Group(gmAll, [Cond(fcReputation, '50')])]), Err));
+      AssertTrue('and then it does', FW.Rules.NeedsReputation);
     finally
       FW.Free;
     end;
