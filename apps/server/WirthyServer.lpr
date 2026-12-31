@@ -13,11 +13,12 @@ program WirthyServer;
 {$mode delphi}{$H+}
 
 uses
-  {$ifdef unix}cthreads, cwstring, BaseUnix,{$endif}
+  {$ifdef unix}cthreads, cwstring, BaseUnix, sockets,{$endif}
   SysUtils, Classes, Wirthy.Version, Wirthy.Slice, Wirthy.HttpTypes, Wirthy.HttpParser,
   Wirthy.NetMultiplexer, Wirthy.ServerHttpReactor, Wirthy.ServerCluster, Wirthy.ClusterSupervisor,
   Wirthy.WorkPool, Wirthy.HttpResponse,
-  Wirthy.HttpLifecycle, Wirthy.HttpRouter, Wirthy.HttpContext, Wirthy.ContainerRegistry, Wirthy.NetTls,
+  Wirthy.HttpLifecycle, Wirthy.HttpRouter, Wirthy.HttpContext, Wirthy.HttpMiddleware,
+  Wirthy.HttpFirewall, Wirthy.Storage, Wirthy.ContainerRegistry, Wirthy.NetTls,
   Wirthy.HttpProtocol, Wirthy.HttpOutboundExchange, Wirthy.NetOutbound, Wirthy.NetProtocol,
   Wirthy.NetWebSocket, Wirthy.NetWebSocketFrame,
   Wirthy.HttpWebSocketUpgrade, Wirthy.ServerSettings, Wirthy.ConfigStore, Wirthy.LogCore, Wirthy.LogFacade,
@@ -175,6 +176,19 @@ type
     { THE REACTOR, so a route can answer a parked slot (ResolveParked) and post
       a producer's result back (Post). Set at boot by AttachReactor. }
     FReactor: TReactor;
+    { THE FIREWALL (--firewall DIR). Nil when the flag is absent, which is the
+      whole cost of not using it: one Assigned test at boot. It is built HERE
+      because the gate is an app concern — src/http may not know a reactor
+      exists, so the app is the one that supplies the chain, the turn hook and
+      the peer table. }
+    FFirewall: TFirewall;
+    { THE CHAIN the firewall's link is added to. Built at boot when a firewall
+      is armed — nil keeps the direct dispatch path, which is the fast one. }
+    FChain: TMiddlewareChain;
+    { THE RATE COUNTER the firewall's rate-limit rules share (decision 10). Held
+      so the app owns it: the counter is a TCacheStore, and the store must
+      outlive every rule that counts into it. }
+    FFirewallRate: IFirewallRateCounter;
     { How long the /cached-slow producer takes: real work, not a sleep - a file
       read plus a byte scan through DeriveFromFile. 0 means the configured file
       is not used and the producer is a fixed-size scan. }
@@ -314,9 +328,6 @@ type
       parked slot is resumed here and answers from the store like any reader. }
     procedure OnFillWake(ASlot: Integer; AOutcome: TCacheFillOutcome;
       const AKey: TSlice);
-    { THE PER-TURN SWEEP: expire overdue fills. Called from the reactor's OnTurn,
-      the same contract as the cache's TTL sweep. }
-    procedure OnFillTurn;
     { THE CLOSE HOOK: a connection went away, so its waiter is dropped. }
     procedure OnConnClosed(ASlot: Integer);
     { TAKE THE REACTOR and wire the gate to it. Called at boot on each worker. }
@@ -324,6 +335,17 @@ type
     { THE CLUSTER'S HOOK FORM: TReactorConfigure is `of object`, so this is what
       each worker uses to hand its own reactor to the app after the fork. }
     procedure AttachWorkerReactor(AReactor: TReactor);
+    { ---- THE FIREWALL (--firewall DIR) ---- }
+    { Build the gate over the store rooted at ADir. Called at boot, on the
+      worker that will use it: a TFirewall is per-worker state (the compiled
+      rule set), and the store is the only thing shared. }
+    procedure BuildFirewall(const ADir: string);
+    { THE PEER TABLE (decision 2): the socket peer for a slot, asked of the
+      kernel by fd. Bounded, no table to free, and '' when the slot is free —
+      an unknown peer must not match a rule written about somebody else. }
+    function FirewallPeer(ASlot: Integer; out APeer: string): Boolean;
+    { THE PER-TURN HOOK: the fill sweep AND the firewall's version poll. }
+    procedure OnTurn;
     { Run one producer OFF the reactor thread and report the result back through
       Post, which is the only cross-thread hand-off that may touch the loop. }
     procedure RunProducer(const AKey: string; ASlot: Integer);
@@ -534,6 +556,9 @@ begin
   SetLength(FPgClients, 0);
   FreeAndNil(FPgPool);
   FreeAndNil(FContainer);
+  { THE FIREWALL BEFORE THE ROUTER: the firewall holds a reference to it. }
+  FreeAndNil(FFirewall);
+  FreeAndNil(FChain);
   FreeAndNil(FRouter);
   inherited;
 end;
@@ -854,11 +879,16 @@ begin
     FReactor.ResolveParked(ASlot, 500, 'fill failed'#10);
 end;
 
-procedure TDemoApp.OnFillTurn;
+procedure TDemoApp.OnTurn;
 begin
   { THE PER-TURN SWEEP, the cache's TTL-sweep contract: a fill whose leader
     died must not hold its waiters for ever. }
   FFill.Expire;
+  { THE FIREWALL'S VERSION POLL (decision 11): one store read per PollMs, and
+    nothing at all when no firewall is armed. OnTurn never returns False — a
+    reload failure keeps the last good rule set. }
+  if FFirewall <> nil then
+    FFirewall.OnTurn;
 end;
 
 procedure TDemoApp.OnConnClosed(ASlot: Integer);
@@ -872,7 +902,7 @@ procedure TDemoApp.AttachReactor(AReactor: TReactor);
 begin
   FReactor := AReactor;
   { THE GATE'S TWO HOUSEKEEPING HOOKS: the turn sweep and the close. }
-  AReactor.OnTurn := OnFillTurn;
+  AReactor.OnTurn := OnTurn;
   AReactor.OnConnClosed := OnConnClosed;
   { THE PRODUCER'S POOL, created on the worker that will use it. }
   if FProducer = nil then
@@ -1087,6 +1117,68 @@ begin
   Result.ConnectTimeoutMs := 2000;
   Result.QueryTimeoutMs := 5000;
   Result.UseTls := False;
+end;
+
+{ ---- THE FIREWALL (--firewall DIR) ---- }
+
+procedure TDemoApp.BuildFirewall(const ADir: string);
+var
+  Root: TStorageRoot;
+  Store: IStorage;
+  Rate: TFirewallCacheRateCounter;
+begin
+  { ONE FIREWALL PER WORKER. The compiled rule set is per-process state; the
+    store is the only thing shared, and it is the authority (decision 14). }
+  if (ADir = '') or (FFirewall <> nil) then
+    Exit;
+  Root := Default(TStorageRoot);
+  Root.Path := ADir;
+  Store := LocalStorage(Root);
+  Rate := TFirewallCacheRateCounter.Create;
+  FFirewallRate := Rate;
+  FFirewall := TFirewall.Create(FRouter, Store, FFirewallRate);
+  { THE APP'S TWO HALVES OF THE CONTRACT: who the peer is (decision 2) and how
+    a delay resumes (decision 9). Both are the app's because src/http may not
+    know a reactor exists. }
+  FFirewall.PeerLookup := FirewallPeer;
+  { THE CHAIN, AND THE LINK REGISTERED FIRST: a firewall is the outermost link,
+    so a request is gated before anything else runs. }
+  FChain := TMiddlewareChain.Create;
+  FChain.Add(FFirewall.AsMiddleware);
+end;
+
+function TDemoApp.FirewallPeer(ASlot: Integer; out APeer: string): Boolean;
+var
+  P: PConnection;
+  Addr: TInetSockAddr;
+  Len: TSockLen;
+begin
+  { THE SOCKET PEER, ASKED OF THE KERNEL. The core discards fpAccept's sockaddr,
+    so the fd is the only handle - and TReactor.Conn is the one accessor that
+    reaches it (src/http cannot: it may not know a core exists).
+
+    A FREE SLOT HAS Fd = -1, and fpGetPeerName on it fails, so an unknown slot
+    answers False and no peer condition can match an empty address. That is the
+    right way round: an unknown peer is not a licence to match a rule written
+    about somebody else. }
+  APeer := '';
+  if (FReactor = nil) or (ASlot < 0) then
+    Exit(False);
+  P := FReactor.Conn(ASlot);
+  if (P = nil) or (P^.Fd < 0) then
+    Exit(False);
+  {$ifdef unix}
+  FillChar(Addr, SizeOf(Addr), 0);
+  Len := SizeOf(Addr);
+  if fpGetPeerName(P^.Fd, @Addr, @Len) <> 0 then
+    Exit(False);
+  if Addr.sin_family <> AF_INET then
+    Exit(False);
+  APeer := NetAddrToStr(Addr.sin_addr);
+  Result := APeer <> '';
+  {$else}
+  Result := False;
+  {$endif}
 end;
 
 procedure TDemoApp.BuildPgPool;
@@ -2015,6 +2107,11 @@ begin
     Result.OnStage := AApp.OnStage;
   if not ANoRouter then
     Result.Router := AApp.Router;
+  { --firewall DIR: the chain the app built at boot. Nil keeps the direct
+    dispatch path, which is the fast one, so the demo stays as fast as it was
+    unless the operator says otherwise. }
+  if AApp.FChain <> nil then
+    Result.Middleware := AApp.FChain;
   { --ws is what puts the server on the protocol path. Nil here means the
     reactor keeps its built-in byte path, which is the fast one - so the demo
     stays as fast as it was unless the operator asks for WebSocket. }
@@ -2117,6 +2214,10 @@ var
   WsMode: Boolean;
   { --proxy URL, applied after App exists for the same reason WsMode is. }
   ProxyTo: string;
+  { --firewall DIR: the rules live in this directory (an IStorage root), and the
+    gate is armed as the outermost middleware link. Empty means no firewall,
+    which is the fast path: no chain, no link, one Assigned test per turn. }
+  FirewallDir: string;
   NoObserver: Boolean;
   { Measurement flag: wire a container to measure what request scopes cost. The
     demo wires one by default so the DI path is what gets benchmarked. }
@@ -2290,6 +2391,12 @@ begin
       WriteLn('                     across them. "auto" = online CPU count.');
       WriteLn('                     Default 1 (no supervisor, no fork).');
       WriteLn('');
+      WriteLn('  --firewall DIR     arm the request gate (Firewall v1). DIR is');
+      WriteLn('                     the IStorage root the rules live in, one file');
+      WriteLn('                     per rule; the link runs outermost, before any');
+      WriteLn('                     handler, and a rule added at runtime is');
+      WriteLn('                     obeyed within PollMs.');
+      WriteLn('');
       WriteLn('  --ws               serve an echo endpoint at /ws (RFC 6455).');
       WriteLn('                     Implies the protocol seam, which allocates one');
       WriteLn('                     THttpProtocol per connection, so every route');
@@ -2400,6 +2507,11 @@ begin
     begin
       Inc(I);
       ProxyTo := ParamStr(I);
+    end
+    else if (Arg = '--firewall') and (I < ParamCount) then
+    begin
+      Inc(I);
+      FirewallDir := ParamStr(I);
     end
     else if Arg = '--ws' then
     begin
@@ -2570,6 +2682,12 @@ begin
   App.PgTtlMs := PgTtlMs;
   App.WsEnabled := WsMode;
   App.ProxyTo := ProxyTo;
+  { BUILD THE FIREWALL BEFORE BuildSettings, because the settings record is
+    what carries the chain to the reactor: a chain built after it would be a
+    gate nobody switched on. Built in the parent, so every worker inherits the
+    compiled set and then POLLS for changes (decision 11) - which is exactly
+    how a rule added at runtime reaches a worker. }
+  App.BuildFirewall(FirewallDir);
   try
     { Built ONCE, before the branch. Both paths consume this same value, which is
       what makes "the cluster path applies everything the single path does" a
