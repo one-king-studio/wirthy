@@ -106,6 +106,10 @@ type
     StreamFixedLeft: Int64;
     { The slot a route that set Await was served on, so a test can resolve it. }
     AwaitSlot: Integer;
+    { The slot the LAST request was served on, whichever action answered. A
+      test that closes a live slot has to name it, and the slot the reactor
+      assigned is only visible from inside the handler. }
+    ServedSlot: Integer;
     function Handle(const ARequest: TRequest;
       out AStatus: Word; out ABody: string): Boolean;
     function Offload(const ARequest: TRequest; out APath: string;
@@ -136,6 +140,11 @@ type
       dispatcher served it on, which is what the test resolves later. }
     function RouteAwait(const ARequest: TRequest;
       var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+    { Answers 200 and records which slot it was served on. Used by the
+      CloseSlot test: the slot a request arrived on is the only thing the
+      reactor's close needs, and it is not visible from outside. }
+    function RouteSlot(const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
   end;
 
   { Answers a parked slot ON THE REACTOR THREAD, through Post - which is exactly
@@ -146,6 +155,16 @@ type
     Slot: Integer;
     Status: Word;
     Body: string;
+    procedure Run;
+  end;
+
+  { Closes a live slot ON THE REACTOR THREAD, through Post - which is exactly how
+    the firewall's `close-open` action reaches TReactor.CloseSlot: src/http may
+    not know a reactor exists, so the app's callback posts the close. }
+  TCloseSlotJob = class
+  public
+    Reactor: TReactor;
+    Slot: Integer;
     procedure Run;
   end;
 
@@ -385,6 +404,12 @@ type
     { The per-turn hook fires, and it fires on the REACTOR thread - an app sweep
       that ran on another thread would mutate reactor state off-thread. }
     procedure OnTurnFiresOnTheReactorThread;
+    { CLOSE A LIVE SLOT (decision 18): the one src/server addition the firewall
+      needed. It is exercised from the firewall's side by a test that STUBS the
+      app callback (so it never touches a reactor), which is why this exists: the
+      reactor's own half had no test at all. Closes a slot that is mid-request
+      and proves the peer really goes away and the table really recovers. }
+    procedure CloseSlotClosesALiveConnection;
   end;
 
 implementation
@@ -843,6 +868,25 @@ begin
   AwaitSlot := ACtx.Slot;
   AResponse.Await := True;
   Result := True;
+end;
+
+function TTestHandler.RouteSlot(const ARequest: TRequest;
+  var AResponse: TResponse; const ACtx: TRequestContext): Boolean;
+begin
+  { ANSWERS IMMEDIATELY and records the slot. The CloseSlot test needs the
+    number the reactor assigned, and no other code can see it: it exists only
+    inside the request context. }
+  ServedSlot := ACtx.Slot;
+  AResponse.Status := 200;
+  AResponse.SetHeader('Content-Type', 'text/plain');
+  AResponse.SetBodyText('served');
+  Result := True;
+end;
+
+procedure TCloseSlotJob.Run;
+begin
+  { ON THE REACTOR THREAD, because Post put it there. }
+  Reactor.CloseSlot(Slot);
 end;
 
 procedure TResolveJob.Run;
@@ -2841,6 +2885,78 @@ begin
     end;
   finally
     Rec.Free;
+  end;
+end;
+
+procedure THttpReactorTest.CloseSlotClosesALiveConnection;
+var
+  Fd, N, Tries: Integer;
+  Req: AnsiString;
+  Buf: array[0..4095] of Byte;
+  Job: TCloseSlotJob;
+  Closed: Boolean;
+begin
+  { THE ONE src/server ADDITION decision 18 named. The firewall's own test
+    stubs the app callback, so it proves the LINK calls CloseSlot and never that
+    CloseSlot closes anything - the reactor's half had no test at all. }
+  StartServer;
+  try
+    FHandler.ServedSlot := -1;
+    FReactor.Router := nil;
+    FReactor.ContextHandler := FHandler.RouteSlot;
+
+    Fd := ConnectToServer;
+    AssertTrue('connected', Fd >= 0);
+    try
+      Req := 'GET /live HTTP/1.1'#13#10'Host: t'#13#10#13#10;
+      AssertEquals('request sent', Length(Req),
+        fpSend(Fd, @Req[1], Length(Req), 0));
+
+      { WAIT FOR THE ROUTE TO ANSWER, so the slot is definitely live and the
+        test closes a connection that is actually in the table. }
+      N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 3000);
+      AssertTrue('served before the close (N=' + IntToStr(N) + ')', N > 0);
+      AssertTrue('the route recorded its slot', FHandler.ServedSlot >= 0);
+
+      { CLOSE IT, posted from this thread - the same path the firewall's
+        close-open callback takes, since src/http may not call the reactor
+        directly. }
+      Job := TCloseSlotJob.Create;
+      try
+        Job.Reactor := FReactor;
+        Job.Slot := FHandler.ServedSlot;
+        FReactor.Post(Job.Run);
+
+        { THE PEER GOES AWAY: recv returns 0 for a CLOSED socket. NOT `<= 0` -
+          RecvWait answers -1 for a TIMEOUT as well, so `<= 0` would pass on a
+          CloseSlot that did nothing at all, because the idle connection would
+          simply sit there. 0 specifically is what a close produces; -1 is what
+          "still open and quiet" produces. }
+        Closed := False;
+        Tries := 0;
+        while (not Closed) and (Tries < 60) do
+        begin
+          N := RecvWait(Fd, @Buf[0], SizeOf(Buf), 100);
+          if N = 0 then
+            Closed := True;
+          Inc(Tries);
+        end;
+        AssertTrue('CloseSlot closed the live connection', Closed);
+      finally
+        Job.Free;
+      end;
+
+      { AND THE TABLE RECOVERED: the close ran the whole funnel - unwatch, the
+        fd, HTTP's per-slot cleanup, the pooled buffers, the free list - so a
+        further connection still works afterwards. Without that, a close that
+        leaked a slot would only show up at 10k connections. }
+      AssertTrue('the reactor is still serving after the close',
+        Exchange('GET /live HTTP/1.1'#13#10'Host: t'#13#10#13#10, 64) <> '');
+    finally
+      fpClose(Fd);
+    end;
+  finally
+    StopServer;
   end;
 end;
 
