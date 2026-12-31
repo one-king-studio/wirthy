@@ -144,6 +144,11 @@ type
     procedure SortOverhead;
     procedure ConditionCost;
     procedure Compiled;
+    { THE COMPILED SET'S OWN SCALING: ns per rule on the path a deployment
+      actually takes. The Scaling arm above prices the REFERENCE path, whose
+      per-call sort dominates; this is the number a discriminator index would
+      have to beat. }
+    procedure CompiledScaling;
   end;
 
 procedure TBench.Scaling;
@@ -336,6 +341,51 @@ begin
   RunOne(fcReputation, '50');
   WriteLn;
 end;
+procedure TBench.CompiledScaling;
+var
+  Rules: TFirewallRuleArray;
+  F: TFirewallFacts;
+  D: TFirewallDecision;
+  S: TFirewallRuleSet;
+  I, K, N, M: Integer;
+  T0, T1: Int64;
+  Ns: Double;
+begin
+  WriteLn('SCALING OF THE COMPILED SET - ns per Evaluate, no rule matches');
+  WriteLn('----------------------------------------------------------------------');
+  WriteLn(Format('%-8s %12s %14s', ['rules', 'no match', 'ns per rule']));
+  F := MakeFacts;
+  for K := 1 to 5 do
+  begin
+    case K of
+      1: I := 1;
+      2: I := 10;
+      3: I := 100;
+      4: I := 1000;
+    else
+      I := 10000;
+    end;
+    SetLength(Rules, I);
+    for N := 0 to I - 1 do
+      Rules[N] := MissRule(N);
+    S := TFirewallRuleSet.Create(Rules);
+    try
+      { one warm-up }
+      S.Evaluate(F, 0, D);
+      T0 := NowNs;
+      for M := 1 to GIters do
+        S.Evaluate(F, 0, D);
+      T1 := NowNs;
+      Ns := (T1 - T0) / GIters;
+      WriteLn(Format('%-8d %12.1f %14.2f',
+        [I, Ns, Ns / I]));
+    finally
+      S.Free;
+    end;
+  end;
+  WriteLn;
+end;
+
 procedure TBench.Compiled;
 var
   F: TFirewallFacts;
@@ -441,6 +491,7 @@ begin
     B.SortOverhead;
     B.ConditionCost;
     B.Compiled;
+    B.CompiledScaling;
   finally
     B.Free;
   end;
