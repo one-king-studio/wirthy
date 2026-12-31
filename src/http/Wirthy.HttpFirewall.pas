@@ -474,6 +474,13 @@ type
     FAllowList: TStringArray;
     FAnnounceRule: Boolean;
     FObserved: Int64;
+    { RATE-LIMIT FAILURES (the SPEC's error table: "the cache worker is
+      unreachable, or its store refuses the write — the request is ALLOWED and
+      the failure is COUNTED"). Counted HERE and not only inside the counter,
+      because the next IFirewallRateCounter (the RESP client) will not have a
+      Failures property — the firewall is the one place every implementation's
+      failure passes through. }
+    FRateFailures: Int64;
     { PER-RULE COUNTS (decision 20). A parallel array rather than a dictionary:
       the rule ids are few (FirewallMaxRules) and a hit is a linear scan of a
       short array — no allocation, no hash, no TDictionary absent-key trap. }
@@ -550,6 +557,9 @@ type
     property Reloads: Int64 read FReloads;
     { Observing rules: matched, counted and logged, and NEVER applied. }
     property Observing: Int64 read FObserved;
+    { How many times the rate counter could not answer and the request was
+      ALLOWED (fail open). An operator reads it; a test asserts it. }
+    property RateFailures: Int64 read FRateFailures;
   end;
 
 implementation
@@ -2722,7 +2732,11 @@ begin
         if FRate.Hit(CounterKey, Limit, AAction.WindowMs, RetryAfterMs,
           CounterErr) then
         begin
-          { UNDER THE LIMIT — the handler answers. }
+          { UNDER THE LIMIT — the handler answers. A non-empty CounterErr means
+            the counter COULD NOT COUNT and answered True (fail open): count
+            that here, where every implementation's failure passes. }
+          if CounterErr <> '' then
+            Inc(FRateFailures);
           Result := ANext(ARequest, AResponse, ACtx);
         end
         else

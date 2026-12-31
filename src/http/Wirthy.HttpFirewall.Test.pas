@@ -30,6 +30,16 @@ type
     function Score(const APeer: string; out AScore: Integer): Boolean;
   end;
 
+  { A COUNTER THAT CANNOT REACH ITS CACHE (the SPEC's error table). It answers
+    True — fail OPEN — with an error, which is what a refused connection looks
+    like through IFirewallRateCounter. }
+  TUnreachableRateCounter = class(TInterfacedObject, IFirewallRateCounter)
+  public
+    Calls: Integer;
+    function Hit(const AKey: string; ALimit, AWindowMs: Integer;
+      out ARetryAfterMs: Integer; out AError: string): Boolean;
+  end;
+
   { A store that COUNTS what the firewall asks it. Every method that touches
     the store bumps Calls, so "the store is never read in the match path" is a
     measurement rather than an inspection. It implements IStorageList because a
@@ -165,6 +175,11 @@ type
     { PHASE 4 — the rate limiter over an in-process TCacheStore (decision 22). }
     procedure ARateLimitAnswers429WithRetryAfter;
     procedure ARateLimitFailsOpenWhenTheCounterRefuses;
+    { THE SPEC'S OTHER FAIL-OPEN CASE: the cache is UNREACHABLE (a refused
+      connection, not a full store). The request is allowed and the failure is
+      counted — by the FIREWALL, so the next counter implementation (the RESP
+      client) does not have to invent its own accounting. }
+    procedure ARateLimitFailsOpenWhenTheCacheIsUnreachable;
     procedure ARateLimitRuleNeedsACounter;
     { A `route` condition names the PATTERN that matched, not the path: it is
       the only way to say "this endpoint" without enumerating every id it takes. }
@@ -292,6 +307,16 @@ function TCountingStore.Glob(const APattern: string; out AKeys: TStringArray;
 begin
   Inc(FCalls);
   Result := FList.Glob(APattern, AKeys, AError);
+end;
+
+function TUnreachableRateCounter.Hit(const AKey: string; ALimit,
+  AWindowMs: Integer; out ARetryAfterMs: Integer; out AError: string): Boolean;
+begin
+  Inc(Calls);
+  ARetryAfterMs := 0;
+  AError := 'the cache worker is unreachable';
+  { FAIL OPEN: a rate limiter that cannot count must not become a second outage. }
+  Result := True;
 end;
 
 function TFakeReputation.Score(const APeer: string; out AScore: Integer): Boolean;
@@ -1771,6 +1796,59 @@ begin
     end;
   finally
     Tiny.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ARateLimitFailsOpenWhenTheCacheIsUnreachable;
+var
+  Store: IStorage;
+  Counter: TUnreachableRateCounter;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  RL: TFirewallRule;
+begin
+  { THE SPEC'S ERROR TABLE: "the cache worker is unreachable, or its store
+    refuses the write (-OOM) -> the request is ALLOWED and the failure is
+    COUNTED — rate limiting fails OPEN, never closed". The full-store case has
+    its own test; this is the refused connection, which reaches the firewall as
+    a True-with-an-error from a different IFirewallRateCounter. }
+  Store := LocalStorage(MakeRoot);
+  Counter := TUnreachableRateCounter.Create;
+  FW := TFirewall.Create(nil, Store, Counter);
+  try
+    FW.Clock := ClockMs;
+    RL := Rule('api-limit', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+    RL.Action.Kind := faRateLimit;
+    RL.Action.Limit := 1;
+    RL.Action.WindowMs := 1000;
+    AssertTrue('the rule is stored', FW.AddRule(RL, Err));
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    C := Ctx;
+    C.Slot := 5;
+    Call := FW.AsMiddleware;
+
+    { A LIMIT OF 1 AND THE COUNTER CANNOT COUNT: the request must still be
+      ALLOWED — one refusal must not lock the API out. }
+    FHandlerRan := False;
+    AssertTrue('an unreachable counter ALLOWS the request',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('the handler runs', FHandlerRan);
+    AssertEquals('the counter was asked', 1, Counter.Calls);
+    AssertTrue('and the FIREWALL counted the failure',
+      FW.RateFailures = 1);
+
+    { EVERY REQUEST WHILE IT IS UNREACHABLE FAILS OPEN, AND COUNTS: the count
+      is how an operator sees that rate limiting is not actually in force. }
+    FHandlerRan := False;
+    AssertTrue('a second request is allowed too',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('the handler runs', FHandlerRan);
+    AssertTrue('and the failure count grew', FW.RateFailures = 2);
+  finally
+    FW.Free;
   end;
 end;
 
