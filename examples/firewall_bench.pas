@@ -71,6 +71,15 @@ begin
   Result.Headers[0] := 'Content-Type: application/json';
   Result.Headers[1] := 'Accept: */*';
   Result.RouteId := '/api/users/:id';
+  { THE NEW FACTS. RouteParams is what fcRouteParam compares; TimeOfDayMinutes
+    what fcTimeWindow compares; the score what fcReputation compares. Without
+    them the three conditions would read defaults and the bench would price a
+    path no request takes. }
+  SetLength(Result.RouteParams, 1);
+  Result.RouteParams[0] := 'id=42';
+  Result.TimeOfDayMinutes := 23 * 60;
+  Result.ReputationScore := 60;
+  Result.ReputationKnown := True;
   Result.PrincipalSubject := 'user-42';
   SetLength(Result.PrincipalScopes, 2);
   Result.PrincipalScopes[0] := 'read';
@@ -321,6 +330,10 @@ begin
   RunOne(fcHeader, 'Content-Type=application/json');
   RunOne(fcPrincipal, 'user-42');
   RunOne(fcScope, 'write');
+  RunOne(fcRouteParam, 'id=42');
+  RunOne(fcTimeWindow, '22:00-06:00');
+  RunOne(fcTimeWindow, '09:00-17:00');
+  RunOne(fcReputation, '50');
   WriteLn;
 end;
 procedure TBench.Compiled;
@@ -379,6 +392,12 @@ begin
   One(fcPathPrefix, '/api/');
   One(fcMethod, 'POST');
   One(fcPeer, '203.0.113.7');
+  { THE THREE THAT ONLY RECENTLY STARTED MATCHING. The reference path re-parses
+    a window per call; the compiled set pre-parsed it at load — that is the
+    number worth seeing. }
+  One(fcRouteParam, 'id=42');
+  One(fcTimeWindow, '22:00-06:00');
+  One(fcReputation, '50');
 
   { the scan: 100 rules, no match — the shape the compiled path must fix }
   SetLength(Rules, 100);

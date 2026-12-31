@@ -654,6 +654,33 @@ begin
   AMinutes := H * 60 + M;
   Result := True;
 end;
+{ A TIME WINDOW, "22:00-06:00", against a minute of the day. A window that
+  WRAPS midnight (start > end) is the common case for a night block, so it is
+  the half-open test `m >= A or m < B` rather than a plain range. A window that
+  does not wrap is `m >= A and m < B` — end-EXCLUSIVE, so "09:00-17:00" does not
+  include 17:00 exactly, which is what an operator writing a business-hours
+  block means. }
+function TimeWindowMatches(const AWindow: string; AMinutes: Integer): Boolean;
+var
+  Dash, A, B: Integer;
+begin
+  Result := False;
+  if AMinutes < 0 then
+    Exit;                     { no clock: never match, never guess }
+  Dash := Pos('-', AWindow);
+  if Dash = 0 then
+    Exit;
+  if not TimeOfDayOk(Copy(AWindow, 1, Dash - 1), A) then
+    Exit;
+  if not TimeOfDayOk(Copy(AWindow, Dash + 1, Length(AWindow) - Dash), B) then
+    Exit;
+  if A <= B then
+    Result := (AMinutes >= A) and (AMinutes < B)
+  else
+    { WRAPS MIDNIGHT: 22:00-06:00 covers 22:00..23:59 and 00:00..05:59. }
+    Result := (AMinutes >= A) or (AMinutes < B);
+end;
+
 { THE WALL CLOCK, as minutes since midnight (0..1439). Read only when a rule
   carries an fcTimeWindow condition, and only from the link — the engine itself
   takes the value on the facts, so a test asserts a window with an injected
@@ -773,8 +800,10 @@ begin
           end;
       end;
     fcTimeWindow:
-      { the clock is not on the facts yet — Phase 1's later bullet }
-      R := False;
+      { THE READABLE DEFINITION — the compiled set has the same rule with the
+        window pre-parsed (two integer compares, no Copy) and the differential
+        test asserts the two agree. }
+      R := TimeWindowMatches(ACond.Value, AFacts.TimeOfDayMinutes);
     fcReputation:
       { A SCORE AT OR ABOVE THE THRESHOLD matches: higher is worse (decision
         16), so "scrub this address" is `reputation >= 50`. A non-numeric
@@ -1042,33 +1071,6 @@ begin
       end;
   end;
   Result := False;
-end;
-
-{ A TIME WINDOW, "22:00-06:00", against a minute of the day. A window that
-  WRAPS midnight (start > end) is the common case for a night block, so it is
-  the half-open test `m >= A or m < B` rather than a plain range. A window that
-  does not wrap is `m >= A and m < B` — end-EXCLUSIVE, so "09:00-17:00" does not
-  include 17:00 exactly, which is what an operator writing a business-hours
-  block means. }
-function TimeWindowMatches(const AWindow: string; AMinutes: Integer): Boolean;
-var
-  Dash, A, B: Integer;
-begin
-  Result := False;
-  if AMinutes < 0 then
-    Exit;                     { no clock: never match, never guess }
-  Dash := Pos('-', AWindow);
-  if Dash = 0 then
-    Exit;
-  if not TimeOfDayOk(Copy(AWindow, 1, Dash - 1), A) then
-    Exit;
-  if not TimeOfDayOk(Copy(AWindow, Dash + 1, Length(AWindow) - Dash), B) then
-    Exit;
-  if A <= B then
-    Result := (AMinutes >= A) and (AMinutes < B)
-  else
-    { WRAPS MIDNIGHT: 22:00-06:00 covers 22:00..23:59 and 00:00..05:59. }
-    Result := (AMinutes >= A) or (AMinutes < B);
 end;
 
 { A query "a=1&b=2" against one name=value, scanned in place. }
