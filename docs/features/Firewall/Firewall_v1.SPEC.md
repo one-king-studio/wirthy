@@ -457,9 +457,18 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
 
 ## Success criteria
 
-- [ ] Every action in the table works on the HTTP API and the `/ws` upgrade.
-- [ ] A rule added at runtime is obeyed by every worker within one poll
-      interval (or the next turn for an in-process writer).
-- [ ] A temporary rule lapses with no writer.
-- [ ] A reload failure keeps the last good rules.
-- [ ] `make check` green.
+All met; each names what verifies it.
+
+- [x] Every action in the table works on the HTTP API and the `/ws` upgrade —
+      seven actions, each with a test in `TFirewallEngineTest`;
+      `TheSameLinkGuardsWsAndTheApi` covers the upgrade path (the link is
+      outermost, so it gates a `/ws` handshake before the 101 is built). The
+      end-to-end run is `scripts/firewall_example.sh`.
+- [x] A rule added at runtime is obeyed by every worker within one poll
+      interval (or the next turn for an in-process writer) —
+      `ARuleChangeReachesEveryWorker` (the poll) and
+      `ASharedVersionBumpReachesAWorkerOnItsNextTurn` (the shared counter, with
+      `PollMs` at 60 s so the poll cannot be what delivers it).
+- [x] A temporary rule lapses with no writer — `ATemporaryRuleExpiresWithoutAWriter`.
+- [x] A reload failure keeps the last good rules — `AReloadFailureKeepsTheLastGoodSet`.
+- [x] `make check` green.
