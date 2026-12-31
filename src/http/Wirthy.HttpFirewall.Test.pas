@@ -1960,6 +1960,7 @@ var
   Call: TMiddleware;
   Rep: TFakeReputation;
   ByRep: TFirewallRule;
+  Before: Integer;
 begin
   { THE LIBRARY SHIPS NO DATA FILE (decision 16): the app supplies the score.
     A score AT OR ABOVE the threshold matches — higher is worse. }
@@ -2019,6 +2020,19 @@ begin
     AssertTrue('a non-numeric threshold never matches',
       Call(Req, FResp, C, Terminal));
     AssertTrue('and the handler runs', FHandlerRan);
+
+    { THE GATE (NeedsReputation): a score is a PROVIDER CALL, so a rule set
+      with no reputation condition must not ask for one. With the reputation
+      rule replaced by a path rule the counter must not move. }
+    AssertTrue('the malformed rule is removed',
+      FW.RemoveRule('bad-threshold', Err));
+    AssertTrue('a path rule is stored',
+      FW.AddRule(DropRule('by-path', '/api'), Err));
+    Before := Rep.Calls;
+    FHandlerRan := False;
+    Call(Req, FResp, C, Terminal);
+    AssertEquals('the provider was NOT asked without a reputation rule',
+      Before, Rep.Calls);
   finally
     { FW owns the interface reference (FReputation is an interface field, so
       the compiler finalises it), and Rep is a TInterfacedObject: freeing it
