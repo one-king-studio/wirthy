@@ -14,7 +14,8 @@ uses
   {$ifdef unix}BaseUnix,{$endif} SysUtils, fpcunit, testregistry,
   Wirthy.Slice, Wirthy.Arena, Wirthy.Storage, Wirthy.CacheStore,
   Wirthy.HttpTypes, Wirthy.HttpResponse, Wirthy.HttpContext,
-  Wirthy.HttpMiddleware, Wirthy.HttpWebSocketUpgrade, Wirthy.HttpFirewall;
+  Wirthy.HttpMiddleware, Wirthy.HttpRouter, Wirthy.HttpWebSocketUpgrade,
+  Wirthy.HttpFirewall;
 
 type
   { A store that COUNTS what the firewall asks it. Every method that touches
@@ -150,6 +151,12 @@ type
     procedure ARateLimitAnswers429WithRetryAfter;
     procedure ARateLimitFailsOpenWhenTheCounterRefuses;
     procedure ARateLimitRuleNeedsACounter;
+    { A `route` condition names the PATTERN that matched, not the path: it is
+      the only way to say "this endpoint" without enumerating every id it takes. }
+    procedure ARouteConditionMatchesTheMatchedPattern;
+    { The router match is a SECOND match (the link is outermost), so a rule set
+      with no `route` condition must not pay it. }
+    procedure TheRouteMatchIsNotPaidWithoutARouteCondition;
   end;
 
 implementation
@@ -1692,6 +1699,98 @@ begin
       FW.AddRule(RL, Err));
   finally
     FW.Free;
+  end;
+end;
+
+{ ---- the route condition (TRouteMatch.Pattern) ---- }
+
+procedure TFirewallEngineTest.ARouteConditionMatchesTheMatchedPattern;
+var
+  Store: IStorage;
+  R: TRouter;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  ByRoute: TFirewallRule;
+begin
+  { A `route` CONDITION NAMES THE PATTERN THAT MATCHED, not the path. That is
+    the only way to say "this endpoint" without enumerating every id it takes:
+    /users/:id covers /users/1 and /users/42 alike, and no path-prefix rule can.
+    The link is outermost, so the router has not run when the facts are built —
+    the firewall asks it for the match itself. }
+  Store := LocalStorage(MakeRoot);
+  R := TRouter.Create;
+  try
+    R.Get('/users/:id', Terminal);
+    R.Compile;
+    FW := TFirewall.Create(R, Store);
+    try
+      FW.Clock := ClockMs;
+      ByRoute := Rule('route-drop', 1,
+        [Group(gmAll, [Cond(fcRoute, '/users/:id')])]);
+      AssertTrue('the route rule is stored', FW.AddRule(ByRoute, Err));
+      Call := FW.AsMiddleware;
+      C := Ctx;
+
+      { THE PARAMETERISED PATH MATCHES THE ROUTE: /users/42 is not literally
+        the pattern, so this can only pass by asking the router. }
+      Req := BuildRequest('GET', '/users/42', ['Host: api.example.com']);
+      FHandlerRan := False;
+      AssertFalse('a rule on the route drops /users/42',
+        Call(Req, FResp, C, Terminal));
+      AssertFalse('the handler did not run', FHandlerRan);
+      AssertEquals('and the last decision names the rule', 'route-drop',
+        FW.LastDecision.RuleId);
+
+      { A DIFFERENT PATH IS A DIFFERENT ROUTE: the rule must not fire. }
+      FHandlerRan := False;
+      Req := BuildRequest('GET', '/health', ['Host: api.example.com']);
+      AssertTrue('an unmatched path is not dropped',
+        Call(Req, FResp, C, Terminal));
+      AssertTrue('and the handler runs', FHandlerRan);
+    finally
+      FW.Free;
+    end;
+  finally
+    R.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.TheRouteMatchIsNotPaidWithoutARouteCondition;
+var
+  Store: IStorage;
+  R: TRouter;
+  FW: TFirewall;
+  Err: string;
+begin
+  { THE ROUTER MATCH IS A SECOND MATCH: the link is outermost, so the router
+    has not run yet when the facts are built. 104 ns, flat to 10k routes — and
+    a rule set that names no route must not pay it, exactly as a set with no
+    CIDR rule must not pay ParseIPv4 (FNeedsPeer). }
+  Store := LocalStorage(MakeRoot);
+  R := TRouter.Create;
+  try
+    R.Get('/users/:id', Terminal);
+    R.Compile;
+    FW := TFirewall.Create(R, Store);
+    try
+      FW.Clock := ClockMs;
+      AssertTrue('a path rule is stored',
+        FW.AddRule(DropRule('by-path', '/api'), Err));
+      AssertFalse('a set with no route condition does not ask the router',
+        FW.Rules.NeedsRoute);
+
+      AssertTrue('a route rule is stored',
+        FW.AddRule(Rule('by-route', 2,
+          [Group(gmAll, [Cond(fcRoute, '/users/:id')])]), Err));
+      AssertTrue('and then it does', FW.Rules.NeedsRoute);
+    finally
+      FW.Free;
+    end;
+  finally
+    R.Free;
   end;
 end;
 

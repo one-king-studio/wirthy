@@ -200,6 +200,12 @@ type
       measured, an unconditional parse cost ~340 ns and turned a 35 ns
       fcPeer match into 375 ns. }
     FNeedsPeer: Boolean;
+    { True when ANY compiled condition is fcRoute. The firewall has the app's
+      router, so it CAN name the matched pattern — but that is a second
+      TRouter.Match on the request (104 ns, flat to 10k routes). A rule set with
+      no route condition must not pay it: this is the same gate FNeedsPeer is,
+      for the same reason. }
+    FNeedsRoute: Boolean;
     function GetCount: Integer;
   public
     { Compile ARules: sort by priority (ties by insertion order) and parse
@@ -207,6 +213,10 @@ type
       and that condition simply never matches (fail closed, never open). }
     constructor Create(const ARules: TFirewallRuleArray);
     function Count: Integer;
+    { True when a rule carries an fcRoute condition, so the link must ask the
+      router which pattern matched. Read by the link; false for every rule set
+      that does not name a route. }
+    property NeedsRoute: Boolean read FNeedsRoute;
     { THE MATCH. No allocation, no sort. }
     function Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
       out ADecision: TFirewallDecision): Boolean;
@@ -1103,6 +1113,7 @@ begin
   end;
   { COMPILE EVERY CONDITION ONCE. }
   FNeedsPeer := False;
+  FNeedsRoute := False;
   SetLength(FRules, Length(ARules));
   for I := 0 to Length(Order) - 1 do
   begin
@@ -1123,6 +1134,8 @@ begin
           CompileCondition(X.Groups[G].Conditions[C]);
         if R.Groups[G].Conditions[C].Kind = fcPeerCidr then
           FNeedsPeer := True;
+        if R.Groups[G].Conditions[C].Kind = fcRoute then
+          FNeedsRoute := True;
       end;
     end;
     FRules[I] := R;
@@ -2182,10 +2195,19 @@ begin
   HostText := SliceText(RequestHeader(ARequest, 'Host'));
   AFacts.Host := FirewallNormalizeHost(HostText);
   AFacts.Peer := ClientOf(ARequest, ASlot);
-  { RouteId is '' — the router answers whether a path matched, not WHICH
-    pattern it matched, and TRouteMatch carries no pattern. Recorded in the
-    TODO; a `route` condition therefore matches nothing until it does. }
+  { THE MATCHED ROUTE PATTERN, from the app's router. The LINK is outermost, so
+    the router has not run yet when the facts are built — this is a second
+    TRouter.Match (104 ns, flat to 10k routes) and it is paid ONLY when a rule
+    actually carries an fcRoute condition (FRules.NeedsRoute). A set without one
+    does not name a route and never pays.
+
+    An unanswered match is '' — including the 405 case, where the path matched
+    but no method did, exactly as TRouteMatch reports it. A rule keyed on a
+    route must not fire for a request the router will reject anyway. }
   AFacts.RouteId := '';
+  if (FRouter <> nil) and (FRules <> nil) and FRules.NeedsRoute then
+    AFacts.RouteId := SliceText(FRouter.Match(ARequest.Path,
+      ARequest.Verb).Pattern);
   SetLength(AFacts.Headers, ARequest.HeaderCount);
   for I := 0 to ARequest.HeaderCount - 1 do
     AFacts.Headers[I] := SliceText(ARequest.Headers[I].Name) + ': ' +
