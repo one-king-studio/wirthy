@@ -190,15 +190,43 @@ do not use it. After the fix: `fcHeader` 61 ns, `fcQueryParam` 47, `fcHost`
 59, `fcPathPrefix` 37, `fcMethod` 38, `fcPeer` 34, 100 rules no match 905 ns —
 and `fcPeerCidr` 387 ns (its own remaining cost is the mask compare).
 
-**Maybe (an index — a "flat lookup" over the rule set):**
+**NO — not on this evidence (an index — a "flat lookup" over the rule set):**
 
 Matching is O(N) because first-match-wins means every non-matching rule is
-walked. If a rule set is large (hundreds+), a **cheap discriminator index**
-helps: bucket rules by a cheap fact (the method, the first path segment, or
-the peer's /24) and walk only the bucket. That is the shape the router already
-uses (a trie, 104 ns flat to 10k routes) and it is an *index over rules*, not
-a change to the rule model. Only worth building if a real deployment has
-enough rules to make the scan show up.
+walked, so an index would be the obvious next move. `CompiledScaling` in
+`examples/firewall_bench.pas` (added `92014b0`) measures what it would have to
+beat — the COMPILED set's own ns per rule, which the earlier `Scaling` arm
+never did (that one priced the reference path, whose per-call sort dominates
+and which nobody deploys):
+
+| rules | no match | ns per rule |
+| ---: | ---: | ---: |
+| 1 | 36.0 ns | — |
+| 10 | 117.3 ns | 11.73 |
+| 100 | 885.7 ns | 8.86 |
+| 1,000 | 8,574 ns | 8.57 |
+| 10,000 | 94,455 ns | 9.45 |
+
+Genuinely linear at **~8.6 ns per rule**, flat from 100 to 10,000. Now the
+arithmetic that settles it: at the measured 81,329 req/s a `/health` request
+costs ~12,296 ns, so a **10-rule walk is 117 ns — 1.0% of a request**. An
+index that cut that walk to nothing would save 1%. It cannot be where the
+`--firewall` HTTP phase's **-13.3%** comes from.
+
+**That -13.3% is `BuildFacts`, not the walk.** The `none` arm (empty rule set)
+answers `Count = 0` and exits before `BuildFacts` at all, while `scan` builds
+the facts — 12 `SliceText` calls (path, method, query, host, peer, every
+header name and value) and a string concat per header — and then walks a set
+that matches nothing. So the honest reading of the three HTTP arms is:
+
+- `none` vs `plain` (-2%) = **the chain and the empty check**
+- `scan` vs `none` (-11%) = **`BuildFacts`**, mostly
+- the 10-rule walk itself = **117 ns, ~1%**
+
+So the next optimisation here is not an index over rules; it is the facts.
+Only worth revisiting the index if a deployment runs hundreds of rules, where
+8.6 ns each becomes a multiple of that 117 ns — and even 1,000 rules is 8.6 us
+of a 12 us request, which is where it would finally show.
 
 **No (an FSA / DFA):**
 
