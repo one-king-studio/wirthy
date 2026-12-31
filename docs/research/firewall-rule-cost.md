@@ -155,7 +155,16 @@ load (sorted, every condition pre-parsed, in-place matching). Measured with
 | `fcPathPrefix` | 165 | 40 | 4.08x |
 | `fcMethod` | 143 | 41 | 3.50x |
 | `fcPeer` | 137 | 35 | 3.89x |
-| **100 rules, no match** | **4,988** | **938** | **5.32x** |
+| `fcRouteParam` | 144 | 43 | 3.39x |
+| `fcTimeWindow` | 343 | 33 | **10.27x** |
+| `fcReputation` | 158 | 31 | 5.13x |
+| **100 rules, no match** | **4,934** | **865** | **5.70x** |
+
+**`fcTimeWindow` is the widest gap in the table** — and the reason is the one
+the compiled set exists for: the reference re-parses `"22:00-06:00"` on every
+call (two `TimeOfDayOk` plus three `Copy`), while the compiled set parsed it
+ONCE at load into two integers. The independent measurement of that is the
+`--firewall` HTTP phase below.
 
 The sort's 4-24% (and its O(N²) worst case) is gone entirely, and the match
 path allocates nothing — asserted by `GetHeapStatus` over 1,000 evaluations
