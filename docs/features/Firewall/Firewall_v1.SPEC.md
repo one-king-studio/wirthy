@@ -277,6 +277,19 @@ code and these are what it settled on.
   match stays a plain copy. `TRouteNode.Patterns` is per **method**, not per
   node: `/a/:x` GET and `/a/:y` POST reach the same param kid, so a node-level
   pattern would answer the wrong one.
+- **`TFirewallFacts.RouteParams`** — the bound params as `"name=value"`, one per
+  entry, filled from the SAME `TRouteMatch` that yields `RouteId` (one match,
+  two facts). `fcRouteParam` compares `name=value` against it, so
+  `RouteParamMatches` (readable) and `RouteParamMatchesNoAlloc` (compiled twin)
+  agree.
+- **`TFirewallFacts.TimeOfDayMinutes`** — minutes since midnight, 0..1439, for
+  `fcTimeWindow`; **-1 means unknown and a window then never matches**. The
+  link fills it only when a rule carries a window
+  (`TFirewallRuleSet.NeedsClock`), so a rule set without one pays no
+  wall-clock call per request. A wrapping window (`22:00-06:00`) is the
+  half-open `>= from or < to`; a non-wrapping one is end-exclusive, so
+  `09:00-17:00` does not include 17:00. The window is parsed AT COMPILE, so
+  the match path is two integer compares and no `Copy`.
 - **An action whose callback is not assigned fails CLOSED with a 503 and a
   reason** — a rule that fired and was ignored is a gate that silently opened,
   which is the one failure this feature must not have. All seven action kinds

@@ -45,8 +45,10 @@ rather than forgotten:
 - **A discriminator index** (bucket by method / first segment / peer /24). The
   HTTP bench puts a 10-rule scan at ≈ -8 to -10% of `/health` throughput —
   the point at which this starts to be worth building, not yet.
-- **`fcRouteParam`, `fcTimeWindow`, `fcReputation`** parse but answer `False`:
-  their inputs are not on `TFirewallFacts` yet.
+- **`fcReputation`** parses but answers `False`: its `IFirewallReputation`
+  provider does not exist in code yet (the SPEC's decision 16 declares the
+  interface; nothing implements it). `fcRouteParam` and `fcTimeWindow` now
+  work — see `0096513`.
 
 ## Implementation Tasks
 
@@ -85,13 +87,14 @@ rather than forgotten:
 - [x] **Test**: `ATemporaryRuleExpiresWithoutAWriter` — the injected clock past
       `ExpiresAtMs` and the rule no longer matches
 - [x] **Implement**: the expiry check inline in the match (decision 12)
-- [~] **Implement**: `fcRoute`, `fcQueryParam`, `fcRouteParam`, `fcHeader`,
-      `fcPrincipal`, `fcScope`, `fcTimeWindow`, `fcReputation` — **PARTIAL in
-      `4fafcf2`**: route, query param, header, principal and scope are in (the
-      facts carry them); `fcRouteParam`, `fcTimeWindow` and `fcReputation`
-      parse but answer `False` because their inputs (the route params, a clock,
-      the provider) are not on `TFirewallFacts` yet — that is the next Phase 1
-      bullet
+- [x] **Implement**: `fcRoute`, `fcQueryParam`, `fcRouteParam`, `fcHeader`,
+      `fcPrincipal`, `fcScope`, `fcTimeWindow` — all seven now match. `fcRoute`
+      and `fcRouteParam` come from `TRouteMatch` (`02dcd25`); `fcTimeWindow`
+      is parsed at compile and matched against `TFirewallFacts.TimeOfDayMinutes`
+      (`0096513`). Both are gated so a rule set without them pays nothing
+      (`NeedsRoute`, `NeedsClock`)
+- [ ] **`fcReputation`** still answers `False` — `IFirewallReputation` is
+      declared in the SPEC (decision 16) and implemented nowhere
 
 ### Phase 1.5 — compile the rule set (DONE, `66d074a`)
 
