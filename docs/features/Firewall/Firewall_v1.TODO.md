@@ -188,15 +188,22 @@ no pattern field. So an `fcRoute` condition matches nothing through the link
 until the router exposes the matched pattern. The engine's `fcRoute` still works
 (a test sets `RouteId` directly).
 
-### Phase 4 — the rate limiter (in-process, v1)
+### Phase 4 — the rate limiter (in-process, v1) (DONE but the RESP client)
 
-- [ ] **Test**: `ARateLimitAnswers429WithRetryAfter` — over the limit ⇒ 429;
+- [x] **Test**: `ARateLimitAnswers429WithRetryAfter` — over the limit ⇒ 429;
       under ⇒ the handler runs; the window expires and the next request passes
-- [ ] **Implement**: the v1 counter — an `IFirewallRateCounter` over an
+- [x] **Implement**: the v1 counter — an `IFirewallRateCounter` over an
       in-process `TCacheStore` (`IncrBy` + `SetDeadline`), **not** the
-      RESP client (decision 22)
-- [ ] **Test**: `ARateLimitFailsOpenWhenTheCounterRefuses` — a full store allows
+      RESP client (decision 22): `TFirewallCacheRateCounter`
+- [x] **Test**: `ARateLimitFailsOpenWhenTheCounterRefuses` — a full store allows
       the request and counts the failure
+- [x] **Test**: `ARateLimitRuleNeedsACounter` — a rate-limit rule is refused at
+      load (and at write) with a reason naming the counter when `ARate` is nil,
+      rather than silently allowing (the SPEC's contract block)
+- [x] **Implement**: the `faRateLimit` arm — 429 + `Retry-After` (the rule's
+      `RetryAfterSec` when set, else the window's remainder in seconds,
+      rounded up). The counter key is `fw:ratelimit:<ruleId>:<peer>` (or the
+      path when there is no peer), so the tenant prefix is decision 21's
 - [ ] **Test**: `ARateLimitIsTheSameInEveryWorker` — an integration test, the
       one that only becomes true with the RESP client; mark it and name it
 - [ ] **Implement** (cluster phase, deferred): the non-blocking RESP client over

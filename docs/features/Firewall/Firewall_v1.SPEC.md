@@ -270,9 +270,28 @@ code and these are what it settled on.
   answers whether a path matched, not which pattern, and `TRouteMatch` carries
   no pattern. An `fcRoute` condition matches nothing from a real request until
   the router exposes the matched pattern.
-- **An unimplemented action fails CLOSED with a 503 and a reason** (`delay`,
-  `rate-limit`, `close-open`): a rule that fired and was ignored is a gate that
-  silently opened, which is the one failure this feature must not have.
+- **An action whose callback is not assigned fails CLOSED with a 503 and a
+  reason** — a rule that fired and was ignored is a gate that silently opened,
+  which is the one failure this feature must not have. All seven action kinds
+  are now implemented; the `case` has no `else`, so `-Sew` makes a future kind
+  nobody wired up a compile error.
+- **`TFirewallCacheRateCounter`** — the v1 `IFirewallRateCounter` over an
+  in-process `TCacheStore` (decision 22). One cache key per (rule, client):
+  `IncrBy` for the atomic count, `SetDeadline` for the window. The window is
+  set by the hit that CREATES the key, so it does not slide — a sliding window
+  would let a steady stream of requests keep a client locked out forever. A
+  full store (or a key it cannot hold) fails **open** and is counted in
+  `Failures`: a rate limiter that cannot count must not become a second outage.
+- **`FirewallRateKeyPrefix = 'fw:ratelimit:'`** and the counter key
+  `fw:ratelimit:<ruleId>:<peer>` (the path when there is no peer) — decision
+  21's tenant prefix, so a counter is distinguishable from an auth grant or a
+  config entry in the shared keyspace.
+- **`FirewallRateLimitStatus = 429`** — not in `HttpTypes`' status table (that
+  table is the parser's and the responder's); a firewall answer, named in this
+  unit.
+- **`ApplyAction` takes the rule id and the facts** — the rate-limit arm keys
+  its counter on both, so a second lookup to recover them would be work the
+  compile already had.
 
 ## How a rule change reaches every worker (decision 11)
 
