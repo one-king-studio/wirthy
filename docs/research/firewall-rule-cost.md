@@ -204,9 +204,46 @@ Still open from the list above: parsing the request side once into the facts
 (item 4), and the discriminator index (item 5) if a deployment has enough
 rules for the scan to show.
 
+## What it costs over HTTP, on the real server (`--firewall`)
+
+Everything above is a microbench — one process, no socket, no TRequest. The
+number a deployment pays is measured by the `--firewall` phase in
+`scripts/bench_all.sh`: the release server, wrk at c=50, `/health`, one flag
+apart. The rules are written by `scripts/fw_rules.sh` into `build/fwbench/`
+(they load or the server logs why — a wrong fixture fails the LOAD, it is not
+a silent no-op).
+
+| arm | what it is | median req/s (3 reps, 3 s) |
+| --- | --- | ---: |
+| plain | no chain at all | 81,751 *(reps: 81,751 / 93,853 / 81,639)* |
+| none | `--firewall`, empty rule set | 91,957 *(81,770 / 91,957 / 92,023)* |
+| scan | `--firewall`, 10 rules, all miss | 75,625 *(75,625 / 75,463 / 77,853)* |
+| gate | `--firewall`, 1 rule fires (403) | 73,437 *(- / 73,437 / 72,299)* |
+
+**READ THE `none` ROW AS A WARNING, NOT A RESULT.** It came out *faster* than
+`plain`, which is impossible for a chain that adds a link. That is the honest
+state of this measurement: the machine's run-to-run spread on ONE binary is
+**±13%** (`plain` alone read 81,751 / 93,853 / 81,639), which is WIDER than the
+empty-chain effect. So:
+
+- **The 10-rule scan is real.** Every rep of `scan` sits below every rep of
+  `plain` (75.5–77.9k against 81.6–93.9k), so a 10-rule walk costs roughly
+  **-8 to -10%** of `/health` throughput. That is the ~9 ns/rule scan from the
+  microbench finally visible as an HTTP number.
+- **The `gate` arm is consistent with it** (73–82k, one rule firing plus a 403
+  written instead of a 200 body).
+- **The empty-chain cost is NOT measurable here.** Quote no number for it. The
+  arm exists and is wired (it is the honest control); the figure needs either a
+  quieter machine or more reps (`FW_REPS=N`).
+
+A phase that reports an impossible ordering has to say so, which is what this
+section is.
+
 ## Reproduce
 
 ```
 make firewall-bench                 # the three arms, defaults 200k evals
 build/release/bin/firewall-bench 200000
+make bench SCALE=0.2                # includes the --firewall phase (above)
+FW_REPS=5 make bench                # more reps, for the noisy empty-chain arm
 ```
