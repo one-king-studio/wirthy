@@ -245,6 +245,23 @@ empty-chain effect. So:
   arm exists and is wired (it is the honest control); the figure needs either a
   quieter machine or more reps (`FW_REPS=N`).
 
+**A SECOND RUN, LATER THE SAME DAY** — the same four arms, medians of three
+3 s reps, on the machine as it happened to be then:
+
+| arm | median req/s | reps |
+| --- | ---: | --- |
+| plain | 90,160 | 91,516 / 80,311 / 90,160 |
+| none | 91,400 | 92,183 / 90,565 / 91,400 |
+| scan | 70,786 | 70,709 / 75,113 / 70,786 |
+| gate | 79,772 | 83,398 / 72,408 / 79,772 |
+
+The same shape, and the same warning: `none` is again level with `plain`, which
+it cannot be, so the empty-chain cost stays unquoted. What IS stable across both
+runs is the **scan** — 75.6k then 70.8k against a plain baseline of 81.8k then
+90.2k, i.e. **-9% and -22%** of `/health`. The direction is certain; the
+magnitude is not to two digits, and the honest statement is "a 10-rule walk
+costs roughly a tenth of `/health` throughput, more on a loaded machine".
+
 A phase that reports an impossible ordering has to say so, which is what this
 section is.
 
