@@ -193,7 +193,8 @@ type
     CidrOk: Boolean;
     { fcTimeWindow: the parsed window, in minutes since midnight. Parsed ONCE
       here so the match path needs no Copy — the same reason the CIDR is parsed
-      at compile. WindowOk is False for a malformed window (never matches). }
+      when the set is built. WindowOk is False for a malformed window (never
+      matches). }
     WindowFrom: Integer;
     WindowTo: Integer;
     WindowOk: Boolean;
@@ -635,8 +636,8 @@ begin
   Result := (APos > Length(APattern)) and (TPos > Length(AText));
 end;
 
-{ "HH:MM" to minutes since midnight. Used by both the compile-time window
-  parse and the readable reference matcher. }
+{ "HH:MM" to minutes since midnight. Used by both the window parse done when
+  the rule set is built and the readable reference matcher. }
 function TimeOfDayOk(const AText: string; out AMinutes: Integer): Boolean;
 var
   H, M: Integer;
@@ -936,7 +937,7 @@ begin
   Result := True;
 end;
 
-{ Parse "name=value" into its two halves, once, at compile time. }
+{ Parse "name=value" into its two halves, once, when the rule set is built. }
 procedure SplitNameValue(const AText: string; out AName, AValue: string);
 var
   P: Integer;

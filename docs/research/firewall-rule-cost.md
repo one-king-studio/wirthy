@@ -8,9 +8,17 @@ The question the operator asked: **do we need to compile the rule set — to a
 state machine or a compiled form — to get a flat lookup and near-flat
 evaluation?**
 
+**"Compiled" here means prepared, not built.** Nothing in this note is about
+FPC producing machine code: a *compiled rule set* is the rule array parsed
+once into a form the match path can walk cheaply — sorted, every condition
+pre-digested into its parts (a CIDR into net/mask, a window into two
+integers), and nothing allocated per evaluation. The same sense as a compiled
+regular expression or a compiled query plan. "Compile error" in the source
+means the FPC compiler; this does not.
+
 The short answer: **yes to a compiled rule set, no to an FSA.** The two costs
 that grow with rule count are the **per-call priority sort** and the
-**per-evaluation condition parsing**, and both disappear by compiling the set
+**per-evaluation condition parsing**, and both disappear by preparing the set
 once at load. The path glob is already cheap; a state machine for it would
 buy nothing.
 
@@ -105,10 +113,11 @@ that includes `FirewallEvaluate`'s ~105 ns fixed wrapper). The expensive ones
 are the ones that **parse or allocate per call**:
 
 - **`fcPeerCidr` — 935 ns**: `ParseIPv4` runs on the peer *and* on the CIDR on
-  every evaluation. The CIDR is static — it should be parsed ONCE at compile —
-  and the peer parses once per request, not once per rule.
+  every evaluation. The CIDR is static — it should be parsed ONCE when the set
+  is prepared — and the peer parses once per request, not once per rule.
 - **`fcHeader` — 439 ns**: `HeaderMatches` lowercases the name and compares
-  with `Pos`/`Copy` per evaluation. Pre-lowercase the name at compile.
+  with `Pos`/`Copy` per evaluation. Pre-lowercase the name when the set is
+  prepared.
 - **`fcQueryParam` — 385 ns**: `NameValueMatches` calls `Split(['&'])` on the
   query string **per evaluation** — an allocation.
 - **`fcHost` — 276 ns**: `FirewallNormalizeHost` runs on both sides per
@@ -130,7 +139,7 @@ only when someone asks for it.
 
 ## What to do — and what not to
 
-**Do (the compiled rule set — "compile once at load"):**
+**Do (the prepared rule set — "prepare once at load"):**
 
 1. **Sort once** at load and walk the ordered array directly — kills the
    per-call sort and its O(N²) worst case.

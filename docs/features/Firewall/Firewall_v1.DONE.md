@@ -89,7 +89,8 @@ rather than forgotten:
 - [x] **Implement**: `fcRoute`, `fcQueryParam`, `fcRouteParam`, `fcHeader`,
       `fcPrincipal`, `fcScope`, `fcTimeWindow` — all seven now match. `fcRoute`
       and `fcRouteParam` come from `TRouteMatch` (`02dcd25`); `fcTimeWindow`
-      is parsed at compile and matched against `TFirewallFacts.TimeOfDayMinutes`
+      is parsed when the rule set is built and matched against
+      `TFirewallFacts.TimeOfDayMinutes`
       (`0096513`). Both are gated so a rule set without them pays nothing
       (`NeedsRoute`, `NeedsClock`)
 - [x] **`fcReputation`** — `IFirewallReputation` declared in the unit and the
