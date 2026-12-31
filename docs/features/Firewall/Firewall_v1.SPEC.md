@@ -242,6 +242,14 @@ code and these are what it settled on.
 - **`TFirewall.Clock`** — the injected monotonic clock (decision 12's "injected
   clock for tests", the `TCacheStore` convention). Without it a test of expiry or
   of the poll interval has to sleep.
+- **`TFirewallSharedVersion`** — decision 11's in-family counter, as a small
+  class beside the firewall (`7e435b2`): ONE Int64 in an anonymous `MAP_SHARED`
+  block, created by the app BEFORE the fork, bumped with one
+  `InterLockedExchangeAdd64`. `TFirewall.SharedVersion` takes it; nil falls back
+  to the poll alone. The worker compares the block against what it last SAW
+  (`FSharedSeen`), not against the store's version key — the block counts
+  *bumps*, and the two numbers do not start equal. `AddRule`/`RemoveRule` bump
+  it after the store write, so an in-family writer is obeyed on the next turn.
 - **`TFirewall.Rules`**, **`LoadFailures`**, **`Reloads`**, **`LastError`** —
   read-only accessors: the compiled set for a test, and the decision-13 "counted
   and logged" counters with the reason the last load failed. The app's log line

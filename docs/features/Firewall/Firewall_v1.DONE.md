@@ -34,10 +34,6 @@ gates, boot smoke). `make firewall-bench` is the guard on the match path.
 These are the only open items, and each is deferred for a stated reason
 rather than forgotten:
 
-- **The shared `MAP_SHARED` version counter** (decision 11's in-family half).
-  It needs a block created before the fork, which is `apps/server`'s to own.
-  Today every writer is out-of-family and `PollMs` bounds staleness — correct,
-  just one poll interval slower.
 - **The non-blocking RESP client** (cluster phase). `TFirewallCacheRateCounter`
   is v1's in-process counter; the RESP client replaces it behind the same
   `IFirewallRateCounter`. `ARateLimitIsTheSameInEveryWorker` only becomes true
@@ -148,13 +144,12 @@ pre-parse every condition, no allocation on the match path.
       version) and the `PollMs` poll
 - [x] **Test**: `ARuleTextRoundTripsAndRefusesAMalformedRule`,
       `ARuleIsRemovedFromTheStoreAndTheSet` (5 tests in this phase)
-- [ ] **NOT DONE — the shared `MAP_SHARED` version counter.** Only the polled
-      store version key exists. The counter is the in-family optimisation: it
-      needs a block created before the fork, which is `apps/server`'s to own
-      (`TReactor`/the supervisor), so it belongs with the integration wiring
-      rather than in `src/http`. Until it lands, every writer is out-of-family
-      and `PollMs` bounds staleness for all of them — correct, just slower to
-      notice (one poll interval rather than the next turn)
+- [x] **The shared `MAP_SHARED` version counter** (`7e435b2`) —
+      `TFirewallSharedVersion`, ONE Int64 in an anonymous `MAP_SHARED` block
+      created before the fork (the `TCacheBudget` shape). An in-family writer
+      bumps it and every worker obeys on its NEXT TURN; an out-of-family writer
+      writes the store's version key and the poll picks it up. The block is not
+      map-able by another process, which is why BOTH mechanisms exist
 - [x] **`TFirewall.AsMiddleware` and the knobs** — landed in Phase 3
       (`768cf64`, `887a1ae`, `405fedf`, `f62725d`): `LastDecision`, `PeerLookup`,
       `Schedule`, `CloseSlot`, `DecisionLog`, `TrustedProxies`, `AllowList`,
