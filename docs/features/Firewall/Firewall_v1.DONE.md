@@ -38,9 +38,13 @@ rather than forgotten:
   is v1's in-process counter; the RESP client replaces it behind the same
   `IFirewallRateCounter`. `ARateLimitIsTheSameInEveryWorker` only becomes true
   with it.
-- **A discriminator index** (bucket by method / first segment / peer /24). The
-  HTTP bench puts a 10-rule scan at ≈ -8 to -10% of `/health` throughput —
-  the point at which this starts to be worth building, not yet.
+- **A discriminator index** (bucket by method / first segment / peer /24) —
+  **measured and declined** (`92014b0`, `7be6e68`): the compiled set is ~8.6 ns
+  per rule, flat from 100 to 10,000 rules, so a 10-rule walk is 117 ns of a
+  ~12,296 ns request — **1.0%**. An index that erased the walk entirely would
+  save 1%. The -13% the HTTP `scan` arm shows is `BuildFacts`, not the walk:
+  the `none` arm exits before `BuildFacts` via the `Count = 0` fast path.
+  Revisit only at hundreds of rules (1,000 rules = 8.6 us).
 - **A reputation DATA FILE** — decision 16 deliberately: the library ships no
   database and no GeoIP dependency. `IFirewallReputation` is declared and the
   firewall asks the app's provider; what does not exist is a provider to ship.
