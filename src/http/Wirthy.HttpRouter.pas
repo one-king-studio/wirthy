@@ -53,6 +53,15 @@ type
     { For 405: the methods this path does accept. Empty unless PathMatched. }
     Allowed: THttpMethodSet;
     Params: TRouteParams;
+    { THE PATTERN THAT MATCHED, as registered ("/api/users/:id"), or '' when
+      nothing did. A firewall rule may target a route by this name rather than
+      by path, and that is the ONLY way to say "this endpoint" without enumerating
+      every id it can take.
+
+      A slice into the router's own pattern strings, not a copy: the pattern
+      lives for the router's life, so a match stays a plain copy with no
+      allocation. }
+    Pattern: TSlice;
   end;
 
   { One node of the trie, stored in a flat array so a child is an index rather
@@ -69,6 +78,12 @@ type
     WildName: string;
     Actions: array[THttpMethod] of TRouteAction;
     HasAction: THttpMethodSet;
+    { THE PATTERN EACH METHOD WAS REGISTERED WITH, per METHOD and not per node:
+      `/a/:x` GET and `/a/:y` POST reach the SAME node (one param kid per node),
+      so a pattern kept on the node would answer the wrong one. The string is
+      owned here and the match returns a slice into it - the same rule ParamName
+      already follows, and it keeps a match a plain copy. }
+    Patterns: array[THttpMethod] of string;
   end;
 
   { One entry in the registration log. Kept so Mount can replay it - that log is
@@ -471,6 +486,7 @@ begin
     raise Exception.CreateFmt('TRouter: duplicate route %s %s',
       [VerbName(AMethod), APattern]);
   FNodes[Node].Actions[AMethod] := AAction;
+  FNodes[Node].Patterns[AMethod] := APattern;
   FNodes[Node].HasAction := FNodes[Node].HasAction + [AMethod];
   { A new edge invalidates the compiled table; Match rebuilds it on next use.
     Without this, a route added after Compile would be invisible to the hash -
@@ -597,6 +613,7 @@ begin
   Result.PathMatched := False;
   Result.Action := nil;
   Result.Allowed := [];
+  Result.Pattern := SliceEmpty;
   Result.Params.Count := 0;
 
   Node := 0;
@@ -653,26 +670,21 @@ begin
   Result.PathMatched := True;
   Result.Allowed := FNodes[Node].HasAction;
   if AMethod in FNodes[Node].HasAction then
+  begin
     Result.Action := FNodes[Node].Actions[AMethod];
+    { THE PATTERN THAT MATCHED, per METHOD: two patterns can share a node
+      (`/a/:x` GET and `/a/:y` POST both reach the same param kid), so this is
+      read from the node's per-method table and not from the node itself. Slice
+      into the router's own string, so a match stays a plain copy. }
+    if FNodes[Node].Patterns[AMethod] <> '' then
+      Result.Pattern := SliceOf(PChar(FNodes[Node].Patterns[AMethod]),
+        PtrUInt(Length(FNodes[Node].Patterns[AMethod])));
+  end;
 end;
 
 function TRouter.Match(const ARequest: TRequest): TRouteMatch;
 begin
   Result := Match(ARequest.Path, ARequest.Verb);
-end;
-
-end.
-esult.Allowed := FNodes[Node].HasAction;
-  if AMethod in FNodes[Node].HasAction then
-    Result.Action := FNodes[Node].Actions[AMethod];
-  Result.Params := AParams;
-end;
-
-function TRouter.Match(const ARequest: TRequest): TRouteMatch;
-var
-  P: TRouteParams;
-begin
-  Result := Match(ARequest.Path, ARequest.Verb, P);
 end;
 
 end.

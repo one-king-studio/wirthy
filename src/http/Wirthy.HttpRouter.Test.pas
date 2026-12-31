@@ -69,6 +69,12 @@ type
     { A QUERY to a GET-only path is 405 and the Allow set NAMES QUERY - the
       property that makes a method first-class rather than tolerated. }
     procedure QueryIsNamedInTheAllowSet;
+    { THE PATTERN THAT MATCHED (TRouteMatch.Pattern): what a firewall `route`
+      condition names. Empty when nothing matched - including the 405 case,
+      where the path matched but no action did. }
+    procedure TheMatchedPatternIsReported;
+    { Per METHOD, not per node: two patterns can share one param kid. }
+    procedure ThePatternIsPerMethodNotPerNode;
   end;
 
 implementation
@@ -427,6 +433,63 @@ begin
   M := MatchWith('/search', mQuery);
   AssertTrue('the path matched', M.PathMatched);
   AssertTrue('and an action was bound', Assigned(M.Action));
+end;
+
+procedure THttpRouterTest.TheMatchedPatternIsReported;
+var
+  M: TRouteMatch;
+begin
+  { THE PATTERN, not the path. A firewall rule targets a route by name because
+    "this endpoint" cannot be written as a path without enumerating every id it
+    can take. }
+  FRouter.Get('/users/:id/posts/:post', FActions.Serve);
+  M := MatchPath('/users/42/posts/7');
+  AssertTrue('matched', M.PathMatched);
+  AssertEquals('the registered pattern is reported',
+    '/users/:id/posts/:post', SliceText(M.Pattern));
+
+  FRouter.Get('/health', FActions.Serve);
+  M := MatchPath('/health');
+  AssertEquals('a static route reports its literal pattern', '/health',
+    SliceText(M.Pattern));
+
+  { NOTHING MATCHED: empty, not the last match's pattern. A stale value here
+    would make a rule fire on every request that followed a routed one. }
+  M := MatchPath('/nope');
+  AssertFalse('unknown path does not match', M.PathMatched);
+  AssertEquals('and reports an empty pattern', '', SliceText(M.Pattern));
+
+  { A PATH THAT MATCHES BUT THE METHOD DOES NOT (405): PathMatched is True and
+    Pattern is empty, because no ACTION matched. A rule keyed on the route must
+    not fire for a request that will be rejected anyway. }
+  M := MatchWith('/health', mPost);
+  AssertTrue('the path matched', M.PathMatched);
+  AssertFalse('but not for POST', Assigned(M.Action));
+  AssertEquals('so no pattern was selected', '', SliceText(M.Pattern));
+end;
+
+procedure THttpRouterTest.ThePatternIsPerMethodNotPerNode;
+var
+  M: TRouteMatch;
+begin
+  { TWO PATTERNS SHARE A NODE: `/a/:x` and `/a/:y` both reach the same param
+    kid, because one node holds one param child. A pattern kept on the NODE
+    would answer whichever was registered last - and the test would pass for a
+    GET and fail for the POST, or the reverse, depending on registration
+    order. Per method is the only correct place for it. }
+  FRouter.Get('/a/:x', FActions.Serve);
+  FRouter.Post('/a/:y', FActions.Serve);
+  FRouter.Compile;
+
+  M := MatchWith('/a/1', mGet);
+  AssertTrue('GET matched', M.PathMatched);
+  AssertEquals('the GET pattern, not the POST one', '/a/:x',
+    SliceText(M.Pattern));
+
+  M := MatchWith('/a/1', mPost);
+  AssertTrue('POST matched', M.PathMatched);
+  AssertEquals('the POST pattern, not the GET one', '/a/:y',
+    SliceText(M.Pattern));
 end;
 
 procedure THttpRouterTest.QueryIsNamedInTheAllowSet;
