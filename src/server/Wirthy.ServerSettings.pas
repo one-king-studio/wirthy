@@ -28,9 +28,10 @@ unit Wirthy.ServerSettings;
 interface
 
 uses
-  SysUtils, Wirthy.HttpTypes, Wirthy.HttpResponse, Wirthy.HttpLifecycle, Wirthy.HttpRouter, Wirthy.HttpContext,
-  Wirthy.ContainerRegistry, Wirthy.NetTls, Wirthy.NetTlsCert, Wirthy.NetProtocol, Wirthy.ServerHttpReactor,
-  Wirthy.ConfigStore;
+  SysUtils, Wirthy.HttpTypes, Wirthy.HttpResponse, Wirthy.HttpLifecycle,
+  Wirthy.HttpRouter, Wirthy.HttpContext, Wirthy.HttpMiddleware,
+  Wirthy.ContainerRegistry, Wirthy.NetTls, Wirthy.NetTlsCert, Wirthy.NetProtocol,
+  Wirthy.ServerHttpReactor, Wirthy.ConfigStore;
 
 type
   { Everything an app sets on a reactor. Defaults are the do-nothing defaults, so
@@ -45,6 +46,14 @@ type
     Router: TRouter;
     Container: TServiceContainer;
     OnStage: TStageObserver;
+    { MIDDLEWARE AROUND THE HANDLER. Nil leaves the direct dispatch path
+      untouched. This field exists because the firewall's link had NO WAY to
+      reach a real request: TReactor has had a `Middleware` property since the
+      chain landed, but the settings record - the ONE writer every path
+      (single process, forked worker) goes through - never carried it, so a
+      firewall could only be installed by a test that wired the reactor by
+      hand. A deployment needs it here, beside Router, or the gate is not on. }
+    Middleware: TMiddlewareChain;
     { Drive connections through an IConnectionProtocol instead of the reactor's
       built-in byte path.
 
@@ -165,6 +174,7 @@ begin
   AReactor.ResponseHandler := ResponseHandler;
   AReactor.ContextHandler := ContextHandler;
   AReactor.Router := Router;
+  AReactor.Middleware := Middleware;
   AReactor.Container := Container;
   AReactor.OnStage := OnStage;
   { Only when assigned: nil keeps the built-in byte path, which is the fast one. }

@@ -19,8 +19,10 @@ interface
 
 uses
   Classes, SysUtils, fpcunit, testregistry, Wirthy.Slice, Wirthy.HttpTypes,
-  Wirthy.HttpResponse, Wirthy.HttpLifecycle, Wirthy.HttpRouter, Wirthy.HttpContext, Wirthy.ContainerRegistry,
-  Wirthy.NetTls, Wirthy.ServerHttpReactor, Wirthy.ServerSettings, Wirthy.ServerCluster, Wirthy.ConfigStore;
+  Wirthy.HttpResponse, Wirthy.HttpLifecycle, Wirthy.HttpRouter, Wirthy.HttpContext,
+  Wirthy.HttpMiddleware, Wirthy.ContainerRegistry, Wirthy.NetTls,
+  Wirthy.ServerHttpReactor, Wirthy.ServerSettings, Wirthy.ServerCluster,
+  Wirthy.ConfigStore;
 
 type
   TSettingsTest = class(TTestCase)
@@ -56,6 +58,10 @@ type
     { Offload is applied only when enabled, so a disabled pool cannot be armed by
       a hook left over from a default. }
     procedure OffloadIsAppliedOnlyWhenEnabled;
+    { MIDDLEWARE REACHES THE REACTOR. It had no field here, so a firewall could
+      only be installed by a test that wired the reactor by hand — a gate a
+      deployment could not switch on. }
+    procedure MiddlewareReachesTheReactor;
     { THE ONE THAT MATTERS: a forked worker must be configured exactly like the
       single-process reactor. This is the assertion the old code would have
       failed - it re-applied a hand-written SUBSET of the settings, so TLS
@@ -213,6 +219,37 @@ begin
   finally
     { The reactor does not own the router, so this test must free it. }
     R.Free;
+  end;
+end;
+
+procedure TSettingsTest.MiddlewareReachesTheReactor;
+var
+  S: TReactorSettings;
+  Chain: TMiddlewareChain;
+begin
+  { THE WIRING IS THE PART THAT WAS WRONG. TReactor has carried a Middleware
+    property since the chain landed, but TReactorSettings - the ONE writer every
+    path goes through - never had the field, so a firewall link could only be
+    installed by wiring a reactor by hand. A deployment could not switch the
+    gate on. }
+  Chain := TMiddlewareChain.Create;
+  try
+    S := Default(TReactorSettings);
+    S.Handler := DummyHandler;
+    S.Middleware := Chain;
+    FReactor := TReactor.Create(0, DummyHandler);
+    S.ApplyTo(FReactor);
+    AssertTrue('the chain reached the reactor', FReactor.Middleware = Chain);
+    AssertEquals('with nothing added to it yet', 0,
+      FReactor.Middleware.Count);
+
+    { NIL IS THE DEFAULT and must not arm anything: a reactor with no chain
+      keeps the direct dispatch path. }
+    S.Middleware := nil;
+    S.ApplyTo(FReactor);
+    AssertTrue('and nil clears it again', FReactor.Middleware = nil);
+  finally
+    Chain.Free;
   end;
 end;
 
