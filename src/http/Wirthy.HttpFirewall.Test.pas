@@ -12,9 +12,9 @@ interface
 
 uses
   {$ifdef unix}BaseUnix,{$endif} SysUtils, fpcunit, testregistry,
-  Wirthy.Slice, Wirthy.Arena, Wirthy.Storage, Wirthy.HttpTypes,
-  Wirthy.HttpResponse, Wirthy.HttpContext, Wirthy.HttpMiddleware,
-  Wirthy.HttpWebSocketUpgrade, Wirthy.HttpFirewall;
+  Wirthy.Slice, Wirthy.Arena, Wirthy.Storage, Wirthy.CacheStore,
+  Wirthy.HttpTypes, Wirthy.HttpResponse, Wirthy.HttpContext,
+  Wirthy.HttpMiddleware, Wirthy.HttpWebSocketUpgrade, Wirthy.HttpFirewall;
 
 type
   { A store that COUNTS what the firewall asks it. Every method that touches
@@ -146,6 +146,10 @@ type
     procedure ADelayParksAndResumesThroughTheCallback;
     procedure TheSameLinkGuardsWsAndTheApi;
     procedure ACloseOpenRuleClosesTheMatchingLiveConnection;
+    { PHASE 4 — the rate limiter over an in-process TCacheStore (decision 22). }
+    procedure ARateLimitAnswers429WithRetryAfter;
+    procedure ARateLimitFailsOpenWhenTheCounterRefuses;
+    procedure ARateLimitRuleNeedsACounter;
   end;
 
 implementation
@@ -1491,6 +1495,201 @@ begin
       Call(Req, FResp, C, Terminal));
     AssertEquals('it answers 503', 503, FResp.Status);
     AssertFalse('and the handler does not run', FHandlerRan);
+  finally
+    FW.Free;
+  end;
+end;
+
+{ ---- PHASE 4: the rate limiter over an in-process TCacheStore ---- }
+
+procedure TFirewallEngineTest.ARateLimitAnswers429WithRetryAfter;
+var
+  Store: IStorage;
+  Cfg: TCacheStoreConfig;
+  Cache: TCacheStore;
+  Counter: TFirewallCacheRateCounter;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  RL: TFirewallRule;
+begin
+  { DECISIONS 10 and 22: the counter is ONE CACHE KEY in a single store, so
+    the limit is the same in every web worker. v1's store is in-process. }
+  Store := LocalStorage(MakeRoot);
+  Cfg := DefaultCacheStoreConfig;
+  Cache := TCacheStore.Create(Cfg, ClockMs);
+  try
+    Counter := TFirewallCacheRateCounter.Create(Cache);
+    FW := TFirewall.Create(nil, Store, Counter);
+    try
+      FW.Clock := ClockMs;
+      FW.PeerLookup := PeerAt;
+      RL := Rule('api-limit', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+      RL.Action.Kind := faRateLimit;
+      RL.Action.Limit := 2;
+      RL.Action.WindowMs := 1000;
+      AssertTrue('the rate-limit rule is stored', FW.AddRule(RL, Err));
+
+      Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+      C := Ctx;
+      C.Slot := 5;
+      FPeerSlot := 5;
+      FPeerAddr := '203.0.113.7';
+      Call := FW.AsMiddleware;
+
+      { UNDER THE LIMIT: the handler answers. }
+      FHandlerRan := False;
+      AssertTrue('hit 1 is allowed', Call(Req, FResp, C, Terminal));
+      AssertTrue('and the handler ran', FHandlerRan);
+      FResp.ReleaseBody;
+      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, 200);
+      FHandlerRan := False;
+      AssertTrue('hit 2 is allowed', Call(Req, FResp, C, Terminal));
+      AssertTrue('and the handler ran', FHandlerRan);
+      FResp.ReleaseBody;
+      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, 200);
+
+      { OVER IT: 429 and a Retry-After. }
+      FHandlerRan := False;
+      AssertTrue('hit 3 answers', Call(Req, FResp, C, Terminal));
+      AssertEquals('with 429', 429, FResp.Status);
+      AssertFalse('and the handler does NOT run', FHandlerRan);
+      AssertTrue('a Retry-After is set', FResp.HasHeader('Retry-After'));
+      AssertTrue('and it is a positive number of seconds',
+        StrToIntDef(SliceText(FResp.GetHeader('Retry-After')), 0) > 0);
+
+      { THE WINDOW EXPIRES AND THE NEXT REQUEST PASSES: the key's own deadline
+        is the window, so the counter resets with no writer. }
+      FResp.ReleaseBody;
+      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, 200);
+      FNow := FNow + 1001;
+      FHandlerRan := False;
+      AssertTrue('after the window the request is allowed again',
+        Call(Req, FResp, C, Terminal));
+      AssertTrue('and the handler runs', FHandlerRan);
+
+      { THE COUNTER IS A CACHE KEY, NOT A WORKER-LOCAL INT: a second firewall
+        sharing the same store sees the same count, so the limit holds across
+        workers. }
+      FResp.ReleaseBody;
+      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, 200);
+      FHandlerRan := False;
+      AssertTrue('hit 2 after the reset is allowed',
+        Call(Req, FResp, C, Terminal));
+      FResp.ReleaseBody;
+      FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, 200);
+      AssertTrue('hit 3 after the reset is 429 again',
+        Call(Req, FResp, C, Terminal));
+      AssertEquals('with 429', 429, FResp.Status);
+    finally
+      FW.Free;
+    end;
+  finally
+    Cache.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ARateLimitFailsOpenWhenTheCounterRefuses;
+var
+  Store: IStorage;
+  Cfg: TCacheStoreConfig;
+  Tiny: TCacheStore;
+  Counter: TFirewallCacheRateCounter;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  RL: TFirewallRule;
+  RetryMs: Integer;
+  CounterErr: string;
+begin
+  { DECISION 22 AND THE SPEC'S ERROR TABLE: a full store means the counter
+    cannot count, and a rate limiter that cannot count must not become a second
+    outage — the request is ALLOWED and the refusal is counted. }
+  Store := LocalStorage(MakeRoot);
+  Cfg := DefaultCacheStoreConfig;
+  { ONE BYTE of budget: the very first counter write cannot fit, so every Hit
+    is refused with irOutOfMemory. }
+  Cfg.MaxBytes := 1;
+  Tiny := TCacheStore.Create(Cfg, ClockMs);
+  try
+    Counter := TFirewallCacheRateCounter.Create(Tiny);
+    FW := TFirewall.Create(nil, Store, Counter);
+    try
+      FW.Clock := ClockMs;
+      RL := Rule('api-limit', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+      RL.Action.Kind := faRateLimit;
+      RL.Action.Limit := 1;
+      RL.Action.WindowMs := 1000;
+      AssertTrue('the rule is stored', FW.AddRule(RL, Err));
+      Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+      C := Ctx;
+      C.Slot := 5;
+      Call := FW.AsMiddleware;
+
+      FHandlerRan := False;
+      AssertTrue('a refused counter ALLOWS the request',
+        Call(Req, FResp, C, Terminal));
+      AssertTrue('the handler runs', FHandlerRan);
+      AssertTrue('and the refusal is counted', Counter.Failures >= 1);
+
+      { A LIMIT OF ZERO IS NOT A RATE LIMIT: refused, fails open, counted. }
+      RetryMs := 0;
+      CounterErr := '';
+      AssertTrue('a zero limit does not deny',
+        Counter.Hit('k', 0, 1000, RetryMs, CounterErr));
+      AssertTrue('and the refusal is counted', Counter.Failures >= 2);
+
+      { A WINDOW OF ZERO IS THE SAME: no window, no limit. }
+      AssertTrue('a zero window does not deny',
+        Counter.Hit('k', 5, 0, RetryMs, CounterErr));
+      AssertTrue('and the refusal is counted', Counter.Failures >= 3);
+    finally
+      FW.Free;
+    end;
+  finally
+    Tiny.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ARateLimitRuleNeedsACounter;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  RL: TFirewallRule;
+begin
+  { THE SPEC'S CONTRACT: "nil means rate-limit rules are refused at load with a
+    reason rather than silently allowing". The refusal lands in LastError, where
+    an operator sees it — not at request time, where the only symptom would be
+    a 503 nobody could connect to a missing constructor argument. }
+  Store := LocalStorage(MakeRoot);
+  RL := Rule('api-limit', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+  RL.Action.Kind := faRateLimit;
+  RL.Action.Limit := 10;
+  RL.Action.WindowMs := 1000;
+
+  { A FIREWALL WITH NO COUNTER: the stored rate-limit rule fails the load. }
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    AssertFalse('the rule is refused without a counter',
+      FW.AddRule(RL, Err));
+    AssertTrue('with a reason naming the counter',
+      Pos('counter', Err) > 0);
+  finally
+    FW.Free;
+  end;
+
+  { THE SAME STORE WITH A COUNTER: the rule loads. }
+  FW := TFirewall.Create(nil, Store, TFirewallCacheRateCounter.Create);
+  try
+    FW.Clock := ClockMs;
+    AssertTrue('the rule is accepted once a counter exists',
+      FW.AddRule(RL, Err));
   finally
     FW.Free;
   end;

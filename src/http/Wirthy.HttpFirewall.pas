@@ -45,8 +45,9 @@ unit Wirthy.HttpFirewall;
 interface
 
 uses
-  SysUtils, Wirthy.Slice, Wirthy.Storage, Wirthy.HttpTypes, Wirthy.HttpResponse,
-  Wirthy.HttpContext, Wirthy.HttpMiddleware, Wirthy.HttpRouter;
+  SysUtils, Wirthy.Slice, Wirthy.Storage, Wirthy.CacheStore, Wirthy.HttpTypes,
+  Wirthy.HttpResponse, Wirthy.HttpContext, Wirthy.HttpMiddleware,
+  Wirthy.HttpRouter;
 
 type
   { HOW a request came in — as many conditions as a rule may test. }
@@ -243,6 +244,16 @@ const
     open for a minute. }
   FirewallMaxDelayMs = 10000;
 
+  { THE CACHE TENANT PREFIX (decision 21). Rate-limit counters live in the one
+    shared cache worker's keyspace, apart from the auth validity grants and the
+    config cache by this prefix: an un-prefixed key written by one tenant is
+    servable by another (apps/server/WirthyServer.lpr:738 had to namespace per
+    route for exactly that reason). }
+  FirewallRateKeyPrefix = 'fw:ratelimit:';
+  { 429 Too Many Requests. Not in HttpTypes' status table (that table is the
+    parser's and the responder's); a firewall answer, so it is named here. }
+  FirewallRateLimitStatus = 429;
+
 type
   { THE INJECTED CLOCK (decision 12) — the TCacheStore convention: a test that
     expires a rule or waits for a poll must not sleep. }
@@ -275,6 +286,32 @@ type
 
   { THE LIVE-CONNECTION CLOSE (decision 18). }
   TFirewallCloseSlot = procedure(ASlot: Integer) of object;
+
+  { THE v1 RATE COUNTER (decision 22): ONE CACHE KEY per (rule, client) in an
+    in-process TCacheStore — `IncrBy` is atomic and preserves the TTL, and
+    `SetDeadline` is the window. No RESP client exists in the tree, so this is
+    what v1 ships; the non-blocking one replaces it behind the same interface.
+
+    A FULL STORE FAILS OPEN (decision 22 / the SPEC's error table): the request
+    is ALLOWED and the refusal is counted, because a rate limiter that cannot
+    count must not become a second outage. }
+  TFirewallCacheRateCounter = class(TInterfacedObject, IFirewallRateCounter)
+  private
+    FStore: TCacheStore;
+    FOwnsStore: Boolean;
+    FFailures: Int64;
+  public
+    { AStore nil: make a private store (a single worker — the deployment v1
+      targets). Otherwise the caller's, NOT owned. }
+    constructor Create(AStore: TCacheStore = nil);
+    destructor Destroy; override;
+    function Hit(const AKey: string; ALimit, AWindowMs: Integer;
+      out ARetryAfterMs: Integer; out AError: string): Boolean;
+    { How many times a counter operation was refused (a full store, a store
+      that would not hold the key). An operator reads it; a test asserts it. }
+    property Failures: Int64 read FFailures;
+    property Store: TCacheStore read FStore;
+  end;
 
 function FirewallConditionKindName(AKind: TFirewallConditionKind): string;
 function FirewallActionKindName(AKind: TFirewallActionKind): string;
@@ -355,9 +392,10 @@ type
       out AFacts: TFirewallFacts);
     function ClientOf(const ARequest: TRequest; ASlot: Integer): string;
     function IsAllowListed(const APath: string): Boolean;
-    function ApplyAction(const AAction: TFirewallAction;
-      const ARequest: TRequest; var AResponse: TResponse;
-      const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
+    function ApplyAction(const AAction: TFirewallAction; const ARuleId: string;
+      const AFacts: TFirewallFacts; const ARequest: TRequest;
+      var AResponse: TResponse; const ACtx: TRequestContext;
+      const ANext: TNextLink): Boolean;
   public
     constructor Create(const ARouter: TRouter; const AStore: IStorage;
       const ARate: IFirewallRateCounter = nil);
@@ -1924,6 +1962,17 @@ begin
       AError := Keys[I] + ': ' + AError;
       Exit;
     end;
+    { THE COUNTER IS REQUIRED FOR A RATE-LIMIT RULE (the SPEC's contract:
+      "nil means rate-limit rules are refused at load with a reason rather than
+      silently allowing"). Refused at LOAD, so the operator sees it in
+      LastError — not at request time, where the only symptom would be a 503
+      nobody connected to a missing constructor argument. }
+    if (R.Action.Kind = faRateLimit) and (FRate = nil) then
+    begin
+      AError := Keys[I] + ': rule ' + R.Id +
+        ' is a rate-limit but the firewall has no counter';
+      Exit;
+    end;
     { THE KEY IS THE ID. A rule whose stored id disagrees with its own filename
       is a hand-edit mistake: the id is what gets logged and counted, so a
       mismatch would report a rule that does not exist. Refused, and both sides
@@ -2021,6 +2070,15 @@ begin
   end;
   if not FirewallValidateRule(ARule, AError) then
     Exit;
+  { A RATE-LIMIT RULE WITHOUT A COUNTER IS REFUSED AT THE WRITE, not stored and
+    then discovered at load: the answer to the caller is False with a reason
+    naming the counter, and nothing is persisted. }
+  if (ARule.Action.Kind = faRateLimit) and (FRate = nil) then
+  begin
+    AError := 'rule ' + ARule.Id +
+      ' is a rate-limit but the firewall has no counter';
+    Exit;
+  end;
   { THE DRIVER DOES NOT MAKE PARENT DIRECTORIES: EnsureDirectory first, or the
     first rule a firewall is ever given fails with "cannot open for write". }
   if not FStore.EnsureDirectory(FirewallRuleKeyPrefix, AError) then
@@ -2224,12 +2282,17 @@ begin
 end;
 
 function TFirewall.ApplyAction(const AAction: TFirewallAction;
+  const ARuleId: string; const AFacts: TFirewallFacts;
   const ARequest: TRequest; var AResponse: TResponse;
   const ACtx: TRequestContext; const ANext: TNextLink): Boolean;
 var
   I, N, Target: Integer;
   NewReq: TRequest;
   Found: Boolean;
+  CounterKey: string;
+  RetryAfterMs: Integer;
+  CounterErr: string;
+  Limit: Integer;
 begin
   case AAction.Kind of
     faDrop:
@@ -2280,6 +2343,50 @@ begin
         else
           FSchedule(ACtx.Slot, AAction.DelayMs, AAction.Status, AAction.Body);
         Result := True;
+      end;
+    faRateLimit:
+      begin
+        { DECISION 10/22: the counter is ONE CACHE KEY, so the limit is the
+          same in every web worker. A nil counter means the rule set could not
+          enforce a rate limit, and a rule that fires must not silently pass:
+          fail closed with a reason (the constructor refuses these rules at
+          load, so this is the belt to that braces). }
+        if FRate = nil then
+        begin
+          AResponse.Status := Status503ServiceUnavailable;
+          AResponse.SetBodyText('firewall: a rate-limit rule needs a counter');
+          Exit(True);
+        end;
+        { WHO IS BEING COUNTED. The client address, or the path when there is
+          no peer — a rule with no client dimension would otherwise share one
+          global counter, which is a different rule than the operator wrote. }
+        if AFacts.Peer <> '' then
+          CounterKey := ARuleId + ':' + AFacts.Peer
+        else
+          CounterKey := ARuleId + ':' + AFacts.Path;
+        Limit := AAction.Limit;
+        if FRate.Hit(CounterKey, Limit, AAction.WindowMs, RetryAfterMs,
+          CounterErr) then
+        begin
+          { UNDER THE LIMIT — the handler answers. }
+          Result := ANext(ARequest, AResponse, ACtx);
+        end
+        else
+        begin
+          { OVER IT: 429 + Retry-After (decision 7's rate-limit row). }
+          AResponse.Status := FirewallRateLimitStatus;
+          if AAction.RetryAfterSec > 0 then
+            AResponse.SetHeader('Retry-After',
+              IntToStr(AAction.RetryAfterSec))
+          else if RetryAfterMs > 0 then
+            AResponse.SetHeader('Retry-After',
+              IntToStr((RetryAfterMs + 999) div 1000))
+          else
+            AResponse.SetHeader('Retry-After', '1');
+          if AAction.Body <> '' then
+            AResponse.SetBodyText(AAction.Body);
+          Result := True;
+        end;
       end;
     faCloseOpen:
       begin
@@ -2352,18 +2459,12 @@ begin
         NewReq.HeaderCount := Target;
         Result := ANext(NewReq, AResponse, ACtx);
       end;
-  else
-    { delay, rate-limit and close-open are Phase 3's later bullets. FAIL CLOSED
-      WITH A REASON rather than letting the request through: a rule that fired
-      and was ignored is a gate that silently opened, which is the one failure
-      this feature must never have. }
-    begin
-      AResponse.Status := Status503ServiceUnavailable;
-      AResponse.SetBodyText('firewall: action ' +
-        FirewallActionKindName(AAction.Kind) + ' is not implemented yet');
-      Result := True;
-    end;
   end;
+  { NO `else`: every TFirewallActionKind is named above, and -Sew turns an
+    unhandled enum branch into a compile error — which is exactly what should
+    happen the day a new action kind is added and nobody wires it up. The
+    fail-closed rule the else used to carry is now per action: a rule whose
+    callback is not assigned answers 503 with a reason rather than passing. }
 end;
 
 function TFirewall.Link(const ARequest: TRequest; var AResponse: TResponse;
@@ -2421,7 +2522,8 @@ begin
   { The rule that fired came out of the compiled set; EvaluateRule handed back
     its ACTION and MODE in the same walk, so there is nothing to look up. }
   D.Action := Action.Kind;
-  Result := ApplyAction(Action, ARequest, AResponse, ACtx, ANext);
+  Result := ApplyAction(Action, D.RuleId, Facts, ARequest, AResponse, ACtx,
+    ANext);
 end;
 
 function TFirewall.AsMiddleware: TMiddleware;
@@ -2452,6 +2554,112 @@ begin
   SetLength(Result, Length(FHitIds));
   for I := 0 to Length(FHitIds) - 1 do
     Result[I] := FHitIds[I] + '=' + IntToStr(FHitCounts[I]);
+end;
+
+{ ---- THE v1 RATE COUNTER (Phase 4, decision 22) ----
+
+  ONE CACHE KEY per (rule, client), holding a base-10 Int64. `IncrBy` does the
+  read-modify-write INSIDE the store and preserves the TTL, so the count is
+  atomic and the window is the key's own deadline — no GET-then-SET race, and
+  no separate expiry bookkeeping.
+
+  A COUNTER WITH NO DEADLINE YET GETS ONE: `IncrBy` on a fresh key writes it
+  with no expiry, so the hit that creates the key sets the window. Subsequent
+  hits leave it alone (the window does not slide — a sliding window would let a
+  steady stream of requests keep a client locked out forever).
+
+  FAIL OPEN (decision 22 and the SPEC's error table): a full store means the
+  counter cannot count, and a rate limiter that cannot count must not become a
+  second outage. The request is ALLOWED, AError says why, and Failures counts
+  it. }
+
+constructor TFirewallCacheRateCounter.Create(AStore: TCacheStore);
+var
+  Cfg: TCacheStoreConfig;
+begin
+  inherited Create;
+  if AStore = nil then
+  begin
+    Cfg := DefaultCacheStoreConfig;
+    FStore := TCacheStore.Create(Cfg);
+    FOwnsStore := True;
+  end
+  else
+  begin
+    FStore := AStore;
+    FOwnsStore := False;
+  end;
+  FFailures := 0;
+end;
+
+destructor TFirewallCacheRateCounter.Destroy;
+begin
+  if FOwnsStore then
+    FStore.Free;
+  FStore := nil;
+  inherited Destroy;
+end;
+
+function TFirewallCacheRateCounter.Hit(const AKey: string; ALimit,
+  AWindowMs: Integer; out ARetryAfterMs: Integer; out AError: string): Boolean;
+var
+  Key: string;
+  K: TSlice;
+  Count: Int64;
+  Res: TCacheIncrResult;
+  Ttl: Int64;
+begin
+  Result := True;
+  ARetryAfterMs := 0;
+  AError := '';
+  if (ALimit <= 0) or (AWindowMs <= 0) then
+  begin
+    { A COUNT WITH NO LIMIT IS NOT A RATE LIMIT: refuse the count, allow the
+      request (fail open), and say so. }
+    Inc(FFailures);
+    AError := 'rate-limit: a limit and a window are both required';
+    Exit;
+  end;
+  { THE TENANT PREFIX (decision 21): this keyspace is shared with the auth
+    validity grants and the config cache, so a counter must name itself. }
+  Key := FirewallRateKeyPrefix + AKey;
+  K := SliceOf(PChar(Key), PtrUInt(Length(Key)));
+  Res := FStore.IncrBy(K, 1, Count);
+  case Res of
+    irOk:
+      ;
+    irNotANumber, irOverflow, irOutOfMemory, irKeyTooLarge:
+      begin
+        { EVERY REFUSAL FAILS OPEN and is counted. irOutOfMemory is the full
+          store; the rest mean the key cannot be a counter — neither is a
+          reason to deny a request. }
+        Inc(FFailures);
+        case Res of
+          irOutOfMemory: AError := 'rate-limit: the cache store is full';
+          irKeyTooLarge: AError := 'rate-limit: the counter key is too large';
+          irOverflow: AError := 'rate-limit: the counter would overflow';
+        else
+          AError := 'rate-limit: the counter key is not a number';
+        end;
+        Exit;
+      end;
+  end;
+  { THE WINDOW IS THE KEY'S DEADLINE, set by the hit that CREATED the key so
+    the window does not slide. A key that already has a deadline keeps it. }
+  if Count = 1 then
+    FStore.SetDeadline(K, FStore.ExpireAtMs(Int64(AWindowMs)));
+  if Count <= Int64(ALimit) then
+    Exit;
+  { OVER THE LIMIT: the remainder of the window is the Retry-After. TtlMs is
+    -2 for a missing key and -1 for a key with no TTL; neither can happen on a
+    key this call just incremented, and a negative answer becomes the window
+    itself rather than a header a client cannot act on. }
+  Ttl := FStore.TtlMs(K);
+  if Ttl < 0 then
+    ARetryAfterMs := AWindowMs
+  else
+    ARetryAfterMs := Integer(Ttl);
+  Result := False;
 end;
 
 end.
