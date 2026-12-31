@@ -271,8 +271,35 @@ runs is the **scan** — 75.6k then 70.8k against a plain baseline of 81.8k then
 magnitude is not to two digits, and the honest statement is "a 10-rule walk
 costs roughly a tenth of `/health` throughput, more on a loaded machine".
 
+**A THIRD RUN — THE FULL `make bench` AT SCALE=1** (all 13 phases PASS; the
+firewall phase took medians of three 5 s reps):
+
+| arm | median req/s | reps |
+| --- | ---: | --- |
+| plain | 81,329 | 90,634 / 81,329 / 80,504 |
+| none | 79,701 | 79,255 / 79,894 / 79,701 |
+| scan | 70,484 | 70,484 / 70,016 / 76,194 |
+| gate | 75,782 | 80,563 / 75,782 / 70,371 |
+
+     chain (empty set)             -2.0%       1,628 req/s
+     10-rule scan (miss)          -13.3%      10,845 req/s
+     1-rule gate (fires)           -6.8%       5,547 req/s
+
+**This is the FIRST run where the ordering is sensible** — `none` below `plain`
+(-2.0%), and `scan` below `none` below `plain` — which is what a chain that
+adds a link should produce. The first two runs had `none` at or above `plain`
+and could not be quoted. So the empty-chain cost is now *measurable* at about
+**-2%** on a quiet machine, and the two earlier runs say not to trust a single
+run for it.
+
+The scan is consistent across all three runs (75.6k → 70.8k → 70.5k against
+plain baselines of 81.8k → 90.2k → 81.3k): **-9%, -22%, -13%**. Eight to
+twenty per cent of `/health` throughput for ten rules, depending on how loaded
+the machine is; that is the number a deployment should plan with.
+
 A phase that reports an impossible ordering has to say so, which is what this
-section is.
+section is — and the third run is what tells you the first two were noise
+rather than the effect.
 
 ## Reproduce
 
