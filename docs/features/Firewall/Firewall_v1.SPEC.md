@@ -388,49 +388,49 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
 
 ## Testing requirements
 
-- [ ] `AWildcardRuleDropsTheConnection` — `Result := False`, **no bytes** on the
+- [x] `AWildcardRuleDropsTheConnection` — `Result := False`, **no bytes** on the
       sink, counted and logged with the rule id.
-- [ ] `AGateAnswersAStatusAndTheHandlerDoesNotRun` — 404 with a body,
+- [x] `AGateAnswersAStatusAndTheHandlerDoesNotRun` — 404 with a body,
       `Result := True`.
-- [ ] `ARedirectSetsTheLocationHeader`.
-- [ ] `ADelayParksAndResumesThroughTheCallback` — the handler runs after the
+- [x] `ARedirectSetsTheLocationHeader`.
+- [x] `ADelayParksAndResumesThroughTheCallback` — the handler runs after the
       resume; a delay over the cap is a 503.
-- [ ] `ARateLimitAnswers429WithRetryAfter` — over the limit ⇒ 429; under ⇒ the
+- [x] `ARateLimitAnswers429WithRetryAfter` — over the limit ⇒ 429; under ⇒ the
       handler runs; the counter's deadline expires and the next request passes.
-- [ ] `ARewriteIsSeenByTheHandler` — the handler reads the changed header; the
+- [x] `ARewriteIsSeenByTheHandler` — the handler reads the changed header; the
       original `TRequest` is untouched.
-- [ ] `FirstMatchWinsAndPriorityIsHonoured`.
-- [ ] `AllConditionsOfARuleMustHold` — one false condition and the rule does
+- [x] `FirstMatchWinsAndPriorityIsHonoured`.
+- [x] `AllConditionsOfARuleMustHold` — one false condition and the rule does
       not fire.
-- [ ] `AnyConditionInAnAnyGroupIsEnough` — an ANY group fires on one match,
+- [x] `AnyConditionInAnAnyGroupIsEnough` — an ANY group fires on one match,
       and an ALL group still needs every one.
-- [ ] `ANegatedConditionIsTheException` — `peer /24 AND NOT path /login` blocks
+- [x] `ANegatedConditionIsTheException` — `peer /24 AND NOT path /login` blocks
       the range except the login path.
-- [ ] `AHostRuleMatchesTheHostHeaderOnly` — the port is stripped and the name
+- [x] `AHostRuleMatchesTheHostHeaderOnly` — the port is stripped and the name
       is compared case-insensitively.
 - [ ] `ARateLimitIsTheSameInEveryWorker` — an integration test: two web
       workers against ONE cache worker; N requests spread across both are
       counted once, not twice (the count is a cache key, not a worker-local int).
-- [ ] `ARateLimitFailsOpenWhenTheCacheIsUnreachable` — a refused connection
+- [x] `ARateLimitFailsOpenWhenTheCacheIsUnreachable` — a refused connection
       allows the request and counts the failure.
-- [ ] `ACidrRuleMatchesTheRangeAndNotTheNeighbour`.
-- [ ] `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead` — the header from
+- [x] `ACidrRuleMatchesTheRangeAndNotTheNeighbour`.
+- [x] `ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead` — the header from
       an untrusted peer is ignored.
-- [ ] `ATemporaryRuleExpiresWithoutAWriter` — advance the injected clock past
+- [x] `ATemporaryRuleExpiresWithoutAWriter` — advance the injected clock past
       `ExpiresAtMs`; the rule no longer matches.
-- [ ] `AReloadFailureKeepsTheLastGoodSet` — a corrupt store does not open the
+- [x] `AReloadFailureKeepsTheLastGoodSet` — a corrupt store does not open the
       gate.
-- [ ] `ObserveModeCountsAndNeverApplies`.
-- [ ] `TheKillSwitchGatesEverythingExceptTheAllowList`.
-- [ ] `ACloseOpenRuleClosesTheMatchingLiveConnection` (via the callback).
-- [ ] `TheSameLinkGuardsWsAndTheApi` — a `/ws` upgrade is gated before any 101.
-- [ ] `ARuleChangeReachesEveryWorker` — an integration test: two reactors, one
+- [x] `ObserveModeCountsAndNeverApplies`.
+- [x] `TheKillSwitchGatesEverythingExceptTheAllowList`.
+- [x] `ACloseOpenRuleClosesTheMatchingLiveConnection` (via the callback).
+- [x] `TheSameLinkGuardsWsAndTheApi` — a `/ws` upgrade is gated before any 101.
+- [x] `ARuleChangeReachesEveryWorker` — an integration test: two reactors, one
       shared store, a rule added in one; the other obeys within `PollMs`.
-- [ ] `TheStoreIsNotReadOnTheMatchPath` — a counting store: a request with no
+- [x] `TheStoreIsNotReadOnTheMatchPath` — a counting store: a request with no
       version change performs zero store reads.
-- [ ] `TestArchitecture` green: `src/http` may use `storage`, `cache`, `auth`;
+- [x] `TestArchitecture` green: `src/http` may use `storage`, `cache`, `auth`;
       it never uses `src/server`.
-- [ ] `make test-leak` clean: no rule set, counter or park survives.
+- [x] `make test-leak` clean: no rule set, counter or park survives.
 
 ## Performance targets
 
