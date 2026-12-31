@@ -228,6 +228,28 @@ Only worth revisiting the index if a deployment runs hundreds of rules, where
 8.6 ns each becomes a multiple of that 117 ns — and even 1,000 rules is 8.6 us
 of a 12 us request, which is where it would finally show.
 
+**APPLIED (`10d7b23`) — the facts are gated on the rule set.** Each fact is
+built only when a rule reads it (`NeedsPath`, `NeedsQuery`, `NeedsHost`,
+`NeedsHeaders`, `NeedsPeerFact`, set at compile). The HTTP effect is NOT
+established, and this note does not claim one: a 5-rep run of the same arms
+after the change read `scan` 84,356 and `gate` 86,970 against `plain` 82,957
+— the arms that must be *below* plain came out above it, which is the noise
+again. So the gates are correct and strictly less work, but on this machine
+the BuildFacts attribution (-11% of the `scan` arm) is not re-measurable
+either. Two of the three HTTP attributions are therefore confidence, not
+measurement:
+
+| claim | evidence |
+| --- | --- |
+| the 10-rule walk is ~1% of a request | **measured** (117 ns of 12,296 ns) |
+| `BuildFacts` is the rest of the -13% | arithmetic + the `none` fast path, not re-measured |
+| the fact gates reduce it | **not measurable here** (noise) |
+
+What IS measured after the change: the match path is unchanged (`CompiledScaling`
+still 8.8-9.7 ns per rule), and a rule set that reads no headers no longer
+allocates an array of them — which the `-OOM`-sensitive paths and the leak gate
+both care about regardless of the throughput figure.
+
 **No (an FSA / DFA):**
 
 An FSA would compile the *path globs* into a state machine. But `fcPathGlob`
