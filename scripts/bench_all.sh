@@ -204,6 +204,115 @@ fi
 phase "logging cost to the request path (logcost.sh)" \
   sh scripts/logcost.sh 18430 "$DUR"
 
+# --- 6b. what the FIREWALL costs the request path ---------------------------
+#
+# THE GATE ON THE REAL REQUEST PATH, over HTTP, against the release server -
+# not the microbench. `make firewall-bench` prices the compiled rule set in
+# nanoseconds from inside one process; this prices what a deployment actually
+# pays: the middleware link, the facts built from a real TRequest, the walk,
+# and (for one arm) the action.
+#
+# FOUR ARMS, one flag apart, so the number is a DELTA and not an opinion:
+#
+#   plain        no chain at all - the direct dispatch path
+#   none         --firewall with an EMPTY rule set: the link runs, matches
+#                nothing, and the request continues. This is the FLOOR: it
+#                isolates "the chain exists" from "a rule set exists".
+#   scan         --firewall with TEN rules that all miss: the walk itself.
+#   gate         --firewall with ONE rule that FIRES on /health: walk + action.
+#
+# The rule set is written by scripts/fw_rules.sh into build/fwbench/, so a
+# fresh checkout runs. A rule the loader cannot read FAILS the load and the
+# server logs why - the fixture is the firewall's own text form on purpose, so
+# a wrong fixture is caught by the load rather than measured as "no rules".
+fw_phase() {
+  # The client must be wrk here: ab is single-threaded and saturates before the
+  # server does, which is the same reason the TLS and scaling phases need it.
+  command -v wrk >/dev/null 2>&1 || {
+    echo "wrk is required (ab saturates first)"
+    return 1
+  }
+  FWROOT=build/fwbench
+  mkdir -p "$FWROOT"
+  FWPORT=18290
+
+  # ONE RUN IS NOT A MEASUREMENT. Three interleaved reps of the same binary
+  # came out plain 91k / 81k / 94k — a ±13% spread, WIDER than the effect being
+  # measured (the empty-chain arm was -1.3% in one run and -12% in another).
+  # So each arm is taken FW_REPS times, INTERLEAVED (a whole rep of every arm
+  # before the next rep, so a machine that slows down mid-run does not punish
+  # one arm), and the MEDIAN is reported.
+  FW_REPS=${FW_REPS:-3}
+
+  # fw_one <label> [extra server flags...] -> one req/s reading on /health
+  fw_one() {
+    LABEL=$1
+    shift
+    kill_strays
+    setsid nohup "$SERVER" --port "$FWPORT" --once-ms 60000 "$@" \
+      >"$FWROOT/$LABEL.log" 2>&1 </dev/null &
+    i=0; while [ $i -lt 100 ]; do
+      curl -s -m 1 -o /dev/null "http://127.0.0.1:$FWPORT/health" 2>/dev/null && break
+      i=$((i + 1)); sleep 0.05 2>/dev/null || sleep 1
+    done
+    RPS=$(wrk -t2 -c50 -d"${DUR}s" "http://127.0.0.1:$FWPORT/health" 2>/dev/null \
+      | awk '/Requests\/sec:/{printf "%.0f", $2}')
+    kill_strays
+    echo "${RPS:-0}"
+  }
+
+  # median of a space-separated list, on stdout
+  fw_median() {
+    echo "$1" | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -n | awk '
+      { v[NR] = $1 }
+      END {
+        if (NR == 0) { print 0; exit }
+        if (NR % 2) { print v[(NR + 1) / 2]; exit }
+        print int((v[NR / 2] + v[NR / 2 + 1]) / 2)
+      }'
+  }
+
+  # The rules the three firewall arms load. Written fresh per rep, because the
+  # arms share one directory and the last writer would otherwise decide.
+  fw_rules() { sh scripts/fw_rules.sh "$FWROOT" "$1"; }
+
+  # bare `plain` has no rules directory to read, so its setup is a no-op.
+  fw_arm() {
+    LABEL=$1
+    RULES=$2
+    shift 2
+    [ -n "$RULES" ] && fw_rules "$RULES"
+    ACC=""
+    R=1
+    while [ "$R" -le "$FW_REPS" ]; do
+      ONE=$(fw_one "$LABEL" "$@")
+      [ "${ONE:-0}" -gt 0 ] || return 1
+      ACC="$ACC $ONE"
+      R=$((R + 1))
+    done
+    MED=$(fw_median "$ACC")
+    printf '%-10s median %8s req/s   (reps:%s)\n' "$LABEL" "$MED" "$ACC"
+    eval "FW_${LABEL}=\$MED"
+    return 0
+  }
+
+  fw_arm plain ""          || return 1
+  fw_arm none  none  --firewall "$FWROOT" || return 1
+  fw_arm scan  scan  --firewall "$FWROOT" || return 1
+  fw_arm gate  gate  --firewall "$FWROOT" || return 1
+
+  echo
+  awk -v p="$FW_plain" -v n="$FW_none" -v s="$FW_scan" -v g="$FW_gate" 'BEGIN {
+    if (p <= 0) exit 1
+    printf "%-24s %9.1f%%   %8.0f req/s\n", "chain (empty set)", (n - p) * 100.0 / p, p - n
+    printf "%-24s %9.1f%%   %8.0f req/s\n", "10-rule scan (miss)", (s - p) * 100.0 / p, p - s
+    printf "%-24s %9.1f%%   %8.0f req/s\n", "1-rule gate (fires)", (g - p) * 100.0 / p, p - g
+  }'
+  return 0
+}
+phase "what the firewall costs the request path (--firewall)" fw_phase
+
+
 # --- 7. what the queue costs -------------------------------------------------
 # No server needed: queue-bench starts its own worker on an ephemeral port over
 # a temp SQLite file, and prints its own table (the in-process store floor, the
