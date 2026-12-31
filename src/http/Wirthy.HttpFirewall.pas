@@ -69,6 +69,12 @@ type
       "unknown" and a window condition then never matches — a rule that can only
       be answered by a clock must not guess one. The link always fills it. }
     TimeOfDayMinutes: Integer;
+    { THE REPUTATION SCORE for the peer, from the app's provider (decision 16).
+      ReputationKnown is a SEPARATE flag and not a sentinel: 0 is a legitimate
+      score (clean), so -1 could not carry "unknown". A condition on a score
+      the provider could not answer for never matches. }
+    ReputationScore: Integer;
+    ReputationKnown: Boolean;
     PrincipalSubject: string;  { from Auth's link when it is in front }
     PrincipalScopes: TStringArray;
   end;
@@ -191,6 +197,11 @@ type
     WindowFrom: Integer;
     WindowTo: Integer;
     WindowOk: Boolean;
+    { fcReputation: the threshold from the condition's Value. A score at or
+      above ScoreMin matches (higher is worse — decision 16). ScoreOk is False
+      for a non-numeric Value and such a condition never matches. }
+    ScoreMin: Integer;
+    ScoreOk: Boolean;
   end;
 
   TFirewallCompiledGroup = record
@@ -224,6 +235,10 @@ type
     { True when a rule carries fcTimeWindow: the link must read the clock. A
       set without one must not pay a wall-clock call per request. }
     FNeedsClock: Boolean;
+    { True when a rule carries fcReputation: the link must ask the provider for
+      a score. A provider call per request for a rule set that has none would
+      be a tax with no purpose. }
+    FNeedsReputation: Boolean;
     function GetCount: Integer;
   public
     { Compile ARules: sort by priority (ties by insertion order) and parse
@@ -238,6 +253,9 @@ type
     { True when a rule carries an fcTimeWindow condition, so the link must fill
       TFirewallFacts.TimeOfDayMinutes. }
     property NeedsClock: Boolean read FNeedsClock;
+    { True when a rule carries an fcReputation condition, so the link must ask
+      the provider for a score. }
+    property NeedsReputation: Boolean read FNeedsReputation;
     { THE MATCH. No allocation, no sort. }
     function Evaluate(const AFacts: TFirewallFacts; ANowMs: Int64;
       out ADecision: TFirewallDecision): Boolean;
@@ -289,6 +307,16 @@ type
   { THE INJECTED CLOCK (decision 12) — the TCacheStore convention: a test that
     expires a rule or waits for a poll must not sleep. }
   TFirewallClockMs = function: Int64 of object;
+
+  { AN OPTIONAL REPUTATION PROVIDER (decision 16). The library ships no data
+    file and no GeoIP dependency: the app supplies the score, and an address
+    the provider cannot answer for is simply unknown. }
+  IFirewallReputation = interface
+    ['{7E4B1C9A-2D63-4F05-8B71-0C9E3A5D2F16}']
+    { A score for an address: 0 clean, higher worse. ACached may be True when
+      the provider itself caches. False means "no score" — never "score 0". }
+    function Score(const APeer: string; out AScore: Integer): Boolean;
+  end;
 
   { THE RATE COUNTER SEAM (decisions 10 and 22). Declared here because the
     firewall's constructor names it; the v1 implementation over an in-process
@@ -402,6 +430,10 @@ type
     FSchedule: TFirewallSchedule;
     FCloseSlot: TFirewallCloseSlot;
     FDecisionLog: TFirewallDecisionLog;
+    { THE OPTIONAL REPUTATION PROVIDER (decision 16). Nil is the default and
+      costs one Assigned test per turn: no provider, no score, and an
+      fcReputation condition never matches. }
+    FReputation: IFirewallReputation;
     FTrustedProxies: TStringArray;
     FAllowList: TStringArray;
     FAnnounceRule: Boolean;
@@ -462,6 +494,7 @@ type
     property PeerLookup: TFirewallPeerLookup read FPeerLookup write FPeerLookup;
     property Schedule: TFirewallSchedule read FSchedule write FSchedule;
     property CloseSlot: TFirewallCloseSlot read FCloseSlot write FCloseSlot;
+    property Reputation: IFirewallReputation read FReputation write FReputation;
     property DecisionLog: TFirewallDecisionLog read FDecisionLog
       write FDecisionLog;
     property TrustedProxies: TStringArray read FTrustedProxies
@@ -701,6 +734,7 @@ function FirewallConditionHolds(const ACond: TFirewallCondition;
 var
   R: Boolean;
   I: Integer;
+  Threshold: Integer;
 begin
   R := False;
   case ACond.Kind of
@@ -742,8 +776,11 @@ begin
       { the clock is not on the facts yet — Phase 1's later bullet }
       R := False;
     fcReputation:
-      { the provider is not on the engine yet — Phase 1's later bullet }
-      R := False;
+      { A SCORE AT OR ABOVE THE THRESHOLD matches: higher is worse (decision
+        16), so "scrub this address" is `reputation >= 50`. A non-numeric
+        threshold or an unknown score never matches — fail closed. }
+      if TryStrToInt(ACond.Value, Threshold) and AFacts.ReputationKnown then
+        R := AFacts.ReputationScore >= Threshold;
   end;
   if ACond.Negate then
     R := not R;
@@ -1114,6 +1151,9 @@ begin
              Result.WindowTo) then
           Result.WindowOk := True;
       end;
+    fcReputation:
+      if TryStrToInt(ACond.Value, Result.ScoreMin) then
+        Result.ScoreOk := True;
     fcPeerCidr:
       Result.CidrOk := ParseCidr(ACond.Value, Result.CidrNet, Result.CidrMask);
   else
@@ -1199,7 +1239,11 @@ begin
             (AFacts.TimeOfDayMinutes < ACond.WindowTo);
       end;
     fcReputation:
-      R := False;
+      { THE SAME RULE AS THE REFERENCE: at or above the threshold, and only
+        when the provider actually answered. A non-numeric threshold never
+        matches. }
+      if ACond.ScoreOk and AFacts.ReputationKnown then
+        R := AFacts.ReputationScore >= ACond.ScoreMin;
   end;
   if ACond.Negate then
     R := not R;
@@ -1275,6 +1319,7 @@ begin
   FNeedsPeer := False;
   FNeedsRoute := False;
   FNeedsClock := False;
+  FNeedsReputation := False;
   SetLength(FRules, Length(ARules));
   for I := 0 to Length(Order) - 1 do
   begin
@@ -1302,6 +1347,8 @@ begin
           FNeedsRoute := True;
         if R.Groups[G].Conditions[C].Kind = fcTimeWindow then
           FNeedsClock := True;
+        if R.Groups[G].Conditions[C].Kind = fcReputation then
+          FNeedsReputation := True;
       end;
     end;
     FRules[I] := R;
@@ -1966,6 +2013,7 @@ begin
   FSchedule := nil;
   FCloseSlot := nil;
   FDecisionLog := nil;
+  FReputation := nil;
   SetLength(FTrustedProxies, 0);
   SetLength(FAllowList, 0);
   FAnnounceRule := False;
@@ -2373,6 +2421,15 @@ begin
   AFacts.TimeOfDayMinutes := -1;
   if (FRules <> nil) and FRules.NeedsClock then
     AFacts.TimeOfDayMinutes := FirewallLocalMinutesOfDay;
+  { THE REPUTATION SCORE, from the app's provider. Known is a separate flag:
+    0 is a legitimate score, so a sentinel could not carry "unknown". Asked
+    only when a rule carries an fcReputation condition — a provider call per
+    request for a rule set that has none would be a tax with no purpose. }
+  AFacts.ReputationScore := 0;
+  AFacts.ReputationKnown := False;
+  if (FRules <> nil) and FRules.NeedsReputation and Assigned(FReputation) then
+    AFacts.ReputationKnown := FReputation.Score(AFacts.Peer,
+      AFacts.ReputationScore);
   SetLength(AFacts.Headers, ARequest.HeaderCount);
   for I := 0 to ARequest.HeaderCount - 1 do
     AFacts.Headers[I] := SliceText(ARequest.Headers[I].Name) + ': ' +

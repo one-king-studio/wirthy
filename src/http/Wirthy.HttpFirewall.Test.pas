@@ -18,6 +18,18 @@ uses
   Wirthy.HttpFirewall;
 
 type
+  { A STAND-IN REPUTATION PROVIDER (decision 16). The library ships no data
+    file, so the score comes from the app — here a table the test fills, with
+    a "no answer" case, because False means NO SCORE and never score 0. }
+  TFakeReputation = class(TInterfacedObject, IFirewallReputation)
+  public
+    Peer: string;
+    Value: Integer;
+    Known: Boolean;
+    Calls: Integer;
+    function Score(const APeer: string; out AScore: Integer): Boolean;
+  end;
+
   { A store that COUNTS what the firewall asks it. Every method that touches
     the store bumps Calls, so "the store is never read in the match path" is a
     measurement rather than an inspection. It implements IStorageList because a
@@ -84,7 +96,7 @@ type
     { The app's close callback (decision 18). }
     FClosedSlot: Integer;
     FCloseCalls: Integer;
-    function PeerAt(ASlot: Integer; out APeer: string): Boolean;
+        function PeerAt(ASlot: Integer; out APeer: string): Boolean;
     procedure Schedule(ASlot: Integer; ADelayMs: Integer;
       const AStatus: Word; const ABody: string);
     procedure CloseSlot(ASlot: Integer);
@@ -162,6 +174,10 @@ type
     { A TIME WINDOW ("22:00-06:00") against a minute of the day: a window that
       WRAPS midnight, one that does not, and no clock at all. }
     procedure ATimeWindowConditionMatchesTheMinuteOfDay;
+    { A REPUTATION condition against an app-supplied score: at or above the
+      threshold matches, an unknown score never does, and the provider is
+      asked ONLY when a rule carries the condition. }
+    procedure AReputationConditionMatchesTheProviderScore;
   end;
 
 implementation
@@ -273,6 +289,16 @@ function TCountingStore.Glob(const APattern: string; out AKeys: TStringArray;
 begin
   Inc(FCalls);
   Result := FList.Glob(APattern, AKeys, AError);
+end;
+
+function TFakeReputation.Score(const APeer: string; out AScore: Integer): Boolean;
+begin
+  Inc(Calls);
+  AScore := 0;
+  if (not Known) or (APeer <> Peer) then
+    Exit(False);
+  AScore := Value;
+  Result := True;
 end;
 
 { ---- the fixture ---- }
@@ -1921,6 +1947,83 @@ begin
     AssertFalse('with no clock a window never matches', S.Evaluate(F, 0, D));
   finally
     S.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.AReputationConditionMatchesTheProviderScore;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Rep: TFakeReputation;
+  ByRep: TFirewallRule;
+begin
+  { THE LIBRARY SHIPS NO DATA FILE (decision 16): the app supplies the score.
+    A score AT OR ABOVE the threshold matches — higher is worse. }
+  Store := LocalStorage(MakeRoot);
+  Rep := TFakeReputation.Create;
+  Rep.Peer := '203.0.113.7';
+  Rep.Value := 60;
+  Rep.Known := True;
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    FW.PeerLookup := PeerAt;
+    FW.Reputation := Rep;
+    ByRep := Rule('scrub', 1, [Group(gmAll, [Cond(fcReputation, '50')])]);
+    AssertTrue('the rule is stored', FW.AddRule(ByRep, Err));
+    Call := FW.AsMiddleware;
+    C := Ctx;
+    C.Slot := 5;
+    FPeerSlot := 5;
+    FPeerAddr := '203.0.113.7';
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+
+    { 60 >= 50: the rule fires and the request is dropped. }
+    FHandlerRan := False;
+    AssertFalse('a score at or above the threshold drops',
+      Call(Req, FResp, C, Terminal));
+    AssertFalse('the handler did not run', FHandlerRan);
+    AssertTrue('the provider was asked', Rep.Calls >= 1);
+
+    { 10 < 50: the rule does not fire, the handler runs. }
+    Rep.Value := 10;
+    FHandlerRan := False;
+    AssertTrue('a score below the threshold passes',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('and the handler runs', FHandlerRan);
+
+    { NO SCORE: the provider answers False, and a condition on an unknown score
+      must NOT match — fail closed, never guess a clean address. }
+    Rep.Known := False;
+    FHandlerRan := False;
+    AssertTrue('an unknown score never matches',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('and the handler runs', FHandlerRan);
+
+    { A NON-NUMERIC THRESHOLD never matches: a malformed rule must not become a
+      rule that fires on everything. The good rule goes first — two rules at the
+      same priority are ordered by insertion, so leaving `scrub` in place would
+      answer with IT and the assertion would pass for the wrong reason. }
+    AssertTrue('the good rule is removed', FW.RemoveRule('scrub', Err));
+    Rep.Known := True;
+    Rep.Value := 9999;
+    AssertTrue('a malformed threshold is stored', FW.AddRule(
+      Rule('bad-threshold', 1, [Group(gmAll, [Cond(fcReputation, 'high')])]),
+      Err));
+    AssertEquals('only the malformed rule is left', 1, FW.Rules.Count);
+    FHandlerRan := False;
+    AssertTrue('a non-numeric threshold never matches',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('and the handler runs', FHandlerRan);
+  finally
+    { FW owns the interface reference (FReputation is an interface field, so
+      the compiler finalises it), and Rep is a TInterfacedObject: freeing it
+      here as well is a DOUBLE FREE — the access violation that proved it. }
+    FW.Free;
   end;
 end;
 
