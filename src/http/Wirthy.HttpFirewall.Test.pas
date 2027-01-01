@@ -177,6 +177,10 @@ type
     procedure ACloseOpenRuleClosesTheMatchingLiveConnection;
     { PHASE 4 — the rate limiter over an in-process TCacheStore (decision 22). }
     procedure ARateLimitAnswers429WithRetryAfter;
+    { THE ONE SPEC TEST THAT WAS STILL MISSING: two firewalls, ONE cache store,
+      N requests spread across both counted ONCE — the count is a cache key,
+      not a worker-local int. }
+    procedure ARateLimitIsTheSameInEveryWorker;
     procedure ARateLimitFailsOpenWhenTheCounterRefuses;
     { THE SPEC'S OTHER FAIL-OPEN CASE: the cache is UNREACHABLE (a refused
       connection, not a full store). The request is allowed and the failure is
@@ -1758,6 +1762,96 @@ begin
       AssertEquals('with 429', 429, FResp.Status);
     finally
       FW.Free;
+    end;
+  finally
+    Cache.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.ARateLimitIsTheSameInEveryWorker;
+var
+  Store: IStorage;
+  Cfg: TCacheStoreConfig;
+  Cache: TCacheStore;
+  CounterA, CounterB: TFirewallCacheRateCounter;
+  A, B: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  CallA, CallB: TMiddleware;
+  RL: TFirewallRule;
+  Allowed, Denied: Integer;
+  I: Integer;
+
+  procedure Hit(Call: TMiddleware);
+  begin
+    FResp.ReleaseBody;
+    FResp.Init(@FRespHeaders[0], Length(FRespHeaders), @FArena, 200);
+    FHandlerRan := False;
+    Call(Req, FResp, C, Terminal);
+    if FResp.Status = 429 then
+      Inc(Denied)
+    else
+      Inc(Allowed);
+  end;
+
+begin
+  { THE SPEC'S INTEGRATION TEST, in the shape v1 can satisfy: TWO FIREWALLS
+    over ONE cache store, which is what two web workers share when the counter
+    is a cache key rather than a worker-local int. Decision 10's other half —
+    two web workers against ONE cache WORKER over the network — needs the RESP
+    client and is the deferred cluster-phase item. }
+  Store := LocalStorage(MakeRoot);
+  Cfg := DefaultCacheStoreConfig;
+  Cache := TCacheStore.Create(Cfg, ClockMs);
+  try
+    CounterA := TFirewallCacheRateCounter.Create(Cache);
+    CounterB := TFirewallCacheRateCounter.Create(Cache);
+    A := TFirewall.Create(nil, Store, CounterA);
+    try
+      A.Clock := ClockMs;
+      A.PeerLookup := PeerAt;
+      B := TFirewall.Create(nil, Store, CounterB);
+      try
+        B.Clock := ClockMs;
+        B.PeerLookup := PeerAt;
+        RL := Rule('api-limit', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+        RL.Action.Kind := faRateLimit;
+        RL.Action.Limit := 4;
+        RL.Action.WindowMs := 60000;
+        AssertTrue('the rule is stored (A writes, B loads the same store)',
+          A.AddRule(RL, Err));
+        { B loads the rule the store now holds. }
+        AssertTrue('B reloads', B.Reload(Err));
+
+        Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+        C := Ctx;
+        C.Slot := 5;
+        FPeerSlot := 5;
+        FPeerAddr := '203.0.113.7';
+        CallA := A.AsMiddleware;
+        CallB := B.AsMiddleware;
+        Allowed := 0;
+        Denied := 0;
+
+        { EIGHT REQUESTS ALTERNATING BETWEEN THE TWO, against a limit of FOUR.
+          If the count were worker-local each firewall would count its own four
+          and every request would pass; because it is a cache key, exactly four
+          pass. }
+        for I := 1 to 8 do
+          if Odd(I) then
+            Hit(CallA)
+          else
+            Hit(CallB);
+
+        AssertEquals('exactly the limit was allowed across both workers',
+          4, Allowed);
+        AssertEquals('and the rest were 429', 4, Denied);
+      finally
+        B.Free;
+      end;
+    finally
+      A.Free;
     end;
   finally
     Cache.Free;

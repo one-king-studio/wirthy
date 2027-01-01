@@ -408,9 +408,14 @@ temporary rule:    ExpiresAtMs reaches now  -> the match skips it (no reload)
       the range except the login path.
 - [x] `AHostRuleMatchesTheHostHeaderOnly` — the port is stripped and the name
       is compared case-insensitively.
-- [ ] `ARateLimitIsTheSameInEveryWorker` — an integration test: two web
+- [x] `ARateLimitIsTheSameInEveryWorker` — an integration test: two web
       workers against ONE cache worker; N requests spread across both are
       counted once, not twice (the count is a cache key, not a worker-local int).
+      **In v1's shape**: two `TFirewall`s over ONE `TCacheStore`, eight requests
+      alternating between them against a limit of four — exactly four pass. That
+      IS the claim in the parenthetical (the count is a cache key, not a
+      worker-local int). The two-OS-processes-over-the-network topology needs the
+      RESP client, which is the deferred cluster-phase item.
 - [x] `ARateLimitFailsOpenWhenTheCacheIsUnreachable` — a refused connection
       allows the request and counts the failure.
 - [x] `ACidrRuleMatchesTheRangeAndNotTheNeighbour`.
