@@ -436,6 +436,10 @@ function FirewallRuleFromText(const AText: string; out ARule: TFirewallRule;
   a window). }
 function FirewallValidateRule(const ARule: TFirewallRule;
   out AError: string): Boolean;
+{ True when the rule carries a condition that only the ROUTER can answer
+  (fcRoute, fcRouteParam). A firewall with no router must refuse such a rule at
+  load with a reason — not let it sit in the set matching nothing. }
+function FirewallRuleNeedsRouter(const ARule: TFirewallRule): Boolean;
 
 type
   { THE FIREWALL. One per worker, owned by the app.
@@ -1362,6 +1366,24 @@ begin
       Exit(True);
   end;
   Result := False;
+end;
+
+{ A rule the router must answer. The firewall is a PLUGGABLE module: an app may
+  have no router at all (a single JSON-RPC handler needs none), and then a route
+  condition has nothing to match against. Refused rather than silently inert —
+  the same fail-loud shape a rate-limit rule with no counter takes. }
+function FirewallRuleNeedsRouter(const ARule: TFirewallRule): Boolean;
+var
+  G, C: Integer;
+begin
+  Result := False;
+  for G := 0 to Length(ARule.Groups) - 1 do
+    for C := 0 to Length(ARule.Groups[G].Conditions) - 1 do
+      case ARule.Groups[G].Conditions[C].Kind of
+        fcRoute, fcRouteParam: Exit(True);
+      else
+        ;
+      end;
 end;
 
 constructor TFirewallRuleSet.Create(const ARules: TFirewallRuleArray);
@@ -2327,6 +2349,16 @@ begin
         ' is a rate-limit but the firewall has no counter';
       Exit;
     end;
+    { A ROUTE CONDITION WITHOUT A ROUTER is refused at load for the same
+      reason: the firewall is a pluggable module and an app may have no router
+      at all (a single JSON-RPC handler needs none). Left unrefused the rule
+      would sit in the set matching nothing. }
+    if (FRouter = nil) and FirewallRuleNeedsRouter(R) then
+    begin
+      AError := Keys[I] + ': rule ' + R.Id +
+        ' needs the router, and this firewall was built with none';
+      Exit;
+    end;
     { THE KEY IS THE ID. A rule whose stored id disagrees with its own filename
       is a hand-edit mistake: the id is what gets logged and counted, so a
       mismatch would report a rule that does not exist. Refused, and both sides
@@ -2450,6 +2482,14 @@ begin
   begin
     AError := 'rule ' + ARule.Id +
       ' is a rate-limit but the firewall has no counter';
+    Exit;
+  end;
+  { THE SAME REFUSAL AT THE WRITE: a route condition with no router is refused
+    rather than stored and then discovered at load. }
+  if (FRouter = nil) and FirewallRuleNeedsRouter(ARule) then
+  begin
+    AError := 'rule ' + ARule.Id +
+      ' needs the router, and this firewall was built with none';
     Exit;
   end;
   { THE DRIVER DOES NOT MAKE PARENT DIRECTORIES: EnsureDirectory first, or the

@@ -188,6 +188,15 @@ type
       client) does not have to invent its own accounting. }
     procedure ARateLimitFailsOpenWhenTheCacheIsUnreachable;
     procedure ARateLimitRuleNeedsACounter;
+    { PLUGGABILITY: the firewall is an optional module, and an app may have NO
+      router at all (a single JSON-RPC handler needs none). A rule the router
+      would have to answer is then REFUSED with a reason rather than sitting in
+      the set matching nothing. }
+    procedure ARouteRuleIsRefusedWhenTheFirewallHasNoRouter;
+    { And with no router the rest of the firewall works: a path rule, a gate
+      and an unguarded request all behave, because nothing in the link needs a
+      router except an fcRoute condition. }
+    procedure TheFirewallWorksWithNoRouter;
     { A `route` condition names the PATTERN that matched, not the path: it is
       the only way to say "this endpoint" without enumerating every id it takes. }
     procedure ARouteConditionMatchesTheMatchedPattern;
@@ -2016,6 +2025,111 @@ begin
 end;
 
 { ---- the route condition (TRouteMatch.Pattern) ---- }
+
+procedure TFirewallEngineTest.ARouteRuleIsRefusedWhenTheFirewallHasNoRouter;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+begin
+  { PLUGGABILITY. The firewall takes a router because a `route` condition needs
+    one, but the router is an OPTIONAL module: an app that serves a single
+    JSON-RPC handler has none. A route rule handed to a firewall with no router
+    must be REFUSED with a reason — leaving it in the set would be a rule that
+    silently never matches, which is the failure shape this feature refuses
+    everywhere else (a rate-limit rule with no counter). }
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+
+    AssertFalse('a route rule is refused with no router',
+      FW.AddRule(Rule('by-route', 1,
+        [Group(gmAll, [Cond(fcRoute, '/users/:id')])]), Err));
+    AssertTrue('naming the router: ' + Err, Pos('router', Err) > 0);
+    AssertEquals('and nothing was stored', 0, FW.Rules.Count);
+
+    { A ROUTE PARAM needs the router too — the params come from the match. }
+    AssertFalse('a route-param rule is refused too',
+      FW.AddRule(Rule('by-param', 1,
+        [Group(gmAll, [Cond(fcRouteParam, 'id=42')])]), Err));
+    AssertTrue('naming the router: ' + Err, Pos('router', Err) > 0);
+
+    { EVERYTHING ELSE IS FINE: a firewall with no router is a supported
+      configuration, and a rule that does not need the router is accepted. }
+    AssertTrue('a path rule is accepted with no router',
+      FW.AddRule(DropRule('by-path', '/api'), Err));
+
+    { AND THE LOAD PATH REFUSES THE SAME WAY: a route rule already in the store
+      (written by another firewall that HAS a router) fails the load rather
+      than sitting inert. }
+    AssertTrue('a route rule is written straight to the store',
+      Store.WriteAll(FirewallRuleKey('outside'),
+        FirewallRuleToText(Rule('outside', 1,
+          [Group(gmAll, [Cond(fcRoute, '/users/:id')])])), 0, Err));
+    AssertFalse('so the reload is refused', FW.Reload(Err));
+    AssertTrue('naming the router: ' + Err, Pos('router', Err) > 0);
+    AssertTrue('and the last good set still enforces', FW.Rules.Count = 1);
+  finally
+    FW.Free;
+  end;
+end;
+
+procedure TFirewallEngineTest.TheFirewallWorksWithNoRouter;
+var
+  Store: IStorage;
+  FW: TFirewall;
+  Err: string;
+  Req: TRequest;
+  C: TRequestContext;
+  Call: TMiddleware;
+  Gate: TFirewallRule;
+begin
+  { A SERVER WITH NO ROUTER IS A SUPPORTED SHAPE: one handler, no route table
+    (the JSON-RPC case). The firewall must work there — nothing in the link
+    needs a router except an fcRoute condition, and this proves the rest. }
+  Store := LocalStorage(MakeRoot);
+  FW := TFirewall.Create(nil, Store);
+  try
+    FW.Clock := ClockMs;
+    FW.PeerLookup := PeerAt;
+    Gate := Rule('gate-api', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
+    Gate.Action.Kind := faGate;
+    Gate.Action.Status := 403;
+    AssertTrue('a path rule is stored with no router', FW.AddRule(Gate, Err));
+    Call := FW.AsMiddleware;
+    C := Ctx;
+    C.Slot := 5;
+    FPeerSlot := 5;
+    FPeerAddr := '203.0.113.7';
+
+    Req := BuildRequest('GET', '/api/users', ['Host: api.example.com']);
+    FHandlerRan := False;
+    AssertTrue('the gate answers', Call(Req, FResp, C, Terminal));
+    AssertEquals('with its status', 403, FResp.Status);
+    AssertFalse('and the handler does not run', FHandlerRan);
+
+    { AN UNMATCHED PATH REACHES THE HANDLER, with no router to 404 it: that is
+      the single-handler server's whole point. }
+    Req := BuildRequest('GET', '/rpc', ['Host: api.example.com']);
+    FHandlerRan := False;
+    AssertTrue('a path the rule does not match reaches the handler',
+      Call(Req, FResp, C, Terminal));
+    AssertTrue('and the handler runs', FHandlerRan);
+
+    { A PEER RULE ALSO WORKS: the peer comes from the app's lookup, not the
+      router. }
+    AssertTrue('a peer rule is accepted with no router',
+      FW.AddRule(Rule('by-peer', 2,
+        [Group(gmAll, [Cond(fcPeer, '203.0.113.7')])]), Err));
+    Req := BuildRequest('GET', '/rpc', ['Host: api.example.com']);
+    FHandlerRan := False;
+    AssertFalse('a peer rule drops with no router', Call(Req, FResp, C, Terminal));
+    AssertFalse('and the handler did not run', FHandlerRan);
+  finally
+    FW.Free;
+  end;
+end;
 
 procedure TFirewallEngineTest.ARouteConditionMatchesTheMatchedPattern;
 var
