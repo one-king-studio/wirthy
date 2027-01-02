@@ -344,7 +344,13 @@ type
     { Build the gate over the store rooted at ADir. Called at boot, on the
       worker that will use it: a TFirewall is per-worker state (the compiled
       rule set), and the store is the only thing shared. }
-    procedure BuildFirewall(const ADir: string);
+    procedure BuildFirewall(const ADir: string; const ANoRouter: Boolean);
+    { THE ROUTER, AS THE FIREWALL SEES IT. The firewall has no router
+      dependency (the router is an optional module): the app supplies the match
+      through TFirewallRouteLookup. Nil when --no-router, so a route rule is
+      refused rather than left inert. }
+    function FirewallRouteLookup(const ARequest: TRequest;
+      out APattern: string; out AParams: TRouteParams): Boolean;
     { THE PEER TABLE (decision 2): the socket peer for a slot, asked of the
       kernel by fd. Bounded, no table to free, and '' when the slot is free —
       an unknown peer must not match a rule written about somebody else. }
@@ -1127,7 +1133,28 @@ end;
 
 { ---- THE FIREWALL (--firewall DIR) ---- }
 
-procedure TDemoApp.BuildFirewall(const ADir: string);
+function TDemoApp.FirewallRouteLookup(const ARequest: TRequest;
+  out APattern: string; out AParams: TRouteParams): Boolean;
+var
+  M: TRouteMatch;
+begin
+  { ONE MATCH, TWO FACTS: the pattern and the bound params come out of the same
+    TRouteMatch, so a route-param rule does not pay a second one. False means
+    no route matched — including the 405 case — and no route condition then
+    holds. }
+  APattern := '';
+  AParams := Default(TRouteParams);
+  if FRouter = nil then
+    Exit(False);
+  M := FRouter.Match(ARequest.Path, ARequest.Verb);
+  if not M.PathMatched then
+    Exit(False);
+  APattern := SliceText(M.Pattern);
+  AParams := M.Params;
+  Result := True;
+end;
+
+procedure TDemoApp.BuildFirewall(const ADir: string; const ANoRouter: Boolean);
 var
   Root: TStorageRoot;
   Store: IStorage;
@@ -1142,7 +1169,12 @@ begin
   Store := LocalStorage(Root);
   Rate := TFirewallCacheRateCounter.Create;
   FFirewallRate := Rate;
-  FFirewall := TFirewall.Create(FRouter, Store, FFirewallRate);
+  { NO ROUTER ARGUMENT: the firewall has no router dependency. The lookup below
+    is how it asks — and with --no-router there is none, so a route rule is
+    refused instead of firing on a pattern the dispatch never consults. }
+  FFirewall := TFirewall.Create(Store, FFirewallRate);
+  if not ANoRouter then
+    FFirewall.RouteLookup := FirewallRouteLookup;
   { THE APP'S TWO HALVES OF THE CONTRACT: who the peer is (decision 2) and how
     a delay resumes (decision 9). Both are the app's because src/http may not
     know a reactor exists. }
@@ -2699,7 +2731,7 @@ begin
     gate nobody switched on. Built in the parent, so every worker inherits the
     compiled set and then POLLS for changes (decision 11) - which is exactly
     how a rule added at runtime reaches a worker. }
-  App.BuildFirewall(FirewallDir);
+  App.BuildFirewall(FirewallDir, NoRouter);
   try
     { Built ONCE, before the branch. Both paths consume this same value, which is
       what makes "the cluster path applies everything the single path does" a

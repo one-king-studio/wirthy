@@ -47,8 +47,7 @@ interface
 uses
   {$ifdef unix}BaseUnix,{$endif}
   SysUtils, Wirthy.Slice, Wirthy.Storage, Wirthy.CacheStore, Wirthy.HttpTypes,
-  Wirthy.HttpResponse, Wirthy.HttpContext, Wirthy.HttpMiddleware,
-  Wirthy.HttpRouter;
+  Wirthy.HttpResponse, Wirthy.HttpContext, Wirthy.HttpMiddleware;
 
 type
   { HOW a request came in — as many conditions as a rule may test. }
@@ -228,11 +227,11 @@ type
       measured, an unconditional parse cost ~340 ns and turned a 35 ns
       fcPeer match into 375 ns. }
     FNeedsPeer: Boolean;
-    { True when ANY compiled condition is fcRoute. The firewall has the app's
-      router, so it CAN name the matched pattern — but that is a second
-      TRouter.Match on the request (104 ns, flat to 10k routes). A rule set with
-      no route condition must not pay it: this is the same gate FNeedsPeer is,
-      for the same reason. }
+    { True when ANY compiled condition is fcRoute or fcRouteParam. Those need
+      the app's route lookup to run — a match the link cannot read from the
+      dispatcher, because the link is outermost and the router has not run yet
+      (104 ns, flat to 10k routes). A rule set with no route condition must not
+      pay it: this is the same gate FNeedsPeer is, for the same reason. }
     FNeedsRoute: Boolean;
     { True when a rule carries fcTimeWindow: the link must read the clock. A
       set without one must not pay a wall-clock call per request. }
@@ -382,6 +381,22 @@ type
   TFirewallPeerLookup = function(ASlot: Integer; out APeer: string): Boolean
     of object;
 
+  { THE ROUTE LOOKUP — the ROUTER IS AN OPTIONAL MODULE, and this is how the
+    firewall stays independent of it. Same shape as PeerLookup, for the same
+    reason: only the app knows whether it has a router, so the app supplies the
+    match.
+
+    The link runs OUTERMOST, before the router has run, so `fcRoute` and
+    `fcRouteParam` cannot read a match the dispatcher already made. This callback
+    makes that match without the firewall knowing what a TRouter is — and a
+    firewall with no lookup refuses a route rule at load rather than letting it
+    sit inert.
+
+    False means "no route matched" (an unrouted path, or the 405 case where the
+    path matched but the method did not): no route condition then holds. }
+  TFirewallRouteLookup = function(const ARequest: TRequest;
+    out APattern: string; out AParams: TRouteParams): Boolean of object;
+
   { THE DECISION LOG (decision 20: "counted per rule; logged"). The app's line:
     the firewall does not own a logger (src/http has none), so it reports. }
   TFirewallDecisionLog = procedure(const ADecision: TFirewallDecision) of object;
@@ -449,7 +464,9 @@ type
     (AsMiddleware) runs once a request and reads only the compiled set. }
   TFirewall = class
   private
-    FRouter: TRouter;
+    { THE APP'S ROUTE LOOKUP (nil when the app has no router — the pluggable
+      case). The firewall has no router dependency: it asks. }
+    FRouteLookup: TFirewallRouteLookup;
     FStore: IStorage;
     FList: IStorageList;
     FRate: IFirewallRateCounter;
@@ -528,7 +545,7 @@ type
       var AResponse: TResponse; const ACtx: TRequestContext;
       const ANext: TNextLink): Boolean;
   public
-    constructor Create(const ARouter: TRouter; const AStore: IStorage;
+    constructor Create(const AStore: IStorage;
       const ARate: IFirewallRateCounter = nil);
     destructor Destroy; override;
 
@@ -560,6 +577,10 @@ type
 
     { ---- the knobs ---- }
     property PeerLookup: TFirewallPeerLookup read FPeerLookup write FPeerLookup;
+    { THE ROUTER, AS THE APP SEES IT. Nil means no router: a route condition
+      then has nothing to match and such a rule is refused at load. }
+    property RouteLookup: TFirewallRouteLookup read FRouteLookup
+      write FRouteLookup;
     property Schedule: TFirewallSchedule read FSchedule write FSchedule;
     property CloseSlot: TFirewallCloseSlot read FCloseSlot write FCloseSlot;
     property Reputation: IFirewallReputation read FReputation write FReputation;
@@ -2104,13 +2125,13 @@ end;
   LoadFailures, which is what "counted and logged" means at this layer — the
   app's log line reads them. }
 
-constructor TFirewall.Create(const ARouter: TRouter; const AStore: IStorage;
+constructor TFirewall.Create(const AStore: IStorage;
   const ARate: IFirewallRateCounter);
 var
   Err: string;
 begin
   inherited Create;
-  FRouter := ARouter;
+  FRouteLookup := nil;
   FStore := AStore;
   FRate := ARate;
   FRules := nil;
@@ -2353,7 +2374,7 @@ begin
       reason: the firewall is a pluggable module and an app may have no router
       at all (a single JSON-RPC handler needs none). Left unrefused the rule
       would sit in the set matching nothing. }
-    if (FRouter = nil) and FirewallRuleNeedsRouter(R) then
+    if (not Assigned(FRouteLookup)) and FirewallRuleNeedsRouter(R) then
     begin
       AError := Keys[I] + ': rule ' + R.Id +
         ' needs the router, and this firewall was built with none';
@@ -2486,7 +2507,7 @@ begin
   end;
   { THE SAME REFUSAL AT THE WRITE: a route condition with no router is refused
     rather than stored and then discovered at load. }
-  if (FRouter = nil) and FirewallRuleNeedsRouter(ARule) then
+  if (not Assigned(FRouteLookup)) and FirewallRuleNeedsRouter(ARule) then
   begin
     AError := 'rule ' + ARule.Id +
       ' needs the router, and this firewall was built with none';
@@ -2583,7 +2604,8 @@ procedure TFirewall.BuildFacts(const ARequest: TRequest; ASlot: Integer;
 var
   I: Integer;
   HostText: string;
-  M: TRouteMatch;
+  Pat: string;
+  Params: TRouteParams;
 begin
   AFacts := Default(TFirewallFacts);
   { EACH FACT IS BUILT ONLY WHEN A RULE READS IT. Measured: the HTTP `scan` arm
@@ -2618,28 +2640,30 @@ begin
     even when no peer condition exists. }
   if (FRules = nil) or FRules.NeedsPeerFact or FRules.NeedsReputation then
     AFacts.Peer := ClientOf(ARequest, ASlot);
-  { THE MATCHED ROUTE PATTERN, from the app's router. The LINK is outermost, so
-    the router has not run yet when the facts are built — this is a second
-    TRouter.Match (104 ns, flat to 10k routes) and it is paid ONLY when a rule
-    actually carries an fcRoute condition (FRules.NeedsRoute). A set without one
-    does not name a route and never pays.
+  { THE MATCHED ROUTE PATTERN, from the APP'S LOOKUP. The link is outermost,
+    so the router has not run yet when the facts are built — the app supplies
+    the match through TFirewallRouteLookup, and it is asked ONLY when a rule
+    actually carries an fcRoute or fcRouteParam condition (FRules.NeedsRoute).
+    A set without one does not name a route and never pays.
 
-    An unanswered match is '' — including the 405 case, where the path matched
-    but no method did, exactly as TRouteMatch reports it. A rule keyed on a
-    route must not fire for a request the router will reject anyway. }
+    The firewall has NO router dependency (the router is an optional module);
+    an app with no router leaves RouteLookup nil, and such a rule is refused at
+    load rather than left inert.
+
+    ONE MATCH, TWO FACTS: the pattern AND the bound params come out of the same
+    callback, so a route-param rule does not pay a second one. False means no
+    route matched — including the 405 case — and no route condition then holds. }
   AFacts.RouteId := '';
   SetLength(AFacts.RouteParams, 0);
-  if (FRouter <> nil) and (FRules <> nil) and FRules.NeedsRoute then
-  begin
-    { ONE MATCH, TWO FACTS: the pattern AND the bound params come out of the
-      same TRouteMatch, so a route-param rule does not pay a second one. }
-    M := FRouter.Match(ARequest.Path, ARequest.Verb);
-    AFacts.RouteId := SliceText(M.Pattern);
-    SetLength(AFacts.RouteParams, M.Params.Count);
-    for I := 0 to M.Params.Count - 1 do
-      AFacts.RouteParams[I] := SliceText(M.Params.Items[I].Name) + '=' +
-        SliceText(M.Params.Items[I].Value);
-  end;
+  if (FRules <> nil) and FRules.NeedsRoute and Assigned(FRouteLookup) then
+    if FRouteLookup(ARequest, Pat, Params) then
+    begin
+      AFacts.RouteId := Pat;
+      SetLength(AFacts.RouteParams, Params.Count);
+      for I := 0 to Params.Count - 1 do
+        AFacts.RouteParams[I] := SliceText(Params.Items[I].Name) + '=' +
+          SliceText(Params.Items[I].Value);
+    end;
   { THE CLOCK, for fcTimeWindow. -1 is "unknown" and a window then never
     matches: a rule that can only be answered by a clock must not guess one.
     Read ONLY when a rule carries a window — a wall-clock call per request for

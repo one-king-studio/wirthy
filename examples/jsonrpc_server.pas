@@ -71,9 +71,10 @@ begin
   Store := LocalStorage(Root);
   Rate := TFirewallCacheRateCounter.Create;
   FRate := Rate;
-  { NO ROUTER: the first argument is nil, and that is a supported shape — a
-    route rule would be refused rather than left inert. }
-  FFirewall := TFirewall.Create(nil, Store, FRate);
+  { NO ROUTER LOOKUP: the firewall has no router dependency (the router is an
+    optional module), and this server keeps no route table — so a route rule
+    is refused rather than left inert. }
+  FFirewall := TFirewall.Create(Store, FRate);
   FChain := TMiddlewareChain.Create;
   FChain.Add(FFirewall.AsMiddleware);   { outermost, so the gate runs first }
 end;

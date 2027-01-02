@@ -106,7 +106,13 @@ type
     { The app's close callback (decision 18). }
     FClosedSlot: Integer;
     FCloseCalls: Integer;
-        function PeerAt(ASlot: Integer; out APeer: string): Boolean;
+    { THE APP'S ROUTER, for the route-lookup tests. The firewall has no router
+      dependency: it asks through TFirewallRouteLookup, and the app owns the
+      table. Nil is the no-router case. }
+    FRouteTable: TRouter;
+    function RouteLookup(const ARequest: TRequest; out APattern: string;
+      out AParams: TRouteParams): Boolean;
+    function PeerAt(ASlot: Integer; out APeer: string): Boolean;
     procedure Schedule(ASlot: Integer; ADelayMs: Integer;
       const AStatus: Word; const ABody: string);
     procedure CloseSlot(ASlot: Integer);
@@ -856,7 +862,7 @@ var
   Before: Integer;
 begin
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     AssertTrue('a good rule is added', FW.AddRule(DropRule('block-api', '/api'),
@@ -902,7 +908,7 @@ begin
   Inner := LocalStorage(MakeRoot);
   Counting := TCountingStore.Create(Inner);
   Store := Counting;
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     AssertTrue('a rule is loaded', FW.AddRule(DropRule('block-api', '/api'),
@@ -935,10 +941,10 @@ begin
     obeyed by the other, within one PollMs. Each has its own compiled set; the
     store is the authority. }
   Store := LocalStorage(MakeRoot);
-  A := TFirewall.Create(nil, Store);
+  A := TFirewall.Create(Store);
   try
     A.Clock := ClockMs;
-    B := TFirewall.Create(nil, Store);
+    B := TFirewall.Create(Store);
     try
       B.Clock := ClockMs;
       B.PollMs := 1000;
@@ -982,11 +988,11 @@ begin
   Store := LocalStorage(MakeRoot);
   Shared := TFirewallSharedVersion.Create;
   try
-    A := TFirewall.Create(nil, Store);
+    A := TFirewall.Create(Store);
     try
       A.Clock := ClockMs;
       A.SharedVersion := Shared;
-      B := TFirewall.Create(nil, Store);
+      B := TFirewall.Create(Store);
       try
         B.Clock := ClockMs;
         B.SharedVersion := Shared;
@@ -1110,7 +1116,7 @@ var
   F: TFirewallFacts;
 begin
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     AssertTrue('added', FW.AddRule(DropRule('one', '/api'), Err));
@@ -1131,7 +1137,7 @@ begin
     { A FRESH WORKER OVER THE SAME STORE sees exactly the surviving rule — the
       store really is the authority. }
     FW.Free;
-    FW := TFirewall.Create(nil, Store);
+    FW := TFirewall.Create(Store);
     FW.Clock := ClockMs;
     AssertEquals('the survivor is what the store holds', 1, FW.Rules.Count);
     AssertFalse('and no rule matches the removed path', FW.Evaluate(F, 0, D));
@@ -1156,7 +1162,7 @@ var
   Call: TMiddleware;
 begin
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     FW.DecisionLog := LogDecision;
@@ -1196,7 +1202,7 @@ var
   Gate: TFirewallRule;
 begin
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     Gate := Rule('hide', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
@@ -1229,7 +1235,7 @@ var
   Redir: TFirewallRule;
 begin
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     Redir := Rule('move', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
@@ -1263,7 +1269,7 @@ var
   SawOriginal: Boolean;
 begin
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     Rewrite := Rule('as-root', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
@@ -1302,7 +1308,7 @@ var
   Observed: TFirewallRule;
 begin
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     FW.DecisionLog := LogDecision;
@@ -1337,6 +1343,26 @@ begin
   Result := True;
 end;
 
+{ THE APP'S HALF OF THE ROUTE LOOKUP: the firewall has no router dependency, so
+  the app supplies the match. False means no route matched (an unrouted path, or
+  the 405 case) — no route condition then holds. }
+function TFirewallEngineTest.RouteLookup(const ARequest: TRequest;
+  out APattern: string; out AParams: TRouteParams): Boolean;
+var
+  M: TRouteMatch;
+begin
+  APattern := '';
+  AParams := Default(TRouteParams);
+  if FRouteTable = nil then
+    Exit(False);
+  M := FRouteTable.Match(ARequest.Path, ARequest.Verb);
+  if not M.PathMatched then
+    Exit(False);
+  APattern := SliceText(M.Pattern);
+  AParams := M.Params;
+  Result := True;
+end;
+
 procedure TFirewallEngineTest.ATrustedProxyIsTheOnlyOneWhoseForwardedHeaderIsRead;
 var
   Store: IStorage;
@@ -1351,7 +1377,7 @@ begin
     from a configured trusted proxy, and then the client is the first address
     from the RIGHT that is not itself trusted. }
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     FW.PeerLookup := PeerAt;
@@ -1410,7 +1436,7 @@ begin
     matches every request; the allow list is what the switch must leave
     reachable. }
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     Switch := Rule('kill-switch', 1, []);
@@ -1462,7 +1488,7 @@ begin
     address, which is the right way round: an unknown peer must not match a
     rule written about somebody else. }
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     FW.PeerLookup := PeerAt;
@@ -1521,7 +1547,7 @@ begin
     Schedule callback. The handler does not run now; it runs when the resume
     comes back through ResolveParked. And a delay past the cap gates instead. }
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     Delay := Rule('slow-down', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
@@ -1580,7 +1606,7 @@ begin
     handler answers 101. A rule that gates /ws therefore gates it before the
     handshake — the same rule, the same link, no special case. }
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     Ws := Rule('no-ws', 1, [Group(gmAll,
@@ -1642,7 +1668,7 @@ begin
     the 101; this is the push. src/http may not know a reactor exists, so the
     app supplies the callback and this is the firewall's half of it. }
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     Close := Rule('kill-live', 1, [Group(gmAll,
@@ -1708,7 +1734,7 @@ begin
   Cache := TCacheStore.Create(Cfg, ClockMs);
   try
     Counter := TFirewallCacheRateCounter.Create(Cache);
-    FW := TFirewall.Create(nil, Store, Counter);
+    FW := TFirewall.Create(Store, Counter);
     try
       FW.Clock := ClockMs;
       FW.PeerLookup := PeerAt;
@@ -1816,11 +1842,11 @@ begin
   try
     CounterA := TFirewallCacheRateCounter.Create(Cache);
     CounterB := TFirewallCacheRateCounter.Create(Cache);
-    A := TFirewall.Create(nil, Store, CounterA);
+    A := TFirewall.Create(Store, CounterA);
     try
       A.Clock := ClockMs;
       A.PeerLookup := PeerAt;
-      B := TFirewall.Create(nil, Store, CounterB);
+      B := TFirewall.Create(Store, CounterB);
       try
         B.Clock := ClockMs;
         B.PeerLookup := PeerAt;
@@ -1893,7 +1919,7 @@ begin
   Tiny := TCacheStore.Create(Cfg, ClockMs);
   try
     Counter := TFirewallCacheRateCounter.Create(Tiny);
-    FW := TFirewall.Create(nil, Store, Counter);
+    FW := TFirewall.Create(Store, Counter);
     try
       FW.Clock := ClockMs;
       RL := Rule('api-limit', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
@@ -1949,7 +1975,7 @@ begin
     a True-with-an-error from a different IFirewallRateCounter. }
   Store := LocalStorage(MakeRoot);
   Counter := TUnreachableRateCounter.Create;
-  FW := TFirewall.Create(nil, Store, Counter);
+  FW := TFirewall.Create(Store, Counter);
   try
     FW.Clock := ClockMs;
     RL := Rule('api-limit', 1, [Group(gmAll, [Cond(fcPathPrefix, '/api')])]);
@@ -2002,7 +2028,7 @@ begin
   RL.Action.WindowMs := 1000;
 
   { A FIREWALL WITH NO COUNTER: the stored rate-limit rule fails the load. }
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     AssertFalse('the rule is refused without a counter',
@@ -2014,7 +2040,7 @@ begin
   end;
 
   { THE SAME STORE WITH A COUNTER: the rule loads. }
-  FW := TFirewall.Create(nil, Store, TFirewallCacheRateCounter.Create);
+  FW := TFirewall.Create(Store, TFirewallCacheRateCounter.Create);
   try
     FW.Clock := ClockMs;
     AssertTrue('the rule is accepted once a counter exists',
@@ -2039,7 +2065,7 @@ begin
     silently never matches, which is the failure shape this feature refuses
     everywhere else (a rate-limit rule with no counter). }
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
 
@@ -2089,7 +2115,7 @@ begin
     (the JSON-RPC case). The firewall must work there — nothing in the link
     needs a router except an fcRoute condition, and this proves the rest. }
   Store := LocalStorage(MakeRoot);
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     FW.PeerLookup := PeerAt;
@@ -2152,9 +2178,12 @@ begin
   try
     R.Get('/users/:id', Terminal);
     R.Compile;
-    FW := TFirewall.Create(R, Store);
+    FRouteTable := R;
+    FW := TFirewall.Create(Store);
     try
       FW.Clock := ClockMs;
+      { THE APP SUPPLIES THE MATCH: the firewall has no router dependency. }
+      FW.RouteLookup := RouteLookup;
       ByRoute := Rule('route-drop', 1,
         [Group(gmAll, [Cond(fcRoute, '/users/:id')])]);
       AssertTrue('the route rule is stored', FW.AddRule(ByRoute, Err));
@@ -2201,9 +2230,11 @@ begin
   try
     R.Get('/users/:id', Terminal);
     R.Compile;
-    FW := TFirewall.Create(R, Store);
+    FRouteTable := R;
+    FW := TFirewall.Create(Store);
     try
       FW.Clock := ClockMs;
+      FW.RouteLookup := RouteLookup;
       AssertTrue('a path rule is stored',
         FW.AddRule(DropRule('by-path', '/api'), Err));
       AssertFalse('a set with no route condition does not ask the router',
@@ -2267,14 +2298,16 @@ begin
   try
     R.Get('/api/users/:id', Terminal);
     R.Compile;
+    FRouteTable := R;
     for K := Low(TFirewallConditionKind) to High(TFirewallConditionKind) do
     begin
       { fcPrincipal and fcScope have no input in this fixture (Wirthy.Auth does
         not exist) — assert they do NOT fire rather than pretending. }
-      FW := TFirewall.Create(R, Store);
+      FW := TFirewall.Create(Store);
       try
         FW.Clock := ClockMs;
         FW.PeerLookup := PeerAt;
+        FW.RouteLookup := RouteLookup;
         C := Ctx;
         C.Slot := 5;
         FPeerSlot := 5;
@@ -2344,9 +2377,11 @@ begin
   try
     R.Get('/users/:id', Terminal);
     R.Compile;
-    FW := TFirewall.Create(R, Store);
+    FRouteTable := R;
+    FW := TFirewall.Create(Store);
     try
       FW.Clock := ClockMs;
+      FW.RouteLookup := RouteLookup;
       ByParam := Rule('no-user-42', 1,
         [Group(gmAll, [Cond(fcRouteParam, 'id=42')])]);
       AssertTrue('the rule is stored', FW.AddRule(ByParam, Err));
@@ -2467,7 +2502,7 @@ begin
   Rep.Peer := '203.0.113.7';
   Rep.Value := 60;
   Rep.Known := True;
-  FW := TFirewall.Create(nil, Store);
+  FW := TFirewall.Create(Store);
   try
     FW.Clock := ClockMs;
     FW.PeerLookup := PeerAt;
